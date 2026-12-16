@@ -77,16 +77,16 @@ export function effectiveRoleMethods(state: ManagerSnapshot): RoleMethod[] {
 // ---------------- 岗位（权限第二维：角色档位 × 岗位；后端缺失时预置兜底） ----------------
 export const TEAM_POSITION_PRESETS: TeamPosition[] = [
   { id: "director", name: "部门总监", tools: [], orderTypes: [], canApprove: true, canDispatch: true },
-  { id: "reviewer", name: "独立主审", tools: [], orderTypes: [], canApprove: true, canDispatch: true },
-  { id: "copy", name: "策略文案", tools: [], orderTypes: [], canApprove: false, canDispatch: true },
-  { id: "growth", name: "研究增长", tools: [], orderTypes: [], canApprove: false, canDispatch: true },
-  { id: "xhs", name: "小红书编辑", tools: [], orderTypes: [], canApprove: false, canDispatch: true },
-  { id: "visual", name: "视觉设计", tools: [], orderTypes: [], canApprove: false, canDispatch: true },
-  { id: "film", name: "影视导演", tools: [], orderTypes: [], canApprove: false, canDispatch: true },
-  { id: "edit", name: "剪辑与声音", tools: [], orderTypes: [], canApprove: false, canDispatch: true },
-  { id: "product", name: "产品体验", tools: [], orderTypes: [], canApprove: false, canDispatch: true },
-  { id: "ops-executor", name: "运营执行", tools: [], orderTypes: ["collect", "publish", "reply", "schedule"], canApprove: false, canDispatch: true },
-  { id: "motion", name: "动效演示", tools: [], orderTypes: [], canApprove: false, canDispatch: true },
+  { id: "reviewer", name: "独立主审", tools: [], orderTypes: [], canApprove: true, canDispatch: false },
+  { id: "copy", name: "策略文案", tools: [], orderTypes: [], canApprove: false, canDispatch: false },
+  { id: "growth", name: "研究增长", tools: [], orderTypes: [], canApprove: false, canDispatch: false },
+  { id: "xhs", name: "小红书编辑", tools: [], orderTypes: [], canApprove: false, canDispatch: false },
+  { id: "visual", name: "视觉设计", tools: [], orderTypes: [], canApprove: false, canDispatch: false },
+  { id: "film", name: "影视导演", tools: [], orderTypes: [], canApprove: false, canDispatch: false },
+  { id: "edit", name: "剪辑与声音", tools: [], orderTypes: [], canApprove: false, canDispatch: false },
+  { id: "product", name: "产品体验", tools: [], orderTypes: [], canApprove: false, canDispatch: false },
+  { id: "ops-executor", name: "运营执行", tools: [], orderTypes: ["collect", "publish", "reply", "schedule"], canApprove: false, canDispatch: false },
+  { id: "motion", name: "动效演示", tools: [], orderTypes: [], canApprove: false, canDispatch: false },
 ];
 
 /** 折光命名角色 roleId -> 岗位 id */
