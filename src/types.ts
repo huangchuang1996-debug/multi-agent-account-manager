@@ -828,6 +828,61 @@ export interface ManagerSnapshot {
   teamSession?: TeamSession | null;
   teamAudit?: TeamAuditEntry[];
   teamPositions?: TeamPosition[];
+  prismMembers?: PrismMember[];
+  homeTodos?: HomeTodo[];
+  activityPrefs?: ActivityPrefs;
+  projectCardPrefs?: ProjectCardPrefs;
+  calendarEvents?: CalendarEvent[];
+}
+
+// ---------------- 折光可编辑实体（后端并行契约，字段 camelCase，缺失时前端兜底） ----------------
+/** AI 成员（可自定义编辑；为空时前端用 PRISM_ROLES 兜底映射）。 */
+export interface PrismMember {
+  id: string;
+  name: string;
+  title: string;
+  positionId: string;
+  avatarChar: string;
+  account: AccountKey | null;
+  methodEnabled: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+/** 工作台手动待办（与未完成工单合并显示，手动在前按 sortOrder）。 */
+export interface HomeTodo {
+  id: string;
+  title: string;
+  dueAtMs: number;
+  positionId: string;
+  done: boolean;
+  sortOrder: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+/** 团队动态偏好：动态 id = `${groupId}:${msgId}`。 */
+export interface ActivityPrefs {
+  hiddenIds: string[];
+  pinnedIds: string[];
+  clearedBeforeMs: number;
+}
+
+/** 最近项目卡偏好：customNames 只改显示名不改群名，hiddenGroupIds 只移除卡不删群。 */
+export interface CalendarEvent {
+  id: string;
+  title: string;
+  startAtMs: number;
+  endAtMs: number;
+  note: string;
+  positionId: string;
+  remindBeforeMins: number;
+}
+
+export interface ProjectCardPrefs {
+  hiddenGroupIds: string[];
+  customNames: Record<string, string>;
+  order: string[];
 }
 
 // ---------------- 团队账号（后端契约，字段可能缺失，前端防御渲染） ----------------

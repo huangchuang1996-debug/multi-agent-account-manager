@@ -1375,6 +1375,102 @@ pub struct TeamUser {
   pub server_team_id: String,
 }
 
+// ---- PRISM roster / home todos / UI prefs (contract-fixed camelCase) ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrismMember {
+  #[serde(default)]
+  pub id: String,
+  #[serde(default)]
+  pub name: String,
+  #[serde(default)]
+  pub title: String,
+  /// Position id (crate::team_accounts::TEAM_POSITIONS), e.g. "director".
+  #[serde(default)]
+  pub position_id: String,
+  #[serde(default)]
+  pub avatar_char: String,
+  #[serde(default)]
+  pub account: Option<AccountKey>,
+  #[serde(default = "default_true")]
+  pub method_enabled: bool,
+  #[serde(default)]
+  pub created_at_ms: u64,
+  #[serde(default)]
+  pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeTodo {
+  #[serde(default)]
+  pub id: String,
+  #[serde(default)]
+  pub title: String,
+  #[serde(default)]
+  pub due_at_ms: u64,
+  #[serde(default)]
+  pub position_id: String,
+  #[serde(default)]
+  pub done: bool,
+  #[serde(default)]
+  pub sort_order: i64,
+  #[serde(default)]
+  pub created_at_ms: u64,
+  #[serde(default)]
+  pub updated_at_ms: u64,
+}
+
+/// Calendar schedule entry (contract-fixed camelCase). position_id is
+/// a crate::team_accounts::TEAM_POSITIONS id or empty = everyone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarEvent {
+  #[serde(default)]
+  pub id: String,
+  #[serde(default)]
+  pub title: String,
+  #[serde(default)]
+  pub start_at_ms: u64,
+  #[serde(default)]
+  pub end_at_ms: u64,
+  #[serde(default)]
+  pub note: String,
+  #[serde(default)]
+  pub position_id: String,
+  /// Minutes before start to remind; 0 = no reminder. Signed so a
+  /// stray negative from the frontend clamps instead of failing parse.
+  #[serde(default)]
+  pub remind_before_mins: i64,
+  #[serde(default)]
+  pub created_at_ms: u64,
+  #[serde(default)]
+  pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityPrefs {
+  #[serde(default)]
+  pub hidden_ids: Vec<String>,
+  #[serde(default)]
+  pub pinned_ids: Vec<String>,
+  #[serde(default)]
+  pub cleared_before_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectCardPrefs {
+  #[serde(default)]
+  pub hidden_group_ids: Vec<String>,
+  #[serde(default)]
+  pub custom_names: BTreeMap<String, String>,
+  #[serde(default)]
+  pub order: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamAuditEntry {
@@ -2021,6 +2117,20 @@ pub struct AccountsStoreFile {
   pub team_users: Vec<TeamUser>,
   #[serde(default)]
   pub team_audit: Vec<TeamAuditEntry>,
+  #[serde(default)]
+  pub prism_members: Vec<PrismMember>,
+  /// True once the ROLE_DEFS roster has been seeded; deleting every
+  /// member must not resurrect the defaults on next launch.
+  #[serde(default)]
+  pub prism_members_seeded: bool,
+  #[serde(default)]
+  pub home_todos: Vec<HomeTodo>,
+  #[serde(default)]
+  pub calendar_events: Vec<CalendarEvent>,
+  #[serde(default)]
+  pub activity_prefs: ActivityPrefs,
+  #[serde(default)]
+  pub project_card_prefs: ProjectCardPrefs,
 }
 
 impl Default for AccountsStoreFile {
@@ -2046,6 +2156,12 @@ impl Default for AccountsStoreFile {
       gateway_upstreams: Vec::new(),
       team_users: Vec::new(),
       team_audit: Vec::new(),
+      prism_members: Vec::new(),
+      prism_members_seeded: false,
+      home_todos: Vec::new(),
+      calendar_events: Vec::new(),
+      activity_prefs: ActivityPrefs::default(),
+      project_card_prefs: ProjectCardPrefs::default(),
     }
   }
 }
@@ -3833,6 +3949,52 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
     team_audit.drain(..excess);
   }
 
+  // Dedupe by id (first wins, empty ids dropped): the SQLite Writer
+  // rejects duplicate collection keys, so a hand-edited legacy file
+  // must not be able to brick the migration round-trip.
+  let mut seen_prism_member_ids = HashSet::new();
+  let prism_members: Vec<PrismMember> = root
+    .get("prismMembers")
+    .or_else(|| root.get("prism_members"))
+    .and_then(|v| serde_json::from_value::<Vec<PrismMember>>(v.clone()).ok())
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|m| !m.id.trim().is_empty() && seen_prism_member_ids.insert(m.id.clone()))
+    .collect();
+  let prism_members_seeded = root
+    .get("prismMembersSeeded")
+    .or_else(|| root.get("prism_members_seeded"))
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false);
+  let mut seen_home_todo_ids = HashSet::new();
+  let home_todos: Vec<HomeTodo> = root
+    .get("homeTodos")
+    .or_else(|| root.get("home_todos"))
+    .and_then(|v| serde_json::from_value::<Vec<HomeTodo>>(v.clone()).ok())
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|t| !t.id.trim().is_empty() && seen_home_todo_ids.insert(t.id.clone()))
+    .collect();
+  let mut seen_calendar_event_ids = HashSet::new();
+  let calendar_events: Vec<CalendarEvent> = root
+    .get("calendarEvents")
+    .or_else(|| root.get("calendar_events"))
+    .and_then(|v| serde_json::from_value::<Vec<CalendarEvent>>(v.clone()).ok())
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|e| !e.id.trim().is_empty() && seen_calendar_event_ids.insert(e.id.clone()))
+    .collect();
+  let activity_prefs = root
+    .get("activityPrefs")
+    .or_else(|| root.get("activity_prefs"))
+    .and_then(|v| serde_json::from_value::<ActivityPrefs>(v.clone()).ok())
+    .unwrap_or_default();
+  let project_card_prefs = root
+    .get("projectCardPrefs")
+    .or_else(|| root.get("project_card_prefs"))
+    .and_then(|v| serde_json::from_value::<ProjectCardPrefs>(v.clone()).ok())
+    .unwrap_or_default();
+
   Ok((
     AccountsStoreFile {
       version: STORE_VERSION,
@@ -3855,6 +4017,12 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       gateway_upstreams,
       team_users,
       team_audit,
+      prism_members,
+      prism_members_seeded,
+      home_todos,
+      calendar_events,
+      activity_prefs,
+      project_card_prefs,
     },
     dirty,
   ))

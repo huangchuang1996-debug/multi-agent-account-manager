@@ -170,6 +170,15 @@
     "allow-save-role-methods",
     "allow-create-work-order",
     "allow-set-work-order-status",
+    "allow-save-prism-member",
+    "allow-delete-prism-member",
+    "allow-save-home-todo",
+    "allow-delete-home-todo",
+    "allow-reorder-home-todos",
+    "allow-update-work-order",
+    "allow-delete-work-order",
+    "allow-save-activity-prefs",
+    "allow-save-project-card-prefs",
     "allow-update-group-task-card-status",
     "allow-save-tool-registry-entry",
     "allow-delete-tool-registry-entry",
@@ -184,6 +193,15 @@
     "allow-team-save-user",
     "allow-team-delete-user",
     "allow-team-set-team-mode",
-    "allow-team-export-audit"
+    "allow-team-export-audit",
+    "allow-save-calendar-event",
+    "allow-delete-calendar-event",
+    "allow-export-full-backup",
+    "allow-import-backup",
+    "allow-export-error-log",
+    "allow-send-system-notification",
+    "allow-get-storage-usage",
+    "allow-list-group-files",
+    "allow-delete-group-file"
   ]
 }

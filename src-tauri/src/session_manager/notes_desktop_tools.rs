@@ -1,3 +1,4 @@
+use super::team_accounts::audit_team_write_locked;
 use super::*;
 use crate::storage::TranslateTextResult;
 use serde_json::Value;
@@ -2938,6 +2939,7 @@ impl SessionManager {
     translation_muse_uuids: Option<Vec<String>>,
     role_method_injection_enabled: Option<bool>,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_write("修改应用设置").await?;
     let shortcut = raw_shortcut.trim().to_string();
     if shortcut.chars().count() > 80 {
       return Err("全局快捷键长度过长".to_string());
@@ -3108,6 +3110,9 @@ impl SessionManager {
         *self.download_directory.write().unwrap() = locked.store.settings.download_directory.clone();
       }
       self.mark_store_dirty();
+      if audit_team_write_locked(&mut locked, "update_app_settings", "修改应用设置") {
+        let _ = locked.persist_metadata();
+      }
       #[cfg(desktop)]
       if next_isolate {
         if let Some(active_key) = locked.active_slot.as_ref().map(|s| s.account_key.clone()) {

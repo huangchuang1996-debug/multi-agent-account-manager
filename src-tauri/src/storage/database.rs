@@ -10,7 +10,7 @@ const TABLES: &[&str] = &[
   "state", "accounts", "groups", "group_members", "conversations", "topics", "proxy_pools",
   "proxy_nodes", "external_agents", "custom_providers", "prompt_templates", "notes",
   "team_templates", "role_methods", "work_orders", "tool_registry", "gateway_upstreams",
-  "team_users", "team_audit",
+  "team_users", "team_audit", "prism_members", "home_todos", "calendar_events",
 ];
 const GROUP_WINDOW: usize = 120;
 const DIRECT_WINDOW: usize = 80;
@@ -196,6 +196,11 @@ impl Writer<'_> {
     self.put("state", "", "settings", 0, &store.settings)?;
     self.put("state", "", "session", 1, &(store.version, &store.last_committed, &store.pending_cleanup))?;
     self.put("state", "", "cloud_account", 2, &store.cloud_account)?;
+    // PRISM roster seed flag + UI prefs ride one extra state row;
+    // pre-existing DBs simply lack it (Reader defaults, see below).
+    self.put("state", "", "prism_prefs", 3, &(
+      store.prism_members_seeded, &store.activity_prefs, &store.project_card_prefs,
+    ))?;
     self.collection("accounts", "", &store.accounts, |account| account_id(&account.provider_id, &account.uuid))?;
     self.collection("external_agents", "", &store.external_agents, |agent| agent.id.clone())?;
     self.collection("custom_providers", "", &store.custom_providers, |provider| provider.id.clone())?;
@@ -210,6 +215,9 @@ impl Writer<'_> {
     self.collection("gateway_upstreams", "", &store.gateway_upstreams, |u| u.id.clone())?;
     self.collection("team_users", "", &store.team_users, |u| u.id.clone())?;
     self.collection("team_audit", "", &store.team_audit, |e| e.id.clone())?;
+    self.collection("prism_members", "", &store.prism_members, |m| m.id.clone())?;
+    self.collection("home_todos", "", &store.home_todos, |t| t.id.clone())?;
+    self.collection("calendar_events", "", &store.calendar_events, |e| e.id.clone())?;
     for (position, pool) in store.proxy_pools.iter().enumerate() {
       let mut head = pool.clone();
       head.subscription_nodes.clear();
@@ -359,9 +367,19 @@ impl Reader<'_> {
     reader.index.starts = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
       .collect::<rusqlite::Result<_>>()?;
     let mut state: Vec<Value> = reader.collection("state", "")?;
-    if state.len() < 2 || state.len() > 3 {
+    if state.len() < 2 || state.len() > 4 {
       return Err("数据库缺少应用配置".into());
     }
+    // State rows by position: 0 settings, 1 session, 2 cloud_account
+    // (optional on old DBs), 3 prism_prefs (optional on old DBs). The
+    // writer always emits 2 before 3, so len 3 means cloud only.
+    let (prism_members_seeded, activity_prefs, project_card_prefs): (
+      bool, ActivityPrefs, ProjectCardPrefs,
+    ) = if state.len() == 4 {
+      serde_json::from_value(state.remove(3))?
+    } else {
+      (false, ActivityPrefs::default(), ProjectCardPrefs::default())
+    };
     let cloud_account: CloudAccountSession = if state.len() == 3 {
       serde_json::from_value(state.remove(2))?
     } else {
@@ -388,6 +406,12 @@ impl Reader<'_> {
       gateway_upstreams: reader.collection("gateway_upstreams", "")?,
       team_users: reader.collection("team_users", "")?,
       team_audit: reader.collection("team_audit", "")?,
+      prism_members: reader.collection("prism_members", "")?,
+      prism_members_seeded,
+      home_todos: reader.collection("home_todos", "")?,
+      calendar_events: reader.collection("calendar_events", "")?,
+      activity_prefs,
+      project_card_prefs,
       cloud_account,
     };
     for pool in &mut store.proxy_pools {
@@ -649,6 +673,56 @@ impl AccountStorage {
       *messages = history;
     }
     Ok(())
+  }
+
+  /// Clear media attachments of one group message directly in the
+  /// messages table, so cold-history messages (outside the live
+  /// window) can have files removed too. Returns false when the
+  /// message row does not exist (or storage is legacy JSON, where
+  /// every message is in memory anyway).
+  pub fn clear_group_message_media(
+    &self,
+    group_id: &str,
+    msg_id: &str,
+  ) -> Result<bool, String> {
+    let Some(database) = &self.database else {
+      return Ok(false);
+    };
+    let mut database = database.lock().map_err(|_| "数据库状态异常".to_string())?;
+    let owner = format!("group:{group_id}");
+    let payload: Option<String> = match database.connection.query_row(
+      "SELECT payload FROM messages WHERE owner=?1 AND id=?2",
+      params![&owner, msg_id],
+      |row| row.get(0),
+    ) {
+      Ok(payload) => Some(payload),
+      Err(rusqlite::Error::QueryReturnedNoRows) => None,
+      Err(err) => return Err(err.to_string()),
+    };
+    let Some(payload) = payload else {
+      return Ok(false);
+    };
+    let mut message: GroupChatMessage =
+      serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+    if message.media.is_empty() {
+      return Ok(true);
+    }
+    message.media.clear();
+    let next_payload =
+      serde_json::to_string(&message).map_err(|e| e.to_string())?;
+    database
+      .connection
+      .execute(
+        "UPDATE messages SET payload=?3 WHERE owner=?1 AND id=?2",
+        params![&owner, msg_id, &next_payload],
+      )
+      .map_err(|e| e.to_string())?;
+    // Keep the writer index fingerprint in sync for live rows.
+    let key = ("messages", owner, msg_id.to_string());
+    if let Some(stamp) = database.index.rows.get_mut(&key) {
+      stamp.1 = Sha256::digest(next_payload.as_bytes()).into();
+    }
+    Ok(true)
   }
 
   pub fn find_sync_blob_sha256(&self, safe_name: &str) -> Option<String> {

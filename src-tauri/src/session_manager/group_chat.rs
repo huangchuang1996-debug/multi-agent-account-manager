@@ -1,3 +1,4 @@
+use super::team_accounts::audit_team_write_locked;
 use super::*;
 
 impl SessionManager {
@@ -500,6 +501,7 @@ impl SessionManager {
     name: String,
     members: Vec<AccountKey>,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_write("创建群聊").await?;
     let clean_name = name.trim();
     if clean_name.is_empty() {
       return Err("群聊名称不能为空".to_string());
@@ -540,6 +542,13 @@ impl SessionManager {
         return Err(err);
       }
       self.mark_store_dirty();
+      if audit_team_write_locked(
+        &mut locked,
+        "create_group_chat",
+        &format!("创建群聊 {clean_name}（{new_id}）"),
+      ) {
+        let _ = locked.persist_metadata();
+      }
       Self::spawn_self_hosted_event_push(
         app,
         &locked.store.settings.webdav,
@@ -568,6 +577,7 @@ impl SessionManager {
     name: String,
     members: Vec<AccountKey>,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_write("编辑群聊").await?;
     let clean_name = name.trim();
     if clean_name.is_empty() {
       return Err("群聊名称不能为空".to_string());
@@ -624,6 +634,13 @@ impl SessionManager {
         .group_member_context_ids
         .retain(|(gid, k), _| gid != &group_id || valid_members.contains(k));
 
+      if audit_team_write_locked(
+        &mut locked,
+        "update_group_chat",
+        &format!("编辑群聊 {clean_name}（{group_id}）"),
+      ) {
+        let _ = locked.persist_metadata();
+      }
       Self::spawn_self_hosted_event_push(
         app,
         &locked.store.settings.webdav,
@@ -821,6 +838,7 @@ impl SessionManager {
     app: &AppHandle,
     group_id: String,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_write("删除群聊").await?;
     self.bump_group_stop_version(&group_id);
     let (snap, next_title, is_group_view, removed_msgs) = {
       let mut locked = self.inner.lock().await;
@@ -835,8 +853,16 @@ impl SessionManager {
         locked.store.group_chats.insert(idx, removed);
         return Err(err);
       }
+      let removed_name = removed.name.clone();
       let removed_msgs = removed.messages;
       self.mark_store_dirty();
+      if audit_team_write_locked(
+        &mut locked,
+        "delete_group_chat",
+        &format!("删除群聊 {removed_name}（{group_id}）"),
+      ) {
+        let _ = locked.persist_metadata();
+      }
       Self::spawn_self_hosted_event_push(
         app,
         &locked.store.settings.webdav,
@@ -1785,10 +1811,20 @@ impl SessionManager {
     reply_to_id: Option<String>,
     template_id: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
-    self
+    // Command path only: internal callers (IM bridge) use
+    // send_group_message_inner directly and are not team-gated.
+    self.require_team_write("发送群消息").await?;
+    let audit_group_id = group_id.clone();
+    let (snap, _user_msg_id) = self
       .send_group_message_inner(app, group_id, content, target_members, auto_channels, None, attachments, reply_to_id, template_id, None)
-      .await
-      .map(|(snap, _)| snap)
+      .await?;
+    self
+      .audit_team_write(
+        "send_group_message",
+        &format!("发送群消息 group={audit_group_id}"),
+      )
+      .await;
+    Ok(snap)
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -4100,36 +4136,44 @@ impl SessionManager {
       .map(|mr| mr.work_note.trim())
       .filter(|s| !s.is_empty());
 
+    // Role ids come from the member role tag ([prism-role:X]) and, in
+    // team mode, from the logged-in user's positions (position ids
+    // align with role_methods.role_id).
+    let mut prism_role_ids: Vec<String> = Vec::new();
+    if let Some(role_id) = my_role.and_then(crate::prism_team::parse_prism_role) {
+      prism_role_ids.push(role_id);
+    }
+    if locked.store.settings.team_mode_enabled {
+      if let Some(user) = locked.current_team_user_id.as_deref().and_then(|id| {
+        locked
+          .store
+          .team_users
+          .iter()
+          .find(|u| u.id == id && !u.disabled)
+      }) {
+        for position in &user.positions {
+          if !prism_role_ids.contains(position) {
+            prism_role_ids.push(position.clone());
+          }
+        }
+      }
+    }
     // PRISM role-method injection: per-turn selection by the user's
     // message when the member role carries [prism-role:X] and the
     // setting is on. Appended in both sys_sections assemblies below,
     // regardless of full-sync state, so selection follows each query.
+    // A roster member with methodEnabled=false opts out of injection.
     let method_section: Option<String> =
       if locked.store.settings.role_method_injection_enabled {
-        // Role ids come from the member role tag ([prism-role:X]) and,
-        // in team mode, from the logged-in user's positions (position
-        // ids align with role_methods.role_id).
-        let mut role_ids: Vec<String> = Vec::new();
-        if let Some(role_id) = my_role.and_then(crate::prism_team::parse_prism_role) {
-          role_ids.push(role_id);
-        }
-        if locked.store.settings.team_mode_enabled {
-          if let Some(user) = locked.current_team_user_id.as_deref().and_then(|id| {
-            locked
-              .store
-              .team_users
-              .iter()
-              .find(|u| u.id == id && !u.disabled)
-          }) {
-            for position in &user.positions {
-              if !role_ids.contains(position) {
-                role_ids.push(position.clone());
-              }
-            }
-          }
-        }
-        let sections: Vec<String> = role_ids
+        let sections: Vec<String> = prism_role_ids
           .iter()
+          .filter(|role_id| {
+            !locked
+              .store
+              .prism_members
+              .iter()
+              .any(|m| &m.id == *role_id && !m.method_enabled)
+          })
           .filter_map(|role_id| {
             crate::prism_team::method_section(
               &clean_question,
@@ -4147,6 +4191,18 @@ impl SessionManager {
       } else {
         None
       };
+    // Auto-team protocol for the director (lead / director position):
+    // taught regardless of the method-injection setting; the frontend
+    // parses [auto-team:…] / [recruit:…] / [dismiss-team] markers out
+    // of the reply and executes them.
+    let auto_team_section: Option<String> = if prism_role_ids
+      .iter()
+      .any(|id| id == "lead" || id == "director")
+    {
+      Some(crate::prism_team::AUTO_TEAM_PROTOCOL.to_string())
+    } else {
+      None
+    };
 
     if is_webview_parallel {
       let mut sys_sections: Vec<String> = Vec::new();
@@ -4205,6 +4261,9 @@ impl SessionManager {
       }
       if let Some(ref ms) = method_section {
         sys_sections.push(ms.clone());
+      }
+      if let Some(ref ats) = auto_team_section {
+        sys_sections.push(ats.clone());
       }
       if let Some(ref ns) = note_section {
         sys_sections.push(ns.clone());
@@ -4397,6 +4456,9 @@ impl SessionManager {
     }
     if let Some(ms) = method_section {
       sys_sections.push(ms);
+    }
+    if let Some(ats) = auto_team_section {
+      sys_sections.push(ats);
     }
 
     if !is_commander_stage {

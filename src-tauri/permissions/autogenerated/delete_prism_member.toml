@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-delete-prism-member"
+description = "Enables the delete_prism_member command without any pre-configured scope."
+commands.allow = ["delete_prism_member"]
+
+[[permission]]
+identifier = "deny-delete-prism-member"
+description = "Denies the delete_prism_member command without any pre-configured scope."
+commands.deny = ["delete_prism_member"]

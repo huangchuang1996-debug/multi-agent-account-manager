@@ -4,12 +4,13 @@
 // crate::prism_team; this file only owns store mutation + persistence,
 // following the persist_metadata / snapshot_from_locked / emit pattern.
 
+use super::team_accounts::audit_team_write_locked;
 use super::*;
 use crate::prism_team::ToolRunResult;
 use crate::storage::{
-  GatewayUpstream, GroupTaskCardStatus, LocalGatewayConfig, LocalGatewayPoolTestResult,
-  LocalGatewayStatus, RoleMethod, TeamTemplate, ToolRegistryEntry, WorkOrder, WorkOrderSourceKind,
-  WorkOrderStatus,
+  ActivityPrefs, GatewayUpstream, GroupTaskCardStatus, HomeTodo, LocalGatewayConfig,
+  LocalGatewayPoolTestResult, LocalGatewayStatus, PrismMember, ProjectCardPrefs, RoleMethod,
+  TeamTemplate, ToolRegistryEntry, WorkOrder, WorkOrderSourceKind, WorkOrderStatus,
 };
 
 const MAX_TEAM_TEMPLATES: usize = 100;
@@ -17,11 +18,40 @@ const MAX_ROLE_METHODS: usize = 1000;
 const MAX_WORK_ORDERS: usize = 500;
 const MAX_TOOL_REGISTRY: usize = 200;
 const MAX_GATEWAY_UPSTREAMS: usize = 50;
+const MAX_PRISM_MEMBERS: usize = 1000;
+const MAX_HOME_TODOS: usize = 1000;
+const MAX_PREF_IDS: usize = 500;
+
+/// Trim, drop empties, dedupe (first wins), cap length — prefs id lists.
+fn clean_pref_ids(raw: Vec<String>) -> Vec<String> {
+  let mut seen: HashSet<String> = HashSet::new();
+  let mut out: Vec<String> = Vec::new();
+  for item in raw {
+    let clean = item.trim().to_string();
+    if clean.is_empty() || !seen.insert(clean.clone()) {
+      continue;
+    }
+    out.push(clean);
+    if out.len() >= MAX_PREF_IDS {
+      break;
+    }
+  }
+  out
+}
 
 impl SessionManager {
-  async fn prism_snapshot(&self, app: &AppHandle) -> Result<ManagerSnapshot, String> {
+  /// Persist + snapshot funnel for prism writes. Also the audit
+  /// funnel: every successful write through here records a team
+  /// audit entry (team mode only; single-user mode skips audit).
+  async fn prism_snapshot(
+    &self,
+    app: &AppHandle,
+    action: &str,
+    detail: &str,
+  ) -> Result<ManagerSnapshot, String> {
     let snap = {
       let mut locked = self.inner.lock().await;
+      audit_team_write_locked(&mut locked, action, detail);
       locked.persist_metadata()?;
       self.mark_store_dirty();
       Self::snapshot_from_locked(&locked)
@@ -71,7 +101,7 @@ impl SessionManager {
         list.push(template);
       }
     }
-    self.prism_snapshot(app).await
+    self.prism_snapshot(app, "save_team_template", "保存团队模板").await
   }
 
   pub async fn delete_team_template(
@@ -84,7 +114,7 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       locked.store.team_templates.retain(|t| t.id != id);
     }
-    self.prism_snapshot(app).await
+    self.prism_snapshot(app, "delete_team_template", "删除团队模板").await
   }
 
   /// Whole-table save (locally editable role methods).
@@ -114,7 +144,7 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       locked.store.role_methods = cleaned;
     }
-    self.prism_snapshot(app).await
+    self.prism_snapshot(app, "save_role_methods", "保存岗位方法").await
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -222,7 +252,7 @@ impl SessionManager {
         }
       }
     }
-    self.prism_snapshot(app).await
+    self.prism_snapshot(app, "create_work_order", "创建工单").await
   }
 
   pub async fn set_work_order_status(
@@ -293,7 +323,7 @@ impl SessionManager {
         order.last_error = None;
       }
     }
-    self.prism_snapshot(app).await
+    self.prism_snapshot(app, "set_work_order_status", "更新工单状态").await
   }
 
   /// Native replacement for plugin:pro|update_group_task_card_status.
@@ -326,7 +356,7 @@ impl SessionManager {
       }
       card.updated_at_ms = now_ms();
     }
-    self.prism_snapshot(app).await
+    self.prism_snapshot(app, "update_group_task_card_status", "更新任务卡状态").await
   }
 
   pub async fn save_tool_registry_entry(
@@ -363,7 +393,7 @@ impl SessionManager {
         list.push(entry);
       }
     }
-    self.prism_snapshot(app).await
+    self.prism_snapshot(app, "save_tool_registry_entry", "保存工具注册表条目").await
   }
 
   pub async fn delete_tool_registry_entry(
@@ -376,7 +406,7 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       locked.store.tool_registry.retain(|t| t.id != id);
     }
-    self.prism_snapshot(app).await
+    self.prism_snapshot(app, "delete_tool_registry_entry", "删除工具注册表条目").await
   }
 
   pub async fn run_registry_tool(&self, id: &str, input: &str) -> ToolRunResult {
@@ -423,7 +453,16 @@ impl SessionManager {
             )),
           };
         }
-        crate::prism_team::run_registry_tool(&entry, input).await
+        let result = crate::prism_team::run_registry_tool(&entry, input).await;
+        if result.ok {
+          self
+            .audit_team_write(
+              "run_registry_tool",
+              &format!("运行注册工具 {}", entry.id),
+            )
+            .await;
+        }
+        result
       }
       None => ToolRunResult {
         ok: false,
@@ -431,6 +470,357 @@ impl SessionManager {
         error: Some("工具不存在（可能已被删除）".to_string()),
       },
     }
+  }
+
+
+  // ---- PRISM roster / home todos / work-order edit / UI prefs ----
+  // All write-gated by require_team_write: readonly and anonymous
+  // (team mode, not logged in) are denied + audited; single-user mode
+  // and logged-in admin/member pass.
+
+  pub async fn save_prism_member(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    mut member: PrismMember,
+  ) -> Result<ManagerSnapshot, String> {
+    self.require_team_write("保存成员").await?;
+    member.id = member.id.trim().to_string();
+    if member.id.is_empty() {
+      member.id = format!("prism-member-{}", Uuid::new_v4().simple());
+    }
+    member.name = member.name.trim().to_string();
+    if member.name.is_empty() {
+      return Err("请填写成员姓名".to_string());
+    }
+    member.title = member.title.trim().to_string();
+    member.position_id = member.position_id.trim().to_ascii_lowercase();
+    member.avatar_char = member.avatar_char.trim().chars().take(8).collect();
+    if member.avatar_char.is_empty() {
+      member.avatar_char = member
+        .name
+        .chars()
+        .next()
+        .map(|c| c.to_string())
+        .unwrap_or_default();
+    }
+    if let Some(account) = member.account.as_mut() {
+      account.uuid = account.uuid.trim().to_string();
+      if account.uuid.is_empty() {
+        member.account = None;
+      }
+    }
+    let now = now_ms();
+    {
+      let mut locked = self.inner.lock().await;
+      // Saving a member also settles the seed flag: a roster built by
+      // hand before first seeding must not gain the defaults later.
+      locked.store.prism_members_seeded = true;
+      let list = &mut locked.store.prism_members;
+      if let Some(pos) = list.iter().position(|m| m.id == member.id) {
+        member.created_at_ms = if list[pos].created_at_ms > 0 {
+          list[pos].created_at_ms
+        } else if member.created_at_ms > 0 {
+          member.created_at_ms
+        } else {
+          now
+        };
+        member.updated_at_ms = now;
+        list[pos] = member;
+      } else {
+        if list.len() >= MAX_PRISM_MEMBERS {
+          return Err(format!("成员最多 {MAX_PRISM_MEMBERS} 个"));
+        }
+        if member.created_at_ms == 0 {
+          member.created_at_ms = now;
+        }
+        member.updated_at_ms = now;
+        list.push(member);
+      }
+    }
+    self.prism_snapshot(app, "save_prism_member", "保存成员").await
+  }
+
+  pub async fn delete_prism_member(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    id: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    self.require_team_write("删除成员").await?;
+    let id = id.trim();
+    {
+      let mut locked = self.inner.lock().await;
+      locked.store.prism_members.retain(|m| m.id != id);
+      locked.store.prism_members_seeded = true;
+      // Roster-only delete: group history/messages stay untouched.
+      // Member-role entries tagged [prism-role:<id>] keep their tag
+      // (method injection / history attribution unchanged) and only
+      // gain a （已移除） suffix so the UI can show the member is gone.
+      let tag = format!("[prism-role:{id}]");
+      for group in &mut locked.store.group_chats {
+        for member_role in &mut group.member_roles {
+          if member_role.role.contains(&tag)
+            && !member_role.role.trim_end().ends_with("（已移除）")
+          {
+            member_role.role = format!("{}（已移除）", member_role.role.trim_end());
+          }
+        }
+      }
+    }
+    self.prism_snapshot(app, "delete_prism_member", "删除成员").await
+  }
+
+  pub async fn save_home_todo(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    mut todo: HomeTodo,
+  ) -> Result<ManagerSnapshot, String> {
+    self.require_team_write("保存待办").await?;
+    todo.id = todo.id.trim().to_string();
+    if todo.id.is_empty() {
+      todo.id = format!("home-todo-{}", Uuid::new_v4().simple());
+    }
+    todo.title = todo.title.trim().to_string();
+    if todo.title.is_empty() {
+      return Err("请填写待办标题".to_string());
+    }
+    todo.position_id = todo.position_id.trim().to_ascii_lowercase();
+    let now = now_ms();
+    {
+      let mut locked = self.inner.lock().await;
+      let list = &mut locked.store.home_todos;
+      if let Some(pos) = list.iter().position(|t| t.id == todo.id) {
+        // sortOrder 0 means "unset" (serde default): a partial edit
+        // that omits it must not yank the todo to the top. Moving to
+        // the top goes through reorder_home_todos.
+        if todo.sort_order == 0 && list[pos].sort_order != 0 {
+          todo.sort_order = list[pos].sort_order;
+        }
+        todo.created_at_ms = if list[pos].created_at_ms > 0 {
+          list[pos].created_at_ms
+        } else if todo.created_at_ms > 0 {
+          todo.created_at_ms
+        } else {
+          now
+        };
+        todo.updated_at_ms = now;
+        list[pos] = todo;
+      } else {
+        if list.len() >= MAX_HOME_TODOS {
+          return Err(format!("待办最多 {MAX_HOME_TODOS} 条"));
+        }
+        if todo.sort_order == 0 && !list.is_empty() {
+          todo.sort_order = list.iter().map(|t| t.sort_order).max().unwrap_or(0) + 1;
+        }
+        if todo.created_at_ms == 0 {
+          todo.created_at_ms = now;
+        }
+        todo.updated_at_ms = now;
+        list.push(todo);
+      }
+    }
+    self.prism_snapshot(app, "save_home_todo", "保存待办").await
+  }
+
+  pub async fn delete_home_todo(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    id: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    self.require_team_write("删除待办").await?;
+    {
+      let mut locked = self.inner.lock().await;
+      locked.store.home_todos.retain(|t| t.id != id);
+    }
+    self.prism_snapshot(app, "delete_home_todo", "删除待办").await
+  }
+
+  pub async fn reorder_home_todos(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    ids: Vec<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    self.require_team_write("重排待办").await?;
+    let mut seen: HashSet<String> = HashSet::new();
+    let ordered: Vec<String> = ids
+      .into_iter()
+      .map(|id| id.trim().to_string())
+      .filter(|id| !id.is_empty() && seen.insert(id.clone()))
+      .collect();
+    {
+      let mut locked = self.inner.lock().await;
+      let list = &mut locked.store.home_todos;
+      let mut next = ordered.len() as i64;
+      // Unlisted todos keep their relative order after the listed ones.
+      let mut unlisted: Vec<(i64, String)> = list
+        .iter()
+        .filter(|t| !seen.contains(&t.id))
+        .map(|t| (t.sort_order, t.id.clone()))
+        .collect();
+      unlisted.sort();
+      let unlisted_ids: Vec<String> = unlisted.into_iter().map(|(_, id)| id).collect();
+      for todo in list.iter_mut() {
+        if let Some(pos) = ordered.iter().position(|id| id == &todo.id) {
+          todo.sort_order = pos as i64;
+        }
+      }
+      for id in &unlisted_ids {
+        if let Some(todo) = list.iter_mut().find(|t| &t.id == id) {
+          todo.sort_order = next;
+          next += 1;
+        }
+      }
+    }
+    self.prism_snapshot(app, "reorder_home_todos", "重排待办").await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub async fn update_work_order(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    id: &str,
+    title: Option<String>,
+    content: Option<String>,
+    position: Option<String>,
+    status: Option<WorkOrderStatus>,
+  ) -> Result<ManagerSnapshot, String> {
+    self.require_team_write("编辑工单").await?;
+    // Some("") clears the position; Some(known) assigns; unknown errors.
+    let position = match position {
+      Some(raw) => {
+        let clean = raw.trim().to_ascii_lowercase();
+        if clean.is_empty() {
+          Some(None)
+        } else if crate::team_accounts::is_known_position(&clean) {
+          Some(Some(clean))
+        } else {
+          return Err(format!("未知岗位：{clean}"));
+        }
+      }
+      None => None,
+    };
+    if let Some(new_status) = status {
+      if new_status == WorkOrderStatus::Done {
+        // Closing an order here must not bypass the approval gates in
+        // set_work_order_status (SoD + reviewer/director approval).
+        let (actor, positions, username) = self.team_actor_context().await;
+        let (current_status, created_by) = {
+          let locked = self.inner.lock().await;
+          match locked.store.work_orders.iter().find(|o| o.id == id) {
+            Some(order) => (order.status, order.created_by.clone()),
+            None => return Err("工单不存在（可能已被清理）".to_string()),
+          }
+        };
+        if current_status != WorkOrderStatus::Done {
+          if !actor.is_admin()
+            && created_by.as_deref() == Some(username.as_str())
+            && !username.trim().is_empty()
+          {
+            self
+              .audit_team_denied(&username, "编辑工单审结自己创建的工单：SoD 自审禁止")
+              .await;
+            return Err("不能审结自己创建的工单（职责分离），请交独立主审/部门总监".to_string());
+          }
+          if !crate::team_accounts::can_approve(actor, &positions) {
+            self
+              .audit_team_denied(
+                &username,
+                "编辑工单状态为 done：普通成员不可审结，需 reviewer/director 审结",
+              )
+              .await;
+            return Err(
+              "普通成员不能把工单标为完成（审结需独立主审/部门总监或管理员）；请推进后交审"
+                .to_string(),
+            );
+          }
+        }
+      }
+    }
+    {
+      let mut locked = self.inner.lock().await;
+      let Some(order) = locked.store.work_orders.iter_mut().find(|o| o.id == id) else {
+        return Err("工单不存在（可能已被清理）".to_string());
+      };
+      if let Some(title) = title {
+        let trimmed = title.trim();
+        if !trimmed.is_empty() {
+          order.title = trimmed.chars().take(200).collect();
+        }
+      }
+      if let Some(content) = content {
+        order.content = content;
+      }
+      if let Some(position) = position {
+        order.position = position;
+      }
+      if let Some(status) = status {
+        order.status = status;
+        if status != WorkOrderStatus::Failed {
+          order.last_error = None;
+        }
+      }
+      order.updated_at_ms = now_ms();
+    }
+    self.prism_snapshot(app, "update_work_order", "编辑工单").await
+  }
+
+  pub async fn delete_work_order(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    id: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    self.require_team_write("删除工单").await?;
+    {
+      let mut locked = self.inner.lock().await;
+      locked.store.work_orders.retain(|o| o.id != id);
+    }
+    self.prism_snapshot(app, "delete_work_order", "删除工单").await
+  }
+
+  pub async fn save_activity_prefs(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    prefs: ActivityPrefs,
+  ) -> Result<ManagerSnapshot, String> {
+    self.require_team_write("保存动态偏好").await?;
+    let prefs = ActivityPrefs {
+      hidden_ids: clean_pref_ids(prefs.hidden_ids),
+      pinned_ids: clean_pref_ids(prefs.pinned_ids),
+      cleared_before_ms: prefs.cleared_before_ms,
+    };
+    {
+      let mut locked = self.inner.lock().await;
+      locked.store.activity_prefs = prefs;
+    }
+    self.prism_snapshot(app, "save_activity_prefs", "保存动态偏好").await
+  }
+
+  pub async fn save_project_card_prefs(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    prefs: ProjectCardPrefs,
+  ) -> Result<ManagerSnapshot, String> {
+    self.require_team_write("保存项目卡偏好").await?;
+    let mut custom_names = std::collections::BTreeMap::new();
+    for (key, value) in prefs.custom_names {
+      let key = key.trim().to_string();
+      if key.is_empty() || custom_names.contains_key(&key) {
+        continue;
+      }
+      custom_names.insert(key, value);
+      if custom_names.len() >= MAX_PREF_IDS {
+        break;
+      }
+    }
+    let prefs = ProjectCardPrefs {
+      hidden_group_ids: clean_pref_ids(prefs.hidden_group_ids),
+      custom_names,
+      order: clean_pref_ids(prefs.order),
+    };
+    {
+      let mut locked = self.inner.lock().await;
+      locked.store.project_card_prefs = prefs;
+    }
+    self.prism_snapshot(app, "save_project_card_prefs", "保存项目卡偏好").await
   }
 
   async fn sync_gateway_runtime(&self) {
@@ -483,7 +873,7 @@ impl SessionManager {
         list.push(upstream);
       }
     }
-    let snap = self.prism_snapshot(app).await?;
+    let snap = self.prism_snapshot(app, "save_gateway_upstream", "保存网关上游").await?;
     self.sync_gateway_runtime().await;
     Ok(snap)
   }
@@ -498,7 +888,7 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       locked.store.gateway_upstreams.retain(|u| u.id != id);
     }
-    let snap = self.prism_snapshot(app).await?;
+    let snap = self.prism_snapshot(app, "delete_gateway_upstream", "删除网关上游").await?;
     self.sync_gateway_runtime().await;
     Ok(snap)
   }
@@ -545,6 +935,9 @@ impl SessionManager {
       self.mark_store_dirty();
     }
     self.sync_gateway_runtime().await;
+    self
+      .audit_team_write("update_local_gateway_config", "更新本地网关配置")
+      .await;
     let snap = self.get_snapshot().await;
     self.emit_snapshot(app, &snap);
     Ok(self.local_gateway.status())

@@ -48,6 +48,22 @@ fn actor_username(locked: &InnerState) -> String {
   }
 }
 
+/// Append a success audit entry while the caller already holds the
+/// lock (so it rides the caller's persist + snapshot). Returns false
+/// in single-user mode, where write auditing is skipped entirely.
+pub(crate) fn audit_team_write_locked(
+  locked: &mut InnerState,
+  action: &str,
+  detail: &str,
+) -> bool {
+  if !locked.store.settings.team_mode_enabled {
+    return false;
+  }
+  let username = actor_username(locked);
+  append_team_audit(&mut locked.store.team_audit, &username, action, detail);
+  true
+}
+
 fn clean_project_ids(raw: &[String]) -> Vec<String> {
   let mut seen = HashSet::new();
   raw
@@ -117,6 +133,18 @@ impl SessionManager {
 
   pub(crate) async fn audit_team_denied(&self, username: &str, detail: &str) {
     self.audit_team_event(username, "denied", detail).await;
+  }
+
+  /// Success audit for write operations. Team mode only: in
+  /// single-user mode this is a no-op (zero behaviour change, no
+  /// audit growth). Persists immediately; failures are swallowed so
+  /// auditing never fails the operation it records.
+  pub(crate) async fn audit_team_write(&self, action: &str, detail: &str) {
+    let mut locked = self.inner.lock().await;
+    if audit_team_write_locked(&mut locked, action, detail) {
+      let _ = locked.persist_metadata();
+      self.mark_store_dirty();
+    }
   }
 
   pub async fn team_login(

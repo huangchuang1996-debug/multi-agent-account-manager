@@ -69,6 +69,8 @@ mod cloud_sync;
 mod direct_chat;
 #[cfg(has_local_extensions)]
 pub(crate) use direct_chat::ResolvedBrainTarget;
+mod enterprise;
+pub use enterprise::{GroupFileEntry, StorageUsage};
 mod group_chat;
 mod group_execution;
 mod media_cache;
@@ -175,6 +177,16 @@ pub struct ManagerSnapshot {
   /// Preset position table （岗位） for pickers / permission display.
   #[serde(default)]
   pub team_positions: Vec<crate::team_accounts::TeamPositionDef>,
+  #[serde(default)]
+  pub prism_members: Vec<crate::storage::PrismMember>,
+  #[serde(default)]
+  pub home_todos: Vec<crate::storage::HomeTodo>,
+  #[serde(default)]
+  pub calendar_events: Vec<crate::storage::CalendarEvent>,
+  #[serde(default)]
+  pub activity_prefs: crate::storage::ActivityPrefs,
+  #[serde(default)]
+  pub project_card_prefs: crate::storage::ProjectCardPrefs,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2254,6 +2266,11 @@ impl SessionManager {
       team_session: team_session_user.map(crate::team_accounts::TeamSessionSnapshot::from),
       team_audit: locked.store.team_audit.clone(),
       team_positions: crate::team_accounts::team_positions(),
+      prism_members: locked.store.prism_members.clone(),
+      home_todos: locked.store.home_todos.clone(),
+      calendar_events: locked.store.calendar_events.clone(),
+      activity_prefs: locked.store.activity_prefs.clone(),
+      project_card_prefs: locked.store.project_card_prefs.clone(),
       remote_hosts: if crate::extensions::is_remote_control_sync_allowed(
         &locked.store.settings.webdav.url,
       ) {

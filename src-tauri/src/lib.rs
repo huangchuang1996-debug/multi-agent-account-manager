@@ -31,17 +31,18 @@ mod updater;
 
 use platform::ProxyTestResult;
 use session_manager::{
-  CachedMediaPayload, ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult, SessionManager,
-  APP_TITLE,
+  CachedMediaPayload, GroupFileEntry, ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult,
+  SessionManager, StorageUsage, APP_TITLE,
 };
 use site_adapters::SiteAdaptersSnapshot;
 use storage::{
-  AccountKey, BrowserBridgeStatus, ComputerUseSettings, ExternalAgentKind, GatewayUpstream,
-  GroupMemberRole, GroupSharedSkill, GroupTaskCardStatus, GroupWorkflowMode, ImChannelConfig,
-  ImChannelRuntimeStatus, ImWechatQrPollResult, ImWechatQrStartResult, LocalGatewayConfig,
-  LocalGatewayPoolTestResult, LocalGatewayStatus, LocalMcpStatus, McpServerConfig,
-  McpToolTestResult, RoleMethod, SubscriptionNode, TeamTemplate, ToolRegistryEntry,
-  WorkOrderSourceKind, WorkOrderStatus,
+  AccountKey, ActivityPrefs, BrowserBridgeStatus, CalendarEvent, ComputerUseSettings,
+  ExternalAgentKind,
+  GatewayUpstream, GroupMemberRole, GroupSharedSkill, GroupTaskCardStatus, GroupWorkflowMode,
+  HomeTodo, ImChannelConfig, ImChannelRuntimeStatus, ImWechatQrPollResult, ImWechatQrStartResult,
+  LocalGatewayConfig, LocalGatewayPoolTestResult, LocalGatewayStatus, LocalMcpStatus,
+  McpServerConfig, McpToolTestResult, PrismMember, ProjectCardPrefs, RoleMethod, SubscriptionNode,
+  TeamTemplate, ToolRegistryEntry, WorkOrderSourceKind, WorkOrderStatus,
 };
 use sync_bundle::{
   CloudSyncConfigQrResult, CloudSyncPushResult, CloudSyncRequestConfig, CloudSyncTestResult,
@@ -3106,6 +3107,111 @@ async fn set_work_order_status(
 }
 
 #[tauri::command]
+async fn save_prism_member(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  member: PrismMember,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.save_prism_member(&app, member).await
+}
+
+#[tauri::command]
+async fn delete_prism_member(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.delete_prism_member(&app, &id).await
+}
+
+#[tauri::command]
+async fn save_home_todo(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  todo: HomeTodo,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.save_home_todo(&app, todo).await
+}
+
+#[tauri::command]
+async fn delete_home_todo(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.delete_home_todo(&app, &id).await
+}
+
+#[tauri::command]
+async fn reorder_home_todos(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  ids: Vec<String>,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.reorder_home_todos(&app, ids).await
+}
+
+#[tauri::command]
+async fn update_work_order(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+  title: Option<String>,
+  content: Option<String>,
+  position: Option<String>,
+  status: Option<WorkOrderStatus>,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr
+    .update_work_order(&app, &id, title, content, position, status)
+    .await
+}
+
+#[tauri::command]
+async fn delete_work_order(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.delete_work_order(&app, &id).await
+}
+
+#[tauri::command]
+async fn save_activity_prefs(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  prefs: ActivityPrefs,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.save_activity_prefs(&app, prefs).await
+}
+
+#[tauri::command]
+async fn save_project_card_prefs(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  prefs: ProjectCardPrefs,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.save_project_card_prefs(&app, prefs).await
+}
+
+#[tauri::command]
 async fn update_group_task_card_status(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3274,6 +3380,104 @@ async fn team_export_audit(
 ) -> Result<String, String> {
   require_manager_webview(&webview)?;
   mgr.team_export_audit().await
+}
+
+// ---- Enterprise batch 2 commands (calendar / backup / log /
+// notification / storage / group files) ----
+
+#[tauri::command]
+async fn save_calendar_event(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  event: CalendarEvent,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.save_calendar_event(&app, event).await
+}
+
+#[tauri::command]
+async fn delete_calendar_event(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.delete_calendar_event(&app, &id).await
+}
+
+#[tauri::command]
+async fn export_full_backup(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  include_secrets: bool,
+) -> Result<String, String> {
+  require_manager_webview(&webview)?;
+  mgr.export_full_backup(include_secrets).await
+}
+
+#[tauri::command]
+async fn import_backup(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  json: String,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.import_backup(&app, json).await
+}
+
+#[tauri::command]
+async fn export_error_log(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<String, String> {
+  require_manager_webview(&webview)?;
+  mgr.export_error_log().await
+}
+
+#[tauri::command]
+async fn send_system_notification(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  title: String,
+  body: String,
+) -> Result<bool, String> {
+  require_manager_webview(&webview)?;
+  mgr.push_system_notification(&app, title, body).await
+}
+
+#[tauri::command]
+async fn get_storage_usage(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<StorageUsage, String> {
+  require_manager_webview(&webview)?;
+  mgr.get_storage_usage().await
+}
+
+#[tauri::command]
+async fn list_group_files(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+) -> Result<Vec<GroupFileEntry>, String> {
+  require_manager_webview(&webview)?;
+  mgr.list_group_files(&group_id).await
+}
+
+#[tauri::command]
+async fn delete_group_file(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  msg_id: String,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.delete_group_file(&app, &group_id, &msg_id).await
 }
 
 pub fn run() {
@@ -3670,6 +3874,15 @@ pub fn run() {
       save_role_methods,
       create_work_order,
       set_work_order_status,
+      save_prism_member,
+      delete_prism_member,
+      save_home_todo,
+      delete_home_todo,
+      reorder_home_todos,
+      update_work_order,
+      delete_work_order,
+      save_activity_prefs,
+      save_project_card_prefs,
       update_group_task_card_status,
       save_tool_registry_entry,
       delete_tool_registry_entry,
@@ -3685,6 +3898,15 @@ pub fn run() {
       team_delete_user,
       team_set_team_mode,
       team_export_audit,
+      save_calendar_event,
+      delete_calendar_event,
+      export_full_backup,
+      import_backup,
+      export_error_log,
+      send_system_notification,
+      get_storage_usage,
+      list_group_files,
+      delete_group_file,
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")

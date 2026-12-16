@@ -40,7 +40,10 @@ import {
 } from "./extensions";
 import {
   PRISM_ROLE_TO_POSITION,
+  agentAccountTag,
   bindPrismEvents,
+  effectivePrismMembers,
+  effectiveRoleMethods,
   effectiveTeamPositions,
   parsePrismRoleId,
   prismReplyState,
@@ -56,6 +59,7 @@ import {
 import {
   bindPrismUiEvents,
   isPrismPage,
+  prismNotificationCount,
   prismPageTitle,
   renderPrismPage,
   renderPrismSidebar,
@@ -4292,7 +4296,14 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
         ${remoteCount > 0 ? `<span class="wx-stage-route-pill">💻 ${remoteCount}</span>` : ""}
       </div>
       <div class="glass-topbar-right">
-        <button id="topbar-model-btn" class="lg-topbar-chip" title="${tHtml("切换模型来源（Muse 成员 / 自配模型）")}" type="button">${tHtml("模型")} <b>${(() => { const a = state.accounts.find((x) => state.activeAccount && x.providerId === state.activeAccount.providerId && x.uuid === state.activeAccount.uuid); return a ? escapeHtml(a.alias) + (a.quotaPercent != null ? ` · ${Math.round(a.quotaPercent)}%` : "") : tHtml("Muse 成员"); })()}</b></button>
+        <button id="topbar-model-btn" class="lg-topbar-chip" title="${tHtml("切换模型来源（Muse 成员 / 自配模型）")}" type="button">${tHtml("模型")} <b>${(() => {
+          const a = state.accounts.find((x) => state.activeAccount && x.providerId === state.activeAccount.providerId && x.uuid === state.activeAccount.uuid);
+          if (a) return `${escapeHtml(agentAccountTag(state, { providerId: a.providerId, uuid: a.uuid }))} · ${escapeHtml(a.alias)}${a.quotaPercent != null ? ` · 已用 ${Math.round(a.quotaPercent)}%` : ""}`;
+          const ext = (state.externalAgents ?? []).find((e) => state.activeAccount && e.id === state.activeAccount.uuid);
+          if (ext) return `${escapeHtml(agentAccountTag(state, { providerId: ext.kind === "openai_api" ? "api" : "cli", uuid: ext.id }))} · ${escapeHtml(ext.name)}`;
+          return tHtml("Muse 成员");
+        })()}</b></button>
+        <button id="pr-notify-btn" class="glass-icon-pill" title="${tHtml("通知中心")}" type="button">🔔${(() => { const n = prismNotificationCount(state); return n > 0 ? `<span class="pr-notify-badge">${n > 99 ? "99+" : n}</span>` : ""; })()}</button>
         <button id="glass-cmd-palette-btn" class="glass-cmd-pill" title="${tHtml("打开快速命令与搜索")}" type="button">
           <span>${tHtml("命令")}</span>
           <span class="glass-cmd-kbd">${kbdText}</span>
@@ -10921,6 +10932,39 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     for (const grp of state.groupChats) {
       if (!q || grp.name.toLowerCase().includes(q)) {
         items.push({ label: grp.name, tag: t("群聊"), action: "select-group", payload: grp.id });
+        items.push({ label: `${grp.name}（项目空间）`, tag: t("项目"), action: "prism-project", payload: grp.id });
+      }
+    }
+    for (const m of effectivePrismMembers(state)) {
+      const label = `${m.name} · ${m.title}`;
+      if (!q || label.toLowerCase().includes(q)) {
+        items.push({ label, tag: t("AI 成员"), action: "prism-page", payload: "prism-newchat" });
+      }
+    }
+    for (const o of state.workOrders ?? []) {
+      const label = o.title || o.content.slice(0, 40);
+      if (!q || label.toLowerCase().includes(q)) {
+        items.push({ label: `${label}（${o.status}）`, tag: t("工单"), action: "prism-page", payload: "prism-tasks" });
+      }
+    }
+    for (const m of effectiveRoleMethods(state)) {
+      if (!q || m.name.toLowerCase().includes(q)) {
+        items.push({ label: m.name, tag: t("知识方法"), action: "prism-page", payload: "prism-knowledge" });
+      }
+    }
+    for (const tool of state.toolRegistry ?? []) {
+      if (!q || tool.name.toLowerCase().includes(q)) {
+        items.push({ label: tool.name, tag: t("工具"), action: "prism-tools", payload: tool.id });
+      }
+    }
+    for (const page of [
+      ["prism-home", "工作台 · 自动开团"],
+      ["prism-tasks", "任务中心 · 待审队列"],
+      ["prism-ops", "运营中心 · 智能体账号"],
+      ["prism-calendar", "运营日历"],
+    ] as Array<[string, string]>) {
+      if (!q || page[1].toLowerCase().includes(q)) {
+        items.push({ label: page[1], tag: t("折光"), action: "prism-page", payload: page[0] });
       }
     }
     const quickCmds: Array<{ label: string; tag: string; action: string }> = [
@@ -26033,6 +26077,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         viewMode = "groups";
         syncDesktopOverlayActive();
         await callCommand("select_group_chat", { groupId: payload });
+      } else if (act === "prism-page" && payload) {
+        changeDesktopTab(payload as never);
+        syncDesktopOverlayActive();
+        rerenderPreservingScroll();
+      } else if (act === "prism-project" && payload) {
+        changeDesktopTab("prism-projects" as never);
+        syncDesktopOverlayActive();
+        rerenderPreservingScroll();
+      } else if (act === "prism-tools") {
+        void openBrainModal("tools");
       } else if (act === "open-appearance") {
         await openSettingsModal("appearance");
       } else if (act === "cycle-theme") {

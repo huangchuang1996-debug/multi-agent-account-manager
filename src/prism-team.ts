@@ -4,9 +4,14 @@
 import type {
   AccountKey,
   AccountRecord,
+  ActivityPrefs,
   GatewayUpstream,
   GroupChatRecord,
+  GroupMemberRole,
+  HomeTodo,
   ManagerSnapshot,
+  PrismMember,
+  ProjectCardPrefs,
   RoleMethod,
   RunRegistryToolResult,
   TeamPosition,
@@ -66,7 +71,16 @@ export function parsePrismRoleId(role: string | null | undefined): string | null
 
 export function effectiveTeamTemplates(state: ManagerSnapshot): TeamTemplate[] {
   const list = state.teamTemplates ?? [];
-  return list.length > 0 ? list : PRISM_DEFAULT_TEAM_TEMPLATES;
+  const base = list.length > 0 ? list : PRISM_DEFAULT_TEAM_TEMPLATES;
+  // 模板 slots 用有效成员名/岗位文案（成员改名后同步）；roleId 不变，防串号/方法注入错位。
+  const members = effectivePrismMembers(state);
+  return base.map((tpl) => ({
+    ...tpl,
+    roles: tpl.roles.map((slot) => {
+      const m = members.find((x) => memberRoleId(x) === slot.roleId);
+      return m ? { roleId: slot.roleId, name: m.name, title: m.title } : slot;
+    }),
+  }));
 }
 
 export function effectiveRoleMethods(state: ManagerSnapshot): RoleMethod[] {
@@ -188,6 +202,682 @@ export function workOrderPositionId(state: ManagerSnapshot, order: WorkOrder): s
   }
   const byName = positions.find((p) => text.includes(p.name));
   return byName?.id ?? "";
+}
+
+
+// ---------------- AI 成员库（可编辑；为空时 PRISM_ROLES 兜底） ----------------
+function normAccountKey(v: unknown): AccountKey | null {
+if (!v || typeof v!== "object") return null;
+const o = v as Record<string, unknown>;
+return typeof o.providerId === "string" && typeof o.uuid === "string" && o.uuid
+? { providerId: o.providerId, uuid: o.uuid}
+: null;
+}
+
+export function effectivePrismMembers(state: ManagerSnapshot): PrismMember[] {
+const raw = Array.isArray(state.prismMembers)? state.prismMembers: [];
+const list = raw
+.filter((m) => m && typeof m.id === "string" && m.id && typeof m.name === "string" && m.name.trim())
+.map((m) => ({
+id: m.id,
+name: m.name.trim(),
+title: typeof m.title === "string" && m.title.trim()? m.title.trim(): teamPositionName(state, m.positionId?? ""),
+positionId: typeof m.positionId === "string" && m.positionId? m.positionId: PRISM_ROLE_TO_POSITION[m.id]?? "",
+avatarChar: typeof m.avatarChar === "string" && m.avatarChar.trim()
+? Array.from(m.avatarChar.trim())[0]
+: Array.from(m.name.trim())[0]?? "成",
+account: normAccountKey(m.account),
+methodEnabled: m.methodEnabled!== false,
+createdAtMs: Number(m.createdAtMs) || 0,
+updatedAtMs: Number(m.updatedAtMs) || 0,
+}));
+if (list.length > 0) return list;
+return PRISM_ROLES.map((r) => ({
+id: r.roleId,
+name: r.name,
+title: r.title,
+positionId: PRISM_ROLE_TO_POSITION[r.roleId]?? "",
+avatarChar: Array.from(r.name)[0]?? "成",
+account: null,
+methodEnabled: true,
+createdAtMs: 0,
+updatedAtMs: 0,
+}));
+}
+
+/** 成员对应的折光角色 id（[prism-role:id] 标记，防串号/方法注入）：已知角色 id 优先，其次按岗位反查。 */
+export function memberRoleId(member: PrismMember): string {
+if (PRISM_ROLES.some((r) => r.roleId === member.id)) return member.id;
+const hit = Object.entries(PRISM_ROLE_TO_POSITION).find(([, pos]) => pos === member.positionId);
+return hit? hit[0]: member.id.replace(/[^a-z0-9_-]/gi, "-").toLowerCase() || "member";
+}
+
+export function memberSlot(member: PrismMember): TeamRoleSlot {
+return { roleId: memberRoleId(member), name: member.name, title: member.title};
+}
+
+export function leadMember(state: ManagerSnapshot): PrismMember {
+const members = effectivePrismMembers(state);
+return members.find((m) => memberRoleId(m) === "lead")
+?? members.find((m) => m.positionId === "director")
+?? members[0];
+}
+
+export function memberForPosition(state: ManagerSnapshot, positionId: string): PrismMember | undefined {
+return effectivePrismMembers(state).find((m) => m.positionId === positionId);
+}
+
+/** 岗位 -> 成员；成员库没有该岗位（如运营执行）时合成占位成员，保证开团组合完整。 */
+export function memberOrSynthetic(state: ManagerSnapshot, positionId: string): PrismMember {
+const hit = memberForPosition(state, positionId);
+if (hit) return hit;
+const posName = teamPositionName(state, positionId);
+const roleId = Object.entries(PRISM_ROLE_TO_POSITION).find(([, p]) => p === positionId)?.[0]?? positionId;
+return {
+id: roleId,
+name: posName,
+title: posName,
+positionId,
+avatarChar: Array.from(posName)[0]?? "成",
+account: null,
+methodEnabled: true,
+createdAtMs: 0,
+updatedAtMs: 0,
+};
+}
+
+// ---------------- 偏好归一化（动态 / 项目卡 / 手动待办） ----------------
+export function effectiveActivityPrefs(state: ManagerSnapshot): ActivityPrefs {
+const p = state.activityPrefs;
+return {
+hiddenIds: normStrArr(p?.hiddenIds),
+pinnedIds: normStrArr(p?.pinnedIds),
+clearedBeforeMs: Number(p?.clearedBeforeMs) || 0,
+};
+}
+
+export function effectiveProjectCardPrefs(state: ManagerSnapshot): ProjectCardPrefs {
+const p = state.projectCardPrefs;
+const customNames: Record<string, string> = {};
+if (p?.customNames && typeof p.customNames === "object") {
+for (const [k, v] of Object.entries(p.customNames)) {
+if (typeof v === "string" && v.trim()) customNames[k] = v;
+}
+}
+return { hiddenGroupIds: normStrArr(p?.hiddenGroupIds), customNames, order: normStrArr(p?.order)};
+}
+
+export function effectiveHomeTodos(state: ManagerSnapshot): HomeTodo[] {
+const raw = Array.isArray(state.homeTodos)? state.homeTodos: [];
+return raw
+.filter((t) => t && typeof t.id === "string" && t.id && typeof t.title === "string")
+.map((t, i) => ({
+id: t.id,
+title: t.title,
+dueAtMs: Number(t.dueAtMs) || 0,
+positionId: typeof t.positionId === "string"? t.positionId: "",
+done: t.done === true,
+sortOrder: Number.isFinite(Number(t.sortOrder))? Number(t.sortOrder): i,
+createdAtMs: Number(t.createdAtMs) || 0,
+updatedAtMs: Number(t.updatedAtMs) || 0,
+}))
+.sort((a, b) => a.sortOrder - b.sortOrder || a.createdAtMs - b.createdAtMs);
+}
+
+// ---------------- 命令调用（返回 snapshot；防御合并照 teamInvoke 模式） ----------------
+export interface SnapshotCtx {
+invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+getState(): ManagerSnapshot | null;
+setState(s: ManagerSnapshot): void;
+}
+
+export function isSnapshotLike(v: unknown): v is ManagerSnapshot {
+if (!v || typeof v!== "object") return false;
+const o = v as Record<string, unknown>;
+return Boolean(o.settings && typeof o.settings === "object" && Array.isArray(o.groupChats));
+}
+
+/** invoke 后 setState；后端若只回局部数据（数组/对象），按命令防御合并进当前快照，不丢状态。 */
+export async function snapshotInvoke(
+ctx: SnapshotCtx,
+cmd: string,
+args: Record<string, unknown> = {}
+): Promise<unknown> {
+const result = await ctx.invoke<unknown>(cmd, args);
+if (isSnapshotLike(result)) {
+ctx.setState(result);
+return result;
+}
+const cur = ctx.getState();
+if (cur && result!== undefined && result!== null) {
+if (Array.isArray(result)) {
+if (cmd.includes("prism_member")) ctx.setState({...cur, prismMembers: result as PrismMember[]});
+else if (cmd.includes("home_todo")) ctx.setState({...cur, homeTodos: result as HomeTodo[]});
+else if (cmd.includes("work_order")) ctx.setState({...cur, workOrders: result as WorkOrder[]});
+else if (cmd.includes("group_chat")) ctx.setState({...cur, groupChats: result as GroupChatRecord[]});
+} else if (typeof result === "object") {
+if (cmd === "save_activity_prefs") ctx.setState({...cur, activityPrefs: result as ActivityPrefs});
+else if (cmd === "save_project_card_prefs") ctx.setState({...cur, projectCardPrefs: result as ProjectCardPrefs});
+}
+}
+return result;
+}
+
+// ---------------- 撤销 Toast（替代确认框：删除直接执行，5 秒内可撤销） ----------------
+let toastTimer: number | undefined;
+export function showUndoToast(message: string, onUndo?: () => void | Promise<void>): void {
+document.querySelector(".pr-undo-toast")?.remove();
+if (toastTimer) window.clearTimeout(toastTimer);
+const el = document.createElement("div");
+el.className = "pr-undo-toast";
+el.setAttribute("role", "status");
+const text = document.createElement("span");
+text.className = "pr-undo-toast-text";
+text.textContent = message;
+el.appendChild(text);
+if (onUndo) {
+const btn = document.createElement("button");
+btn.type = "button";
+btn.className = "pr-undo-toast-btn";
+btn.textContent = "撤销";
+btn.addEventListener("click", () => {
+el.remove();
+if (toastTimer) window.clearTimeout(toastTimer);
+void Promise.resolve(onUndo()).catch((err) => showUndoToast(`撤销失败：${String(err)}`));
+});
+el.appendChild(btn);
+}
+const close = document.createElement("button");
+close.type = "button";
+close.className = "pr-undo-toast-close";
+close.textContent = "×";
+close.title = "关闭";
+close.addEventListener("click", () => el.remove());
+el.appendChild(close);
+document.body.appendChild(el);
+toastTimer = window.setTimeout(() => el.remove(), 5000);
+}
+
+// ---------------- 需求分析（总入口自动开团选岗，关键词规则） ----------------
+export interface RequirementAnalysis {
+vague: boolean;
+question: string; // 模糊时总监追问一句
+positionIds: string[]; // 含 director 在首、reviewer 按规模收尾
+summary: string;
+groupName: string;
+}
+
+const REQUIREMENT_RULES: Array<{ keywords: string[]; positions: string[]}> = [
+{ keywords: ["视频", "短片", "短视频", "影片", "拍摄", "vlog", "抖音视频"], positions: ["film", "edit", "copy", "visual"]},
+{ keywords: ["小红书", "笔记", "种草"], positions: ["xhs", "copy", "visual"]},
+{ keywords: ["运营", "活动", "社群", "私域", "团购"], positions: ["growth", "copy", "ops-executor"]},
+{ keywords: ["营销", "推广", "投流", "广告", "品牌"], positions: ["copy", "growth", "visual"]},
+{ keywords: ["产品", "演示", "ui", "界面", "原型", "官网", "网站", "小程序"], positions: ["product", "motion", "visual"]},
+{ keywords: ["文案", "脚本", "稿子", "口播", "标题"], positions: ["copy"]},
+{ keywords: ["研究", "复盘", "数据", "调研", "分析", "对标"], positions: ["growth"]},
+{ keywords: ["图片", "海报", "封面", "设计", "视觉"], positions: ["visual", "copy"]},
+{ keywords: ["剪辑", "字幕", "配音"], positions: ["edit"]},
+];
+const VAGUE_PHRASES = ["做个东西", "帮我弄一下", "弄一下", "帮我做", "随便", "你看着办", "搞一下", "处理一下", "帮帮忙", "有个想法"];
+
+export function analyzeRequirement(text: string, leadName = "林岚"): RequirementAnalysis {
+const raw = text.trim();
+const lower = raw.toLowerCase();
+const hitPositions: string[] = [];
+for (const rule of REQUIREMENT_RULES) {
+if (rule.keywords.some((k) => lower.includes(k))) {
+for (const p of rule.positions) if (!hitPositions.includes(p)) hitPositions.push(p);
+}
+}
+const vagueOnly = VAGUE_PHRASES.some((p) => raw === p || raw === `${p}。` || raw === `${p}！`);
+const vague = raw.length < 8 || (vagueOnly && hitPositions.length === 0);
+const summary = raw.replace(/\s+/g, " ").slice(0, 60);
+if (vague) {
+return {
+vague: true,
+question: `${leadName}：想做成什么样？补一句目标和形式（比如「给新品做一条 30 秒短视频」），我立刻组队开工。`,
+positionIds: [],
+summary,
+groupName: "",
+};
+}
+const specialty = hitPositions.length? hitPositions: ["copy"];
+const positionIds = ["director",...specialty];
+// 总监+主审收尾按规模：专长岗 ≥2 或默认组合时加主审；单专长小活不加，减员快跑。
+if (specialty.length >= 2 || hitPositions.length === 0) positionIds.push("reviewer");
+const groupName = (summary.split(/[，。；：,.!！?？\n]/)[0] || "新项目").slice(0, 24) || "新项目";
+return { vague: false, question: "", positionIds, summary, groupName};
+}
+
+// ---------------- 绑号（按额度排序；成员绑定账号优先；已在群账号排除） ----------------
+export interface BoundSlot {
+member: PrismMember;
+slot: TeamRoleSlot;
+account: AccountKey;
+}
+export interface BindResult {
+bound: BoundSlot[];
+unbound: PrismMember[];
+}
+
+export function accountKeyId(k: AccountKey): string {
+return `${k.providerId}:${k.uuid}`;
+}
+
+export function bindAccountsForMembers(
+state: ManagerSnapshot,
+members: PrismMember[],
+opts: {
+isEligible?: (state: ManagerSnapshot, acc: AccountRecord) => boolean;
+exclude?: AccountKey[];
+} = {}
+): BindResult {
+const eligible = state.accounts
+.filter((a) => (opts.isEligible? opts.isEligible(state, a): a.authState === "authenticated"))
+.sort((a, b) => (a.quotaPercent?? 50) - (b.quotaPercent?? 50));
+const ext: AccountKey[] = (state.externalAgents?? []).map((e) => ({
+providerId: e.kind === "openai_api"? "api": "cli",
+uuid: e.id,
+}));
+const excluded = new Set((opts.exclude?? []).map(accountKeyId));
+const pool: AccountKey[] = [
+...eligible.map((a) => ({ providerId: a.providerId, uuid: a.uuid})),
+...ext,
+].filter((k) =>!excluded.has(accountKeyId(k)));
+const bound: BoundSlot[] = [];
+const unbound: PrismMember[] = [];
+const take = (key: AccountKey): boolean => {
+const i = pool.findIndex((k) => accountKeyId(k) === accountKeyId(key));
+if (i < 0) return false;
+pool.splice(i, 1);
+return true;
+};
+// 第一遍：成员库里绑定了账号的优先用绑定账号（额度不足/不可用时第二遍自动换号）
+const pending: PrismMember[] = [];
+for (const m of members) {
+if (m.account && take(m.account)) bound.push({ member: m, slot: memberSlot(m), account: m.account});
+else pending.push(m);
+}
+for (const m of pending) {
+const next = pool.shift();
+if (next) bound.push({ member: m, slot: memberSlot(m), account: next});
+else unbound.push(m);
+}
+// 恢复传入顺序（总监在前）
+bound.sort((a, b) => members.indexOf(a.member) - members.indexOf(b.member));
+return { bound, unbound};
+}
+
+// ---------------- 智能体开团协议（写进建群 sharedContext，总监提示注入点） ----------------
+export const PRISM_AUTO_TEAM_PROTOCOL = [
+"",
+"总监（lead）接到复杂任务、现有成员不够用时，可在回复中单独一行写开团标记招募专长智能体进群：",
+"[auto-team:岗位1,岗位2|任务摘要]（岗位可用 film/edit/copy/visual/red/social/product/motion/ops 或岗位 id；一次最多招募 4 位）。",
+"系统检测到标记后自动绑号拉人、拆工单并在群里说明加入者与原因，不弹窗确认；额度不足自动换号或减员并明示缺谁。",
+"协作规则：总监拆解并 @ 对应成员派活，成员完成后 @ 总监交接，主审（audit）审结工单；真实成员发消息即优先接管，可在群设置暂停智能体自动派单/招募。",
+"任务完成默认保留为常驻团队；临时招募的成员完成任务后一键退出，招募与退出均有工单记录可审计。",
+].join("\n");
+
+export function withAutoTeamProtocol(sharedContext: string): string {
+const base = (sharedContext?? "").trim();
+if (base.includes("")) return base;
+return base? `${base}\n\n${PRISM_AUTO_TEAM_PROTOCOL}`: PRISM_AUTO_TEAM_PROTOCOL;
+}
+
+const PAUSED_MARK = "[prism-auto-team:paused]";
+export function groupAutoTeamPaused(group: GroupChatRecord): boolean {
+return (group.sharedContext?? "").includes(PAUSED_MARK);
+}
+export function setAutoTeamPausedInContext(sharedContext: string, paused: boolean): string {
+const base = withAutoTeamProtocol(sharedContext?? "");
+const without = base.replaceAll(PAUSED_MARK, "").replace(/\n{3,}/g, "\n\n").trim();
+return paused? `${without}\n${PAUSED_MARK}（智能体自动派单/招募已暂停，真实成员接管）`: without;
+}
+
+/** 临时成员标记：sharedContext 行 `[prism-temp:providerId:uuid:positionId] 名称`，可审计、可一键退出。 */
+export interface TempMemberMark { account: AccountKey; positionId: string; name: string}
+export function groupTempMembers(group: GroupChatRecord): TempMemberMark[] {
+const out: TempMemberMark[] = [];
+const re = /\[prism-temp:([^:\]]+):([^:\]]+):([^\]]+)\]\s*([^\n]*)/g;
+let m: RegExpExecArray | null;
+while ((m = re.exec(group.sharedContext?? ""))!== null) {
+out.push({ account: { providerId: m[1], uuid: m[2]}, positionId: m[3], name: m[4].trim()});
+}
+return out;
+}
+function tempMarkLine(mark: TempMemberMark): string {
+return `[prism-temp:${mark.account.providerId}:${mark.account.uuid}:${mark.positionId}] ${mark.name}`;
+}
+
+export interface AutoTeamMarker { groupId: string; msgId: string; positionIds: string[]; summary: string}
+const AUTO_TEAM_ROLE_TO_POSITION: Record<string, string> = {
+...PRISM_ROLE_TO_POSITION,
+ops: "ops-executor",
+director: "director",
+reviewer: "reviewer",
+growth: "growth",
+xhs: "xhs",
+"ops-executor": "ops-executor",
+};
+export function parseAutoTeamMarker(content: string): { positionIds: string[]; summary: string} | null {
+const m = /\[auto-team:([^\]|]+)(?:\|([^\]]*))?\]/i.exec(content?? "");
+if (!m) return null;
+const positionIds = m[1]
+.split(/[,，、\s]+/)
+.map((x) => AUTO_TEAM_ROLE_TO_POSITION[x.trim().toLowerCase()]?? x.trim())
+.filter(Boolean)
+.slice(0, 4);
+if (!positionIds.length) return null;
+return { positionIds: Array.from(new Set(positionIds)), summary: (m[2]?? "").trim()};
+}
+/** [recruit:岗位|原因] 临时招募标记（总监回复触发）。 */
+export function parseRecruitMarker(content: string): { positionIds: string[]; summary: string } | null {
+  const m = /\[recruit:([^\]|]+)(?:\|([^\]]*))?\]/i.exec(content ?? "");
+  if (!m) return null;
+  const positionIds = m[1]
+    .split(/[,，、\s]+/)
+    .map((x) => AUTO_TEAM_ROLE_TO_POSITION[x.trim().toLowerCase()] ?? x.trim())
+    .filter(Boolean)
+    .slice(0, 4);
+  if (!positionIds.length) return null;
+  return { positionIds: Array.from(new Set(positionIds)), summary: (m[2] ?? "").trim() };
+}
+/** [dismiss-team] 解散团队标记（总监回复触发，撤销可重建、历史不恢复）。 */
+export function hasDismissTeamMarker(content: string): boolean {
+  return /\[dismiss-team\]/i.test(content ?? "");
+}
+export function autoTeamDoneMark(msgId: string): string {
+return `[prism-auto-team-done:${msgId}]`;
+}
+
+// ---------------- 群成员变更（update_group_chat + memberRoles 同步） ----------------
+export async function updateGroupMembers(
+ctx: SnapshotCtx,
+groupId: string,
+members: AccountKey[],
+roleBindings: Array<{ account: AccountKey; slot: TeamRoleSlot; temporary?: boolean}>,
+opts: { name?: string; sharedContext?: string} = {}
+): Promise<void> {
+const before = ctx.getState()?.groupChats.find((g) => g.id === groupId);
+if (!before) throw new Error("群聊不存在或已删除");
+await snapshotInvoke(ctx, "update_group_chat", {
+groupId,
+name: opts.name?? before.name,
+members,
+});
+const after = ctx.getState()?.groupChats.find((g) => g.id === groupId)?? before;
+const bindingByKey = new Map(roleBindings.map((b) => [accountKeyId(b.account), b]));
+const memberRoles: GroupMemberRole[] = members.map((account) => {
+const binding = bindingByKey.get(accountKeyId(account));
+const existing = (after.memberRoles?? []).find(
+(r) => accountKeyId(r.member) === accountKeyId(account)
+);
+if (binding) {
+return {
+member: account,
+role: `${prismRoleLabel(binding.slot)}${binding.temporary? "（临时）": ""}`,
+cueAgentUid: existing?.cueAgentUid?? null,
+workNote: existing?.workNote?? "",
+workNoteUpdatedAtMs: existing?.workNoteUpdatedAtMs?? 0,
+};
+}
+return existing?? { member: account, role: "", cueAgentUid: null, workNote: "", workNoteUpdatedAtMs: 0};
+});
+await snapshotInvoke(ctx, "update_group_knowledge", {
+groupId,
+sharedContext: opts.sharedContext?? after.sharedContext?? "",
+sharedSkills: after.sharedSkills?? [],
+memberRoles,
+});
+}
+
+export async function createWorkOrderFor(
+ctx: SnapshotCtx,
+args: { title: string; content: string; groupId: string | null; position: string; workflowMode?: string | null}
+): Promise<void> {
+await snapshotInvoke(ctx, "create_work_order", {
+title: args.title.slice(0, 60),
+content: args.content,
+sourceKind: args.groupId? "group": "direct",
+groupId: args.groupId,
+account: null,
+workflowMode: args.workflowMode?? "commander",
+rootMsgId: null,
+position: args.position,
+});
+}
+
+export interface RecruitResult {
+bound: BoundSlot[];
+unbound: PrismMember[];
+skippedPositions: string[];
+}
+
+/**
+* 智能体招募进群（总监标记 / 临时拉人 / 手动组队共用）：
+* 优先编辑后成员库、绑号按额度、群里明示加入者与原因、按岗位拆工单。
+* 暂停开关开启时直接拒绝（真实成员接管）。
+*/
+export async function recruitIntoGroup(
+ctx: SnapshotCtx & { notice(msg: string): void},
+groupId: string,
+positionIds: string[],
+reason: string,
+opts: {
+temporary?: boolean;
+isEligible?: (state: ManagerSnapshot, acc: AccountRecord) => boolean;
+announce?: boolean;
+createOrders?: boolean;
+summary?: string;
+} = {}
+): Promise<RecruitResult> {
+const state = ctx.getState();
+const group = state?.groupChats.find((g) => g.id === groupId);
+if (!state ||!group) throw new Error("群聊不存在或已删除");
+if (groupAutoTeamPaused(group)) {
+ctx.notice("智能体已暂停（真实成员接管中），未自动招募。可在群设置恢复。");
+return { bound: [], unbound: [], skippedPositions: positionIds};
+}
+const existingRoleIds = new Set(
+(group.memberRoles?? []).map((r) => parsePrismRoleId(r.role)).filter(Boolean)
+);
+const wanted = Array.from(new Set(positionIds));
+const skippedPositions: string[] = [];
+const members: PrismMember[] = [];
+for (const pos of wanted) {
+const member = memberOrSynthetic(state, pos);
+if (!opts.temporary && existingRoleIds.has(memberRoleId(member))) {
+skippedPositions.push(pos);
+continue;
+}
+members.push(member);
+}
+if (!members.length) {
+ctx.notice("所需岗位成员已在群里，无需招募。");
+return { bound: [], unbound: [], skippedPositions};
+}
+const { bound, unbound} = bindAccountsForMembers(state, members, {
+isEligible: opts.isEligible,
+exclude: group.members,
+});
+if (!bound.length) {
+ctx.notice(`没有可用账号，未招募（缺 ${unbound.map((m) => `${m.name}·${m.title}`).join("、")}）。先登录账号或添加 API/CLI 成员。`);
+return { bound, unbound, skippedPositions};
+}
+const tempMarks = bound.map((b) => ({
+account: b.account,
+positionId: b.member.positionId,
+name: `${b.member.name} · ${b.member.title}`,
+}));
+const sharedContext = opts.temporary
+? `${withAutoTeamProtocol(group.sharedContext?? "")}\n${tempMarks.map(tempMarkLine).join("\n")}`
+: withAutoTeamProtocol(group.sharedContext?? "");
+await updateGroupMembers(
+ctx,
+groupId,
+[...group.members,...bound.map((b) => b.account)],
+bound.map((b) => ({ account: b.account, slot: b.slot, temporary: opts.temporary})),
+{ sharedContext}
+);
+const summary = opts.summary || reason;
+if (opts.createOrders!== false) {
+for (const b of bound) {
+await createWorkOrderFor(ctx, {
+title: `${opts.temporary? "临时招募": "开团派单"} · ${b.member.name}（${b.member.title}）：${summary}`,
+content: `需求：${summary}\n岗位职责：${b.member.title}。按交接顺序协作，完成后 @ 总监交接，主审审结。${opts.temporary? "\n（临时成员，任务完成后一键退出，招募与退出均有工单记录。）": ""}`,
+groupId,
+position: b.member.positionId,
+}).catch(() => {});
+}
+}
+if (opts.announce!== false) {
+const lines = [
+`${reason}`,
+`加入：${bound.map((b) => `@${b.member.name}（${b.member.title}${opts.temporary? "，临时": ""}）`).join("、")}`,
+unbound.length? `额度/账号不足减员，暂缺：${unbound.map((m) => `${m.name}·${m.title}`).join("、")}（有可用账号后可再招募）。`: "",
+"交接顺序：总监拆解派活 → 各岗位 @ 协作交付 → @ 总监汇总 → 主审审结。真实成员发消息即优先接管；可在群设置暂停智能体。",
+].filter(Boolean);
+await snapshotInvoke(ctx, "send_group_message", {
+groupId,
+content: lines.join("\n"),
+targetMembers: null,
+autoChannels: null,
+replyToId: null,
+}).catch(() => {});
+}
+return { bound, unbound, skippedPositions};
+}
+
+/** 临时成员退出：移除成员 + 清标记 + 工单记录 + 群里明示。 */
+export async function exitTemporaryMembers(
+ctx: SnapshotCtx & { notice(msg: string): void},
+groupId: string,
+only?: AccountKey
+): Promise<number> {
+const state = ctx.getState();
+const group = state?.groupChats.find((g) => g.id === groupId);
+if (!state ||!group) throw new Error("群聊不存在或已删除");
+const temps = groupTempMembers(group).filter(
+(t) =>!only || accountKeyId(t.account) === accountKeyId(only)
+);
+if (!temps.length) {
+ctx.notice("群里没有临时成员。");
+return 0;
+}
+const removeKeys = new Set(temps.map((t) => accountKeyId(t.account)));
+const sharedContext = (group.sharedContext?? "")
+.split("\n")
+.filter((line) =>!temps.some((t) => line.includes(`[prism-temp:${t.account.providerId}:${t.account.uuid}:`)))
+.join("\n");
+await updateGroupMembers(
+ctx,
+groupId,
+group.members.filter((m) =>!removeKeys.has(accountKeyId(m))),
+[],
+{ sharedContext}
+);
+for (const t of temps) {
+await createWorkOrderFor(ctx, {
+title: `临时成员退出 · ${t.name}`,
+content: `临时招募的 ${t.name} 已完成任务并退出群聊（岗位 ${teamPositionName(state, t.positionId)}）。招募与退出均留工单记录，可审计。`,
+groupId,
+position: t.positionId,
+}).catch(() => {});
+}
+await snapshotInvoke(ctx, "send_group_message", {
+groupId,
+content: `${temps.map((t) => t.name).join("、")} 已完成任务并退出，常驻团队保留。`,
+targetMembers: null,
+autoChannels: null,
+replyToId: null,
+}).catch(() => {});
+return temps.length;
+}
+
+/** 开团组合存为模板（名称可改；slots 用有效成员名，roleId 不变）。 */
+export async function saveComboAsTemplate(
+ctx: SnapshotCtx,
+name: string,
+members: PrismMember[]
+): Promise<void> {
+const now = Date.now();
+const template: TeamTemplate = {
+id: `prism-tpl-${now.toString(36)}`,
+name: name.trim().slice(0, 32) || "开团组合",
+roles: members.map(memberSlot),
+workflowMode: "commander",
+createdAtMs: now,
+updatedAtMs: now,
+};
+await snapshotInvoke(ctx, "save_team_template", { template});
+}
+
+
+
+// ---------------- 智能体账号类型 / 占用（Muse/Dot/Codex/自定义 API·CLI/MCP） ----------------
+export type AgentGroupId = "muse" | "dot" | "codex" | "custom" | "mcp";
+export const AGENT_GROUP_LABEL: Record<AgentGroupId, string> = {
+  muse: "Muse",
+  dot: "Dot",
+  codex: "Codex",
+  custom: "自定义 API · CLI",
+  mcp: "MCP 智能体",
+};
+
+/** 账号所属智能体类型：providerId 即类型；api/cli 按 externalAgents 预置细分 Dot/Codex。 */
+export function agentGroupOf(state: ManagerSnapshot, key: AccountKey): AgentGroupId {
+  if (key.providerId === "muse") return "muse";
+  if (key.providerId === "dot") return "dot";
+  if (key.providerId === "api" || key.providerId === "cli") {
+    const ext = (state.externalAgents ?? []).find((e) => e.id === key.uuid);
+    const preset = (ext?.providerPreset ?? "").toLowerCase();
+    if (preset === "dot") return "dot";
+    if (preset === "codex_cli" || preset === "codex") return "codex";
+    return "custom";
+  }
+  return "custom";
+}
+
+export function agentTypeLabel(state: ManagerSnapshot, key: AccountKey): string {
+  const group = agentGroupOf(state, key);
+  if (group !== "custom") return AGENT_GROUP_LABEL[group];
+  const prov = state.providers.find((p) => p.id === key.providerId);
+  if (prov) return prov.shortName || prov.name;
+  const ext = (state.externalAgents ?? []).find((e) => e.id === key.uuid);
+  return ext ? (ext.kind === "openai_api" ? "API" : "CLI") : key.providerId;
+}
+
+/** 左栏小标签：如「Muse·号2」「Dot」。同类型多账号时带序号。 */
+export function agentAccountTag(state: ManagerSnapshot, key: AccountKey): string {
+  const label = agentTypeLabel(state, key);
+  const sameType = state.accounts.filter((a) => a.providerId === key.providerId);
+  if (sameType.length > 1) {
+    const idx = sameType.findIndex((a) => a.uuid === key.uuid);
+    if (idx >= 0) return `${label}·号${idx + 1}`;
+  }
+  return label;
+}
+
+export interface AccountOccupancy {
+  memberNames: string[]; // 成员库绑定
+  groupNames: string[]; // 群 memberRoles 占用
+  count: number;
+}
+export function accountOccupancy(state: ManagerSnapshot, key: AccountKey): AccountOccupancy {
+  const memberNames = effectivePrismMembers(state)
+    .filter((m) => m.account && accountKeyId(m.account) === accountKeyId(key))
+    .map((m) => `${m.name}·${m.title}`);
+  const groupNames: string[] = [];
+  for (const g of state.groupChats) {
+    const role = (g.memberRoles ?? []).find((r) => accountKeyId(r.member) === accountKeyId(key));
+    if (role) {
+      const clean = (role.role || "").replace(/\[prism-role:[^\]]+\]/g, "").trim();
+      groupNames.push(clean ? `${g.name}（${clean}）` : g.name);
+    } else if (g.members.some((m) => accountKeyId(m) === accountKeyId(key))) {
+      groupNames.push(g.name);
+    }
+  }
+  return { memberNames, groupNames, count: memberNames.length + groupNames.length };
 }
 
 // ---------------- 岗位方法 78 项（TSV 生成，lead/audit 无方法） ----------------
@@ -395,6 +1085,7 @@ export const prismUi = {
   editingUpstreamId: null as string | null,
   upstreamFormOpen: false,
   upstreamNotice: "",
+  editingWorkOrderId: "" as string,
   busy: false,
 };
 
@@ -461,11 +1152,12 @@ export function renderTeamTemplateSection(state: ManagerSnapshot, saving: boolea
             .join("")}
         </select>
         <div class="preset-chips">
-          ${PRISM_ROLES.map((r) => {
-            const checked = editing ? editing.roles.some((x) => x.roleId === r.roleId) : r.roleId === "lead" || r.roleId === "audit";
+          ${effectivePrismMembers(state).map((m) => {
+            const roleId = memberRoleId(m);
+            const checked = editing ? editing.roles.some((x) => x.roleId === roleId) : roleId === "lead" || roleId === "audit";
             return `<label class="preset-chip" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
-              <input type="checkbox" data-prism-tpl-role="${prismEsc(r.roleId)}" ${checked ? "checked" : ""} />
-              <span>${prismEsc(r.name)} · ${prismEsc(r.title)}</span></label>`;
+              <input type="checkbox" data-prism-tpl-role="${prismEsc(roleId)}" ${checked ? "checked" : ""} />
+              <span>${prismEsc(m.name)} · ${prismEsc(m.title)}</span></label>`;
           }).join("")}
         </div>
         <div class="skill-editor-actions">
@@ -518,14 +1210,34 @@ export function renderWorkOrderBoard(state: ManagerSnapshot): string {
   const rows = shown
     .map((o) => {
       const ops: string[] = [];
-      if (o.status === "in_progress" || o.status === "pending")
+      if (gate.canWrite) {
+        ops.push(`<button class="mini-btn" data-prism-wo-edit="${prismEsc(o.id)}" type="button">编辑</button>`);
+        ops.push(`<button class="mini-btn danger-text" data-prism-wo-delete="${prismEsc(o.id)}" type="button">删除</button>`);
+      }
+      if (gate.canWrite && (o.status === "in_progress" || o.status === "pending"))
         ops.push(`<button class="mini-btn" data-prism-wo-status="paused" data-prism-wo-id="${prismEsc(o.id)}" type="button">暂停</button>`);
-      if (o.status === "paused" || o.status === "failed")
+      if (gate.canWrite && (o.status === "paused" || o.status === "failed"))
         ops.push(`<button class="mini-btn primary-text" data-prism-wo-status="in_progress" data-prism-wo-id="${prismEsc(o.id)}" type="button">继续</button>`);
-      if (o.status !== "done" && gate.canApprove)
+      if (gate.canWrite && o.status !== "done" && gate.canApprove)
         ops.push(`<button class="mini-btn primary-text" data-prism-wo-status="done" data-prism-wo-id="${prismEsc(o.id)}" type="button">审结</button>`);
-      else if (o.status !== "done")
+      else if (gate.canWrite && o.status !== "done")
         ops.push(`<button class="mini-btn" data-prism-wo-status="done" data-prism-wo-id="${prismEsc(o.id)}" type="button">完成</button>`);
+      const editForm = gate.canWrite && prismUi.editingWorkOrderId === o.id ? `
+          <div class="skill-editor-box" data-prism-wo-form="${prismEsc(o.id)}">
+            <input class="modal-input" data-wo-title="1" maxlength="80" placeholder="工单标题" value="${prismEsc(o.title)}" />
+            <textarea class="modal-textarea" data-wo-content="1" rows="3" placeholder="工单内容">${prismEsc(o.content)}</textarea>
+            <select class="modal-input modal-select" data-wo-position="1">
+              <option value="">不指定岗位</option>
+              ${effectiveTeamPositions(state).map((pos) => `<option value="${prismEsc(pos.id)}" ${workOrderPositionId(state, o) === pos.id ? "selected" : ""}>${prismEsc(pos.name)}</option>`).join("")}
+            </select>
+            <select class="modal-input modal-select" data-wo-status="1">
+              ${(["pending", "in_progress", "paused", "done", "failed"] as WorkOrderStatus[]).map((st) => `<option value="${st}" ${o.status === st ? "selected" : ""}>${WORK_ORDER_STATUS_LABEL[st]}</option>`).join("")}
+            </select>
+            <div class="skill-editor-actions">
+              <button class="mini-btn" data-prism-wo-edit-cancel="1" type="button">取消</button>
+              <button class="mini-btn primary-text" data-prism-wo-save="${prismEsc(o.id)}" type="button">保存工单</button>
+            </div>
+          </div>` : "";
       return `
         <div class="skill-card">
           <div class="skill-card-head">
@@ -534,6 +1246,7 @@ export function renderWorkOrderBoard(state: ManagerSnapshot): string {
           </div>
           <div class="skill-card-desc">${WORK_ORDER_STATUS_LABEL[o.status]} · ${o.sourceKind === "group" ? "群发" : "单发"} · ${prismEsc(groupName(o))}${(() => { const pid = workOrderPositionId(state, o); return pid ? ` · <span class="pr-position-tag">${prismEsc(teamPositionName(state, pid))}</span>` : ""; })()}${o.workflowMode ? ` · ${prismEsc(o.workflowMode)}` : ""} · ${fmtTime(o.updatedAtMs)}${o.lastError ? ` · ${prismEsc(o.lastError)}` : ""}</div>
           <div class="skill-card-desc">${prismEsc(o.content.slice(0, 160))}</div>
+          ${editForm}
         </div>`;
     })
     .join("");
@@ -563,6 +1276,7 @@ export function renderMethodInjectionRow(state: ManagerSnapshot): string {
 export function renderPrismDrawerInfo(state: ManagerSnapshot, group: GroupChatRecord): string {
   const methods = effectiveRoleMethods(state);
   const enabled = state.settings.roleMethodInjectionEnabled !== false;
+  const gate = teamGate(state);
   const rows = group.members
     .map((m) => {
       const role = group.memberRoles.find(
@@ -571,13 +1285,36 @@ export function renderPrismDrawerInfo(state: ManagerSnapshot, group: GroupChatRe
       const roleId = parsePrismRoleId(role);
       if (!roleId) return "";
       const n = methods.filter((x) => x.roleId === roleId && x.enabled).length;
-      return `<div class="wx-drawer-kv"><span>${prismEsc(role ?? roleId)}</span><strong>${n} 项方法</strong></div>`;
+      return `<div class="wx-drawer-kv"><span>${prismEsc(role ?? roleId)} <span class="pr-agent-tag">${prismEsc(agentAccountTag(state, m))}</span></span><strong>${n} 项方法</strong></div>`;
     })
     .filter(Boolean)
     .join("");
-  if (!rows) return "";
+  const paused = groupAutoTeamPaused(group);
+  const temps = groupTempMembers(group);
+  const agentControls = gate.canWrite ? `
+    <div class="wx-drawer-section-title">智能体开团</div>
+    <div class="wx-drawer-card" data-prism-agent-controls="${prismEsc(group.id)}">
+      <label class="modal-check-row">
+        <input type="checkbox" class="setting-checkbox" data-prism-auto-team-pause="${prismEsc(group.id)}" ${paused ? "checked" : ""} />
+        <span>暂停智能体（暂停后不再自动派单/招募，真实成员接管；发消息即优先）</span>
+      </label>
+      ${paused ? `<div class="modal-hint">智能体已暂停：总监开团标记与自动招募不会执行。</div>` : ""}
+      <div class="modal-desc">让总监组队：输入任务，按需求分析自动招募专长智能体进群并拆工单（不弹窗确认，群里明示）。</div>
+      <input class="modal-input" data-prism-director-team-input="1" maxlength="200" placeholder="如：给新品做一条 30 秒短视频并配小红书笔记" />
+      <button class="wx-drawer-btn" data-prism-director-team="${prismEsc(group.id)}" type="button">让总监组队</button>
+      <div class="modal-desc">临时拉专长智能体：选岗位临时进群，任务完成后一键退出（工单记录可审计）。</div>
+      <select class="modal-input modal-select" data-prism-temp-position="1">
+        ${effectiveTeamPositions(state).map((pos) => `<option value="${prismEsc(pos.id)}">${prismEsc(pos.name)}</option>`).join("")}
+      </select>
+      <button class="wx-drawer-btn" data-prism-temp-recruit="${prismEsc(group.id)}" type="button">临时拉专长智能体</button>
+      ${temps.length ? `<div class="modal-desc">临时成员：${temps.map((t) => prismEsc(t.name)).join("、")}</div>
+      <button class="wx-drawer-btn" data-prism-temp-exit="${prismEsc(group.id)}" type="button">临时成员一键退出</button>` : ""}
+      <button class="wx-drawer-btn" data-prism-save-combo="${prismEsc(group.id)}" type="button">当前组合存为模板</button>
+      <button class="wx-drawer-btn" data-prism-dissolve-group="${prismEsc(group.id)}" type="button">解散群组（撤销可重建，历史不恢复）</button>
+    </div>` : "";
+  if (!rows && !agentControls) return "";
   return `
-    <div class="wx-drawer-section-title">岗位方法注入</div>
+    ${rows ? `<div class="wx-drawer-section-title">岗位方法注入</div>
     <div class="wx-drawer-card">
       ${rows}
       <label class="modal-check-row">
@@ -585,7 +1322,8 @@ export function renderPrismDrawerInfo(state: ManagerSnapshot, group: GroupChatRe
         <span>注入开关（${enabled ? "开" : "关"}）</span>
       </label>
       <button class="wx-drawer-btn" data-prism-open-workorders="1" type="button">全局工单进度</button>
-    </div>`;
+    </div>` : ""}
+    ${agentControls}`;
 }
 
 // ---------------- 渲染：工具注册表 ----------------
@@ -727,24 +1465,17 @@ async function createGroupFromTemplate(ctx: PrismCtx, tpl: TeamTemplate): Promis
   prismUi.templateNotice = "";
   ctx.rerender();
   try {
-    // 按剩余额度排序（quotaPercent 越小余量越多，未知按 50），不同角色绑不同账号
-    const eligible = state.accounts
-      .filter((a) => ctx.isGroupEligible(state, a))
-      .sort((a, b) => (a.quotaPercent ?? 50) - (b.quotaPercent ?? 50));
-    const extMembers: AccountKey[] = (state.externalAgents ?? []).map((e) => ({
-      providerId: e.kind === "openai_api" ? "api" : "cli",
-      uuid: e.id,
-    }));
-    const pool: AccountKey[] = [
-      ...eligible.map((a) => ({ providerId: a.providerId, uuid: a.uuid })),
-      ...extMembers,
-    ];
-    const bound: Array<{ slot: TeamRoleSlot; member: AccountKey }> = [];
-    const unbound: TeamRoleSlot[] = [];
-    tpl.roles.forEach((slot, i) => {
-      if (i < pool.length) bound.push({ slot, member: pool[i] });
-      else unbound.push(slot);
+    // 绑号公共逻辑：优先成员库绑定账号，额度不足换同类型，其余按剩余额度排序
+    const members = tpl.roles.map((slot) => {
+      const pos = PRISM_ROLE_TO_POSITION[slot.roleId] ?? "";
+      const hit = effectivePrismMembers(state).find((m) => memberRoleId(m) === slot.roleId);
+      return hit ?? memberOrSynthetic(state, pos);
     });
+    const bindResult = bindAccountsForMembers(state, members, {
+      isEligible: (st, acc) => ctx.isGroupEligible(st, acc),
+    });
+    const bound = bindResult.bound.map((b) => ({ slot: b.slot, member: b.account }));
+    const unbound = bindResult.unbound.map((m) => memberSlot(m));
     if (bound.length === 0) {
       prismUi.templateNotice = "没有可用账号（需已登录且可入群），未建群。先登录账号或添加 API/CLI 成员。";
       return;
@@ -772,7 +1503,7 @@ async function createGroupFromTemplate(ctx: PrismCtx, tpl: TeamTemplate): Promis
     }
     await ctx.callCommand("update_group_knowledge", {
       groupId: group.id,
-      sharedContext: group.sharedContext ?? "",
+      sharedContext: withAutoTeamProtocol(group.sharedContext ?? ""),
       sharedSkills: group.sharedSkills ?? [],
       memberRoles: bound.map((b) => ({
         member: b.member,
@@ -793,7 +1524,7 @@ async function createGroupFromTemplate(ctx: PrismCtx, tpl: TeamTemplate): Promis
     ctx.notice(
       unbound.length
         ? `已建群「${name}」，${unbound.map((r) => `${r.name}·${r.title}`).join("、")} 暂无账号绑定（留空位）`
-        : `已建群「${name}」，${bound.length} 个角色已绑账号，指挥官为林岚绑定账号`
+        : `已建群「${name}」，${bound.length} 个角色已绑账号，指挥官为${leadMember(state).name}绑定账号${bindResult.notes.length ? `。${bindResult.notes.join("")}` : ""}`
     );
   } finally {
     prismUi.busy = false;
@@ -874,7 +1605,10 @@ export function bindPrismEvents(ctx: PrismCtx): void {
     const template: TeamTemplate = {
       id: existing?.id ?? `prism-tpl-${now.toString(36)}`,
       name,
-      roles: slots(roleIds),
+      roles: roleIds.map((roleId) => {
+        const m = state ? effectivePrismMembers(state).find((x) => memberRoleId(x) === roleId) : undefined;
+        return m ? memberSlot(m) : slots([roleId])[0] ?? { roleId, name: roleId, title: "" };
+      }),
       workflowMode: val("#prism-tpl-mode-select") || "commander",
       createdAtMs: existing?.createdAtMs || now,
       updatedAtMs: now,
@@ -914,6 +1648,197 @@ export function bindPrismEvents(ctx: PrismCtx): void {
     btn.addEventListener("click", () => ctx.openWorkOrders());
   });
   document.querySelector("#prism-open-workorders-btn")?.addEventListener("click", () => ctx.openWorkOrders());
+
+  // 工单板编辑/删除（删除不弹确认，撤销=重建工单，新 id）
+  document.querySelectorAll<HTMLButtonElement>("[data-prism-wo-edit]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      prismUi.editingWorkOrderId = btn.dataset.prismWoEdit ?? "";
+      ctx.rerender();
+    });
+  });
+  document.querySelector("[data-prism-wo-edit-cancel]")?.addEventListener("click", () => {
+    prismUi.editingWorkOrderId = "";
+    ctx.rerender();
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-prism-wo-save]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.prismWoSave;
+      const form = btn.closest<HTMLElement>("[data-prism-wo-form]");
+      if (!id || !form) return;
+      const get = (sel: string) =>
+        form.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(sel)?.value ?? "";
+      try {
+        await snapshotInvoke(ctx, "update_work_order", {
+          id,
+          title: get("[data-wo-title]").trim() || null,
+          content: get("[data-wo-content]"),
+          position: get("[data-wo-position]"),
+          status: get("[data-wo-status]") || null,
+        });
+        prismUi.editingWorkOrderId = "";
+        ctx.notice("工单已保存");
+      } catch (err) {
+        ctx.notice(`保存工单失败：${String(err)}`);
+      }
+      ctx.rerender();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-prism-wo-delete]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.prismWoDelete;
+      const order = ctx.getState()?.workOrders?.find((o) => o.id === id);
+      if (!id || !order) return;
+      try {
+        await snapshotInvoke(ctx, "delete_work_order", { id });
+        showUndoToast(`已删除工单「${order.title || order.content.slice(0, 24)}」（撤销将重建，新 id）`, async () => {
+          await createWorkOrderFor(ctx, {
+            title: order.title || order.content.slice(0, 40),
+            content: order.content,
+            groupId: order.groupId,
+            position: order.position ?? "",
+            workflowMode: order.workflowMode,
+          });
+          ctx.rerender();
+        });
+      } catch (err) {
+        ctx.notice(`删除工单失败：${String(err)}`);
+      }
+      ctx.rerender();
+    });
+  });
+
+  // 群抽屉智能体开团控制（暂停/组队/临时招募退出/存模板/解散）
+  document.querySelectorAll<HTMLInputElement>("[data-prism-auto-team-pause]").forEach((cb) => {
+    cb.addEventListener("change", async () => {
+      const groupId = cb.dataset.prismAutoTeamPause;
+      const group = ctx.getState()?.groupChats.find((g) => g.id === groupId);
+      if (!groupId || !group) return;
+      try {
+        await snapshotInvoke(ctx, "update_group_knowledge", {
+          groupId,
+          sharedContext: setAutoTeamPausedInContext(group.sharedContext ?? "", cb.checked),
+          sharedSkills: group.sharedSkills ?? [],
+          memberRoles: group.memberRoles ?? [],
+        });
+        ctx.notice(cb.checked ? "智能体已暂停，真实成员接管" : "智能体已恢复，可自动派单/招募");
+        await snapshotInvoke(ctx, "send_group_message", {
+          groupId,
+          content: cb.checked
+            ? "【智能体暂停】真实成员已接管，自动派单/招募暂停；真实成员发消息优先。"
+            : "【智能体恢复】自动派单/招募已恢复，总监可按需开团。",
+          targetMembers: null, autoChannels: null, replyToId: null,
+        }).catch(() => {});
+      } catch (err) {
+        ctx.notice(`切换暂停失败：${String(err)}`);
+      }
+      ctx.rerender();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-prism-director-team]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const groupId = btn.dataset.prismDirectorTeam;
+      const box = btn.closest<HTMLElement>("[data-prism-agent-controls]");
+      const input = box?.querySelector<HTMLInputElement>("[data-prism-director-team-input]");
+      const text = input?.value.trim() ?? "";
+      const state = ctx.getState();
+      if (!groupId || !state) return;
+      if (!text) { ctx.notice("先写一句任务，再让总监组队"); input?.focus(); return; }
+      const analysis = analyzeRequirement(text, leadMember(state).name);
+      if (analysis.vague) { ctx.notice(analysis.question); input?.focus(); return; }
+      try {
+        const result = await recruitIntoGroup(ctx, groupId, analysis.positionIds,
+          `总监按任务组队：${analysis.summary}`,
+          { isEligible: (st, acc) => ctx.isGroupEligible(st, acc), summary: analysis.summary });
+        if (result.bound.length) ctx.notice(`已招募 ${result.bound.map((b) => b.member.name).join("、")} 进群并拆工单`);
+      } catch (err) {
+        ctx.notice(`组队失败：${String(err)}`);
+      }
+      ctx.rerender();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-prism-temp-recruit]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const groupId = btn.dataset.prismTempRecruit;
+      const box = btn.closest<HTMLElement>("[data-prism-agent-controls]");
+      const positionId = box?.querySelector<HTMLSelectElement>("[data-prism-temp-position]")?.value ?? "";
+      const state = ctx.getState();
+      if (!groupId || !positionId || !state) return;
+      try {
+        const result = await recruitIntoGroup(ctx, groupId, [positionId],
+          `临时需要${teamPositionName(state, positionId)}专长支援`,
+          { temporary: true, isEligible: (st, acc) => ctx.isGroupEligible(st, acc), summary: `${teamPositionName(state, positionId)}临时支援` });
+        if (result.bound.length) ctx.notice(`临时成员 ${result.bound.map((b) => b.member.name).join("、")} 已进群`);
+      } catch (err) {
+        ctx.notice(`临时招募失败：${String(err)}`);
+      }
+      ctx.rerender();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-prism-temp-exit]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const groupId = btn.dataset.prismTempExit;
+      if (!groupId) return;
+      try {
+        const n = await exitTemporaryMembers(ctx, groupId);
+        if (n) ctx.notice(`${n} 位临时成员已退出`);
+      } catch (err) {
+        ctx.notice(`退出失败：${String(err)}`);
+      }
+      ctx.rerender();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-prism-save-combo]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const groupId = btn.dataset.prismSaveCombo;
+      const state = ctx.getState();
+      const group = state?.groupChats.find((g) => g.id === groupId);
+      if (!group || !state) return;
+      const members = (group.memberRoles ?? [])
+        .map((r) => parsePrismRoleId(r.role))
+        .filter((x): x is string => Boolean(x))
+        .map((roleId) => effectivePrismMembers(state).find((m) => memberRoleId(m) === roleId))
+        .filter((m): m is PrismMember => Boolean(m));
+      if (!members.length) { ctx.notice("当前群没有可保存的角色组合"); return; }
+      try {
+        await saveComboAsTemplate(ctx, `${group.name}组合`, members);
+        ctx.notice(`组合已存为模板「${group.name}组合」，可在发起对话一键建群`);
+      } catch (err) {
+        ctx.notice(`保存模板失败：${String(err)}`);
+      }
+      ctx.rerender();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-prism-dissolve-group]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const groupId = btn.dataset.prismDissolveGroup;
+      const group = ctx.getState()?.groupChats.find((g) => g.id === groupId);
+      if (!groupId || !group) return;
+      const snapshotGroup = { ...group };
+      try {
+        await snapshotInvoke(ctx, "delete_group_chat", { groupId });
+        showUndoToast(`已解散群组「${snapshotGroup.name}」（撤销重建空群，历史消息不恢复）`, async () => {
+          const beforeIds = new Set((ctx.getState()?.groupChats ?? []).map((g) => g.id));
+          await snapshotInvoke(ctx, "create_group_chat", {
+            name: snapshotGroup.name,
+            members: snapshotGroup.members,
+          });
+          const created = ctx.getState()?.groupChats.find((g) => !beforeIds.has(g.id));
+          if (created) {
+            await snapshotInvoke(ctx, "update_group_knowledge", {
+              groupId: created.id,
+              sharedContext: snapshotGroup.sharedContext ?? "",
+              sharedSkills: snapshotGroup.sharedSkills ?? [],
+              memberRoles: snapshotGroup.memberRoles ?? [],
+            }).catch(() => {});
+          }
+          ctx.rerender();
+        });
+      } catch (err) {
+        ctx.notice(`解散失败：${String(err)}`);
+      }
+      ctx.rerender();
+    });
+  });
 
   // 方法注入开关（抽屉 + 工具页共用）
   document.querySelectorAll<HTMLInputElement>("[data-prism-method-toggle]").forEach((cb) => {

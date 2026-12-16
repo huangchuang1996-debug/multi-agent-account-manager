@@ -67,6 +67,12 @@
       gateway_upstreams: Vec::new(),
       team_users: Vec::new(),
       team_audit: Vec::new(),
+      prism_members: Vec::new(),
+      prism_members_seeded: false,
+      home_todos: Vec::new(),
+      calendar_events: Vec::new(),
+      activity_prefs: Default::default(),
+      project_card_prefs: Default::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
@@ -170,6 +176,12 @@
       gateway_upstreams: Vec::new(),
       team_users: Vec::new(),
       team_audit: Vec::new(),
+      prism_members: Vec::new(),
+      prism_members_seeded: false,
+      home_todos: Vec::new(),
+      calendar_events: Vec::new(),
+      activity_prefs: Default::default(),
+      project_card_prefs: Default::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
@@ -471,6 +483,12 @@
       gateway_upstreams: Vec::new(),
       team_users: Vec::new(),
       team_audit: Vec::new(),
+      prism_members: Vec::new(),
+      prism_members_seeded: false,
+      home_todos: Vec::new(),
+      calendar_events: Vec::new(),
+      activity_prefs: Default::default(),
+      project_card_prefs: Default::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
@@ -1179,6 +1197,12 @@
       gateway_upstreams: Vec::new(),
       team_users: Vec::new(),
       team_audit: Vec::new(),
+      prism_members: Vec::new(),
+      prism_members_seeded: false,
+      home_todos: Vec::new(),
+      calendar_events: Vec::new(),
+      activity_prefs: Default::default(),
+      project_card_prefs: Default::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
@@ -1329,6 +1353,12 @@
       gateway_upstreams: Vec::new(),
       team_users: Vec::new(),
       team_audit: Vec::new(),
+      prism_members: Vec::new(),
+      prism_members_seeded: false,
+      home_todos: Vec::new(),
+      calendar_events: Vec::new(),
+      activity_prefs: Default::default(),
+      project_card_prefs: Default::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
@@ -1548,6 +1578,12 @@
       gateway_upstreams: Vec::new(),
       team_users: Vec::new(),
       team_audit: Vec::new(),
+      prism_members: Vec::new(),
+      prism_members_seeded: false,
+      home_todos: Vec::new(),
+      calendar_events: Vec::new(),
+      activity_prefs: Default::default(),
+      project_card_prefs: Default::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
@@ -2233,6 +2269,12 @@
       gateway_upstreams: Vec::new(),
       team_users: Vec::new(),
       team_audit: Vec::new(),
+      prism_members: Vec::new(),
+      prism_members_seeded: false,
+      home_todos: Vec::new(),
+      calendar_events: Vec::new(),
+      activity_prefs: Default::default(),
+      project_card_prefs: Default::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 

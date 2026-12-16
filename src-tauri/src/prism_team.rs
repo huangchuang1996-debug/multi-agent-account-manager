@@ -13,8 +13,8 @@
 
 use crate::storage::{
   AccountKey, AccountsStoreFile, GatewayRoutingStrategy, GatewayUpstream, LocalGatewayConfig,
-  LocalGatewayPool, LocalGatewayPoolTestResult, LocalGatewayStatus, RoleMethod, TeamRoleSlot,
-  TeamTemplate, ToolKind, ToolRegistryEntry, WorkOrderSourceKind,
+  LocalGatewayPool, LocalGatewayPoolTestResult, LocalGatewayStatus, PrismMember, RoleMethod,
+  TeamRoleSlot, TeamTemplate, ToolKind, ToolRegistryEntry, WorkOrderSourceKind,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -207,8 +207,65 @@ pub fn ensure_prism_defaults(store: &mut AccountsStoreFile) -> bool {
     store.tool_registry = default_tool_registry();
     changed = true;
   }
+  // Roster seeding is one-shot (seeded flag), unlike the empty-check
+  // collections above: deleting every member must not resurrect them.
+  if !store.prism_members_seeded {
+    if store.prism_members.is_empty() {
+      store.prism_members = default_prism_members();
+    }
+    store.prism_members_seeded = true;
+    changed = true;
+  }
   changed
 }
+
+/// ROLE_DEFS role id -> team position id (team_accounts::TEAM_POSITIONS).
+fn prism_member_position_id(role_id: &str) -> &'static str {
+  match role_id {
+    "lead" => "director",
+    "audit" => "reviewer",
+    "social" => "growth",
+    "red" => "xhs",
+    "copy" => "copy",
+    "visual" => "visual",
+    "film" => "film",
+    "edit" => "edit",
+    "product" => "product",
+    "motion" => "motion",
+    _ => "",
+  }
+}
+
+/// Seed roster: one PrismMember per ROLE_DEFS entry, id = role id so
+/// group member-role tags ([prism-role:lead]) and role_methods.role_id
+/// line up with the roster entry.
+pub fn default_prism_members() -> Vec<PrismMember> {
+  ROLE_DEFS
+    .iter()
+    .map(|(role_id, name, title)| PrismMember {
+      id: role_id.to_string(),
+      name: name.to_string(),
+      title: title.to_string(),
+      position_id: prism_member_position_id(role_id).to_string(),
+      avatar_char: name.chars().next().map(|c| c.to_string()).unwrap_or_default(),
+      account: None,
+      method_enabled: true,
+      created_at_ms: 0,
+      updated_at_ms: 0,
+    })
+    .collect()
+}
+
+/// Auto-team （智能体自主开团） protocol injected into the director
+/// (lead) prompt at the group-chat assembly point. The frontend parses
+/// these markers out of the director's reply and executes them; the
+/// backend only teaches the syntax.
+pub const AUTO_TEAM_PROTOCOL: &str = "[自主开团协议]\n\
+  你是部门总监。遇到复杂任务（需要多岗位协作、单人难以高质量完成）时，你可以自主组建团队，在回复中输出标记招募成员智能体，前端会解析并执行：\n\
+  - 开团：[auto-team:岗位id列表|任务摘要]，岗位id用英文逗号分隔、一次最多 4 位，可选 director,reviewer,copy,growth,xhs,visual,film,edit,product,motion,ops-executor（也可用角色 id lead,audit,social,red,ops）；例 [auto-team:copy,visual,reviewer|新品发布图文与审核]。\n\
+  - 临时招募单个岗位：[recruit:岗位id|原因]；例 [recruit:film|需要补拍一条产品演示视频]。\n\
+  - 任务完成或不再需要团队时建议解散：[dismiss-team]。\n\
+  简单任务直接自己完成，不要为开团而开团；标记只在确有需要时输出，每个标记独占一行，不要把标记写进代码块或引用里。";
 
 // ---------------------------------------------------------------------------
 // Role-method selection (lexical + IDF, simplified port of the 折光 scorer)
