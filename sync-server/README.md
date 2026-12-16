@@ -5,20 +5,32 @@ Supports user/device authentication, optimistic-locked encrypted snapshots, incr
 
 ## Quick Start (Docker)
 
-Hardened build: build the image locally from this source (`docker compose up -d --build`); do not pull a prebuilt author image:
+Hardened build: build the image locally from this source (`docker compose up -d --build`); do not pull a prebuilt author image. (The fork's prebuilt image, if published, is `ghcr.io/huangchuang1996-debug/diehao-sync-server` — verify provenance and hash before using it instead of the local build.)
 
 ```bash
 cd sync-server
-docker compose up -d
+# First deploy only: allow the first (admin) registration, protected by an
+# invite code. Register the admin immediately, then restart with
+# ALLOW_REGISTER=false (the default) to close registration.
+ALLOW_REGISTER=first_only INVITE_CODE='<strong-random-code>' docker compose up -d --build
 ```
 
-Server listens on `http://0.0.0.0:8787` by default. Put Nginx / Caddy / Cloudflare Tunnel with HTTPS in front for public access.
+> **Plaintext warning:** the server speaks plain HTTP. Compose binds
+> `127.0.0.1:8787` by default — do not expose that port directly to the
+> internet. For LAN/public access put Nginx / Caddy / Cloudflare Tunnel with
+> HTTPS in front, and only then widen the bind address deliberately.
+>
+> **Registration race:** `ALLOW_REGISTER=first_only` means the *first* person
+> to register becomes admin and registration then locks. On an exposed server
+> a stranger can win that race before you. Registration therefore defaults
+> to **off** (`false`): enable `first_only` (with `INVITE_CODE`) only for the
+> first admin registration, then turn it back off.
 
 ## One-Click Deploy (Cloudflare Workers)
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/huangchuang1996-debug/multi-agent-account-manager/tree/main/sync-server-cf)
 
-After deploying, adjust `ALLOW_REGISTER` / `INVITE_CODE` or bind a custom domain in the Cloudflare Dashboard (`sync-server-cf/`).
+After deploying, set `ALLOW_REGISTER` / `INVITE_CODE` in the Cloudflare Dashboard (`sync-server-cf/`): keep registration off except for the first admin registration (see the race warning above), and bind a custom domain as needed.
 
 ## Environment Variables
 
@@ -26,7 +38,7 @@ After deploying, adjust `ALLOW_REGISTER` / `INVITE_CODE` or bind a custom domain
 | --- | --- | --- |
 | `BIND_ADDR` | `0.0.0.0:8787` | Listen address |
 | `DATA_DIR` | `./data` | Directory for `sync.db` and `blobs/` |
-| `ALLOW_REGISTER` | `first_only` | `first_only` (auto-lock after first user), `true`, or `false` |
+| `ALLOW_REGISTER` | `false` (compose default) | `false` (closed, recommended), `first_only` (first registrant becomes admin, then auto-locks — enable only briefly for first setup), or `true` (open, not recommended) |
 | `INVITE_CODE` | *(empty)* | Optional invite code required by `/v1/auth/register` |
 | `MAX_SNAPSHOT_BYTES` | `16777216` | Maximum snapshot JSON size (16 MiB) |
 | `MAX_BLOB_BYTES` | `20971520` | Maximum encrypted blob size (20 MiB) |
@@ -45,15 +57,17 @@ cd sync-server
 docker compose up -d --build
 ```
 
-- Default listen address is `0.0.0.0:8787`. On a LAN, members point
-  the app's team server URL at `http://<host-lan-ip>:8787`; for public
-  access put HTTPS (Nginx / Caddy / Cloudflare Tunnel) in front and
-  use the `https://` URL. Plain `http://` is only accepted by the app
-  for LAN / localhost addresses.
-- Keep `ALLOW_REGISTER=first_only` (the default): the **first person
-  to register becomes the team admin** and public registration then
-  closes automatically. Set `INVITE_CODE` as well if the server is
-  reachable before the admin registers.
+- Compose binds `127.0.0.1:8787` by default (plaintext HTTP — never expose
+  it directly to the internet). On a LAN, deliberately widen the bind in
+  `docker-compose.yml` and members point the app's team server URL at
+  `http://<host-lan-ip>:8787`; for public access put HTTPS (Nginx / Caddy /
+  Cloudflare Tunnel) in front and use the `https://` URL. Plain `http://`
+  is only accepted by the app for LAN / localhost addresses.
+- Registration defaults to **off**. For first setup only, start once with
+  `ALLOW_REGISTER=first_only` plus a strong `INVITE_CODE`: the **first
+  person to register becomes the team admin** and public registration then
+  closes automatically — on an exposed server that is a race a stranger can
+  win, so register immediately and restart with `ALLOW_REGISTER=false`.
 
 ### Onboard members
 

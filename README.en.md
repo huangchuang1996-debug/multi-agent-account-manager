@@ -3,34 +3,18 @@
 [简体中文](README.md) | **English**
 
 
-[![X](https://img.shields.io/badge/X-@ldjx__7-000000?style=flat-square&logo=x&logoColor=white)](https://x.com/ldjx_7)
-[![Release](https://img.shields.io/github/v/release/ldjx7/multi-agent-account-manager?style=flat-square&label=Release)](https://github.com/ldjx7/multi-agent-account-manager/releases)
+[![Release](https://img.shields.io/github/v/release/huangchuang1996-debug/multi-agent-account-manager?style=flat-square&label=Release)](https://github.com/huangchuang1996-debug/multi-agent-account-manager/releases)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Android%20%7C%20iOS-2ea44f?style=flat-square)](#download--installation)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square)](LICENSE)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-0064e0?style=flat-square)](https://linux.do/)
 
-> **Hardened fork**: no closed-source Pro module, no author relay default, high-risk features off by default. Upstream author X: [@ldjx_7](https://x.com/ldjx_7)
+> **Hardened fork**: no closed-source Pro module, no author relay default, high-risk features off by default. Upstream author X: [@ldjx_7](https://x.com/ldjx_7) (attribution only). The app identifier and local data directory keep the upstream namespace `com.ldjx.accountmanager` solely to preserve existing logins/data; it implies no contact with, or data flow to, the upstream author.
 
 [Features](#supported-services--key-features) · [Usage Guide](#core-usage-guide) · [Computer Use & MCP](#10-built-in-brain--localremote-computer-use) · [Screenshots](#screenshots) · [Download](#download--installation) · [Development](#local-development)
 
-## Join the Community
+## Feedback
 
-<p>
-  <img src="public/community-qr.jpg" alt="QQ Group QR Code" width="180" />
-  <img src="public/community-wechat-qr.jpg" alt="WeChat Group QR Code" width="180" />
-</p>
-
-> Bug reports, feature requests, and multi-account workflows | QQ Group: **`1134249277`** | WeChat QR above | [Telegram](https://t.me/+MvesIGdQFGxiODk9) | [X (`@ldjx_7`)](https://x.com/ldjx_7)
-
-## Token Sponsor
-
-If Diehao saves you time, feel free to sponsor a few AI tokens ☕ (free & open source, completely optional!).
-
-<p>
-  <img src="public/sponsor-wechat.jpg" alt="WeChat Pay QR Code" width="180" />
-  <img src="public/sponsor-alipay.jpg" alt="Alipay QR Code" width="180" />
-  <img src="public/sponsor-binance.png" alt="Binance Pay QR Code" width="180" />
-</p>
+This hardened fork has **no official chat group and no sponsor payment codes**. Feedback and discussion go through the fork's [GitHub Issues](https://github.com/huangchuang1996-debug/multi-agent-account-manager/issues) / [Discussions](https://github.com/huangchuang1996-debug/multi-agent-account-manager/discussions) only. Any QR code or link soliciting accounts, verification codes, or payment in the name of a Diehao community/sponsor channel is not an official channel of this fork.
 
 ---
 
@@ -84,7 +68,7 @@ A cross-platform (macOS / Windows / Android / iOS) multi-account isolation, mult
   - Select specific accounts to sync/export and toggle **Include account proxy and pool settings** (off by default); syncs accounts, login cookies, groups, **proxy pools**, and **Global Notebook** notes.
   - **LAN QR Direct Sync**: Auto-filters TUN/virtual adapters to detect the physical LAN IP with `AES-256-GCM` encryption (auto-expires after 3 minutes or 3 pulls; iOS/Android native camera QR scan).
   - **Optional Cloudflare Encrypted Relay (Off by Default)**: Enable cross-network relay only via your own self-hosted [`relay-worker/`](relay-worker); no default relay address is baked in; one-time 256-bit key stays strictly in the QR/URI `#fragment`.
-  - **Self-Hosted Realtime Sync & WebDAV**: Deploy your own zero-knowledge sync backend via **Docker** (`ghcr.io/ldjx7/diehao-sync-server:latest`, [`sync-server/`](sync-server)) or **Cloudflare Workers** ([`sync-server-cf/`](sync-server-cf), [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ldjx7/multi-agent-account-manager/tree/main/sync-server-cf)) for millisecond WebSocket realtime sync of groups, direct chats, notes, and encrypted media; **WebDAV** auto-sync, 3-second post-change push, foreground recovery pull, and `maam-cloud-cfg://` quick-bind QR codes are also supported.
+  - **Self-Hosted Realtime Sync & WebDAV**: Deploy your own zero-knowledge sync backend via **Docker** (local build recommended: `docker compose up -d --build` in [`sync-server/`](sync-server), no prebuilt image pulled; the fork's prebuilt image is `ghcr.io/huangchuang1996-debug/diehao-sync-server:latest` — verify its provenance and hash before use) or **Cloudflare Workers** ([`sync-server-cf/`](sync-server-cf), [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/huangchuang1996-debug/multi-agent-account-manager/tree/main/sync-server-cf)) for millisecond WebSocket realtime sync of groups, direct chats, notes, and encrypted media; **WebDAV** auto-sync, 3-second post-change push, foreground recovery pull, and `maam-cloud-cfg://` quick-bind QR codes are also supported.
   - **`.maam` Encrypted Backup Files**: Non-destructive incremental merge export/import.
 - **Keep-Alive Controls, Quota Polling & Cross-Platform Dynamic Proxy Pools (with Embedded Mobile sing-box)**:
   - Customize **Max keep-alive WebViews (`2–24`)**, **Idle background reclaim timeout**, **Background keep-alive / quota polling interval (`0–120` min)**, and **Keep only the active account alive per proxy**.
@@ -169,7 +153,7 @@ For Muse/Meta or services where embedded OAuth is blocked, click **+ Add → Imp
 
 ### 7. Multi-Device Encrypted Sync (Desktop ↔ iOS / Android)
 
-1. Choose **LAN QR Sync** (default, physical LAN auto-detected, `AES-256-GCM`), **Cloudflare Zero-Knowledge Relay** (off by default; 256-bit key never leaves QR `#fragment`), **Cloud Auto-Sync** (**Self-Hosted Realtime Sync** via `ghcr.io/ldjx7/diehao-sync-server:latest` or Cloudflare Workers [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ldjx7/multi-agent-account-manager/tree/main/sync-server-cf), plus **WebDAV** and `maam-cloud-cfg://` quick-bind QR), or **`.maam` Encrypted Backup Files**.
+1. Choose **LAN QR Sync** (default, physical LAN auto-detected, `AES-256-GCM`), **Cloudflare Zero-Knowledge Relay** (off by default; 256-bit key never leaves QR `#fragment`), **Cloud Auto-Sync** (**Self-Hosted Realtime Sync** via a locally built Docker image (`docker compose up -d --build` in `sync-server/`; fork prebuilt image `ghcr.io/huangchuang1996-debug/diehao-sync-server:latest` only after verifying provenance) or Cloudflare Workers [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/huangchuang1996-debug/multi-agent-account-manager/tree/main/sync-server-cf), plus **WebDAV** and `maam-cloud-cfg://` quick-bind QR), or **`.maam` Encrypted Backup Files**.
 2. Optionally toggle **Include proxy & proxy pool settings**; syncs accounts, cookies, groups, proxy pools, and notes incrementally.
 
 ### 8. Chrome / Edge Browser Companion Extension (Desktop)
@@ -228,7 +212,7 @@ Manage both directions under Desktop **Brain → MCP Tools**:
 
 ## Download & Installation
 
-Download installers from [GitHub Releases](https://github.com/ldjx7/multi-agent-account-manager/releases):
+Download installers from the fork's [GitHub Releases](https://github.com/huangchuang1996-debug/multi-agent-account-manager/releases) (only this fork's releases; do not install upstream author builds):
 
 | Platform | File | Requirements |
 | --- | --- | --- |
@@ -257,7 +241,7 @@ npm run tauri -- dev
 npm run tauri -- build
 bash scripts/build-ios-ipa.sh
 cd relay-worker && npx wrangler deploy
-cd sync-server && docker compose up -d
+cd sync-server && docker compose up -d --build
 cd sync-server-cf && npx wrangler deploy
 ```
 

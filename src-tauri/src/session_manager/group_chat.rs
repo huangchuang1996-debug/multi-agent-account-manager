@@ -463,6 +463,9 @@ impl SessionManager {
     app: &AppHandle,
     group_id: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
+    if let Some(gid) = group_id.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+      self.require_team_project_access("打开群聊", gid, false).await?;
+    }
     let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let (snap, group_name) = {
       let mut locked = self.inner.lock().await;
@@ -537,6 +540,17 @@ impl SessionManager {
       let new_id = record.id.clone();
       let group_payload = Self::group_metadata_event_payload(&record);
       locked.store.group_chats.push(record);
+      // The creator of a new group is authorized for it, otherwise
+      // project filtering would hide their own group from them.
+      if locked.store.settings.team_mode_enabled {
+        if let Some(uid) = locked.current_team_user_id.clone() {
+          if let Some(user) = locked.store.team_users.iter_mut().find(|u| u.id == uid) {
+            if !user.role.is_admin() && !user.project_ids.contains(&new_id) {
+              user.project_ids.push(new_id.clone());
+            }
+          }
+        }
+      }
       if let Err(err) = locked.persist_metadata() {
         locked.store.group_chats.pop();
         return Err(err);
@@ -578,6 +592,7 @@ impl SessionManager {
     members: Vec<AccountKey>,
   ) -> Result<ManagerSnapshot, String> {
     self.require_team_write("编辑群聊").await?;
+    self.require_team_project_access("编辑群聊", &group_id, true).await?;
     let clean_name = name.trim();
     if clean_name.is_empty() {
       return Err("群聊名称不能为空".to_string());
@@ -675,6 +690,7 @@ impl SessionManager {
     member_roles: Vec<GroupMemberRole>,
   ) -> Result<ManagerSnapshot, String> {
     let clean_context: String = shared_context.trim().chars().take(8000).collect();
+    self.require_team_project_access("编辑群知识", &group_id, true).await?;
 
     let mut clean_skills = Vec::new();
     let mut seen_ids = HashSet::new();
@@ -792,6 +808,7 @@ impl SessionManager {
     snippet: String,
   ) -> Result<ManagerSnapshot, String> {
     let clean_snippet = snippet.trim();
+    self.require_team_project_access("沉淀群共享上下文", &group_id, true).await?;
     if clean_snippet.is_empty() {
       return Err("沉淀内容不能为空".to_string());
     }
@@ -839,6 +856,7 @@ impl SessionManager {
     group_id: String,
   ) -> Result<ManagerSnapshot, String> {
     self.require_team_write("删除群聊").await?;
+    self.require_team_project_access("删除群聊", &group_id, true).await?;
     self.bump_group_stop_version(&group_id);
     let (snap, next_title, is_group_view, removed_msgs) = {
       let mut locked = self.inner.lock().await;
@@ -922,8 +940,12 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
-  pub fn get_local_mcp_status(&self) -> crate::storage::LocalMcpStatus {
-    self.local_mcp.status()
+  pub async fn get_local_mcp_status(&self) -> crate::storage::LocalMcpStatus {
+    let mut status = self.local_mcp.status();
+    if !self.team_actor_is_admin().await {
+      status.token = crate::team_accounts::mask_secret(&status.token);
+    }
+    status
   }
 
   #[cfg(desktop)]
@@ -993,15 +1015,23 @@ impl SessionManager {
         return Err("Stdio MCP 需要填写启动命令".to_string());
       }
       crate::storage::McpTransportKind::Http => {
-        let parsed = url::Url::parse(&cfg.url).map_err(|_| "MCP HTTP URL 格式无效".to_string())?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-          return Err("MCP HTTP URL 仅支持 http/https".to_string());
-        }
+        crate::prism_team::validate_outbound_url(&cfg.url)?;
       }
       _ => {}
     }
     let snap = {
       let mut locked = self.inner.lock().await;
+      if crate::team_accounts::is_secret_mask(&cfg.bearer_token) {
+        if let Some(existing) = locked
+          .store
+          .settings
+          .mcp_servers
+          .iter()
+          .find(|s| s.id == cfg.id)
+        {
+          cfg.bearer_token = existing.bearer_token.clone();
+        }
+      }
       let list = &mut locked.store.settings.mcp_servers;
       if let Some(pos) = list.iter().position(|s| s.id == cfg.id) {
         list[pos] = cfg;
@@ -1157,6 +1187,13 @@ impl SessionManager {
       .and_then(|norm_id| locked.store.external_agents.iter().position(|e| e.id == norm_id));
     let created_at = existing_pos.map(|pos| locked.store.external_agents[pos].created_at_ms);
 
+    let api_key = if crate::team_accounts::is_secret_mask(&api_key) {
+      existing_pos
+        .map(|pos| locked.store.external_agents[pos].api_key.clone())
+        .unwrap_or_default()
+    } else {
+      api_key
+    };
     let mut record = group_transport::normalize_external_agent_input(
       id.as_deref(),
       kind,
@@ -1172,6 +1209,9 @@ impl SessionManager {
       enable_computer_use.unwrap_or(false),
       created_at,
     )?;
+    if !record.base_url.trim().is_empty() {
+      crate::prism_team::validate_outbound_url(&record.base_url)?;
+    }
 
     let local_dev_id = locked.store.settings.webdav.ensure_device_id();
     let existing_remote = existing_pos.and_then(|pos| {
@@ -1286,6 +1326,7 @@ impl SessionManager {
     max_revisits_per_member: Option<u8>,
   ) -> Result<ManagerSnapshot, String> {
     let clamped_hops = max_relay_hops.clamp(1, MAX_GROUP_RELAY_HOPS);
+    self.require_team_project_access("编辑群工作流", &group_id, true).await?;
     let mut locked = self.inner.lock().await;
     let idx = locked
       .store
@@ -1346,6 +1387,7 @@ impl SessionManager {
     group_id: String,
     member: AccountKey,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_project_access("重置群线程绑定", &group_id, true).await?;
     let target_key = Self::normalize_group_member_key(&member)
       .ok_or_else(|| "成员标识格式非法".to_string())?;
     let mut locked = self.inner.lock().await;
@@ -1403,6 +1445,7 @@ impl SessionManager {
     &self,
     group_id: String,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_project_access("清空群消息", &group_id, true).await?;
     let mut locked = self.inner.lock().await;
     let idx = locked
       .store
@@ -1438,6 +1481,7 @@ impl SessionManager {
     group_id: String,
     keep_shared_context: bool,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_project_access("开启群新话题", &group_id, true).await?;
     let mut locked = self.inner.lock().await;
     let idx = locked
       .store
@@ -1814,6 +1858,7 @@ impl SessionManager {
     // Command path only: internal callers (IM bridge) use
     // send_group_message_inner directly and are not team-gated.
     self.require_team_write("发送群消息").await?;
+    self.require_team_project_access("发送群消息", &group_id, true).await?;
     let audit_group_id = group_id.clone();
     let (snap, _user_msg_id) = self
       .send_group_message_inner(app, group_id, content, target_members, auto_channels, None, attachments, reply_to_id, template_id, None)
@@ -2760,6 +2805,7 @@ impl SessionManager {
     msg_id: String,
     resume_commander: bool,
   ) -> Result<ManagerSnapshot, String> {
+      self.require_team_project_access("重试群消息", &group_id, true).await?;
       if resume_commander {
         return self.continue_group_commander(app, &group_id, &msg_id).await;
       }
@@ -2983,6 +3029,7 @@ impl SessionManager {
     group_id: String,
     msg_id: String,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_project_access("同步群回复", &group_id, true).await?;
     let is_dot_reply = {
       let locked = self.inner.lock().await;
       locked.store.group_chats.iter().find(|group| group.id == group_id)

@@ -103,10 +103,90 @@ pub fn validate_team_username(raw: &str) -> Result<String, String> {
 }
 
 pub fn validate_team_password(raw: &str) -> Result<(), String> {
-  if raw.chars().count() < 6 || raw.len() > 256 {
-    return Err("密码长度需在 6~256 个字符之间".to_string());
+  if raw.chars().count() < 10 || raw.len() > 256 {
+    return Err("密码长度需在 10~256 个字符之间".to_string());
   }
   Ok(())
+}
+
+/// Sentinel shown instead of a configured secret in snapshots sent to
+/// non-admin team actors. Config-save paths must treat it as "keep the
+/// existing value" so a redacted form echo never overwrites a secret.
+pub const SECRET_MASK: &str = "••••••••";
+
+pub fn mask_secret(raw: &str) -> String {
+  if raw.trim().is_empty() {
+    String::new()
+  } else {
+    SECRET_MASK.to_string()
+  }
+}
+
+pub fn is_secret_mask(raw: &str) -> bool {
+  raw.trim() == SECRET_MASK
+}
+
+/// Mask credentials embedded in a URL: userinfo password and common
+/// secret query parameters. Non-URL strings pass through unchanged.
+pub fn mask_url_credentials(raw: &str) -> String {
+  let trimmed = raw.trim();
+  let Some(scheme_end) = trimmed.find("://") else {
+    return raw.to_string();
+  };
+  let authority_start = scheme_end + 3;
+  let rest = &trimmed[authority_start..];
+  let authority_len = rest
+    .find(['/', '?', '#'])
+    .unwrap_or(rest.len());
+  let authority = &rest[..authority_len];
+  let mut out = String::with_capacity(trimmed.len());
+  out.push_str(&trimmed[..authority_start]);
+  match authority.rfind('@') {
+    Some(at) => {
+      let userinfo = &authority[..at];
+      match userinfo.find(':') {
+        Some(colon) => {
+          out.push_str(&userinfo[..colon]);
+          out.push_str(":***");
+        }
+        None => out.push_str(userinfo),
+      }
+      out.push('@');
+      out.push_str(&authority[at + 1..]);
+    }
+    None => out.push_str(authority),
+  }
+  let tail = &rest[authority_len..];
+  // Mask secret-looking query values in the tail.
+  let mut masked_tail = String::with_capacity(tail.len());
+  let mut first = true;
+  for part in tail.split('&') {
+    if !first {
+      masked_tail.push('&');
+    }
+    first = false;
+    match part.split_once('=') {
+      Some((key, _value)) => {
+        let key_name = key
+          .rsplit(['?', '#'])
+          .next()
+          .unwrap_or(key)
+          .to_ascii_lowercase();
+        if ["token", "key", "password", "passwd", "secret", "auth", "api_key", "apikey"]
+          .iter()
+          .any(|needle| key_name.contains(needle))
+        {
+          masked_tail.push_str(key);
+          masked_tail.push_str("=***");
+        } else {
+          masked_tail.push_str(part);
+        }
+      }
+      None => masked_tail.push_str(part),
+    }
+  }
+  out.push_str(&masked_tail);
+  out
 }
 
 // ---- Permission decisions (pure) ---------------------------------------
@@ -164,10 +244,10 @@ impl TeamActor {
   }
 }
 
-/// Snapshot project filtering: only a logged-in non-admin in team mode
-/// is restricted to their projectIds (group-chat ids). Single-user,
-/// admin and anonymous (login screen still needs the snapshot shell)
-/// are unfiltered here; anonymous write gating is separate.
+/// Snapshot project filtering: a logged-in non-admin in team mode is
+/// restricted to their projectIds (group-chat ids); anonymous (team
+/// mode, nobody logged in) gets an EMPTY filter — never the full set.
+/// Single-user and admin are unfiltered.
 pub fn project_filter<'a>(
   team_mode_enabled: bool,
   session_user: Option<&'a TeamUser>,
@@ -176,8 +256,9 @@ pub fn project_filter<'a>(
     return None;
   }
   match session_user {
-    Some(user) if !user.role.is_admin() => Some(&user.project_ids),
-    _ => None,
+    Some(user) if user.role.is_admin() => None,
+    Some(user) => Some(&user.project_ids),
+    None => Some(&[]),
   }
 }
 
@@ -497,6 +578,23 @@ mod tests {
     assert!(!resolve_actor(true, Some(TeamRole::Member)).can_administer());
     assert!(resolve_actor(true, Some(TeamRole::Member)).can_write());
     assert!(!resolve_actor(true, Some(TeamRole::Readonly)).can_write());
+  }
+
+  #[test]
+  fn anonymous_project_filter_is_empty_not_unfiltered() {
+    assert_eq!(project_filter(true, None), Some(&[][..]));
+    assert_eq!(project_filter(false, None), None);
+  }
+
+  #[test]
+  fn url_credentials_are_masked() {
+    assert_eq!(
+      mask_url_credentials("https://user:p%40ss@dav.example/path?token=abc&x=1"),
+      "https://user:***@dav.example/path?token=***&x=1"
+    );
+    assert_eq!(mask_url_credentials("not a url"), "not a url");
+    assert_eq!(mask_secret("sk-live"), SECRET_MASK);
+    assert_eq!(mask_secret(""), "");
   }
 
   #[test]

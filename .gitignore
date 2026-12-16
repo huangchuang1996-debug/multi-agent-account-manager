@@ -26,3 +26,19 @@ qq-support-bot/
 sync-server/target
 sync-server/data
 .workbuddy/
+
+# Secrets / local account data — never commit
+*.pem
+*.key
+*.cer
+id_rsa*
+id_ed25519*
+credentials*.json
+auth.json
+*.db
+*.sqlite
+*.sqlite3
+.env*
+*.mobileprovision
+*.provisionprofile
+accounts*.json.bak

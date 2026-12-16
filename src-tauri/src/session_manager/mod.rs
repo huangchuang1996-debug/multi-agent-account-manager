@@ -2209,69 +2209,182 @@ impl SessionManager {
       (other, _) => other.clone(),
     };
 
+    // ---- Team-mode snapshot redaction (B-01) ----
+    // Single-user and team admin keep the full snapshot (local
+    // convenience). A logged-in non-admin gets working data with every
+    // credential masked and execution configs blanked; anonymous
+    // (team mode, not logged in) gets only the login shell.
+    let team_mode = locked.store.settings.team_mode_enabled;
+    let is_team_admin = team_session_user.is_some_and(|u| u.role.is_admin());
+    let anonymous = team_mode && team_session_user.is_none();
+    let restricted = team_mode && !is_team_admin;
+    let mut settings = locked.store.settings.clone();
+    let mut accounts = locked.store.accounts.clone();
+    let mut external_agents = locked.store.external_agents.clone();
+    let mut proxy_pools = locked.store.proxy_pools.clone();
+    let mut tool_registry = locked.store.tool_registry.clone();
+    let mut gateway_upstreams = locked.store.gateway_upstreams.clone();
+    let mut cloud_account = locked
+      .store
+      .cloud_account
+      .to_snapshot(crate::self_hosted_sync::official_server_url().as_deref());
+    if restricted {
+      use crate::team_accounts::{mask_secret, mask_url_credentials};
+      settings.webdav.password = mask_secret(&settings.webdav.password);
+      settings.webdav.auth_token = mask_secret(&settings.webdav.auth_token);
+      settings.webdav.sync_passphrase = mask_secret(&settings.webdav.sync_passphrase);
+      settings.webdav.url = mask_url_credentials(&settings.webdav.url);
+      settings.browser_bridge.token = mask_secret(&settings.browser_bridge.token);
+      settings.local_mcp.token = mask_secret(&settings.local_mcp.token);
+      settings.local_gateway.api_key = mask_secret(&settings.local_gateway.api_key);
+      if let Some(manual) = settings.relay_proxy.manual_url.take() {
+        settings.relay_proxy.manual_url = Some(mask_url_credentials(&manual));
+      }
+      for channel in &mut settings.im_channels {
+        channel.wechat_bot_token = mask_secret(&channel.wechat_bot_token);
+        channel.qq_client_secret = mask_secret(&channel.qq_client_secret);
+        channel.wechat_updates_buf.clear();
+      }
+      for server in &mut settings.mcp_servers {
+        server.bearer_token = mask_secret(&server.bearer_token);
+        server.command.clear();
+        server.args.clear();
+        server.url = mask_url_credentials(&server.url);
+      }
+      for account in &mut accounts {
+        if let Some(proxy) = account.proxy_url.take() {
+          account.proxy_url = Some(mask_url_credentials(&proxy));
+        }
+        account.proxy_session_nonce = None;
+      }
+      for agent in &mut external_agents {
+        agent.api_key = mask_secret(&agent.api_key);
+        agent.command.clear();
+        agent.args.clear();
+        agent.workdir = None;
+        agent.base_url = mask_url_credentials(&agent.base_url);
+      }
+      for pool in &mut proxy_pools {
+        pool.proxies = pool.proxies.iter().map(|p| mask_url_credentials(p)).collect();
+        if let Some(sub) = pool.subscription_url.take() {
+          pool.subscription_url = Some(mask_url_credentials(&sub));
+        }
+        for node in &mut pool.subscription_nodes {
+          // Outbound JSON carries node credentials (uuid/password).
+          node.outbound = serde_json::Value::Null;
+        }
+      }
+      for tool in &mut tool_registry {
+        for value in tool.env.values_mut() {
+          *value = mask_secret(value);
+        }
+        tool.command.clear();
+        tool.args_template.clear();
+        tool.workdir = None;
+        tool.url = mask_url_credentials(&tool.url);
+      }
+      for upstream in &mut gateway_upstreams {
+        upstream.api_key = mask_secret(&upstream.api_key);
+        upstream.base_url = mask_url_credentials(&upstream.base_url);
+      }
+    }
+    if anonymous {
+      settings.webdav.username.clear();
+      settings.webdav.gist_id.clear();
+      settings.webdav.slot_id.clear();
+      settings.download_directory = None;
+      accounts.clear();
+      external_agents.clear();
+      proxy_pools.clear();
+      tool_registry.clear();
+      gateway_upstreams.clear();
+      cloud_account.logged_in = false;
+      cloud_account.user_id.clear();
+      cloud_account.username.clear();
+      cloud_account.device_id.clear();
+      cloud_account.plan.clear();
+    }
+    let team_users: Vec<crate::team_accounts::TeamUserSnapshot> = if !restricted {
+      locked
+        .store
+        .team_users
+        .iter()
+        .map(crate::team_accounts::TeamUserSnapshot::from)
+        .collect()
+    } else if let Some(user) = team_session_user {
+      vec![crate::team_accounts::TeamUserSnapshot::from(user)]
+    } else {
+      Vec::new()
+    };
+    let team_audit = if restricted {
+      Vec::new()
+    } else {
+      locked.store.team_audit.clone()
+    };
+    let visible_group_ids: HashSet<&str> =
+      group_chats.iter().map(|g| g.id.as_str()).collect();
+    let history_starts: HashMap<String, usize> = locked
+      .storage
+      .history_starts()
+      .into_iter()
+      .filter(|(gid, _)| !restricted || visible_group_ids.contains(gid.as_str()))
+      .collect();
+
     ManagerSnapshot {
       platform: current_platform_name(),
       providers,
-      accounts: locked.store.accounts.clone(),
+      accounts,
       selected_provider_id: locked.selected_provider_id.clone(),
-      active_account,
-      switching_account,
-      warm_accounts,
-      last_committed: locked.store.last_committed.clone(),
-      pending_cleanup: locked.store.pending_cleanup.clone(),
-      conflicts: locked.conflicts.clone(),
+      active_account: if anonymous { None } else { active_account },
+      switching_account: if anonymous { None } else { switching_account },
+      warm_accounts: if anonymous { Vec::new() } else { warm_accounts },
+      last_committed: if anonymous { None } else { locked.store.last_committed.clone() },
+      pending_cleanup: if anonymous { Vec::new() } else { locked.store.pending_cleanup.clone() },
+      conflicts: if anonymous { Vec::new() } else { locked.conflicts.clone() },
       notice: locked.notice.clone(),
       modal_active: locked.modal_active,
-      settings: locked.store.settings.clone(),
+      settings,
       global_shortcut_active: locked.global_shortcut_active,
       global_shortcut_error: locked.global_shortcut_error.clone(),
       group_chats,
-      history_starts: locked.storage.history_starts(),
+      history_starts,
       active_group_id,
-      external_agents: locked.store.external_agents.clone(),
-      cue_direct_chats: locked.store.cue_direct_chats.clone(),
-      proxy_pools: locked.store.proxy_pools.clone(),
-      account_errors,
+      external_agents,
+      cue_direct_chats: if anonymous { Vec::new() } else { locked.store.cue_direct_chats.clone() },
+      proxy_pools,
+      account_errors: if anonymous { Vec::new() } else { account_errors },
       cue_browser_waiting_uuid: locked.cue_browser_waiting_uuid.clone(),
       hark_browser_waiting_uuid: locked.hark_browser_waiting_uuid.clone(),
       dot_browser_waiting_uuid: locked.dot_browser_waiting_uuid.clone(),
-      dot_oauth_authorize_url: locked.dot_oauth_authorize_url.clone(),
+      dot_oauth_authorize_url: if anonymous { None } else { locked.dot_oauth_authorize_url.clone() },
       official_relay_url: crate::sync_bundle::official_relay_url(),
       official_server_url: crate::self_hosted_sync::official_server_url(),
       protocol_capture_enabled: locked.protocol_capture_enabled,
-      custom_providers: locked.store.custom_providers.clone(),
-      prompt_templates: locked.store.prompt_templates.clone(),
-      notes: locked.store.notes.clone(),
+      custom_providers: if anonymous { Vec::new() } else { locked.store.custom_providers.clone() },
+      prompt_templates: if anonymous { Vec::new() } else { locked.store.prompt_templates.clone() },
+      notes: if anonymous { Vec::new() } else { locked.store.notes.clone() },
       self_hosted_sync_status: locked.self_hosted_sync_status.clone(),
       local_device_id: locked.store.settings.webdav.sync_device_id.clone(),
       local_device_name: crate::self_hosted_sync::default_device_name(),
       remote_control_sync_allowed: crate::extensions::is_remote_control_sync_allowed(
         &locked.store.settings.webdav.url,
       ),
-      cloud_account: locked
-        .store
-        .cloud_account
-        .to_snapshot(crate::self_hosted_sync::official_server_url().as_deref()),
-      team_templates: locked.store.team_templates.clone(),
-      role_methods: locked.store.role_methods.clone(),
+      cloud_account,
+      team_templates: if anonymous { Vec::new() } else { locked.store.team_templates.clone() },
+      role_methods: if anonymous { Vec::new() } else { locked.store.role_methods.clone() },
       work_orders,
-      tool_registry: locked.store.tool_registry.clone(),
-      gateway_upstreams: locked.store.gateway_upstreams.clone(),
-      team_users: locked
-        .store
-        .team_users
-        .iter()
-        .map(crate::team_accounts::TeamUserSnapshot::from)
-        .collect(),
+      tool_registry,
+      gateway_upstreams,
+      team_users,
       team_session: team_session_user.map(crate::team_accounts::TeamSessionSnapshot::from),
-      team_audit: locked.store.team_audit.clone(),
+      team_audit,
       team_positions: crate::team_accounts::team_positions(),
-      prism_members: locked.store.prism_members.clone(),
-      home_todos: locked.store.home_todos.clone(),
-      calendar_events: locked.store.calendar_events.clone(),
+      prism_members: if anonymous { Vec::new() } else { locked.store.prism_members.clone() },
+      home_todos: if anonymous { Vec::new() } else { locked.store.home_todos.clone() },
+      calendar_events: if anonymous { Vec::new() } else { locked.store.calendar_events.clone() },
       activity_prefs: locked.store.activity_prefs.clone(),
       project_card_prefs: locked.store.project_card_prefs.clone(),
-      remote_hosts: if crate::extensions::is_remote_control_sync_allowed(
+      remote_hosts: if !anonymous && crate::extensions::is_remote_control_sync_allowed(
         &locked.store.settings.webdav.url,
       ) {
         locked.remote_hosts.values().cloned().collect()
@@ -2679,6 +2792,11 @@ impl SessionManager {
   }
 
   pub async fn load_chat_history(&self, owner: String, before: usize) -> Result<Vec<GroupChatMessage>, String> {
+    if let Some(group_id) = owner.strip_prefix("group:") {
+      self
+        .require_team_project_access("读取群聊历史", group_id, false)
+        .await?;
+    }
     let directory = self.app_data_dir().await;
     tokio::task::spawn_blocking(move || AccountStorage::history(&directory, &owner, before))
       .await.map_err(|error| format!("读取历史消息失败：{error}"))?

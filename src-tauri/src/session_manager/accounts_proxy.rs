@@ -2523,6 +2523,9 @@ impl SessionManager {
     &self,
     ordered_group_ids: Vec<String>,
   ) -> Result<ManagerSnapshot, String> {
+    if !self.team_actor_is_admin().await {
+      return Err("团队模式下仅管理员可重排全部群聊".to_string());
+    }
     let mut locked = self.inner.lock().await;
     let total = locked.store.group_chats.len();
     if ordered_group_ids.len() != total {

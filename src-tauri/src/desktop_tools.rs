@@ -1213,8 +1213,28 @@ pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str
       ".kube" => return Some("Kubernetes 配置目录"),
       ".azure" => return Some("Azure 凭据目录"),
       ".docker" => return Some("Docker 凭据目录"),
-      "keychains" => return Some("系统钥匙串目录"),
+      "keychains" | "keyrings" => return Some("系统钥匙串目录"),
+      ".password-store" => return Some("密码库目录"),
+      "gcloud" => return Some("云凭据目录"),
+      // This app's own data directory (accounts/settings/cookies).
+      "com.ldjx.accountmanager" => return Some("叠号应用数据目录"),
       _ => {}
+    }
+  }
+  // Browser profile credential stores.
+  let joined = components.join("/");
+  for marker in [
+    "google/chrome",
+    "chromium",
+    "mozilla/firefox",
+    "bravesoftware",
+    "microsoft edge",
+    "arc/user data",
+    "library/safari",
+    "library/cookies",
+  ] {
+    if joined.contains(marker) {
+      return Some("浏览器凭据目录");
     }
   }
 
@@ -1237,15 +1257,31 @@ pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str
         | "id_ed25519"
         | "id_ecdsa"
         | "id_dsa"
+        | "authorized_keys"
         | ".netrc"
         | ".npmrc"
         | ".pypirc"
         | ".git-credentials"
+        | "credentials"
         | "credentials.json"
         | "login data"
         | "cookies"
+        | "web data"
+        | "key4.db"
+        | "cert9.db"
+        | "logins.json"
+        | "wallet.dat"
+        | "accounts.db"
+        | "accounts.json"
+        | "accounts.json.bak"
     ) {
       return Some("敏感凭据或密钥文件");
+    }
+    if [".pem", ".key", ".p12", ".pfx", ".keystore", ".kdbx"]
+      .iter()
+      .any(|ext| fname.ends_with(ext))
+    {
+      return Some("密钥/证书文件");
     }
     if fname == ".env"
       || (fname.starts_with(".env.")
@@ -1258,6 +1294,17 @@ pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str
     }
   }
   None
+}
+
+fn expand_home_for_risk(raw: &str) -> std::path::PathBuf {
+  let trimmed = raw.trim();
+  if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+      let rest = trimmed.trim_start_matches('~').trim_start_matches(['/', '\\']);
+      return std::path::PathBuf::from(home).join(rest);
+    }
+  }
+  std::path::PathBuf::from(trimmed)
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -1276,7 +1323,17 @@ pub fn classify_tool_risk(name: &str, args: &Value) -> DesktopToolRisk {
       }
     }
     "desktop_file" => {
-      if args.get("action").and_then(|v| v.as_str()) == Some("write") {
+      let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("read");
+      if action == "write" {
+        DesktopToolRisk::HighRisk
+      } else if args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .is_some_and(|raw| {
+          detect_sensitive_file_path(&expand_home_for_risk(raw)).is_some()
+        })
+      {
+        // Reading/list­ing a sensitive path is not a harmless read.
         DesktopToolRisk::HighRisk
       } else {
         DesktopToolRisk::ReadOnly
@@ -2186,6 +2243,44 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
           .filter(|s| !s.is_empty())
           .ok_or_else(|| "文件路径不能为空".to_string())?;
         let path = expand_user_path(raw_path);
+        // Hard deny sensitive paths for every action (read/list/write),
+        // resolving symlinks where the target exists so a link into
+        // ~/.ssh etc. cannot slip past the name check.
+        let check_path = std::fs::canonicalize(&path).unwrap_or_else(|_| {
+          path
+            .parent()
+            .and_then(|parent| std::fs::canonicalize(parent).ok())
+            .map(|parent| {
+              parent.join(path.file_name().unwrap_or_default())
+            })
+            .unwrap_or_else(|| path.clone())
+        });
+        if let Some(reason) = detect_sensitive_file_path(&check_path) {
+          return Err(format!(
+            "安全策略拒绝访问敏感路径（{reason}）：{}",
+            check_path.display()
+          ));
+        }
+        if action == "write" {
+          let lower = check_path.to_string_lossy().to_ascii_lowercase();
+          let fname = check_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+          if lower.contains("/launchagents/")
+            || lower.contains("/.config/autostart/")
+            || lower.contains("/.config/systemd/user/")
+            || matches!(
+              fname.as_str(),
+              ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" | ".zprofile"
+            )
+          {
+            return Err(format!(
+              "安全策略拒绝写入自启/ shell 配置位置：{}",
+              check_path.display()
+            ));
+          }
+        }
         match action {
           "list" => {
             let rd = std::fs::read_dir(&path)

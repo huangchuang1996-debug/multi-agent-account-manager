@@ -172,7 +172,24 @@ pub struct LanServerStarted {
   pub cancel_tx: oneshot::Sender<()>,
 }
 
+/// New/changed sync passphrases (setting, sharing, encrypting a
+/// fresh bundle) must be at least 12 characters: the passphrase is
+/// the only thing protecting the full team snapshot offline.
 pub fn validate_sync_passphrase(raw: &str) -> Result<String, String> {
+  let trimmed = raw.trim();
+  if trimmed.chars().count() < 12 {
+    return Err("同步口令至少需要 12 个字符".to_string());
+  }
+  if trimmed.len() > 256 {
+    return Err("同步口令长度不能超过 256 字节".to_string());
+  }
+  Ok(trimmed.to_string())
+}
+
+/// Decrypting/pulling existing data accepts legacy shorter
+/// passphrases so old bundles stay readable; re-encrypting or
+/// re-saving the config enforces the 12-character floor.
+pub fn validate_existing_sync_passphrase(raw: &str) -> Result<String, String> {
   let trimmed = raw.trim();
   if trimmed.chars().count() < 4 {
     return Err("同步口令至少需要 4 个字符".to_string());
@@ -219,7 +236,7 @@ pub fn encrypt_sync_bundle(payload: &SyncBundlePayload, passphrase: &str) -> Res
 }
 
 pub fn decrypt_sync_bundle(bundle_json: &str, passphrase: &str) -> Result<SyncBundlePayload, String> {
-  let pass = validate_sync_passphrase(passphrase)?;
+  let pass = validate_existing_sync_passphrase(passphrase)?;
   let trimmed = bundle_json.trim();
   if trimmed.is_empty() {
     return Err("同步备份内容不能为空".to_string());
@@ -315,7 +332,7 @@ pub fn encrypt_sync_event_json<T: Serialize>(
   passphrase: &str,
   scope: &str,
 ) -> Result<String, String> {
-  let pass = validate_sync_passphrase(passphrase)?;
+  let pass = validate_existing_sync_passphrase(passphrase)?;
   let plaintext =
     serde_json::to_vec(value).map_err(|e| format!("序列化增量事件失败: {e}"))?;
   let master = cached_event_master_key(&pass, scope);
@@ -345,7 +362,7 @@ pub fn decrypt_sync_event_json<T: DeserializeOwned>(
   passphrase: &str,
   scope: &str,
 ) -> Result<T, String> {
-  let pass = validate_sync_passphrase(passphrase)?;
+  let pass = validate_existing_sync_passphrase(passphrase)?;
   let env: EncryptedEventEnvelope = serde_json::from_str(ciphertext_json.trim())
     .map_err(|_| "增量事件密文格式无效".to_string())?;
   if env.v != 1 || env.cipher != "aes-256-gcm" {
@@ -392,7 +409,7 @@ pub fn encrypt_sync_blob_envelope(
   if plaintext.len() > MAX_SYNC_BLOB_RAW_BYTES {
     return Err("附件体积超出 14MB 同步上限".to_string());
   }
-  let pass = validate_sync_passphrase(passphrase)?;
+  let pass = validate_existing_sync_passphrase(passphrase)?;
   let master = cached_event_master_key(&pass, scope);
   let plain_hash = Sha256::digest(plaintext);
   let salt_full = derive_event_subkey(&master, &[b"salt:", plain_hash.as_slice()].concat())?;
@@ -425,7 +442,7 @@ pub fn decrypt_sync_blob_envelope(
   passphrase: &str,
   scope: &str,
 ) -> Result<Vec<u8>, String> {
-  let pass = validate_sync_passphrase(passphrase)?;
+  let pass = validate_existing_sync_passphrase(passphrase)?;
   let env: EncryptedEventEnvelope = serde_json::from_str(envelope_json.trim())
     .map_err(|_| "同步附件密文格式无效".to_string())?;
   if env.v != 1 || env.cipher != "aes-256-gcm" {
@@ -453,10 +470,12 @@ pub fn decrypt_sync_blob_envelope(
 }
 
 pub fn generate_lan_pin() -> String {
-  let mut buf = [0u8; 4];
+  // 12-digit numeric PIN: meets the sync passphrase floor while
+  // staying typeable from the QR/share screen.
+  let mut buf = [0u8; 8];
   OsRng.fill_bytes(&mut buf);
-  let val = 100_000 + (u32::from_le_bytes(buf) % 900_000);
-  format!("{val:06}")
+  let val = 100_000_000_000u64 + (u64::from_le_bytes(buf) % 900_000_000_000);
+  format!("{val:012}")
 }
 
 pub fn derive_lan_token(port: u16, passphrase: &str) -> String {
@@ -702,7 +721,7 @@ pub fn parse_lan_target(
     return Err("同步端口号无效".to_string());
   }
 
-  let pass = validate_sync_passphrase(&pass_str)?;
+  let pass = validate_existing_sync_passphrase(&pass_str)?;
   Ok((ip, port, pass))
 }
 
@@ -1533,7 +1552,7 @@ pub fn decode_cloud_sync_config_uri(raw: &str) -> Result<CloudSyncSharePayload, 
     sync_realtime_enabled: payload.sync_realtime_enabled,
   };
   validate_cloud_sync_request_config(&req_cfg, true)?;
-  let _ = validate_sync_passphrase(&payload.sync_passphrase)?;
+  let _ = validate_existing_sync_passphrase(&payload.sync_passphrase)?;
   Ok(payload)
 }
 
@@ -2415,10 +2434,10 @@ mod tests {
       provider_order: Vec::new(),
     };
 
-    let encrypted = encrypt_sync_bundle(&payload, "pass1234").expect("encrypt ok");
+    let encrypted = encrypt_sync_bundle(&payload, "pass1234-long-enough").expect("encrypt ok");
     let err = decrypt_sync_bundle(&encrypted, "wrong999").unwrap_err();
     assert!(err.contains("口令错误"));
-    let dec = decrypt_sync_bundle(&encrypted, "pass1234").expect("decrypt ok");
+    let dec = decrypt_sync_bundle(&encrypted, "pass1234-long-enough").expect("decrypt ok");
     assert_eq!(dec.accounts.len(), 1);
     assert_eq!(dec.accounts[0].alias, "work@example.com");
     assert_eq!(dec.proxy_pools.len(), 1);
@@ -2440,6 +2459,14 @@ mod tests {
 
     let err = parse_lan_target("8.8.8.8:8080", "123456").unwrap_err();
     assert!(err.contains("内网"));
+
+    // New passphrases need 12+ chars; legacy ones still decrypt/parse.
+    assert!(validate_sync_passphrase("short-pass").is_err());
+    assert!(validate_sync_passphrase("long-enough-pass").is_ok());
+    assert!(validate_existing_sync_passphrase("123456").is_ok());
+    let pin = generate_lan_pin();
+    assert_eq!(pin.len(), 12);
+    assert!(pin.bytes().all(|b| b.is_ascii_digit()));
   }
 
   #[test]

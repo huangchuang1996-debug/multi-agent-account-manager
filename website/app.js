@@ -1,5 +1,5 @@
 (() => {
-  const REPO = "ldjx7/multi-agent-account-manager";
+  const REPO = "huangchuang1996-debug/multi-agent-account-manager";
   const RELEASE_BASE = `https://github.com/${REPO}/releases/latest/download/`;
 
   const OS_DOWNLOADS = {
@@ -145,7 +145,7 @@
       metric_platforms: "macOS · Win · 移动端",
       metric_tools: "本地 / 远程电脑操控",
       metric_crypto: "零知识端到端同步",
-      hero_social_group: "QQ / 微信交流群",
+      hero_social_group: "问题反馈（GitHub）",
       hero_window_tag: "多 AI 协同群聊",
       float_1_title: "协议直连加速",
       float_1_desc: "轻量直连 · 可切 WebView",
@@ -247,11 +247,11 @@
         "支持。iOS 与 Android 均已内置原生 sing-box 引擎，可导入机场订阅、单账号绑定独立节点或配置 HTTP / HTTPS / SOCKS5 代理。",
       faq_4_q: "如何自建零知识跨端实时同步？",
       faq_4_a:
-        "支持 Docker 一键运行 ghcr.io/ldjx7/diehao-sync-server:latest，或点击上方按钮一键部署到 Cloudflare Workers；也支持局域网扫码直传与 WebDAV。",
+        "推荐 Docker 本地构建：克隆 Fork 后在 sync-server/ 运行 docker compose up -d --build（不拉预构建镜像，默认仅绑定 127.0.0.1）；或点击上方按钮一键部署到 Cloudflare Workers（部署 Fork 的 sync-server-cf）。也支持局域网扫码直传与 WebDAV。",
       faq_5_q: "遇到 Bug 或想许愿新平台怎么反馈？",
-      faq_5_a: "欢迎加入右侧交流群反馈，或在 GitHub Issues 提交版本号、系统信息与复现步骤。",
-      comm_title: "交流群",
-      comm_desc: "问题反馈 · 许愿新平台适配 · 交流多账号与智能体玩法",
+      faq_5_a: "请在 Fork 仓库的 GitHub Issues 提交版本号、系统信息与复现步骤。本安全加固版不设官方交流群，也不会通过群聊索要账号或收款。",
+      comm_title: "问题反馈",
+      comm_desc: "本安全加固版无官方交流群与赞助收款码；反馈与讨论只走 Fork 仓库的 GitHub Issues / Discussions",
       comm_x_desc: "关注作者动态、版本预告与新功能分享",
       comm_qq: "QQ 交流群",
       comm_wechat: "微信交流群",
@@ -282,7 +282,7 @@
       metric_platforms: "macOS · Win · Mobile",
       metric_tools: "Local / Remote Control",
       metric_crypto: "Zero-Knowledge Sync",
-      hero_social_group: "QQ / WeChat Groups",
+      hero_social_group: "Feedback (GitHub)",
       hero_window_tag: "Multi-AI Group Chat",
       float_1_title: "Direct Protocol Engine",
       float_1_desc: "Lightweight · Switchable WebView",
@@ -384,11 +384,11 @@
         "Yes. Both iOS and Android embed native sing-box for Clash/Base64 subscriptions, per-account nodes, and HTTP / HTTPS / SOCKS5 proxies.",
       faq_4_q: "How do I self-host zero-knowledge realtime sync?",
       faq_4_a:
-        "Run ghcr.io/ldjx7/diehao-sync-server:latest via Docker or click Deploy CF Sync Worker above. LAN QR and WebDAV are also built in.",
+        "Build locally with Docker: clone the fork and run `docker compose up -d --build` in sync-server/ (no prebuilt image is pulled; binds 127.0.0.1 by default), or click Deploy CF Sync Worker above (deploys the fork\u2019s sync-server-cf). LAN QR and WebDAV are also built in.",
       faq_5_q: "Where can I report bugs or request new platforms?",
-      faq_5_a: "Join the community groups on the right or open an issue on GitHub with your version, OS, and repro steps.",
-      comm_title: "Community",
-      comm_desc: "Feedback · Platform requests · Multi-agent workflows",
+      faq_5_a: "Open an issue in the fork\u2019s GitHub Issues with your version, OS, and repro steps. This hardened fork runs no official chat group and never asks for accounts or payment via chat.",
+      comm_title: "Feedback",
+      comm_desc: "This hardened fork has no official chat group and no sponsor payment codes; feedback goes through the fork\u2019s GitHub Issues / Discussions only",
       comm_x_desc: "Follow updates, release previews & tips",
       comm_qq: "QQ Group",
       comm_wechat: "WeChat Group",
@@ -406,18 +406,7 @@
   let activeQr = null;
   let detectedOs = detectOs();
 
-  const QR_INFO = {
-    qq: {
-      src: "./assets/community-qr.jpg",
-      zh: "QQ 交流群（1134249277）",
-      en: "QQ Group (1134249277)",
-    },
-    wechat: {
-      src: "./assets/community-wechat-qr.jpg",
-      zh: "微信交流群（扫码加好友拉群）",
-      en: "WeChat Group (Scan to join)",
-    },
-  };
+  const QR_INFO = {}; // Author community QR codes removed in the hardened fork.
 
   function detectOs() {
     const ua = navigator.userAgent || "";

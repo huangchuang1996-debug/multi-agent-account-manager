@@ -27,6 +27,129 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 // ---------------------------------------------------------------------------
+// Outbound URL policy (gateway upstreams / MCP HTTP / model fetch)
+// Self-configured private or loopback endpoints (local models such as
+// Ollama) are allowed — that is an explicit admin choice. Cloud
+// metadata endpoints and link-local addresses are always refused, so
+// a tampered/imported config cannot turn the forwarder into an SSRF
+// oracle for instance credentials.
+// ---------------------------------------------------------------------------
+
+fn ip_is_blocked(ip: std::net::IpAddr) -> bool {
+  use std::net::IpAddr;
+  match ip {
+    IpAddr::V4(v4) => {
+      let o = v4.octets();
+      // Link-local (includes 169.254.169.254 cloud metadata).
+      o[0] == 169 && o[1] == 254
+        // Alibaba Cloud metadata.
+        || o == [100, 100, 100, 200]
+        || v4.is_unspecified()
+    }
+    IpAddr::V6(v6) => {
+      let seg = v6.segments();
+      // fe80::/10 link-local.
+      (seg[0] & 0xffc0) == 0xfe80
+        // fd00:ec2::254 (AWS IMDS over IPv6).
+        || seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+        || v6.is_unspecified()
+        || v6
+          .to_ipv4_mapped()
+          .is_some_and(|v4| ip_is_blocked(IpAddr::V4(v4)))
+    }
+  }
+}
+
+fn ip_is_private_or_loopback(ip: std::net::IpAddr) -> bool {
+  use std::net::IpAddr;
+  match ip {
+    IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+    IpAddr::V6(v6) => {
+      v6.is_loopback()
+        || (v6.segments()[0] & 0xfe00) == 0xfc00
+        || (v6.segments()[0] & 0xffc0) == 0xfe80
+    }
+  }
+}
+
+fn host_is_blocked(host: &str) -> bool {
+  let lower = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+  if lower == "metadata.google.internal" || lower == "metadata" {
+    return true;
+  }
+  lower
+    .parse::<std::net::IpAddr>()
+    .is_ok_and(ip_is_blocked)
+}
+
+/// Validate an admin-configured outbound URL. Returns Ok(true) when
+/// the literal host is private/loopback (allowed, but callers may
+/// surface it), Err for non-http(s), missing host, embedded
+/// credentials, or blocked metadata/link-local targets.
+pub fn validate_outbound_url(raw: &str) -> Result<bool, String> {
+  let trimmed = raw.trim();
+  let parsed = url::Url::parse(trimmed)
+    .map_err(|_| "地址格式无效，需为完整的 http:// 或 https:// URL".to_string())?;
+  if !matches!(parsed.scheme(), "http" | "https") {
+    return Err("地址需以 http:// 或 https:// 开头".to_string());
+  }
+  if !parsed.username().is_empty() || parsed.password().is_some() {
+    return Err("地址中不能内嵌用户名/密码，请使用单独的密钥字段".to_string());
+  }
+  let host = parsed
+    .host_str()
+    .filter(|h| !h.trim().is_empty())
+    .ok_or_else(|| "地址缺少主机名".to_string())?;
+  if host_is_blocked(host) {
+    return Err("该地址指向云元数据/链路本地端点，已拒绝（SSRF 防护）".to_string());
+  }
+  Ok(host
+    .trim_matches(['[', ']'])
+    .parse::<std::net::IpAddr>()
+    .is_ok_and(ip_is_private_or_loopback)
+    || host.eq_ignore_ascii_case("localhost"))
+}
+
+/// Async pre-flight for an outbound request: literal-host policy plus
+/// DNS resolution check, so a hostname resolving to a metadata /
+/// link-local address is refused. (Residual DNS-rebinding TOCTOU
+/// between this check and the HTTP client's own resolution remains;
+/// redirect targets are separately policy-checked.)
+pub async fn ensure_outbound_host_allowed(raw: &str) -> Result<(), String> {
+  validate_outbound_url(raw)?;
+  let parsed = url::Url::parse(raw.trim()).map_err(|_| "地址格式无效".to_string())?;
+  let host = parsed.host_str().unwrap_or("").trim_matches(['[', ']']);
+  if host.parse::<std::net::IpAddr>().is_ok() || host.eq_ignore_ascii_case("localhost") {
+    return Ok(());
+  }
+  let port = parsed.port_or_known_port().unwrap_or(443);
+  let addrs = tokio::net::lookup_host((host, port))
+    .await
+    .map_err(|e| format!("解析上游主机 {host} 失败: {e}"))?;
+  for addr in addrs {
+    if ip_is_blocked(addr.ip()) {
+      return Err(format!(
+        "上游主机 {host} 解析到云元数据/链路本地地址 {}，已拒绝（SSRF 防护）",
+        addr.ip()
+      ));
+    }
+  }
+  Ok(())
+}
+
+fn constant_time_eq_str(a: &str, b: &str) -> bool {
+  let (a, b) = (a.as_bytes(), b.as_bytes());
+  if a.len() != b.len() {
+    return false;
+  }
+  let mut diff = 0u8;
+  for (x, y) in a.iter().zip(b.iter()) {
+    diff |= x ^ y;
+  }
+  diff == 0
+}
+
+// ---------------------------------------------------------------------------
 // Role / template / method / tool defaults
 // ---------------------------------------------------------------------------
 
@@ -515,6 +638,20 @@ fn run_cli_blocking(
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
+  // Do not inherit the app process environment: it may carry secrets
+  // the tool has no business seeing. Only a small allowlist needed
+  // for ordinary CLI operation passes through, plus the entry's own
+  // explicitly configured env.
+  cmd.env_clear();
+  for key in [
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "TMPDIR",
+    "SHELL", "SystemRoot", "PATHEXT", "APPDATA", "LOCALAPPDATA",
+    "USERPROFILE", "TEMP", "TMP",
+  ] {
+    if let Some(value) = std::env::var_os(key) {
+      cmd.env(key, value);
+    }
+  }
   for (k, v) in env {
     cmd.env(k, v);
   }
@@ -535,7 +672,16 @@ fn run_cli_blocking(
   let out_thread = std::thread::spawn(move || {
     let mut buf = Vec::new();
     if let Some(pipe) = out_pipe.as_mut() {
-      let _ = pipe.read_to_end(&mut buf);
+      // Bounded read: a chatty tool cannot exhaust memory; excess is
+      // drained and discarded so the child never blocks on the pipe.
+      let _ = pipe.by_ref().take(1024 * 1024).read_to_end(&mut buf);
+      let mut sink = [0u8; 8192];
+      loop {
+        match pipe.read(&mut sink) {
+          Ok(0) | Err(_) => break,
+          Ok(_) => {}
+        }
+      }
     }
     buf
   });
@@ -543,7 +689,14 @@ fn run_cli_blocking(
   let err_thread = std::thread::spawn(move || {
     let mut buf = Vec::new();
     if let Some(pipe) = err_pipe.as_mut() {
-      let _ = pipe.read_to_end(&mut buf);
+      let _ = pipe.by_ref().take(1024 * 1024).read_to_end(&mut buf);
+      let mut sink = [0u8; 8192];
+      loop {
+        match pipe.read(&mut sink) {
+          Ok(0) | Err(_) => break,
+          Ok(_) => {}
+        }
+      }
     }
     buf
   });
@@ -715,6 +868,7 @@ pub struct LocalGatewayRuntime {
   running: AtomicBool,
   last_error: StdMutex<Option<String>>,
   total_requests: AtomicU64,
+  active_requests: AtomicUsize,
   pool_cursor: AtomicUsize,
   stop: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
   handle: tokio::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
@@ -728,6 +882,7 @@ impl LocalGatewayRuntime {
       running: AtomicBool::new(false),
       last_error: StdMutex::new(None),
       total_requests: AtomicU64::new(0),
+      active_requests: AtomicUsize::new(0),
       pool_cursor: AtomicUsize::new(0),
       stop: StdMutex::new(None),
       handle: tokio::sync::Mutex::new(None),
@@ -799,7 +954,24 @@ impl LocalGatewayRuntime {
     } else {
       crate::storage::default_local_gateway_port()
     };
-    let host = if config.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+    // LAN binding requires a non-empty API key. A config that arrives
+    // here with allow_lan + empty key (import/restore/hand-edited
+    // store) is downgraded to loopback instead of serving the LAN
+    // unauthenticated.
+    let lan_without_key = config.allow_lan && config.api_key.trim().is_empty();
+    if lan_without_key {
+      if let Ok(mut err) = self.last_error.lock() {
+        *err = Some(
+          "已开启局域网访问但网关 API Key 为空，已降级为仅本机访问；请设置 Key 后重新启用"
+            .to_string(),
+        );
+      }
+    }
+    let host = if config.allow_lan && !lan_without_key {
+      "0.0.0.0"
+    } else {
+      "127.0.0.1"
+    };
     let bind_addr = format!("{host}:{port}");
     let listener = match TcpListener::bind(&bind_addr).await {
       Ok(listener) => listener,
@@ -961,9 +1133,23 @@ async fn forward_chat_completion(
 ) -> Result<(u16, String), String> {
   let base = upstream.base_url.trim().trim_end_matches('/');
   let url = format!("{base}/chat/completions");
+  ensure_outbound_host_allowed(&url).await?;
   let client = crate::platform::new_reqwest_client_builder()
     .connect_timeout(Duration::from_secs(10))
     .timeout(Duration::from_secs(180))
+    .redirect(reqwest::redirect::Policy::custom(|attempt| {
+      let blocked = attempt
+        .url()
+        .host_str()
+        .is_some_and(|host| host_is_blocked(host));
+      if blocked {
+        attempt.error("重定向目标为云元数据/链路本地地址，已拒绝")
+      } else if attempt.previous().len() >= 3 {
+        attempt.stop()
+      } else {
+        attempt.follow()
+      }
+    }))
     .build()
     .map_err(|e| format!("初始化上游客户端失败: {e}"))?;
   let mut req = client.post(&url).json(&body);
@@ -975,11 +1161,30 @@ async fn forward_chat_completion(
     .await
     .map_err(|e| format!("转发到上游「{}」失败: {e}", upstream.name))?;
   let status = resp.status().as_u16();
-  let text = resp
-    .text()
-    .await
-    .map_err(|e| format!("读取上游「{}」响应失败: {e}", upstream.name))?;
-  Ok((status, text))
+  // Bounded body read: a hostile/broken upstream cannot exhaust
+  // memory with an unbounded response.
+  const MAX_UPSTREAM_BODY: usize = 8 * 1024 * 1024;
+  let mut resp = resp;
+  let mut body: Vec<u8> = Vec::new();
+  loop {
+    match resp.chunk().await {
+      Ok(Some(chunk)) => {
+        if body.len() + chunk.len() > MAX_UPSTREAM_BODY {
+          return Err(format!(
+            "上游「{}」响应超过 {}MB 上限，已中止",
+            upstream.name,
+            MAX_UPSTREAM_BODY / (1024 * 1024)
+          ));
+        }
+        body.extend_from_slice(&chunk);
+      }
+      Ok(None) => break,
+      Err(e) => {
+        return Err(format!("读取上游「{}」响应失败: {e}", upstream.name));
+      }
+    }
+  }
+  Ok((status, String::from_utf8_lossy(&body).into_owned()))
 }
 
 /// Resolve a requested model to (upstream, upstream model). Pool aliases
@@ -1044,6 +1249,17 @@ async fn handle_gateway_http(mut stream: TcpStream, runtime: Arc<LocalGatewayRun
   let raw_path = parts.next().unwrap_or("/");
   let path = raw_path.split('?').next().unwrap_or("/");
 
+  if config.allow_lan && config.api_key.trim().is_empty() {
+    // Defense in depth (sync() already downgrades the bind): never
+    // serve a LAN-configured gateway without a key.
+    let _ = write_http_json(
+      &mut stream,
+      401,
+      &json!({ "error": { "message": "gateway api key not configured", "type": "invalid_request_error" } }),
+    )
+    .await;
+    return;
+  }
   if !config.api_key.trim().is_empty() {
     let presented = headers
       .get("authorization")
@@ -1059,7 +1275,7 @@ async fn handle_gateway_http(mut stream: TcpStream, runtime: Arc<LocalGatewayRun
       })
       .map(str::trim)
       .unwrap_or("");
-    if presented != config.api_key.trim() {
+    if !constant_time_eq_str(presented, config.api_key.trim()) {
       let _ = write_http_json(
         &mut stream,
         401,
@@ -1104,6 +1320,24 @@ async fn handle_gateway_http(mut stream: TcpStream, runtime: Arc<LocalGatewayRun
       let _ = write_http_json(&mut stream, 200, &json!({ "object": "list", "data": data })).await;
     }
     ("POST", "/v1/chat/completions") => {
+      const MAX_CONCURRENT: usize = 32;
+      struct ActiveGuard(Arc<LocalGatewayRuntime>);
+      impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+          self.0.active_requests.fetch_sub(1, Ordering::SeqCst);
+        }
+      }
+      if runtime.active_requests.fetch_add(1, Ordering::SeqCst) >= MAX_CONCURRENT {
+        runtime.active_requests.fetch_sub(1, Ordering::SeqCst);
+        let _ = write_http_json(
+          &mut stream,
+          429,
+          &json!({ "error": { "message": "too many concurrent requests", "type": "rate_limit_error" } }),
+        )
+        .await;
+        return;
+      }
+      let _active_guard = ActiveGuard(Arc::clone(&runtime));
       runtime.total_requests.fetch_add(1, Ordering::SeqCst);
       let mut payload: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,

@@ -1,12 +1,14 @@
-FROM rust:1-slim-bookworm AS builder
+# Base images pinned to exact versions (M2). TODO: pin by digest after
+# verifying the digest against the official image registry.
+FROM rust:1.89.0-slim-bookworm AS builder
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock* ./
-RUN mkdir src && touch src/lib.rs && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
+RUN mkdir src && touch src/lib.rs && echo "fn main() {}" > src/main.rs && cargo build --release --locked && rm -rf src
 COPY src ./src
-RUN touch src/lib.rs src/main.rs && cargo build --release
+RUN touch src/lib.rs src/main.rs && cargo build --release --locked
 
-FROM debian:bookworm-slim
+FROM debian:12-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
     && useradd -r -u 10001 -m diehao \
     && mkdir -p /data && chown -R diehao:diehao /data

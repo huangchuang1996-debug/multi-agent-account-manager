@@ -2486,6 +2486,7 @@ impl SessionManager {
     app: &AppHandle,
     group_id: String,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_project_access("停止群接力", &group_id, true).await?;
     self.bump_group_stop_version(&group_id);
     let (snap, stopped_msg_ids, desktop_approval_ids) = {
       let mut locked = self.inner.lock().await;

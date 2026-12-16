@@ -215,6 +215,164 @@ impl SessionManager {
     None
   }
 
+
+  /// Extensions an AI reply may auto-attach from a local path:
+  /// media + PDF only. Text/config/archive/executable files are
+  /// never auto-read (credential exfiltration via prompt injection).
+  #[cfg(desktop)]
+  fn local_auto_attach_ext_allowed(path: &std::path::Path) -> bool {
+    let ext = path
+      .extension()
+      .map(|e| e.to_string_lossy().to_ascii_lowercase())
+      .unwrap_or_default();
+    matches!(
+      ext.as_str(),
+      "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "avif" | "heic" | "heif"
+        | "mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "mp3" | "wav"
+        | "ogg" | "m4a" | "flac" | "aac" | "opus" | "pdf"
+    )
+  }
+
+  /// Roots an AI reply may auto-attach from: the app cache, the OS
+  /// temp dir (CLI/tool outputs) and the user's standard media /
+  /// document folders — never arbitrary locations such as ~/.ssh,
+  /// project trees or system dirs.
+  #[cfg(desktop)]
+  fn local_auto_attach_root_allowed(
+    app_data_dir: &std::path::Path,
+    canonical: &std::path::Path,
+  ) -> bool {
+    let mut roots: Vec<std::path::PathBuf> = vec![
+      app_data_dir.to_path_buf(),
+      std::env::temp_dir(),
+    ];
+    if let Some(home) = std::env::var_os("HOME")
+      .or_else(|| std::env::var_os("USERPROFILE"))
+      .map(std::path::PathBuf::from)
+    {
+      for name in ["Downloads", "Desktop", "Documents", "Pictures", "Movies", "Music"] {
+        roots.push(home.join(name));
+      }
+    }
+    roots.iter().any(|root| {
+      let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+      canonical.starts_with(&root)
+    })
+  }
+
+  #[cfg(desktop)]
+  fn local_auto_attach_allowed(
+    app_data_dir: &std::path::Path,
+    canonical: &std::path::Path,
+  ) -> bool {
+    Self::local_auto_attach_ext_allowed(canonical)
+      && crate::desktop_tools::detect_sensitive_file_path(canonical).is_none()
+      && Self::local_auto_attach_root_allowed(app_data_dir, canonical)
+  }
+
+  /// Local-only key signing "本地大文件路径" markers, so a marker
+  /// arriving via sync/import (attacker-controlled text_preview)
+  /// cannot make this machine read an arbitrary local file. The key
+  /// file lives in app_data_dir and is never synced/exported.
+  fn attachment_marker_key(app_data_dir: &std::path::Path) -> Option<Vec<u8>> {
+    let key_path = app_data_dir.join(".attachment-marker-key");
+    if let Ok(existing) = std::fs::read(&key_path) {
+      if existing.len() >= 32 {
+        return Some(existing);
+      }
+    }
+    let _ = std::fs::create_dir_all(app_data_dir);
+    let key = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::OpenOptionsExt as _;
+      options.mode(0o600);
+    }
+    use std::io::Write as _;
+    match options.open(&key_path) {
+      Ok(mut file) => {
+        if file.write_all(key.as_bytes()).is_err() {
+          return None;
+        }
+        Some(key.into_bytes())
+      }
+      // Lost a creation race: read the winner's key.
+      Err(_) => std::fs::read(&key_path).ok().filter(|k| k.len() >= 32),
+    }
+  }
+
+  /// Strip local-path markers from messages arriving via sync or
+  /// backup import: they are only meaningful (and only signed) on
+  /// the machine that created them.
+  pub(super) fn strip_local_path_markers(messages: &mut [GroupChatMessage]) {
+    for message in messages {
+      for media in &mut message.media {
+        if media
+          .text_preview
+          .as_deref()
+          .is_some_and(|t| t.starts_with("本地大文件路径："))
+        {
+          media.text_preview = None;
+        }
+      }
+    }
+  }
+
+  fn sign_local_path_marker(app_data_dir: &std::path::Path, abs_path: &str) -> String {
+    use hmac::Mac as _;
+    match Self::attachment_marker_key(app_data_dir) {
+      Some(key) => {
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&key)
+          .expect("HMAC accepts any key length");
+        mac.update(abs_path.as_bytes());
+        let sig: String = mac
+          .finalize()
+          .into_bytes()
+          .iter()
+          .map(|b| format!("{b:02x}"))
+          .collect();
+        format!("本地大文件路径：{abs_path}#{sig}")
+      }
+      None => format!("本地大文件路径：{abs_path}"),
+    }
+  }
+
+  /// Resolve a text_preview path marker only if this machine signed
+  /// it. Unsigned markers (sync/import pollution, legacy records)
+  /// are treated as plain text and never trigger a file read.
+  fn verified_local_path_marker(
+    app_data_dir: &std::path::Path,
+    text_preview: Option<&str>,
+  ) -> Option<String> {
+    use hmac::Mac as _;
+    let rest = text_preview?.strip_prefix("本地大文件路径：")?.trim();
+    let (abs_path, sig) = rest.rsplit_once('#')?;
+    if sig.len() != 64 || !sig.bytes().all(|b| b.is_ascii_hexdigit()) {
+      return None;
+    }
+    let key = Self::attachment_marker_key(app_data_dir)?;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&key).ok()?;
+    mac.update(abs_path.as_bytes());
+    let expected: String = mac
+      .finalize()
+      .into_bytes()
+      .iter()
+      .map(|b| format!("{b:02x}"))
+      .collect();
+    let (a, b) = (expected.as_bytes(), sig.as_bytes());
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+      diff |= x ^ y;
+    }
+    if diff == 0 && !abs_path.trim().is_empty() {
+      Some(abs_path.to_string())
+    } else {
+      None
+    }
+  }
+
   #[cfg(desktop)]
   pub(super) fn extract_and_cache_local_markdown_media(
     app_data_dir: &std::path::Path,
@@ -223,7 +381,7 @@ impl SessionManager {
     use base64::Engine as _;
 
     const MAX_LOCAL_FILES: usize = 12;
-    const MAX_LOCAL_FILE_BYTES: u64 = 50 * 1024 * 1024;
+    const MAX_LOCAL_FILE_BYTES: u64 = 25 * 1024 * 1024;
     let cache_dir = app_data_dir.join("media_cache");
     let mut cache_dir_ready = false;
     let mut seen_paths = HashSet::<std::path::PathBuf>::new();
@@ -287,8 +445,10 @@ impl SessionManager {
         let meta_ok = std::fs::metadata(&path)
           .ok()
           .filter(|m| m.is_file() && m.len() <= MAX_LOCAL_FILE_BYTES);
-        if meta_ok.is_some() {
-          let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if meta_ok.is_some()
+          && Self::local_auto_attach_allowed(app_data_dir, &canonical)
+        {
           if seen_paths.contains(&canonical) {
             if !is_image {
               cleaned.push_str(label);
@@ -643,12 +803,8 @@ impl SessionManager {
       .filter_map(|m| {
         let disp_name = m.name.as_deref().unwrap_or("附件");
         let mime = m.mime_type.as_deref().unwrap_or("application/octet-stream");
-        if let Some(abs_path) = m
-          .text_preview
-          .as_deref()
-          .and_then(|s| s.strip_prefix("本地大文件路径："))
-          .map(str::trim)
-          .filter(|s| !s.is_empty())
+        if let Some(abs_path) =
+          Self::verified_local_path_marker(app_data_dir, m.text_preview.as_deref())
         {
           return Some(format!(
             "- {} ({}, {}, 未经 Base64 上传，请使用本地工具读取) => {}",
@@ -659,7 +815,7 @@ impl SessionManager {
           return None;
         }
         let local_name = m.local_path.as_deref()?.trim();
-        if local_name.is_empty() {
+        if Self::validate_media_cache_filename(local_name).is_err() {
           return None;
         }
         let abs = cache_dir.join(local_name);
@@ -707,7 +863,7 @@ impl SessionManager {
             mime_type: Some(resolved_mime),
             name: Some(att.name.clone()),
             local_path: None,
-            text_preview: Some(format!("本地大文件路径：{abs_path}")),
+            text_preview: Some(Self::sign_local_path_marker(app_data_dir, abs_path)),
             size_bytes: Some(att.size as u64),
             sync_blob_sha256: None,
           });
@@ -799,16 +955,15 @@ impl SessionManager {
     for item in items {
       let Some(ref local_name) = item.local_path else {
         #[cfg(desktop)]
-        if let Some(raw_abs) = item
-          .text_preview
-          .as_deref()
-          .and_then(|s| s.strip_prefix("本地大文件路径："))
-          .map(str::trim)
-          .filter(|s| !s.is_empty())
+        if let Some(raw_abs) =
+          Self::verified_local_path_marker(app_data_dir, item.text_preview.as_deref())
         {
-          let abs_path = std::path::PathBuf::from(raw_abs);
-          if let Ok(meta) = std::fs::metadata(&abs_path) {
-            if meta.is_file() {
+          let abs_path = std::path::PathBuf::from(&raw_abs);
+          let canonical =
+            std::fs::canonicalize(&abs_path).unwrap_or_else(|_| abs_path.clone());
+          if crate::desktop_tools::detect_sensitive_file_path(&canonical).is_none() {
+            if let Ok(meta) = std::fs::metadata(&abs_path) {
+              if meta.is_file() && meta.len() <= 200 * 1024 * 1024 {
               let name = item
                 .name
                 .clone()
@@ -829,6 +984,7 @@ impl SessionManager {
                 },
                 abs_path,
               ));
+              }
             }
           }
         }

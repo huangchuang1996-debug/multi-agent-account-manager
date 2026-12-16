@@ -3,11 +3,14 @@
 // prism_team write paths. Pure logic (hashing/permissions/audit) lives
 // in crate::team_accounts.
 //
-// Bootstrap rule (avoids the create-admin deadlock): while there are no
-// team users at all, the first created user is allowed without a
-// session and is forced to admin. That lets the operator create the
-// admin in single-user mode, then switch team mode on. Enabling team
-// mode with neither local users nor a team server URL is refused.
+// Bootstrap rule (avoids the create-admin deadlock): in SINGLE-USER
+// mode only, while there are no team users at all, the first created
+// user is allowed without a session and is forced to admin. That lets
+// the operator create the admin, then switch team mode on. Once team
+// mode is enabled (local or server-backed) an unauthenticated local
+// bootstrap is refused: with a team server configured the first admin
+// must come from the server login, otherwise a passer-by could claim
+// local admin while the server is unreachable (B-03).
 //
 // Server mode: when settings.team_server_url is set, team_login first
 // verifies against POST /v1/auth/login on that server and builds the
@@ -64,6 +67,23 @@ pub(crate) fn audit_team_write_locked(
   true
 }
 
+/// Append a denial audit entry, collapsing repeats of the same
+/// denial within a minute so a probing client cannot flood the
+/// capped audit log and evict older evidence.
+fn append_denied_audit(locked: &mut InnerState, username: &str, detail: &str) {
+  let now = now_ms();
+  if let Some(last) = locked.store.team_audit.last() {
+    if last.action == "denied"
+      && last.username == username
+      && last.detail == detail
+      && now.saturating_sub(last.ts_ms) < 60_000
+    {
+      return;
+    }
+  }
+  append_team_audit(&mut locked.store.team_audit, username, "denied", detail);
+}
+
 fn clean_project_ids(raw: &[String]) -> Vec<String> {
   let mut seen = HashSet::new();
   raw
@@ -93,10 +113,9 @@ impl SessionManager {
       return Ok(());
     }
     let username = actor_username(&locked);
-    append_team_audit(
-      &mut locked.store.team_audit,
+    append_denied_audit(
+      &mut locked,
       &username,
-      "denied",
       &format!("{action}：{}无权执行（需管理员）", actor.describe()),
     );
     let _ = locked.persist_metadata();
@@ -111,14 +130,214 @@ impl SessionManager {
       return Ok(());
     }
     let username = actor_username(&locked);
-    append_team_audit(
-      &mut locked.store.team_audit,
+    append_denied_audit(
+      &mut locked,
       &username,
-      "denied",
       &format!("{action}：{}无权执行（只读/未登录）", actor.describe()),
     );
     let _ = locked.persist_metadata();
     Err(denied_message(actor, action, "只读成员不可写"))
+  }
+
+  /// Central IPC command gate (B-02). Every Tauri command wrapper in
+  /// lib.rs calls this first. Single-user mode always passes; in team
+  /// mode anonymous is limited to the login/UI shell, readonly to
+  /// read-level commands, members to write-level, and everything not
+  /// explicitly classified defaults to admin (fail closed for new
+  /// commands). Project-scoped checks are separate
+  /// (require_team_project_access) because they need the group id.
+  pub(crate) async fn require_team_command(&self, command: &str) -> Result<(), String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Level {
+      Anonymous,
+      Read,
+      Write,
+      Admin,
+    }
+    let level = match command {
+      // Login screen + pure UI shell: no data, no state beyond prefs.
+      "get_manager_state"
+      | "team_login"
+      | "team_logout"
+      | "select_provider"
+      | "set_modal_active"
+      | "set_ui_zoom"
+      | "set_desktop_drawer_open"
+      | "set_desktop_left_pane_width"
+      | "set_app_theme"
+      | "set_app_language"
+      | "dismiss_notice"
+      | "open_external_url"
+      | "open_official_site"
+      | "check_for_updates"
+      | "get_community_qr"
+      | "window_control" => Level::Anonymous,
+      // Logged-in read surfaces (readonly allowed; secrets are masked
+      // in the payloads, project scope checked in the handlers).
+      "load_chat_history"
+      | "load_cached_media"
+      | "get_browser_bridge_status"
+      | "get_local_mcp_status"
+      | "get_im_channel_statuses"
+      | "get_site_adapters"
+      | "get_local_gateway_status"
+      | "list_group_files"
+      | "get_storage_usage"
+      | "select_group_chat"
+      | "check_desktop_control_permissions" => Level::Read,
+      // Ordinary member writes. Group-scoped ones additionally pass
+      // require_team_project_access in their handlers.
+      "send_direct_message"
+      | "clear_direct_chat"
+      | "cancel_direct_message"
+      | "retry_direct_message"
+      | "send_cue_direct_message"
+      | "clear_cue_direct_chat"
+      | "switch_direct_chat_topic"
+      | "delete_direct_chat_topic"
+      | "export_chat_markdown"
+      | "switch_account"
+      | "prewarm_account"
+      | "reload_account"
+      | "trigger_quota_sync"
+      | "refresh_cue_account_status"
+      | "sync_cue_agents"
+      | "select_cue_agent"
+      | "reorder_group_chats"
+      | "reorder_providers"
+      | "reveal_downloaded_file"
+      | "pick_local_attachment_files"
+      | "pick_download_directory"
+      | "save_cached_media_to_downloads"
+      | "sync_group_message_reply"
+      | "create_group_chat"
+      | "update_group_chat"
+      | "delete_group_chat"
+      | "send_group_message"
+      | "retry_group_message"
+      | "clear_group_messages"
+      | "start_group_new_topic"
+      | "update_group_knowledge"
+      | "append_group_shared_context"
+      | "update_group_workflow"
+      | "stop_group_relay"
+      | "reset_group_thread_binding"
+      | "stop_desktop_control"
+      | "save_prompt_template"
+      | "delete_prompt_template"
+      | "upsert_note"
+      | "delete_note"
+      | "export_note_markdown"
+      | "resolve_ai_note_action"
+      | "undo_ai_note_action"
+      | "translate_text"
+      | "test_reply_notification"
+      | "update_app_settings"
+      | "create_work_order"
+      | "set_work_order_status"
+      | "update_work_order"
+      | "delete_work_order"
+      | "save_home_todo"
+      | "delete_home_todo"
+      | "reorder_home_todos"
+      | "save_activity_prefs"
+      | "save_project_card_prefs"
+      | "update_group_task_card_status"
+      | "run_registry_tool"
+      | "save_calendar_event"
+      | "delete_calendar_event"
+      | "export_full_backup"
+      | "send_system_notification"
+      | "delete_group_file" => Level::Write,
+      // Accounts/cookies, sync destinations & commands, MCP/LocalCli
+      // creation & execution config, computer-use approval, settings
+      // surfaces, backup import, team administration, and anything
+      // unclassified.
+      _ => Level::Admin,
+    };
+    match level {
+      Level::Anonymous => Ok(()),
+      Level::Admin => self.require_team_admin(command).await,
+      Level::Write => self.require_team_write(command).await,
+      Level::Read => {
+        let mut locked = self.inner.lock().await;
+        let actor = actor_of(&locked);
+        if actor == TeamActor::Anonymous {
+          let username = actor_username(&locked);
+          append_denied_audit(
+            &mut locked,
+            &username,
+            &format!("{command}：团队模式未登录无权执行（需先登录）"),
+          );
+          let _ = locked.persist_metadata();
+          return Err(denied_message(actor, command, "需先登录"));
+        }
+        Ok(())
+      }
+    }
+  }
+
+  /// Project-scope gate for group-scoped commands: single-user/admin
+  /// pass; a logged-in non-admin must have the group id in their
+  /// projectIds; anonymous always denied in team mode. `write`
+  /// additionally requires a write-capable role.
+  pub(crate) async fn require_team_project_access(
+    &self,
+    action: &str,
+    group_id: &str,
+    write: bool,
+  ) -> Result<(), String> {
+    let mut locked = self.inner.lock().await;
+    if !locked.store.settings.team_mode_enabled {
+      return Ok(());
+    }
+    let actor = actor_of(&locked);
+    let allowed = match session_user(&locked) {
+      Some(user) if user.role.is_admin() => true,
+      Some(user) => {
+        (!write || actor.can_write())
+          && user.project_ids.iter().any(|p| p == group_id)
+      }
+      None => false,
+    };
+    if allowed {
+      return Ok(());
+    }
+    let username = actor_username(&locked);
+    append_denied_audit(
+      &mut locked,
+      &username,
+      &format!("{action}：{}无权访问该项目群聊", actor.describe()),
+    );
+    let _ = locked.persist_metadata();
+    Err(denied_message(actor, action, "不在授权项目范围内"))
+  }
+
+  /// Whether desktop tools may run for the current actor (team-mode
+  /// readonly/anonymous may not drive the computer at all).
+  pub(crate) async fn team_actor_can_write(&self) -> bool {
+    let locked = self.inner.lock().await;
+    actor_of(&locked).can_write()
+  }
+
+  /// Project scope for bulk reads/exports: None = unrestricted
+  /// (single-user/admin), Some(ids) = only these group ids
+  /// (non-admin; empty for anonymous in team mode).
+  pub(crate) async fn team_project_scope(&self) -> Option<Vec<String>> {
+    let locked = self.inner.lock().await;
+    if !locked.store.settings.team_mode_enabled {
+      return None;
+    }
+    match session_user(&locked) {
+      Some(user) if user.role.is_admin() => None,
+      Some(user) => Some(user.project_ids.clone()),
+      None => Some(Vec::new()),
+    }
+  }
+
+  pub(crate) async fn team_actor_is_admin(&self) -> bool {
+    let locked = self.inner.lock().await;
+    actor_of(&locked).can_administer()
   }
 
   /// Current actor + positions + username, for position checks in
@@ -236,6 +455,23 @@ impl SessionManager {
         .await;
       return Err("该账号已被停用，请联系管理员".to_string());
     }
+    if candidate.server_managed && !server_url.is_empty() {
+      // Server-managed accounts never fall back to a stale local hash:
+      // the server may have disabled/demoted them while unreachable.
+      self
+        .audit_team_event(
+          &clean_username,
+          "login_failed",
+          fallback_note
+            .as_deref()
+            .unwrap_or("服务器托管账号不允许本地回退登录"),
+        )
+        .await;
+      return Err(
+        "该账号由团队服务器托管，服务器不可达时不允许本地回退登录；请确认团队服务器可达后重试"
+          .to_string(),
+      );
+    }
     if candidate.password_hash.trim().is_empty() {
       // Server-managed shadow with no local hash: nothing to verify
       // against locally (server unreachable or not configured).
@@ -308,11 +544,11 @@ impl SessionManager {
         Some(pos) => {
           let user = &mut locked.store.team_users[pos];
           user.role = role;
-          // Server is authoritative for positions when it reports any;
-          // an empty report keeps locally-assigned positions.
-          let server_positions = clean_positions(&auth.positions);
-          if !server_positions.is_empty() {
-            user.positions = server_positions;
+          // A team-aware server (reports a role) is authoritative for
+          // positions, including revoking all of them; only legacy
+          // servers that report no role keep local positions.
+          if !auth.role.trim().is_empty() {
+            user.positions = clean_positions(&auth.positions);
           }
           user.server_managed = true;
           user.server_team_id = auth.team_id.clone();
@@ -443,7 +679,8 @@ impl SessionManager {
     let mirror: Option<MirrorJob>;
     {
       let mut locked = self.inner.lock().await;
-      let bootstrap = locked.store.team_users.is_empty();
+      let bootstrap = locked.store.team_users.is_empty()
+        && !locked.store.settings.team_mode_enabled;
       let actor = actor_of(&locked);
       if !bootstrap && !actor.can_administer() {
         let operator = actor_username(&locked);

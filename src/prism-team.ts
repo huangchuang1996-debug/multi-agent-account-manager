@@ -29,7 +29,8 @@ export function prismEsc(s: string): string {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 // ---------------- 角色 / 群组模板（契约固定命名） ----------------
@@ -510,17 +511,19 @@ return { bound, unbound};
 
 // ---------------- 智能体开团协议（写进建群 sharedContext，总监提示注入点） ----------------
 export const PRISM_AUTO_TEAM_PROTOCOL = [
-"",
+"[prism-auto-team-protocol v1]",
 "总监（lead）接到复杂任务、现有成员不够用时，可在回复中单独一行写开团标记招募专长智能体进群：",
 "[auto-team:岗位1,岗位2|任务摘要]（岗位可用 film/edit/copy/visual/red/social/product/motion/ops 或岗位 id；一次最多招募 4 位）。",
-"系统检测到标记后自动绑号拉人、拆工单并在群里说明加入者与原因，不弹窗确认；额度不足自动换号或减员并明示缺谁。",
+"临时招募单独一行写 [recruit:岗位|原因]。标记必须独占一行、且只能由总监（lead）本人的回复触发；正文/代码块/引用中提及标记不会执行，不要转述或举例标记。",
+"系统检测到标记后自动绑号拉人、拆工单并在群里说明加入者与原因；额度不足自动换号或减员并明示缺谁。",
+"[dismiss-team] 单独一行只会提示真实成员确认解散，系统不会自动删群；解散须由真实成员在界面手动操作。",
 "协作规则：总监拆解并 @ 对应成员派活，成员完成后 @ 总监交接，主审（audit）审结工单；真实成员发消息即优先接管，可在群设置暂停智能体自动派单/招募。",
 "任务完成默认保留为常驻团队；临时招募的成员完成任务后一键退出，招募与退出均有工单记录可审计。",
 ].join("\n");
 
 export function withAutoTeamProtocol(sharedContext: string): string {
 const base = (sharedContext?? "").trim();
-if (base.includes("")) return base;
+if (base.includes("[prism-auto-team-protocol") || base.includes("总监（lead）接到复杂任务")) return base;
 return base? `${base}\n\n${PRISM_AUTO_TEAM_PROTOCOL}`: PRISM_AUTO_TEAM_PROTOCOL;
 }
 
@@ -559,33 +562,62 @@ growth: "growth",
 xhs: "xhs",
 "ops-executor": "ops-executor",
 };
-export function parseAutoTeamMarker(content: string): { positionIds: string[]; summary: string} | null {
-const m = /\[auto-team:([^\]|]+)(?:\|([^\]]*))?\]/i.exec(content?? "");
-if (!m) return null;
-const positionIds = m[1]
-.split(/[,，、\s]+/)
-.map((x) => AUTO_TEAM_ROLE_TO_POSITION[x.trim().toLowerCase()]?? x.trim())
-.filter(Boolean)
-.slice(0, 4);
-if (!positionIds.length) return null;
-return { positionIds: Array.from(new Set(positionIds)), summary: (m[2]?? "").trim()};
+/** 标记必须独占一行（允许首尾空白），且不在代码围栏内；正文/引用/转述中的标记不触发。 */
+function standaloneMarkerLine(content: string, re: RegExp): RegExpExecArray | null {
+  let inFence = false;
+  for (const rawLine of (content ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (/^(```|~~~)/.test(line)) { inFence = !inFence; continue; }
+    if (inFence || !line) continue;
+    const m = re.exec(line);
+    if (m) return m;
+  }
+  return null;
 }
-/** [recruit:岗位|原因] 临时招募标记（总监回复触发）。 */
-export function parseRecruitMarker(content: string): { positionIds: string[]; summary: string } | null {
-  const m = /\[recruit:([^\]|]+)(?:\|([^\]]*))?\]/i.exec(content ?? "");
-  if (!m) return null;
-  const positionIds = m[1]
+function markerPositions(raw: string): string[] {
+  return Array.from(new Set(raw
     .split(/[,，、\s]+/)
     .map((x) => AUTO_TEAM_ROLE_TO_POSITION[x.trim().toLowerCase()] ?? x.trim())
-    .filter(Boolean)
-    .slice(0, 4);
+    .filter(Boolean))).slice(0, 4);
+}
+export function parseAutoTeamMarker(content: string): { positionIds: string[]; summary: string} | null {
+const m = standaloneMarkerLine(content, /^\[auto-team:([^\]|]+)(?:\|([^\]]*))?\]$/i);
+if (!m) return null;
+const positionIds = markerPositions(m[1]);
+if (!positionIds.length) return null;
+return { positionIds, summary: (m[2]?? "").trim()};
+}
+/** [recruit:岗位|原因] 临时招募标记（仅总监回复、单独一行触发）。 */
+export function parseRecruitMarker(content: string): { positionIds: string[]; summary: string } | null {
+  const m = standaloneMarkerLine(content, /^\[recruit:([^\]|]+)(?:\|([^\]]*))?\]$/i);
+  if (!m) return null;
+  const positionIds = markerPositions(m[1]);
   if (!positionIds.length) return null;
-  return { positionIds: Array.from(new Set(positionIds)), summary: (m[2] ?? "").trim() };
+  return { positionIds, summary: (m[2] ?? "").trim() };
 }
-/** [dismiss-team] 解散团队标记（总监回复触发，撤销可重建、历史不恢复）。 */
+/** [dismiss-team] 解散提示标记（仅总监回复、单独一行；只提示真实成员确认，不自动删群）。 */
 export function hasDismissTeamMarker(content: string): boolean {
-  return /\[dismiss-team\]/i.test(content ?? "");
+  return standaloneMarkerLine(content, /^\[dismiss-team\]$/i) !== null;
 }
+/** 模板建群标记（写进 sharedContext）：按模板 id 定位群，不按群名，改名不串群。 */
+export function prismTemplateMark(templateId: string): string {
+  return `[prism-template:${templateId}]`;
+}
+export function groupForTemplate(state: ManagerSnapshot, tpl: TeamTemplate): GroupChatRecord | undefined {
+  const mark = prismTemplateMark(tpl.id);
+  const marked = state.groupChats.filter((g) => (g.sharedContext ?? "").includes(mark));
+  if (marked.length === 1) return marked[0];
+  if (marked.length > 1) return undefined; // 标记被复制到多群时不猜，避免串群
+  // 旧群无标记：仅当群名精确相等且角色集合与模板完全一致、且候选唯一时才认。
+  const want = new Set(tpl.roles.map((r) => r.roleId));
+  const legacy = state.groupChats.filter((g) => {
+    if (g.name !== tpl.name) return false;
+    const have = new Set((g.memberRoles ?? []).map((r) => parsePrismRoleId(r.role)).filter(Boolean));
+    return have.size === want.size && [...want].every((id) => have.has(id));
+  });
+  return legacy.length === 1 ? legacy[0] : undefined;
+}
+
 export function autoTeamDoneMark(msgId: string): string {
 return `[prism-auto-team-done:${msgId}]`;
 }
@@ -1044,7 +1076,10 @@ export class ReplyState {
   private lastSentAt = new Map<string, number>();
   /** 同作用域同内容在途/2 秒内重复触发直接拒绝（防连点重复发送）。 */
   tryBegin(scopeKey: string, content: string): string | null {
-    const key = `${scopeKey}|${content.trim().slice(0, 200)}`;
+    const text = content.trim();
+    let hash = 5381;
+    for (let i = 0; i < text.length; i++) hash = ((hash << 5) + hash + text.charCodeAt(i)) >>> 0;
+    const key = `${scopeKey}|${text.length}|${hash.toString(36)}`;
     if (this.inFlight.has(key)) return null;
     const last = this.lastSentAt.get(key) ?? 0;
     if (Date.now() - last < 2000) return null;
@@ -1082,6 +1117,7 @@ export const prismUi = {
   toolTestResults: {} as Record<string, RunRegistryToolResult>,
   toolTestingId: null as string | null,
   toolIoText: "",
+  toolImportPreview: null as null | { entries: ToolRegistryEntry[]; renamed: string[]; skipped: string[] },
   editingUpstreamId: null as string | null,
   upstreamFormOpen: false,
   upstreamNotice: "",
@@ -1407,8 +1443,18 @@ export function renderToolRegistryTab(state: ManagerSnapshot): string {
         <textarea id="prism-tool-io" class="modal-textarea code" rows="4" placeholder="导出结果或待导入的工具 JSON 数组">${prismEsc(prismUi.toolIoText)}</textarea>
         <div class="skill-editor-actions">
           <button id="prism-tool-export-btn" class="mini-btn" type="button">导出到文本框</button>
-          <button id="prism-tool-import-btn" class="mini-btn primary-text" type="button">从文本框导入</button>
+          <button id="prism-tool-import-btn" class="mini-btn primary-text" type="button">预览导入</button>
         </div>
+        ${prismUi.toolImportPreview ? `<div class="skill-editor-box">
+          <div class="skill-editor-title">导入预览（确认后才写入；导入工具默认停用，需手动启用）</div>
+          ${prismUi.toolImportPreview.entries.length ? prismUi.toolImportPreview.entries.map((e) => `<div class="skill-card-desc"><b>${prismEsc(e.name)}</b> · ${prismEsc(e.kind)} · 命令/地址：${prismEsc(e.command || e.url || "（空）")}${e.argsTemplate.length ? ` ${prismEsc(e.argsTemplate.join(" "))}` : ""}${e.workdir ? ` · 工作目录：${prismEsc(e.workdir)}` : ""}${Object.keys(e.env).length ? ` · 环境变量：${prismEsc(Object.keys(e.env).join(", "))}` : ""} · 可用岗位：${(e.allowedPositions ?? []).length ? prismEsc((e.allowedPositions ?? []).map((id) => teamPositionName(state, id)).join("、")) : "全员"} · 停用</div>`).join("") : `<div class="skill-card-desc">没有可导入的工具。</div>`}
+          ${prismUi.toolImportPreview.renamed.length ? `<div class="modal-hint">id 与现有/内置工具冲突，已改名不覆盖：${prismEsc(prismUi.toolImportPreview.renamed.join("；"))}</div>` : ""}
+          ${prismUi.toolImportPreview.skipped.length ? `<div class="modal-hint">已跳过：${prismEsc(prismUi.toolImportPreview.skipped.join("；"))}</div>` : ""}
+          <div class="skill-editor-actions">
+            <button id="prism-tool-import-cancel-btn" class="mini-btn" type="button">取消导入</button>
+            <button id="prism-tool-import-confirm-btn" class="mini-btn primary-text" type="button" ${prismUi.toolImportPreview.entries.length ? "" : "disabled"}>确认导入 ${prismUi.toolImportPreview.entries.length} 项（默认停用）</button>
+          </div>
+        </div>` : ""}
       </div>` : ""}
     </div>`;
 }
@@ -1503,7 +1549,7 @@ async function createGroupFromTemplate(ctx: PrismCtx, tpl: TeamTemplate): Promis
     }
     await ctx.callCommand("update_group_knowledge", {
       groupId: group.id,
-      sharedContext: withAutoTeamProtocol(group.sharedContext ?? ""),
+      sharedContext: `${withAutoTeamProtocol(group.sharedContext ?? "")}\n${prismTemplateMark(tpl.id)}`,
       sharedSkills: group.sharedSkills ?? [],
       memberRoles: bound.map((b) => ({
         member: b.member,
@@ -1949,38 +1995,101 @@ export function bindPrismEvents(ctx: PrismCtx): void {
     prismUi.toolNotice = "已导出到文本框，可复制保存。";
     ctx.rerender();
   });
-  document.querySelector("#prism-tool-import-btn")?.addEventListener("click", async () => {
+  document.querySelector("#prism-tool-import-btn")?.addEventListener("click", () => {
     prismUi.toolIoText = val("#prism-tool-io");
-    let list: ToolRegistryEntry[] = [];
+    prismUi.toolImportPreview = null;
+    if (prismUi.toolIoText.length > 1024 * 1024) {
+      prismUi.toolNotice = "导入文本超过 1MB，未导入。";
+      ctx.rerender();
+      return;
+    }
+    let list: unknown[] = [];
     try {
       const parsed = JSON.parse(prismUi.toolIoText) as unknown;
       if (!Array.isArray(parsed)) throw new Error("not array");
-      list = parsed as ToolRegistryEntry[];
+      list = parsed;
     } catch {
       prismUi.toolNotice = "导入 JSON 不是工具数组，未导入。";
       ctx.rerender();
       return;
     }
-    let okCount = 0;
-    for (const entry of list) {
-      if (entry && typeof entry.name === "string" && entry.name.trim()) {
-        const normalized: ToolRegistryEntry = {
-          id: entry.id || `tool-${Date.now().toString(36)}-${okCount}`,
-          name: entry.name,
-          kind: entry.kind || "cli",
-          command: entry.command || "",
-          argsTemplate: Array.isArray(entry.argsTemplate) ? entry.argsTemplate : [],
-          url: entry.url || "",
-          workdir: entry.workdir ?? null,
-          env: entry.env && typeof entry.env === "object" ? entry.env : {},
-          timeoutSecs: Number(entry.timeoutSecs) || 120,
-          enabled: entry.enabled !== false,
-          note: entry.note || "",
-        };
-        if (await ctx.callCommand("save_tool_registry_entry", { entry: normalized })) okCount += 1;
-      }
+    if (list.length > 100) {
+      prismUi.toolNotice = `导入条数 ${list.length} 超过上限 100，未导入。`;
+      ctx.rerender();
+      return;
     }
-    prismUi.toolNotice = `导入完成：${okCount}/${list.length} 项已保存。`;
+    const state = ctx.getState();
+    const takenIds = new Set<string>([
+      ...(state?.toolRegistry ?? []).map((x) => x.id),
+      ...PRISM_TOOL_TEMPLATES.map((x) => x.id),
+    ]);
+    const entries: ToolRegistryEntry[] = [];
+    const renamed: string[] = [];
+    const skipped: string[] = [];
+    const validKinds: ToolKind[] = ["cli", "mcp_stdio", "mcp_http"];
+    list.forEach((raw, idx) => {
+      const entry = (raw && typeof raw === "object" ? raw : {}) as Partial<ToolRegistryEntry>;
+      const name = typeof entry.name === "string" ? entry.name.trim() : "";
+      if (!name) { skipped.push(`第 ${idx + 1} 项无名称`); return; }
+      let id = typeof entry.id === "string" && entry.id.trim() ? entry.id.trim() : `tool-${Date.now().toString(36)}-${idx}`;
+      if (takenIds.has(id)) {
+        const next = `${id}-imported-${Date.now().toString(36)}-${idx}`;
+        renamed.push(`${name}：${id} → ${next}`);
+        id = next;
+      }
+      takenIds.add(id);
+      const env: Record<string, string> = {};
+      if (entry.env && typeof entry.env === "object" && !Array.isArray(entry.env)) {
+        for (const [k, v] of Object.entries(entry.env)) {
+          if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+          env[k] = String(v);
+        }
+      }
+      entries.push({
+        id,
+        name: name.slice(0, 60),
+        kind: validKinds.includes(entry.kind as ToolKind) ? (entry.kind as ToolKind) : "cli",
+        command: typeof entry.command === "string" ? entry.command : "",
+        argsTemplate: Array.isArray(entry.argsTemplate) ? entry.argsTemplate.filter((x): x is string => typeof x === "string") : [],
+        url: typeof entry.url === "string" ? entry.url : "",
+        workdir: typeof entry.workdir === "string" && entry.workdir ? entry.workdir : null,
+        env,
+        timeoutSecs: Math.max(1, Math.min(3600, Number(entry.timeoutSecs) || 120)),
+        enabled: false, // 导入默认停用，确认命令无误后手动启用
+        note: typeof entry.note === "string" ? entry.note.slice(0, 200) : "",
+        allowedPositions: Array.isArray(entry.allowedPositions)
+          ? entry.allowedPositions.filter((x): x is string => typeof x === "string" && Boolean(x))
+          : [],
+      });
+    });
+    prismUi.toolImportPreview = { entries, renamed, skipped };
+    prismUi.toolNotice = `已生成导入预览：${entries.length} 项可导入（默认停用），请核对命令后确认。`;
+    ctx.rerender();
+  });
+  document.querySelector("#prism-tool-import-cancel-btn")?.addEventListener("click", () => {
+    prismUi.toolImportPreview = null;
+    prismUi.toolNotice = "已取消导入，未写入任何工具。";
+    ctx.rerender();
+  });
+  document.querySelector("#prism-tool-import-confirm-btn")?.addEventListener("click", async () => {
+    const preview = prismUi.toolImportPreview;
+    if (!preview) return;
+    // 确认时再查 id 冲突（预览期间可能新增同 id 工具），冲突则停下重新预览，不覆盖
+    const state = ctx.getState();
+    const existing = new Set((state?.toolRegistry ?? []).map((x) => x.id));
+    const conflict = preview.entries.find((e) => existing.has(e.id));
+    if (conflict) {
+      prismUi.toolImportPreview = null;
+      prismUi.toolNotice = `工具 id「${conflict.id}」已存在，为避免覆盖已取消导入，请重新预览。`;
+      ctx.rerender();
+      return;
+    }
+    let okCount = 0;
+    for (const entry of preview.entries) {
+      if (await ctx.callCommand("save_tool_registry_entry", { entry })) okCount += 1;
+    }
+    prismUi.toolImportPreview = null;
+    prismUi.toolNotice = `导入完成：${okCount}/${preview.entries.length} 项已保存（默认停用，核对命令后手动启用）。`;
     ctx.rerender();
   });
 

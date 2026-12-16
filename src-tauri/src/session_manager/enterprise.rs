@@ -116,11 +116,23 @@ fn strip_secrets(value: &mut Value, include_secrets: bool) {
         } else if let Some(child) = map.get_mut(&key) {
           strip_secrets(child, include_secrets);
         }
+        // Value-pattern redaction: credentials hiding in innocuously
+        // named fields (URL userinfo/query, known token formats).
+        if !include_secrets {
+          if let Some(Value::String(text)) = map.get_mut(&key) {
+            *text = redact_secrets_text(text);
+          }
+        }
       }
     }
     Value::Array(items) => {
       for item in items {
         strip_secrets(item, include_secrets);
+      }
+    }
+    Value::String(text) => {
+      if !include_secrets {
+        *text = redact_secrets_text(text);
       }
     }
     _ => {}
@@ -198,6 +210,73 @@ fn redact_secrets_text(input: &str) -> String {
   let mut out = String::with_capacity(input.len());
   let mut i = 0usize;
   while i < bytes.len() {
+    // URL userinfo password: scheme://user:pass@host
+    if lower_bytes[i..].starts_with(b"://") {
+      let auth_start = i + 3;
+      let mut auth_end = auth_start;
+      while auth_end < bytes.len()
+        && !matches!(bytes[auth_end], b'/' | b'?' | b'#' | b' ' | b'\t' | b'\n' | b'"' | b'\'')
+      {
+        auth_end += 1;
+      }
+      if let Some(at_rel) = bytes[auth_start..auth_end].iter().rposition(|b| *b == b'@') {
+        let at = auth_start + at_rel;
+        if let Some(colon_rel) = bytes[auth_start..at].iter().position(|b| *b == b':') {
+          out.push_str(&input[i..auth_start + colon_rel + 1]);
+          out.push_str("***");
+          i = at;
+          continue;
+        }
+      }
+    }
+    // Known credential formats, masked whole.
+    let mut masked_known = false;
+    for (prefix, min_tail) in [
+      ("ghp_", 20usize),
+      ("gho_", 20),
+      ("github_pat_", 20),
+      ("xoxb-", 10),
+      ("xoxp-", 10),
+      ("xoxa-", 10),
+      ("xoxr-", 10),
+      ("xoxs-", 10),
+      ("aiza", 20),
+      ("akia", 16),
+    ] {
+      if lower_bytes[i..].starts_with(prefix.as_bytes()) {
+        let mut j = i + prefix.len();
+        while j < bytes.len()
+          && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b'_'))
+        {
+          j += 1;
+        }
+        if j - (i + prefix.len()) >= min_tail {
+          out.push_str(&input[i..i + prefix.len()]);
+          out.push_str("***");
+          i = j;
+          masked_known = true;
+          break;
+        }
+      }
+    }
+    if masked_known {
+      continue;
+    }
+    // JWT (eyJ... . ... . ...)
+    if lower_bytes[i..].starts_with(b"eyj") {
+      let mut j = i;
+      while j < bytes.len()
+        && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b'_' | b'.'))
+      {
+        j += 1;
+      }
+      let token = &input[i..j];
+      if token.matches('.').count() == 2 && token.len() >= 40 {
+        out.push_str("eyJ***");
+        i = j;
+        continue;
+      }
+    }
     // pbkdf2-sha256$iters$salt$hash: mask the whole run.
     if lower_bytes[i..].starts_with(b"pbkdf2") {
       let mut j = i;
@@ -324,15 +403,65 @@ fn resolve_media_path(app_data_dir: &Path, local_path: &str) -> Option<PathBuf> 
     return None;
   }
   let path = Path::new(raw);
-  if path.is_absolute() {
-    return Some(path.to_path_buf());
-  }
   let name = path.file_name()?;
+  // Always resolve inside media_cache by bare filename, even for
+  // absolute values from synced/imported records.
   Some(app_data_dir.join("media_cache").join(name))
 }
 
 fn file_size(path: &Path) -> u64 {
   std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Extra scrub for non-admin exports: execution configuration
+/// (commands/args/workdirs/env) never leaves in a member backup,
+/// even when individual values do not look like secrets.
+fn scrub_member_export(root: &mut Value) {
+  fn blank_execution_fields(value: &mut Value) {
+    match value {
+      Value::Object(map) => {
+        for (key, child) in map.iter_mut() {
+          match key.as_str() {
+            "command" | "workdir" | "workDir" => {
+              if child.is_string() {
+                *child = Value::String(String::new());
+              } else {
+                *child = Value::Null;
+              }
+            }
+            "args" | "argsTemplate" => {
+              *child = Value::Array(Vec::new());
+            }
+            "env" => {
+              if let Value::Object(env) = child {
+                for v in env.values_mut() {
+                  *v = Value::String(String::new());
+                }
+              }
+            }
+            _ => blank_execution_fields(child),
+          }
+        }
+      }
+      Value::Array(items) => {
+        for item in items {
+          blank_execution_fields(item);
+        }
+      }
+      _ => {}
+    }
+  }
+  for key in ["toolRegistry", "externalAgents"] {
+    if let Some(section) = root.get_mut(key) {
+      blank_execution_fields(section);
+    }
+  }
+  if let Some(servers) = root
+    .get_mut("settings")
+    .and_then(|s| s.get_mut("mcpServers"))
+  {
+    blank_execution_fields(servers);
+  }
 }
 
 impl SessionManager {
@@ -449,10 +578,39 @@ impl SessionManager {
     } else {
       self.require_team_write("导出完整备份").await?;
     }
+    let project_scope = self.team_project_scope().await;
+    let (_, _, exporter_username) = self.team_actor_context().await;
     let mut root = {
       let locked = self.inner.lock().await;
       // Full message history, not just the live window.
       let mut group_chats = locked.store.group_chats.clone();
+      if let Some(scope) = &project_scope {
+        group_chats.retain(|g| scope.iter().any(|id| id == &g.id));
+      }
+      let work_orders: Vec<_> = match &project_scope {
+        Some(scope) => locked
+          .store
+          .work_orders
+          .iter()
+          .filter(|o| {
+            o.group_id
+              .as_deref()
+              .is_some_and(|gid| scope.iter().any(|id| id == gid))
+          })
+          .cloned()
+          .collect(),
+        None => locked.store.work_orders.clone(),
+      };
+      let team_users: Vec<_> = match &project_scope {
+        Some(_) => locked
+          .store
+          .team_users
+          .iter()
+          .filter(|u| u.username == exporter_username)
+          .cloned()
+          .collect(),
+        None => locked.store.team_users.clone(),
+      };
       let mut cue_chats = locked.store.cue_direct_chats.clone();
       let _ = locked
         .storage
@@ -465,7 +623,7 @@ impl SessionManager {
         "includeSecrets": include_secrets,
         "teamTemplates": store.team_templates,
         "roleMethods": store.role_methods,
-        "workOrders": store.work_orders,
+        "workOrders": work_orders,
         "prismMembers": store.prism_members,
         "homeTodos": store.home_todos,
         "calendarEvents": store.calendar_events,
@@ -475,13 +633,16 @@ impl SessionManager {
         },
         "toolRegistry": store.tool_registry,
         "gatewayUpstreams": store.gateway_upstreams,
-        "teamUsers": store.team_users,
+        "teamUsers": team_users,
         "externalAgents": store.external_agents,
         "groupChats": group_chats,
         "settings": store.settings,
       })
     };
     strip_secrets(&mut root, include_secrets);
+    if project_scope.is_some() {
+      scrub_member_export(&mut root);
+    }
     let json = serde_json::to_string_pretty(&root)
       .map_err(|e| format!("序列化备份失败：{e}"))?;
     self
@@ -586,8 +747,14 @@ impl SessionManager {
         counts.push(format!("workOrders={}", items.len()));
         upsert_by_id(&mut store.work_orders, items, |o| &o.id);
       }
-      if let Some(items) = prism_members {
+      if let Some(mut items) = prism_members {
         counts.push(format!("prismMembers={}", items.len()));
+        for item in &mut items {
+          item.position_id = item.position_id.trim().to_ascii_lowercase();
+          if !crate::team_accounts::is_known_position(&item.position_id) {
+            item.position_id.clear();
+          }
+        }
         upsert_by_id(&mut store.prism_members, items, |m| &m.id);
         store.prism_members_seeded = true;
       }
@@ -606,6 +773,16 @@ impl SessionManager {
           if item.id.trim().is_empty() {
             continue;
           }
+          // Imported execution config arrives disabled; an admin
+          // reviews command/args/env and re-enables explicitly.
+          item.enabled = false;
+          item.allowed_positions =
+            crate::team_accounts::clean_positions(&item.allowed_positions);
+          if !item.url.trim().is_empty()
+            && crate::prism_team::validate_outbound_url(&item.url).is_err()
+          {
+            item.url.clear();
+          }
           // Preserve live env secrets blanked in a no-secrets backup.
           if let Some(existing) = store.tool_registry.iter().find(|t| t.id == item.id) {
             for (key, value) in item.env.iter_mut() {
@@ -622,6 +799,12 @@ impl SessionManager {
       if let Some(items) = gateway_upstreams {
         counts.push(format!("gatewayUpstreams={}", items.len()));
         for mut item in items {
+          item.enabled = false;
+          if !item.base_url.trim().is_empty()
+            && crate::prism_team::validate_outbound_url(&item.base_url).is_err()
+          {
+            item.base_url.clear();
+          }
           if item.api_key.trim().is_empty() {
             if let Some(existing) =
               store.gateway_upstreams.iter().find(|u| u.id == item.id)
@@ -635,6 +818,20 @@ impl SessionManager {
       if let Some(items) = external_agents {
         counts.push(format!("externalAgents={}", items.len()));
         for mut item in items {
+          // Imported LocalCli agents must not become a persistence
+          // execution path: strip the command until an admin
+          // re-configures it in the UI.
+          if matches!(item.kind, crate::storage::ExternalAgentKind::LocalCli) {
+            item.command.clear();
+            item.args.clear();
+            item.workdir = None;
+            item.enable_computer_use = false;
+          }
+          if !item.base_url.trim().is_empty()
+            && crate::prism_team::validate_outbound_url(&item.base_url).is_err()
+          {
+            item.base_url.clear();
+          }
           if item.api_key.trim().is_empty() {
             if let Some(existing) =
               store.external_agents.iter().find(|a| a.id == item.id)
@@ -660,25 +857,72 @@ impl SessionManager {
             .iter()
             .find(|u| u.id == item.id)
             .or_else(|| store.team_users.iter().find(|u| u.username == item.username))
-            .map(|u| (u.id.clone(), u.password_hash.clone()));
+            .map(|u| {
+              (
+                u.id.clone(),
+                u.password_hash.clone(),
+                u.role,
+                u.server_managed,
+                u.server_team_id.clone(),
+              )
+            });
+          item.positions = crate::team_accounts::clean_positions(&item.positions);
           match local {
-            Some((local_id, local_hash)) => {
+            Some((local_id, local_hash, local_role, server_managed, server_team_id)) => {
               item.id = local_id;
               item.password_hash = local_hash;
+              // No privilege escalation via backup: an existing
+              // user's role can only stay or decrease.
+              fn role_rank(role: crate::storage::TeamRole) -> u8 {
+                match role {
+                  crate::storage::TeamRole::Admin => 2,
+                  crate::storage::TeamRole::Member => 1,
+                  crate::storage::TeamRole::Readonly => 0,
+                }
+              }
+              if role_rank(item.role) > role_rank(local_role) {
+                item.role = local_role;
+              }
+              item.server_managed = server_managed;
+              item.server_team_id = server_team_id;
             }
             None => {
+              if store.team_users.len() >= crate::team_accounts::MAX_TEAM_USERS {
+                continue;
+              }
+              // Brand-new imported users start inert: member role,
+              // disabled, no local password, not server-managed.
               item.password_hash = String::new();
+              item.role = crate::storage::TeamRole::Member;
+              item.disabled = true;
+              item.server_managed = false;
+              item.server_team_id.clear();
             }
           }
           upsert_by_id(&mut store.team_users, vec![item], |u| &u.id);
         }
       }
+      // A backup must not disable/demote the last enabled admin.
+      if previous
+        .team_users
+        .iter()
+        .any(|u| u.role.is_admin() && !u.disabled)
+        && !store
+          .team_users
+          .iter()
+          .any(|u| u.role.is_admin() && !u.disabled)
+      {
+        drop(store);
+        locked.store = previous;
+        return Err("导入会停用/降级最后一名管理员，已拒绝".to_string());
+      }
       if let Some(items) = group_chats {
         counts.push(format!("groupChats={}", items.len()));
-        for incoming in items {
+        for mut incoming in items {
           if incoming.id.trim().is_empty() {
             continue;
           }
+          Self::strip_local_path_markers(&mut incoming.messages);
           match store.group_chats.iter_mut().find(|g| g.id == incoming.id) {
             Some(existing) => {
               // Metadata from the backup; messages merged by id
@@ -739,6 +983,36 @@ impl SessionManager {
         next.team_mode_enabled = store.settings.team_mode_enabled;
         next.team_server_url = store.settings.team_server_url.clone();
         next.webdav.sync_device_id = store.settings.webdav.sync_device_id.clone();
+        // Security-sensitive surfaces never activate from a backup:
+        // execution/remote/sync services arrive disabled and an
+        // existing sync destination cannot be silently redirected.
+        for server in &mut next.mcp_servers {
+          server.enabled = false;
+          if !server.url.trim().is_empty()
+            && crate::prism_team::validate_outbound_url(&server.url).is_err()
+          {
+            server.url.clear();
+          }
+        }
+        for channel in &mut next.im_channels {
+          channel.enabled = false;
+        }
+        next.local_mcp.enabled = false;
+        next.local_gateway.enabled = false;
+        next.local_gateway.allow_lan = false;
+        next.browser_bridge.enabled = false;
+        next.computer_use.enabled = false;
+        next.computer_use.allow_remote_control = false;
+        next.webdav.auto_sync_enabled = false;
+        if !store.settings.webdav.url.trim().is_empty()
+          && next.webdav.url.trim() != store.settings.webdav.url.trim()
+        {
+          next.webdav.url = store.settings.webdav.url.clone();
+          next.webdav.username = store.settings.webdav.username.clone();
+          next.webdav.password = store.settings.webdav.password.clone();
+          next.webdav.auth_token = store.settings.webdav.auth_token.clone();
+          next.webdav.sync_passphrase = store.settings.webdav.sync_passphrase.clone();
+        }
         store.settings = next;
         counts.push("settings=1".to_string());
       }
@@ -768,7 +1042,7 @@ impl SessionManager {
   /// storage error, account page errors, recent failed group
   /// messages and the team audit tail.
   pub async fn export_error_log(&self) -> Result<String, String> {
-    self.require_team_write("导出错误日志").await?;
+    self.require_team_admin("导出错误日志").await?;
     let (app_data_dir, notice, storage_error, account_errors, audit, msg_errors) = {
       let locked = self.inner.lock().await;
       let account_errors: Vec<String> = locked
@@ -925,25 +1199,33 @@ impl SessionManager {
   /// per group). totalBytes = storeBytes + sum(groupBytes); account
   /// browser profiles are not counted.
   pub async fn get_storage_usage(&self) -> Result<StorageUsage, String> {
+    let project_scope = self.team_project_scope().await;
     let (app_data_dir, groups) = {
       let locked = self.inner.lock().await;
       let mut groups = locked.store.group_chats.clone();
+      if let Some(scope) = &project_scope {
+        groups.retain(|g| scope.iter().any(|id| id == &g.id));
+      }
       let mut cue_chats = locked.store.cue_direct_chats.clone();
       let _ = locked
         .storage
         .include_history(&mut groups, &mut cue_chats);
       (locked.app_data_dir.clone(), groups)
     };
-    let store_bytes: u64 = [
+    let store_bytes: u64 = if project_scope.is_some() {
+      0
+    } else {
+      [
       "accounts.db",
       "accounts.db-wal",
       "accounts.db-shm",
       "accounts.json",
       "accounts.json.bak",
     ]
-    .iter()
-    .map(|name| file_size(&app_data_dir.join(name)))
-    .sum();
+      .iter()
+      .map(|name| file_size(&app_data_dir.join(name)))
+      .sum()
+    };
     let mut group_bytes: Vec<GroupStorageUsage> = Vec::with_capacity(groups.len());
     for group in &groups {
       let mut bytes = serde_json::to_vec(&group.messages)
@@ -982,6 +1264,9 @@ impl SessionManager {
     &self,
     group_id: &str,
   ) -> Result<Vec<GroupFileEntry>, String> {
+    self
+      .require_team_project_access("查看群文件", group_id, false)
+      .await?;
     let (app_data_dir, group) = {
       let locked = self.inner.lock().await;
       let mut groups = locked.store.group_chats.clone();
@@ -1024,7 +1309,14 @@ impl SessionManager {
           msg_id: message.id.clone(),
           name,
           url: media.url.clone(),
-          local_path: media.local_path.clone().unwrap_or_default(),
+          // Only the bare cache filename leaves the backend, never
+          // an absolute local path from a synced/imported record.
+          local_path: media
+            .local_path
+            .as_deref()
+            .and_then(|p| Path::new(p).file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default(),
           mime_type: media.mime_type.clone().unwrap_or_default(),
           size_bytes,
           sender_name: message.sender_name.clone(),
@@ -1044,6 +1336,9 @@ impl SessionManager {
     msg_id: &str,
   ) -> Result<ManagerSnapshot, String> {
     self.require_team_write("删除群文件").await?;
+    self
+      .require_team_project_access("删除群文件", group_id, true)
+      .await?;
     {
       let mut locked = self.inner.lock().await;
       if !locked.store.group_chats.iter().any(|g| g.id == group_id) {
@@ -1132,5 +1427,17 @@ mod tests {
     assert!(!redacted.contains("other=def"));
     assert!(!redacted.contains("xyz123"));
     assert!(!redacted.contains("$200000$"));
+
+    // Value-pattern redaction (B-07): credentials in innocuously
+    // named fields / free text.
+    let text2 = "dav https://user:s3cret@dav.example/x ghp_abcdefghijklmnopqrstuvwxyz0123 \
+      jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart";
+    let redacted2 = redact_secrets_text(text2);
+    assert!(!redacted2.contains("s3cret"), "{redacted2}");
+    assert!(!redacted2.contains("abcdefghijklmnopqrstuvwxyz"), "{redacted2}");
+    assert!(!redacted2.contains("signaturepart"), "{redacted2}");
+    let mut value = serde_json::json!({"note": "see https://u:p4ss@h.example"});
+    strip_secrets(&mut value, false);
+    assert!(!value["note"].as_str().unwrap().contains("p4ss"));
   }
 }

@@ -849,6 +849,26 @@ impl SessionManager {
       channel.allowed_senders.push(channel.wechat_user_id.clone());
     }
 
+    // Masked secrets echoed from a redacted snapshot keep live values.
+    if crate::team_accounts::is_secret_mask(&channel.wechat_bot_token)
+      || crate::team_accounts::is_secret_mask(&channel.qq_client_secret)
+    {
+      let locked = self.inner.lock().await;
+      if let Some(existing) = locked
+        .store
+        .settings
+        .im_channels
+        .iter()
+        .find(|c| c.id == channel.id)
+      {
+        if crate::team_accounts::is_secret_mask(&channel.wechat_bot_token) {
+          channel.wechat_bot_token = existing.wechat_bot_token.clone();
+        }
+        if crate::team_accounts::is_secret_mask(&channel.qq_client_secret) {
+          channel.qq_client_secret = existing.qq_client_secret.clone();
+        }
+      }
+    }
     if channel.enabled {
       match channel.kind {
         crate::storage::ImChannelKind::WechatIlink if channel.wechat_bot_token.is_empty() => {

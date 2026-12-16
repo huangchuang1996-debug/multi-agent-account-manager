@@ -1,5 +1,11 @@
 name: Build installers
 
+# Supply-chain pinning policy (M1): third-party actions are pinned to a major
+# version at minimum. TODO: pin every action to a full commit SHA (with the
+# version in a trailing comment) and let Dependabot propose bumps; SHA values
+# must be verified against the action's own repository before pinning.
+# Rust toolchain is pinned to an exact version below (not floating @stable).
+
 on:
   push:
     tags: ["v*"]
@@ -51,16 +57,24 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable # action ref; toolchain version pinned below
         with:
+          toolchain: "1.89.0"
           targets: ${{ matrix.targets }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ./src-tauri -> target
       - run: npm ci
       - name: Fetch sing-box sidecar binaries
+        env:
+          # Expected SHA256 of the pinned upstream release archives.
+          # Set these repository variables from the SagerNet/sing-box release
+          # asset digests; the script refuses to package anything unverified.
+          SING_BOX_SHA256_AARCH64_APPLE_DARWIN: ${{ vars.SING_BOX_SHA256_AARCH64_APPLE_DARWIN }}
+          SING_BOX_SHA256_X86_64_APPLE_DARWIN: ${{ vars.SING_BOX_SHA256_X86_64_APPLE_DARWIN }}
+          SING_BOX_SHA256_X86_64_PC_WINDOWS_MSVC: ${{ vars.SING_BOX_SHA256_X86_64_PC_WINDOWS_MSVC }}
         run: node scripts/fetch-sing-box.mjs --targets ${{ matrix.targets }}
-      - run: npm run tauri -- build ${{ matrix.build }} --config src-tauri/tauri.desktop.conf.json --ci
+      - run: npm run tauri -- build ${{ matrix.build }} --config src-tauri/tauri.desktop.conf.json --ci -- --locked
       - name: Pack macOS DMG and update archive
         if: matrix.name == 'macOS'
         run: |
@@ -129,8 +143,9 @@ jobs:
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
           echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable # action ref; toolchain version pinned below
         with:
+          toolchain: "1.89.0"
           targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
         with:
@@ -152,7 +167,7 @@ jobs:
         run: |
           ok=0
           for attempt in 1 2 3; do
-            if npm run tauri -- android build --debug --apk --ci; then
+            if npm run tauri -- android build --debug --apk --ci -- --locked; then
               ok=1
               break
             fi
@@ -168,7 +183,7 @@ jobs:
         run: |
           ok=0
           for attempt in 1 2 3; do
-            if npm run tauri -- android build --apk --ci; then
+            if npm run tauri -- android build --apk --ci -- --locked; then
               ok=1
               break
             fi
@@ -241,8 +256,9 @@ jobs:
         with:
           go-version: '1.25.x'
           cache-dependency-path: src-tauri/mobile-sing-box/go.sum
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable # action ref; toolchain version pinned below
         with:
+          toolchain: "1.89.0"
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
         with:
@@ -273,6 +289,12 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Gate - distribution copy must not point at the upstream author
+        run: |
+          if grep -rnE 'ldjx7/|ghcr\.io/ldjx7|t\.me/\+MvesIGdQFGxiODk9|1134249277' website README.md README.en.md community.json sync-server/README.md; then
+            echo "::error::Upstream-author distribution reference found; releases must point at the fork only."
+            exit 1
+          fi
       - uses: actions/download-artifact@v7
         with:
           name: macos-universal-dmg
@@ -413,8 +435,8 @@ jobs:
             "$pub_dir/latest.json"
           )
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
-            gh release edit "$RELEASE_TAG" --title "叠号 $RELEASE_TAG" --notes-file "$pub_dir/release-notes.txt"
+            echo "::error::Release $RELEASE_TAG already exists; refusing to overwrite published assets (no --clobber). Bump the tag, or manually delete the release only after verifying asset hashes."
+            exit 1
           else
             extra_args=()
             if [ "${{ github.ref_type }}" != "tag" ]; then

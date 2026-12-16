@@ -112,6 +112,9 @@ pub struct AppState {
   config: ServerConfig,
   ws_clients: Mutex<HashMap<String, Vec<WsClientHandle>>>,
   next_conn_id: AtomicU64,
+  /// Failed auth attempts per key ("login:<user>" / "register:<user>"),
+  /// timestamps in ms, for rate limiting. In-memory only.
+  auth_failures: Mutex<HashMap<String, Vec<i64>>>,
 }
 
 impl AppState {
@@ -213,6 +216,7 @@ impl AppState {
       config,
       ws_clients: Mutex::new(HashMap::new()),
       next_conn_id: AtomicU64::new(1),
+      auth_failures: Mutex::new(HashMap::new()),
     }))
   }
 
@@ -442,14 +446,61 @@ fn normalize_username(raw: &str) -> Result<String, Response> {
 }
 
 fn validate_password(raw: &str) -> Result<&str, Response> {
-  if raw.chars().count() < 6 || raw.len() > 256 {
+  if raw.chars().count() < 10 || raw.len() > 256 {
     return Err(json_error(
       StatusCode::BAD_REQUEST,
       "invalid_password",
-      "密码长度需在 6~256 个字符之间",
+      "密码长度需在 10~256 个字符之间",
     ));
   }
   Ok(raw)
+}
+
+const LOGIN_FAILURE_LIMIT: usize = 10;
+const LOGIN_FAILURE_WINDOW_MS: i64 = 15 * 60 * 1000;
+const REGISTER_FAILURE_LIMIT: usize = 5;
+const REGISTER_FAILURE_WINDOW_MS: i64 = 60 * 60 * 1000;
+
+fn auth_rate_limited(state: &AppState, key: &str, limit: usize, window_ms: i64) -> bool {
+  let now = now_ms() as i64;
+  let mut guard = match state.auth_failures.lock() {
+    Ok(g) => g,
+    Err(_) => return false,
+  };
+  // Bound memory: drop stale keys when the table grows large.
+  if guard.len() > 10_000 {
+    guard.retain(|_, stamps| stamps.iter().any(|t| now - *t < window_ms));
+  }
+  match guard.get_mut(key) {
+    Some(stamps) => {
+      stamps.retain(|t| now - *t < window_ms);
+      stamps.len() >= limit
+    }
+    None => false,
+  }
+}
+
+fn record_auth_failure(state: &AppState, key: &str) {
+  if let Ok(mut guard) = state.auth_failures.lock() {
+    guard
+      .entry(key.to_string())
+      .or_default()
+      .push(now_ms() as i64);
+  }
+}
+
+fn clear_auth_failures(state: &AppState, key: &str) {
+  if let Ok(mut guard) = state.auth_failures.lock() {
+    guard.remove(key);
+  }
+}
+
+fn rate_limited_response() -> Response {
+  json_error(
+    StatusCode::TOO_MANY_REQUESTS,
+    "rate_limited",
+    "尝试次数过多，请稍后再试",
+  )
 }
 
 fn extract_bearer_token(headers: &HeaderMap, query_token: Option<&str>) -> Option<String> {
@@ -730,6 +781,15 @@ async fn register_handler(
     Ok(u) => u,
     Err(resp) => return resp,
   };
+  let register_key = format!("register:{username}");
+  if auth_rate_limited(
+    &state,
+    &register_key,
+    REGISTER_FAILURE_LIMIT,
+    REGISTER_FAILURE_WINDOW_MS,
+  ) {
+    return rate_limited_response();
+  }
   let password = match validate_password(&req.password) {
     Ok(p) => p.to_string(),
     Err(resp) => return resp,
@@ -737,6 +797,7 @@ async fn register_handler(
   if let Some(expected_invite) = &state.config.invite_code {
     let provided = req.invite_code.as_deref().unwrap_or("").trim();
     if !constant_time_eq(provided.as_bytes(), expected_invite.as_bytes()) {
+      record_auth_failure(&state, &register_key);
       return json_error(StatusCode::FORBIDDEN, "invalid_invite_code", "注册邀请码无效");
     }
   }
@@ -837,38 +898,75 @@ async fn login_handler(
     Ok(u) => u,
     Err(resp) => return resp,
   };
-  let conn = match state.db.lock() {
-    Ok(c) => c,
-    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  let login_key = format!("login:{username}");
+  if auth_rate_limited(
+    &state,
+    &login_key,
+    LOGIN_FAILURE_LIMIT,
+    LOGIN_FAILURE_WINDOW_MS,
+  ) {
+    return rate_limited_response();
+  }
+  // Fetch the row, then verify the (deliberately slow) password hash
+  // WITHOUT holding the global DB lock, so a login flood cannot
+  // block every other request.
+  let row: Option<(String, String, Option<String>, Option<String>, i64, String)> = {
+    let conn = match state.db.lock() {
+      Ok(c) => c,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+    };
+    conn
+      .query_row(
+        "SELECT id, password_hash, role, team_id, COALESCE(disabled, 0), COALESCE(positions, '[]') FROM users WHERE username = ?1",
+        params![username],
+        |r| {
+          Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+          ))
+        },
+      )
+      .optional()
+      .ok()
+      .flatten()
   };
-  let row: Option<(String, String, Option<String>, Option<String>, i64, String)> = conn
-    .query_row(
-      "SELECT id, password_hash, role, team_id, COALESCE(disabled, 0), COALESCE(positions, '[]') FROM users WHERE username = ?1",
-      params![username],
-      |r| {
-        Ok((
-          r.get(0)?,
-          r.get(1)?,
-          r.get(2)?,
-          r.get(3)?,
-          r.get(4)?,
-          r.get(5)?,
-        ))
-      },
-    )
-    .optional()
-    .ok()
-    .flatten();
   let Some((user_id, pwd_hash, role, team_id, disabled, positions)) = row else {
+    record_auth_failure(&state, &login_key);
+    // Burn comparable time for unknown users to blunt enumeration.
+    let _ = verify_password(&req.password, "v1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
     return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
   };
   if !verify_password(&req.password, &pwd_hash) {
+    record_auth_failure(&state, &login_key);
     return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
   }
   if disabled != 0 {
     return json_error(StatusCode::FORBIDDEN, "account_disabled", "该账号已被管理员停用");
   }
+  clear_auth_failures(&state, &login_key);
   let role = normalize_role(role.as_deref());
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  // The password may have been reset while we verified outside the
+  // lock; refuse if the stored hash no longer matches what we checked.
+  let current_hash: Option<String> = conn
+    .query_row(
+      "SELECT password_hash FROM users WHERE id = ?1",
+      params![user_id],
+      |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten();
+  if current_hash.as_deref() != Some(pwd_hash.as_str()) {
+    return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
+  }
   // Legacy single-user rows get their team backfilled on login: they
   // found (and admin) a team whose id is their own user id, so all
   // previously synced data stays in scope unchanged.

@@ -1,5 +1,10 @@
 name: Build Sync Server Docker
 
+# Supply-chain pinning policy (M1): actions pinned to a major version at
+# minimum. TODO: pin to full commit SHAs verified against each action's repo,
+# with Dependabot proposing bumps. The image is published under the repository
+# owner's namespace (the fork when run there), never the upstream author's.
+
 on:
   push:
     tags: ["v*"]
@@ -25,7 +30,7 @@ jobs:
     name: Docker (linux/amd64, linux/arm64)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7 # align with release.yml
         with:
           persist-credentials: false
 
@@ -40,10 +45,16 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - id: norm
+        env:
+          INPUT_VERSION_TAG: ${{ inputs.version_tag }}
         run: |
-          raw="${{ inputs.version_tag }}"
+          raw="$INPUT_VERSION_TAG"
           raw="${raw#refs/tags/}"
           raw="$(printf '%s' "$raw" | tr -d '[:space:]')"
+          if [ -n "$raw" ] && ! printf '%s' "$raw" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$'; then
+            echo "::error::version_tag must be a semver tag like v0.6.1"
+            exit 1
+          fi
           semver="${raw#[vV]}"
           echo "raw_tag=$raw" >> "$GITHUB_OUTPUT"
           echo "semver_tag=$semver" >> "$GITHUB_OUTPUT"

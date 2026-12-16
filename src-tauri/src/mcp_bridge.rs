@@ -338,6 +338,7 @@ async fn http_initialize_session(
   cfg: &McpServerConfig,
   url: &str,
 ) -> Result<Option<String>, String> {
+  crate::prism_team::ensure_outbound_host_allowed(url).await?;
   let build_req = |rpc_body: Value, session_id: Option<&str>| {
     let mut req = client
       .post(url)
@@ -402,6 +403,9 @@ async fn http_send_rpc(
   method: &str,
   params: Value,
 ) -> Result<Value, (u16, String)> {
+  crate::prism_team::ensure_outbound_host_allowed(url)
+    .await
+    .map_err(|e| (0u16, e))?;
   let mut req = client
     .post(url)
     .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -1103,7 +1107,16 @@ async fn handle_local_mcp_http(
       let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
       let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
       let cu_settings = mgr.get_computer_use_settings().await;
-      if !cu_settings.enabled {
+      if !mgr.team_actor_can_write().await {
+        json!({
+          "jsonrpc": "2.0",
+          "id": id,
+          "result": {
+            "content": [{ "type": "text", "text": "团队模式下只读/未登录状态不能通过本地 MCP 操控电脑。" }],
+            "isError": true
+          }
+        })
+      } else if !cu_settings.enabled {
         json!({
           "jsonrpc": "2.0",
           "id": id,

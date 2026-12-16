@@ -343,9 +343,18 @@ impl SessionManager {
   pub(super) async fn apply_sync_bundle(
     self: &Arc<Self>,
     app: &AppHandle,
-    payload: crate::sync_bundle::SyncBundlePayload,
+    mut payload: crate::sync_bundle::SyncBundlePayload,
     include_proxy: bool,
   ) -> Result<ImportSyncBundleResponse, String> {
+    for group in &mut payload.group_chats {
+      Self::strip_local_path_markers(&mut group.messages);
+    }
+    for chat in &mut payload.cue_direct_chats {
+      Self::strip_local_path_markers(&mut chat.messages);
+      for topic in &mut chat.archived_topics {
+        Self::strip_local_path_markers(&mut topic.messages);
+      }
+    }
     let mut added_accounts = 0usize;
     let mut updated_accounts = 0usize;
     let mut merged_groups = 0usize;
@@ -1584,7 +1593,11 @@ impl SessionManager {
       next.provider = req_cfg.provider;
       next.url = req_cfg.url.trim().to_string();
       next.username = req_cfg.username.trim().to_string();
-      next.password = req_cfg.password.clone();
+      next.password = if crate::team_accounts::is_secret_mask(&req_cfg.password) {
+        previous.password.clone()
+      } else {
+        req_cfg.password.clone()
+      };
       next.filename = clean_file;
       next.auth_header_name = req_cfg.auth_header_name.trim().to_string();
       next.auth_token = req_cfg.auth_token.trim().to_string();
@@ -1595,7 +1608,7 @@ impl SessionManager {
         .to_string();
       next.slot_id = clean_slot;
       if let Some(pass) = sync_passphrase {
-        if !pass.trim().is_empty() {
+        if !pass.trim().is_empty() && !crate::team_accounts::is_secret_mask(pass) {
           next.sync_passphrase = pass.to_string();
         }
       }
@@ -1694,7 +1707,7 @@ impl SessionManager {
     include_proxy: bool,
   ) -> Result<ImportSyncBundleResponse, String> {
     crate::sync_bundle::validate_cloud_sync_request_config(&cfg, true)?;
-    let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
+    let _ = crate::sync_bundle::validate_existing_sync_passphrase(&passphrase)?;
     let _guard = self.webdav_sync_lock.lock().await;
     let encrypted = crate::sync_bundle::download_cloud_sync_bundle(app, &cfg).await?;
     let payload = crate::sync_bundle::decrypt_sync_bundle(&encrypted, &passphrase)?;
@@ -1745,7 +1758,9 @@ impl SessionManager {
     }
     if auto_sync_enabled {
       crate::sync_bundle::validate_cloud_sync_request_config(&cfg, false)?;
-      let _ = crate::sync_bundle::validate_sync_passphrase(sync_passphrase)?;
+      if !crate::team_accounts::is_secret_mask(sync_passphrase) {
+        let _ = crate::sync_bundle::validate_sync_passphrase(sync_passphrase)?;
+      }
     }
     let clean_file = crate::sync_bundle::normalize_cloud_filename(cfg.filename.as_deref());
     let clean_slot = crate::sync_bundle::normalize_cloud_slot_id(&cfg.slot_id)
@@ -1758,7 +1773,11 @@ impl SessionManager {
       next.provider = cfg.provider;
       next.url = cfg.url.trim().to_string();
       next.username = cfg.username.trim().to_string();
-      next.password = cfg.password;
+      next.password = if crate::team_accounts::is_secret_mask(&cfg.password) {
+        previous.password.clone()
+      } else {
+        cfg.password
+      };
       next.filename = clean_file;
       next.auth_header_name = cfg.auth_header_name.trim().to_string();
       next.auth_token = cfg.auth_token.trim().to_string();
@@ -1772,7 +1791,11 @@ impl SessionManager {
           next.sync_device_id = acct.device_id.clone();
         }
       }
-      next.sync_passphrase = sync_passphrase.to_string();
+      next.sync_passphrase = if crate::team_accounts::is_secret_mask(sync_passphrase) {
+        previous.sync_passphrase.clone()
+      } else {
+        sync_passphrase.to_string()
+      };
       next.auto_sync_enabled = auto_sync_enabled;
       next.auto_pull_on_startup = auto_pull_on_startup;
       next.auto_push_on_auth = auto_push_on_auth;
@@ -2805,7 +2828,21 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       let mut changed = false;
 
-      for event in decoded {
+      for mut event in decoded {
+        match &mut event {
+          crate::self_hosted_sync::SyncEventPayload::GroupUpsert { group } => {
+            Self::strip_local_path_markers(&mut group.messages);
+          }
+          crate::self_hosted_sync::SyncEventPayload::GroupMessageUpsert {
+            message, ..
+          }
+          | crate::self_hosted_sync::SyncEventPayload::DirectMessageUpsert {
+            message, ..
+          } => {
+            Self::strip_local_path_markers(std::slice::from_mut(message));
+          }
+          _ => {}
+        }
         match event {
           crate::self_hosted_sync::SyncEventPayload::GroupUpsert { mut group } => {
             if group.id.trim().is_empty() || group.name.trim().is_empty() {

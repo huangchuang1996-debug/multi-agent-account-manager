@@ -161,6 +161,9 @@ impl SessionManager {
     position: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     self.require_team_write("创建工单").await?;
+    if let Some(gid) = group_id.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+      self.require_team_project_access("创建工单", gid, true).await?;
+    }
     let position = position
       .map(|p| p.trim().to_ascii_lowercase())
       .filter(|p| !p.is_empty());
@@ -263,13 +266,20 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     self.require_team_write("更新工单状态").await?;
     let (actor, positions, username) = self.team_actor_context().await;
-    let (order_position, order_created_by) = {
+    let (order_position, order_created_by, order_group_id) = {
       let locked = self.inner.lock().await;
       match locked.store.work_orders.iter().find(|o| o.id == id) {
-        Some(order) => (order.position.clone(), order.created_by.clone()),
+        Some(order) => (
+          order.position.clone(),
+          order.created_by.clone(),
+          order.group_id.clone(),
+        ),
         None => return Err("工单不存在（可能已被清理）".to_string()),
       }
     };
+    if let Some(gid) = order_group_id.as_deref().filter(|g| !g.trim().is_empty()) {
+      self.require_team_project_access("更新工单状态", gid, true).await?;
+    }
     // SoD (super-ops approval_sod self_approval): creator cannot
     // approve their own order; admin/single-user exempt.
     if status == WorkOrderStatus::Done
@@ -337,6 +347,7 @@ impl SessionManager {
     owner: Option<AccountKey>,
   ) -> Result<ManagerSnapshot, String> {
     self.require_team_write("更新任务卡状态").await?;
+    self.require_team_project_access("更新任务卡状态", group_id, true).await?;
     {
       let mut locked = self.inner.lock().await;
       let Some(group) = locked
@@ -381,8 +392,22 @@ impl SessionManager {
       .map(|w| w.trim().to_string())
       .filter(|w| !w.is_empty());
     entry.allowed_positions = crate::team_accounts::clean_positions(&entry.allowed_positions);
+    if !entry.url.is_empty() {
+      crate::prism_team::validate_outbound_url(&entry.url)?;
+    }
     {
       let mut locked = self.inner.lock().await;
+      // Masked env values echoed from a redacted snapshot keep the
+      // live secret instead of overwriting it with the mask.
+      if let Some(existing) = locked.store.tool_registry.iter().find(|t| t.id == entry.id) {
+        for (key, value) in entry.env.iter_mut() {
+          if crate::team_accounts::is_secret_mask(value) {
+            if let Some(old) = existing.env.get(key) {
+              *value = old.clone();
+            }
+          }
+        }
+      }
       let list = &mut locked.store.tool_registry;
       if let Some(pos) = list.iter().position(|t| t.id == entry.id) {
         list[pos] = entry;
@@ -454,14 +479,16 @@ impl SessionManager {
           };
         }
         let result = crate::prism_team::run_registry_tool(&entry, input).await;
-        if result.ok {
-          self
-            .audit_team_write(
-              "run_registry_tool",
-              &format!("运行注册工具 {}", entry.id),
-            )
-            .await;
-        }
+        self
+          .audit_team_write(
+            "run_registry_tool",
+            &format!(
+              "运行注册工具 {} {}",
+              entry.id,
+              if result.ok { "成功" } else { "失败" }
+            ),
+          )
+          .await;
         result
       }
       None => ToolRunResult {
@@ -483,7 +510,7 @@ impl SessionManager {
     app: &AppHandle,
     mut member: PrismMember,
   ) -> Result<ManagerSnapshot, String> {
-    self.require_team_write("保存成员").await?;
+    self.require_team_admin("保存成员").await?;
     member.id = member.id.trim().to_string();
     if member.id.is_empty() {
       member.id = format!("prism-member-{}", Uuid::new_v4().simple());
@@ -494,6 +521,11 @@ impl SessionManager {
     }
     member.title = member.title.trim().to_string();
     member.position_id = member.position_id.trim().to_ascii_lowercase();
+    if !member.position_id.is_empty()
+      && !crate::team_accounts::is_known_position(&member.position_id)
+    {
+      return Err(format!("未知岗位：{}", member.position_id));
+    }
     member.avatar_char = member.avatar_char.trim().chars().take(8).collect();
     if member.avatar_char.is_empty() {
       member.avatar_char = member
@@ -545,7 +577,7 @@ impl SessionManager {
     app: &AppHandle,
     id: &str,
   ) -> Result<ManagerSnapshot, String> {
-    self.require_team_write("删除成员").await?;
+    self.require_team_admin("删除成员").await?;
     let id = id.trim();
     {
       let mut locked = self.inner.lock().await;
@@ -684,6 +716,42 @@ impl SessionManager {
     status: Option<WorkOrderStatus>,
   ) -> Result<ManagerSnapshot, String> {
     self.require_team_write("编辑工单").await?;
+    {
+      let (actor, positions, username) = self.team_actor_context().await;
+      let (order_group_id, order_position, order_created_by) = {
+        let locked = self.inner.lock().await;
+        match locked.store.work_orders.iter().find(|o| o.id == id) {
+          Some(order) => (
+            order.group_id.clone(),
+            order.position.clone(),
+            order.created_by.clone(),
+          ),
+          None => return Err("工单不存在（可能已被清理）".to_string()),
+        }
+      };
+      if let Some(gid) = order_group_id.as_deref().filter(|g| !g.trim().is_empty()) {
+        self.require_team_project_access("编辑工单", gid, true).await?;
+      }
+      let is_creator = order_created_by.as_deref() == Some(username.as_str())
+        && !username.trim().is_empty();
+      if !actor.is_admin()
+        && !is_creator
+        && !crate::team_accounts::position_matches(actor, &positions, order_position.as_deref())
+      {
+        return Err("该工单不属于本人岗位/创建人，不能编辑（管理员/部门总监豁免）".to_string());
+      }
+      // Reassigning or clearing the position is dispatch: director,
+      // admin, or assigning to one's own position only.
+      if let Some(raw_position) = position.as_deref() {
+        let clean = raw_position.trim().to_ascii_lowercase();
+        let allowed = actor.is_admin()
+          || crate::team_accounts::can_dispatch(actor, &positions)
+          || (!clean.is_empty() && crate::team_accounts::has_position(&positions, &clean));
+        if !allowed {
+          return Err("无派单权限，不能改派/清空工单岗位".to_string());
+        }
+      }
+    }
     // Some("") clears the position; Some(known) assigns; unknown errors.
     let position = match position {
       Some(raw) => {
@@ -770,6 +838,24 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     self.require_team_write("删除工单").await?;
     {
+      let (actor, positions, username) = self.team_actor_context().await;
+      let order = {
+        let locked = self.inner.lock().await;
+        locked.store.work_orders.iter().find(|o| o.id == id).cloned()
+      };
+      if let Some(order) = order {
+        if let Some(gid) = order.group_id.as_deref().filter(|g| !g.trim().is_empty()) {
+          self.require_team_project_access("删除工单", gid, true).await?;
+        }
+        let is_creator = order.created_by.as_deref() == Some(username.as_str())
+          && !username.trim().is_empty();
+        if !actor.is_admin()
+          && !is_creator
+          && !crate::team_accounts::position_matches(actor, &positions, order.position.as_deref())
+        {
+          return Err("该工单不属于本人岗位/创建人，不能删除（管理员/部门总监豁免）".to_string());
+        }
+      }
       let mut locked = self.inner.lock().await;
       locked.store.work_orders.retain(|o| o.id != id);
     }
@@ -849,11 +935,10 @@ impl SessionManager {
       upstream.name = upstream.id.clone();
     }
     upstream.base_url = upstream.base_url.trim().trim_end_matches('/').to_string();
-    if !upstream.base_url.is_empty()
-      && !upstream.base_url.starts_with("http://")
-      && !upstream.base_url.starts_with("https://")
-    {
-      return Err("上游 baseUrl 需以 http:// 或 https:// 开头".to_string());
+    if !upstream.base_url.is_empty() {
+      // Self-configured private/loopback upstreams (local models) are
+      // allowed; cloud metadata / link-local targets are not.
+      crate::prism_team::validate_outbound_url(&upstream.base_url)?;
     }
     upstream.model_map = upstream
       .model_map
@@ -863,6 +948,16 @@ impl SessionManager {
       .collect();
     {
       let mut locked = self.inner.lock().await;
+      if crate::team_accounts::is_secret_mask(&upstream.api_key) {
+        if let Some(existing) = locked
+          .store
+          .gateway_upstreams
+          .iter()
+          .find(|u| u.id == upstream.id)
+        {
+          upstream.api_key = existing.api_key.clone();
+        }
+      }
       let list = &mut locked.store.gateway_upstreams;
       if let Some(pos) = list.iter().position(|u| u.id == upstream.id) {
         list[pos] = upstream;
@@ -900,14 +995,18 @@ impl SessionManager {
   //   test_local_gateway_pool { poolId } -> LocalGatewayPoolTestResult
 
   pub async fn get_local_gateway_status(&self) -> LocalGatewayStatus {
-    self.local_gateway.status()
+    let mut status = self.local_gateway.status();
+    if !self.team_actor_is_admin().await {
+      status.api_key = crate::team_accounts::mask_secret(&status.api_key);
+    }
+    status
   }
 
   pub async fn update_local_gateway_config(
     self: &Arc<Self>,
     app: &AppHandle,
     mut config: LocalGatewayConfig,
-    regenerate_key: bool,
+    mut regenerate_key: bool,
   ) -> Result<LocalGatewayStatus, String> {
     self.require_team_admin("更新本地网关配置").await?;
     if config.port < 1024 {
@@ -920,6 +1019,15 @@ impl SessionManager {
     });
     for pool in &mut config.pools {
       pool.account_keys.retain(|k| !k.trim().is_empty());
+    }
+    if crate::team_accounts::is_secret_mask(&config.api_key) {
+      let locked = self.inner.lock().await;
+      config.api_key = locked.store.settings.local_gateway.api_key.clone();
+    }
+    if config.allow_lan && config.api_key.trim().is_empty() && !regenerate_key {
+      // LAN binding must never run with an empty key; generate one
+      // below instead of persisting an unauthenticated LAN gateway.
+      regenerate_key = true;
     }
     if regenerate_key || config.api_key.trim().is_empty() {
       config.api_key = format!(
@@ -944,6 +1052,15 @@ impl SessionManager {
   }
 
   pub async fn test_local_gateway_pool(&self, pool_id: &str) -> LocalGatewayPoolTestResult {
+    if let Err(err) = self.require_team_admin("测试本地网关").await {
+      return LocalGatewayPoolTestResult {
+        ok: false,
+        account_label: None,
+        reply_preview: None,
+        latency_ms: 0,
+        error: Some(err),
+      };
+    }
     // Make sure the runtime sees the latest stored pools/upstreams even if
     // the gateway was never enabled this session.
     let (config, upstreams) = {

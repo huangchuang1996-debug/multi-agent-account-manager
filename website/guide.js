@@ -28,9 +28,10 @@ socks5://user-session-{session}:pass@us.example.com:1000
 socks5://user-session-{rand}:pass@us.example.com:1000
 http://127.0.0.1:17891-17895`;
 
-  const DOCKER_SYNC_CMD = `docker run -d --name diehao-sync \\
-  -p 8787:8787 -v diehao_sync:/data \\
-  ghcr.io/ldjx7/diehao-sync-server:latest`;
+  const DOCKER_SYNC_CMD = `# 本地构建，不拉预构建镜像（默认仅绑定 127.0.0.1:8787）
+git clone https://github.com/huangchuang1996-debug/multi-agent-account-manager.git
+cd multi-agent-account-manager/sync-server
+docker compose up -d --build`;
 
   const MCP_EXAMPLE = `Local MCP Server Endpoint:
 http://127.0.0.1:<PORT>/mcp
@@ -490,7 +491,7 @@ npx -y @playwright/mcp@latest`;
             subtitle: "毫秒级无感多端同步、图片/视频/文件密文互通，并解锁手机远程控电脑",
             summary: "在「同步 → 云端自动同步」中选择「自建同步服务」（推荐）或「WebDAV」，设置 ≥ 4 位端到端加密口令即可自动同步。",
             bullets: [
-              ["Docker 一键部署：", "使用官方 GHCR 镜像（或克隆仓库 sync-server/ 运行 docker compose up -d）即可拥有私有 WebSocket 实时同步与加密媒体存储。"],
+              ["Docker 本地构建部署：", "克隆 Fork 仓库后在 sync-server/ 运行 docker compose up -d --build（不拉预构建镜像，默认仅绑定 127.0.0.1；公网访问须在前面加 HTTPS 反代）即可拥有私有 WebSocket 实时同步与加密媒体存储。"],
               ["Cloudflare Workers 零服务器部署：", "前往官网下载区点击「一键部署 CF 同步服务」，部署后可在 CF 控制台设置 ALLOW_REGISTER / INVITE_CODE 并绑定自定义域名。"],
               ["配置二维码一键绑设备：", "在一台设备配置好后可生成 maam-cloud-cfg:// 配置二维码，其他电脑和手机扫码即可免手填绑定。"],
               [".maam 加密快照备份：", "切换至「加密备份文件」设置口令导出或导入 .maam 加密包（支持包含代理池与全局笔记本），落盘按只增不删合并。"],
@@ -552,7 +553,7 @@ npx -y @playwright/mcp@latest`;
             subtitle: "Millisecond WebSocket sync, encrypted media transfer & remote Computer Use",
             summary: "Connect a self-hosted sync server or WebDAV under Cloud Auto-Sync with a local passphrase (≥ 4 chars).",
             bullets: [
-              ["Docker One-Liner:", "Run the official GHCR container below for private WebSocket sync & encrypted media storage."],
+              ["Docker local build:", "Clone the fork and run `docker compose up -d --build` in sync-server/ (no prebuilt image is pulled; binds 127.0.0.1 by default — put an HTTPS reverse proxy in front for public access) for private WebSocket sync & encrypted media storage."],
               ["Cloudflare Workers:", "Deploy serverlessly with one click from the Download section and optionally set ALLOW_REGISTER / INVITE_CODE."],
               ["One-Scan Pairing & .maam:", "Generate a maam-cloud-cfg:// QR to pair other devices, or export/import encrypted .maam snapshots."],
             ],
@@ -794,7 +795,7 @@ npx -y @playwright/mcp@latest`;
       copy: "复制",
       copied: "已复制",
       footer_sub: "Multi-Agent Account Manager",
-      footer_community: "交流群",
+      footer_community: "问题反馈",
     },
     en: {
       skip: "Skip to content",
@@ -819,7 +820,7 @@ npx -y @playwright/mcp@latest`;
       copy: "Copy",
       copied: "Copied",
       footer_sub: "Multi-Agent Account Manager",
-      footer_community: "Community",
+      footer_community: "Feedback",
     },
   };
 

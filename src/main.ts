@@ -90,7 +90,6 @@ import type {
   GroupChatMessage,
   GroupChatRecord,
   GroupMemberRole,
-  GroupRelayTemplate,
   GroupRelayTemplateStep,
   GroupSharedSkill,
   GroupTaskCardStatus,
@@ -2318,8 +2317,8 @@ const inFlightGroupApprovals = new Set<string>();
 let snapshotEventSeq = 0;
 
 let snapshot: ManagerSnapshot | null = null;
-let proLicenseStatus: ProLicenseStatusSnapshot | null = null;
-let proPluginAvailable = false;
+const proLicenseStatus: ProLicenseStatusSnapshot | null = null;
+const proPluginAvailable = false; // 本版本无 Pro 插件：不探活、不按错误文案猜测可用性
 let accountAuthOpSeq = 0;
 let hoverPrewarmTimer: number | null = null;
 
@@ -2337,27 +2336,6 @@ function shouldShowOfficialSyncPanel(state: ManagerSnapshot): boolean {
   if (w.provider === "self_hosted" && sameSyncOrigin(w.url, acct.serverUrl)) return true;
   const hasOtherCreds = Boolean(w.authToken?.trim() || w.password?.trim() || w.autoSyncEnabled);
   return !hasOtherCreds;
-}
-
-async function syncProLicenseStatus(syncFromAccount = false): Promise<ProLicenseStatusSnapshot | null> {
-  try {
-    const cmd = syncFromAccount
-      ? "plugin:pro|sync_pro_license_from_account"
-      : "plugin:pro|get_pro_license_status";
-    const status = await invoke<ProLicenseStatusSnapshot>(cmd);
-    proPluginAvailable = true;
-    proLicenseStatus = status;
-    return status;
-  } catch (err) {
-    const msg = String(err || "");
-    if (syncFromAccount && proPluginAvailable) {
-      return proLicenseStatus;
-    }
-    if (!msg.includes("plugin:pro") && !msg.includes("not found") && !msg.includes("unknown")) {
-      proPluginAvailable = true;
-    }
-    return null;
-  }
 }
 
 function isEffectiveAccountPro(state: ManagerSnapshot): boolean {
@@ -3922,20 +3900,9 @@ function renderGroupAvatarGrid(
   return `<div class="wx-group-grid count-${members.length} ${sizeClass}">${cells}</div>`;
 }
 
-async function openCommunityModal(force = false): Promise<void> {
-  await setModal({ kind: "community", loading: true, data: null });
-  try {
-    const data = await invoke<CommunityQrInfo>("get_community_qr", { force });
-    if (modal.kind === "community") {
-      modal = { kind: "community", loading: false, data };
-      rerenderPreservingScroll();
-    }
-  } catch (err) {
-    if (modal.kind === "community") {
-      modal = { kind: "community", loading: false, data: null, error: String(err) };
-      rerenderPreservingScroll();
-    }
-  }
+async function openCommunityModal(_force = false): Promise<void> {
+  // 本地静态说明：不拉取任何远程社群配置，不展示第三方群二维码/群号
+  await setModal({ kind: "community", loading: false, data: null });
 }
 
 function renderAppLogoSvg(className: string): string {
@@ -4143,10 +4110,10 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
                </button>`
             : ""
         }
-        <button id="community-btn" class="wx-rail-util-btn" title="${tHtml("加入 AI 交流群 · QQ 1134249277")}" type="button">
+        <button id="community-btn" class="wx-rail-util-btn" title="${tHtml("项目主页与讨论区（本地静态说明）")}" type="button">
           ${ICON_COMMUNITY}
         </button>
-        <button id="sponsor-btn" class="wx-rail-util-btn" title="${tHtml("Token 赞助 · 支持项目持续维护")}" type="button">
+        <button id="sponsor-btn" class="wx-rail-util-btn" title="${tHtml("关于本版本")}" type="button">
           ${ICON_SPONSOR}
         </button>
         <button id="settings-btn" class="wx-rail-util-btn ${state.globalShortcutError || updateState.result?.hasUpdate ? "has-warn" : ""}" title="${state.globalShortcutError ? escapeHtml(state.globalShortcutError) : t("设置与外观")}" type="button">
@@ -4322,7 +4289,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
           if (!loggedIn) {
             return `<button id="open-account-btn" class="glass-account-pill" title="${tHtml("登录或注册叠号账号")}" type="button"><span class="glass-account-icon">${ICON_ME}</span><span>${tHtml("登录")}</span></button>`;
           }
-          return `<button id="open-account-btn" class="glass-account-pill is-logged-in" title="${tHtml("管理叠号账号：{0}", acctName)}" type="button"><span class="glass-account-avatar">${escapeHtml(initial)}</span><span class="glass-account-name">${escapeHtml(acctName)}</span>${isPro ? `<span class="account-pro-badge">PRO</span>` : ""}</button>`;
+          return `<button id="open-account-btn" class="glass-account-pill is-logged-in" title="${tHtml("管理叠号账号：{0}", escapeHtml(acctName))}" type="button"><span class="glass-account-avatar">${escapeHtml(initial)}</span><span class="glass-account-name">${escapeHtml(acctName)}</span>${isPro ? `<span class="account-pro-badge">PRO</span>` : ""}</button>`;
         })()}
         <button id="sync-btn" class="glass-icon-pill ${syncInd?.dotClass === "online" ? "active" : ""}" title="${escapeHtml(syncInd ? syncInd.tooltip : t("多端加密同步"))}" type="button">${ICON_SYNC}</button>
         ${updateState.result?.hasUpdate ? `<button id="check-update-btn" class="lg-topbar-chip active" title="${tHtml("发现新版本")}" type="button">${tHtml("更新")}</button>` : ""}
@@ -7250,11 +7217,7 @@ async function callCommand(
       (cmd === "import_account_cookies" && modal.kind === "rename") ||
       ((cmd === "create_group_chat" || cmd === "update_group_chat") && modal.kind === "group") ||
       ((cmd === "update_group_knowledge" ||
-        cmd === "reset_group_thread_binding" ||
-        cmd === "plugin:pro|save_group_relay_template" ||
-        cmd === "plugin:pro|delete_group_relay_template" ||
-        cmd === "plugin:pro|update_group_automation" ||
-        cmd === "plugin:pro|trigger_group_daily_report") &&
+        cmd === "reset_group_thread_binding") &&
         modal.kind === "group-knowledge") ||
       ((cmd === "save_team_template" || cmd === "delete_team_template" || cmd === "save_tool_registry_entry" || cmd === "delete_tool_registry_entry" || cmd === "save_gateway_upstream" || cmd === "delete_gateway_upstream" || cmd === "set_work_order_status") &&
         (modal.kind === "brain" || modal.kind === "group")) ||
@@ -7441,7 +7404,7 @@ function renderUpdateModal(): string {
         ${bodyHtml}
         <div class="modal-footer">
           <button id="modal-cancel-btn" class="btn" type="button" ${updateState.installing ? "disabled" : ""}>${tHtml("关闭")}</button>
-          <button id="update-community-btn" class="btn" type="button">${tHtml("交流群")}</button>
+          <button id="update-community-btn" class="btn" type="button">${tHtml("项目主页")}</button>
           ${pageBtn}
           ${primaryBtn}
         </div>
@@ -7490,47 +7453,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     return renderUpdateModal();
   }
   if (modal.kind === "community") {
-    const info = modal.data;
-    const qqQrSrc = info?.qrDataUrl || "/community-qr.jpg";
-    const wechatQrSrc = info?.wechatQrDataUrl || "/community-wechat-qr.jpg";
-    const groupNumber = info?.wechatId || "1134249277";
-    const telegramUrl = info?.telegramUrl || "https://t.me/+MvesIGdQFGxiODk9";
-    const qrBody = modal.loading
-      ? `<div class="community-qr-placeholder"><div class="community-spinner"></div><span>${tHtml("正在获取最新交流群二维码…")}</span></div>`
-      : `
-        <div class="community-qr-grid">
-          <div class="community-qr-item">
-            <div class="community-qr-label">${tHtml("QQ 交流群")}</div>
-            <div class="community-qr-frame"><img src="${escapeHtml(qqQrSrc)}" alt="${tHtml("QQ交流群二维码")}" class="community-qr-img" /></div>
-          </div>
-          <div class="community-qr-item">
-            <div class="community-qr-label">${tHtml("微信交流群")}</div>
-            <div class="community-qr-frame"><img src="${escapeHtml(wechatQrSrc)}" alt="${tHtml("微信交流群二维码")}" class="community-qr-img" /></div>
-          </div>
-        </div>
-      `;
-
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card community-modal-card">
-          <div class="modal-title">${escapeHtml(t(info?.title || "加入「叠号」AI交流群"))}</div>
-          <div class="modal-desc">${escapeHtml(t(info?.subtitle || "问题反馈 · 许愿新 AI 平台适配 · 交流多账号玩法"))}</div>
-          <div class="community-qr-stage">${qrBody}</div>
-          <div class="community-tip-box">${escapeHtml(t(info?.groupTip || "可扫码加入 QQ 群（群号 1134249277）或微信群，也可直接加入 Telegram 群组。"))}</div>
-          <div class="community-wechat-row">
-            <span>${tHtml("QQ 群号：")}<code>${escapeHtml(groupNumber)}</code></span>
-            <button id="community-copy-wechat-btn" class="btn mini-test-btn" data-copy-wechat="${escapeHtml(groupNumber)}" type="button">${tHtml("复制群号")}</button>
-          </div>
-          <div class="community-wechat-row">
-            <span>${tHtml("Telegram 群组：")}</span>
-            <button id="community-open-telegram-btn" class="btn mini-test-btn" data-telegram-url="${escapeHtml(telegramUrl)}" type="button">${tHtml("打开 Telegram 群")}</button>
-            <button id="community-copy-telegram-btn" class="btn mini-test-btn" data-copy-telegram="${escapeHtml(telegramUrl)}" type="button">${tHtml("复制链接")}</button>
-          </div>
-          ${info?.updatedAt ? `<div class="modal-hint">${tHtml("更新时间：{0}", escapeHtml(info.updatedAt))}</div>` : ""}
+          <div class="modal-title">${tHtml("项目主页与讨论区")}</div>
+          <div class="modal-desc">${tHtml("本版本为本地优先的安全加固版，不内置任何第三方社群二维码、群号或即时通讯群链接。")}</div>
+          <div class="community-tip-box">${tHtml("问题反馈与功能讨论请到本项目 Fork 仓库的 GitHub 讨论区；请勿扫描来历不明的群二维码或向陌生收款码付款。")}</div>
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
-            <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/huangchuang1996-debug/multi-agent-account-manager")}" type="button">${tHtml("GitHub 讨论区")}</button>
-            <button id="community-refresh-btn" class="btn primary" type="button" ${modal.loading ? "disabled" : ""}>${modal.loading ? t("刷新中...") : t("刷新二维码")}</button>
+            <button id="community-open-github-btn" class="btn primary" data-github-url="https://github.com/huangchuang1996-debug/multi-agent-account-manager" type="button">${tHtml("GitHub 讨论区")}</button>
           </div>
         </div>
       </div>
@@ -7540,23 +7471,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card sponsor-modal-card">
-          <div class="modal-title">${tHtml("Token 赞助")}</div>
-          <div class="modal-desc">${tHtml("如果「叠号」帮你省下了时间，欢迎赞助一点 AI Token 续命 ☕")}</div>
-          <div class="sponsor-qr-grid">
-            <div class="community-qr-item">
-              <div class="community-qr-label">${tHtml("微信支付")}</div>
-              <div class="community-qr-frame"><img src="/sponsor-wechat.jpg" alt="${tHtml("微信支付二维码")}" class="sponsor-qr-img" /></div>
-            </div>
-            <div class="community-qr-item">
-              <div class="community-qr-label">${tHtml("支付宝")}</div>
-              <div class="community-qr-frame"><img src="/sponsor-alipay.jpg" alt="${tHtml("支付宝二维码")}" class="sponsor-qr-img" /></div>
-            </div>
-            <div class="community-qr-item">
-              <div class="community-qr-label">${tHtml("币安支付")}</div>
-              <div class="community-qr-frame"><img src="/sponsor-binance.png" alt="${tHtml("币安支付二维码")}" class="sponsor-qr-img" /></div>
-            </div>
-          </div>
-          <div class="community-tip-box">${tHtml("开源免费、纯属自愿，感谢每一份支持！")}</div>
+          <div class="modal-title">${tHtml("关于本版本")}</div>
+          <div class="modal-desc">${tHtml("本版本不提供赞助入口，也不展示任何收款二维码。")}</div>
+          <div class="community-tip-box">${tHtml("如有人以本项目名义索要赞助或发送收款码，请勿付款，并到 Fork 仓库核实。")}</div>
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("关闭")}</button>
           </div>
@@ -8631,13 +8548,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   )
                   .join("")}
                 <div class="settings-nav-footer">
-                  <button id="settings-community-btn" class="settings-nav-link" type="button" title="${tHtml("QQ 群 1134249277 · 微信群 · Telegram 群")}">
+                  <button id="settings-community-btn" class="settings-nav-link" type="button" title="${tHtml("项目主页与讨论区（本地静态说明）")}">
                     <span class="settings-nav-link-icon">${ICON_COMMUNITY}</span>
-                    <span>${tHtml("AI 交流群")}</span>
+                    <span>${tHtml("项目主页")}</span>
                   </button>
-                  <button id="settings-sponsor-btn" class="settings-nav-link" type="button" title="${tHtml("微信支付 · 支付宝 · 币安支付")}">
+                  <button id="settings-sponsor-btn" class="settings-nav-link" type="button" title="${tHtml("关于本版本")}">
                     <span class="settings-nav-link-icon">${ICON_SPONSOR}</span>
-                    <span>${tHtml("Token 赞助")}</span>
+                    <span>${tHtml("关于本版本")}</span>
                   </button>
                   <button id="settings-update-btn" class="settings-nav-link" type="button">
                     <span class="settings-nav-link-icon">${ICON_UPDATE}</span>
@@ -10971,8 +10888,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       { label: state.cloudAccount?.loggedIn ? t("管理叠号账号与设备") : t("登录 / 注册叠号账号"), tag: t("账号"), action: "open-account" },
       { label: t("打开外观与毛玻璃设置"), tag: t("设置"), action: "open-appearance" },
       { label: t("切换浅色 / 深色主题"), tag: t("主题"), action: "cycle-theme" },
-      { label: t("加入 AI 交流群"), tag: t("社区"), action: "open-community" },
-      { label: t("Token 赞助支持"), tag: t("赞赏"), action: "open-sponsor" },
+      { label: t("项目主页与讨论区"), tag: t("社区"), action: "open-community" },
+      { label: t("关于本版本"), tag: t("说明"), action: "open-sponsor" },
     ];
     for (const qc of quickCmds) {
       if (!q || qc.label.toLowerCase().includes(q)) {
@@ -12252,16 +12169,16 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
           <button id="community-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_COMMUNITY}</span>
             <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("AI 交流群")}</span>
-              <span class="me-cell-sub">${tHtml("QQ 群 1134249277 · 微信群 · Telegram 群")}</span>
+              <span class="me-cell-label">${tHtml("项目主页")}</span>
+              <span class="me-cell-sub">${tHtml("项目主页与讨论区")}</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
           <button id="sponsor-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_SPONSOR}</span>
             <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("Token 赞助")}</span>
-              <span class="me-cell-sub">${tHtml("微信支付 · 支付宝 · 币安支付")}</span>
+              <span class="me-cell-label">${tHtml("关于本版本")}</span>
+              <span class="me-cell-sub">${tHtml("本版本不提供赞助收款码")}</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
@@ -15271,7 +15188,38 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   `;
 }
 
+let renderErrorShown = false;
 function render(): void {
+  try {
+    renderInner();
+    renderErrorShown = false;
+  } catch (err) {
+    // 错误边界：快照字段畸形等渲染异常不白屏，展示可恢复的降级页
+    if (renderErrorShown) return;
+    renderErrorShown = true;
+    const root = document.querySelector<HTMLElement>("#app");
+    if (!root) return;
+    root.innerHTML = `
+      <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;">
+        <div style="max-width:520px;width:100%;background:var(--wx-panel-bg,#fff);border:1px solid var(--wx-border,rgba(0,0,0,0.12));border-radius:14px;padding:22px 24px;">
+          <div style="font-size:16px;font-weight:700;margin-bottom:8px;">${tHtml("页面渲染出错，已停止显示以避免数据错位")}</div>
+          <div style="font-size:12.5px;color:var(--wx-text-sub,#666);line-height:1.55;margin-bottom:12px;">${tHtml("本地数据未被修改。可先重试渲染，仍失败请重启应用；若刚导入/同步过数据，请检查数据完整性。")}</div>
+          <pre style="margin:0 0 14px;padding:10px 12px;border-radius:8px;background:rgba(220,38,38,0.08);color:#b91c1c;font-size:12px;white-space:pre-wrap;word-break:break-word;">${escapeHtml(String(err))}</pre>
+          <div style="display:flex;gap:8px;justify-content:flex-end;">
+            <button id="render-retry-btn" class="btn" type="button">${tHtml("重试渲染")}</button>
+            <button id="render-reload-btn" class="btn primary" type="button">${tHtml("重启应用界面")}</button>
+          </div>
+        </div>
+      </div>`;
+    document.getElementById("render-retry-btn")?.addEventListener("click", () => {
+      renderErrorShown = false;
+      render();
+    });
+    document.getElementById("render-reload-btn")?.addEventListener("click", () => window.location.reload());
+  }
+}
+
+function renderInner(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
   document.documentElement.dataset.platform = snapshot.platform;
@@ -15966,6 +15914,12 @@ function bindGroupMessageRegionEvents(
       try {
         const uploadAttachments = await rebuildAttachmentsFromMessageMedia(msg.media);
         if (!msg.content.trim() && uploadAttachments.length === 0) return;
+        const resendGuard = new ScopeGuard();
+        resendGuard.capture({ kind: "group", groupId: gid });
+        if (!snapshot?.activeGroupId || !resendGuard.verify({ kind: "group", groupId: snapshot.activeGroupId })) {
+          if (snapshot) snapshot.notice = t("已切换群聊，为防串号已取消重发");
+          return;
+        }
         const validTargets = (msg.targets ?? []).filter((t) =>
           activeGroup.members.some((m) => sameAccountKey(m, t))
         );
@@ -16176,8 +16130,27 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       rerenderPreservingScroll();
     },
     openChats: () => { changeDesktopTab("chats"); syncDesktopOverlayActive(); rerenderPreservingScroll(); },
+    openDirect: (account, memberName) => {
+      viewMode = "provider";
+      changeDesktopTab("chats");
+      syncDesktopOverlayActive();
+      void callCommand("switch_account", { providerId: account.providerId, uuid: account.uuid }, null)
+        .then((ok) => {
+          if (ok) showInlineNotice(t("已打开与「{0}」的单聊", memberName));
+          rerenderPreservingScroll();
+        });
+      rerenderPreservingScroll();
+    },
     dispatchToGroup: async (groupId, content) => {
+      const guard = new ScopeGuard();
+      guard.capture({ kind: "group", groupId });
       await callCommand("select_group_chat", { groupId });
+      // 防串号：选中群必须与目标群 id 一致才发送
+      if (!snapshot?.activeGroupId || !guard.verify({ kind: "group", groupId: snapshot.activeGroupId })) {
+        showInlineNotice(t("目标群已切换，为防串号已取消派活"));
+        rerenderPreservingScroll();
+        return false;
+      }
       const ok = await callCommand("send_group_message", {
         groupId, content, targetMembers: null, autoChannels: null, replyToId: null,
       });
@@ -16232,8 +16205,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     await setModal(nextModal);
     if (loggedIn) {
       const opSeq = accountAuthOpSeq;
-      await syncProLicenseStatus(true);
-      if (opSeq !== accountAuthOpSeq) return;
       try {
         const res = await invoke<CloudAccountDevicesResponse>("account_list_devices");
         const freshSnap = await invoke<ManagerSnapshot>("get_manager_state");
@@ -16253,15 +16224,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           render();
         }
       }
-    } else {
-      const opSeq = accountAuthOpSeq;
-      const prevProSig = JSON.stringify(proLicenseStatus ?? null);
-      void syncProLicenseStatus(false).then((nextPro) => {
-        if (opSeq !== accountAuthOpSeq || (modal as ModalMode) !== nextModal) return;
-        if (JSON.stringify(nextPro ?? null) !== prevProSig) {
-          render();
-        }
-      });
     }
   };
 
@@ -17357,38 +17319,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     drawerTaskDeliverableDraft = (ev.currentTarget as HTMLInputElement).value;
   });
 
-  document.querySelector("#drawer-task-create-submit-btn")?.addEventListener("click", async () => {
-    const gid = state.activeGroupId;
-    if (!gid || !drawerTaskTitleDraft.trim()) {
-      if (snapshot) {
-        snapshot = { ...snapshot, notice: t("请填写任务卡标题") };
-        rerenderPreservingScroll();
-      }
-      return;
-    }
-    let owner: AccountKey | null = null;
-    const sep = drawerTaskOwnerDraft.indexOf("::");
-    if (sep > 0) {
-      owner = {
-        providerId: drawerTaskOwnerDraft.slice(0, sep) as ProviderId,
-        uuid: drawerTaskOwnerDraft.slice(sep + 2),
-      };
-    }
-    const ok = await callCommand("plugin:pro|upsert_group_task_card", {
-      groupId: gid,
-      cardId: null,
-      title: drawerTaskTitleDraft.trim(),
-      owner,
-      stepLabel: drawerTaskStepDraft.trim() || null,
-      deliverablePath: drawerTaskDeliverableDraft.trim() || null,
-    });
-    if (ok) {
-      drawerTaskTitleDraft = "";
-      drawerTaskStepDraft = "";
-      drawerTaskDeliverableDraft = "";
-      drawerTaskFormOpen = false;
-      rerenderPreservingScroll();
-    }
+  document.querySelector("#drawer-task-create-submit-btn")?.addEventListener("click", () => {
+    showInlineNotice(t("该功能在此版本不可用（无 Pro 插件）"));
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-task-filter]").forEach((btn) => {
@@ -17425,29 +17357,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-save-task-template-id]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const gid = state.activeGroupId;
-      const cid = btn.dataset.saveTaskTemplateId;
-      if (!gid || !cid) return;
-      const ok = await callCommand("plugin:pro|save_task_as_relay_template", {
-        groupId: gid,
-        cardId: cid,
-        templateName: null,
-      });
-      if (ok && snapshot) {
-        snapshot = { ...snapshot, notice: t("已将接力链路保存为模板") };
-        rerenderPreservingScroll();
-      }
-    });
+    btn.addEventListener("click", () => showInlineNotice(t("该功能在此版本不可用（无 Pro 插件）")));
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-delete-task-card-id]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const gid = state.activeGroupId;
-      const cid = btn.dataset.deleteTaskCardId;
-      if (!gid || !cid) return;
-      await callCommand("plugin:pro|delete_group_task_card", { groupId: gid, cardId: cid });
-    });
+    btn.addEventListener("click", () => showInlineNotice(t("该功能在此版本不可用（无 Pro 插件）")));
   });
 
   document.querySelector("#drawer-group-export-btn")?.addEventListener("click", () => {
@@ -17521,30 +17435,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void openCommunityModal(false);
   });
 
-  document.querySelector("#community-refresh-btn")?.addEventListener("click", () => {
-    if (modal.kind === "community" && !modal.loading) {
-      void openCommunityModal(true);
-    }
-  });
 
-  document.querySelector("#community-copy-wechat-btn")?.addEventListener("click", (ev) => {
-    const btn = ev.currentTarget as HTMLButtonElement;
-    const wechatId = btn.dataset.copyWechat ?? "";
-    void copyTextWithFlash(wechatId, btn, t("已复制群号"));
-  });
+  
 
-  document.querySelector("#community-copy-telegram-btn")?.addEventListener("click", (ev) => {
-    const btn = ev.currentTarget as HTMLButtonElement;
-    const telegramUrl = btn.dataset.copyTelegram ?? "";
-    void copyTextWithFlash(telegramUrl, btn, t("已复制链接"));
-  });
-
-  document.querySelector("#community-open-telegram-btn")?.addEventListener("click", async (ev) => {
-    const url = (ev.currentTarget as HTMLButtonElement).dataset.telegramUrl;
-    if (!url) return;
-    await invoke("open_external_url", { url }).catch(() => {});
-  });
-
+  
   document.querySelector("#community-open-github-btn")?.addEventListener("click", async (ev) => {
     const url = (ev.currentTarget as HTMLButtonElement).dataset.githubUrl;
     if (!url) return;
@@ -18000,6 +17894,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       try {
         const uploadAttachments = await rebuildAttachmentsFromMessageMedia(msg.media);
         if (!msg.content.trim() && uploadAttachments.length === 0) return;
+        const resendGuard = new ScopeGuard();
+        resendGuard.capture({ kind: "group", groupId: gid });
+        if (!snapshot?.activeGroupId || !resendGuard.verify({ kind: "group", groupId: snapshot.activeGroupId })) {
+          if (snapshot) snapshot.notice = t("已切换群聊，为防串号已取消重发");
+          return;
+        }
         const validTargets = (msg.targets ?? []).filter((t) =>
           activeGroup.members.some((m) => sameAccountKey(m, t))
         );
@@ -18559,7 +18459,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       groupReplyToMsgId[gid] = null;
       render();
       restoreScrollPosition();
-      if (snapshot?.activeGroupId && !prismGuard.verify({ kind: "group", groupId: snapshot.activeGroupId })) {
+      if (!snapshot?.activeGroupId || !prismGuard.verify({ kind: "group", groupId: snapshot.activeGroupId })) {
         showInlineNotice(t("已切换群聊，为防串号已取消发送，草稿已恢复"));
         return;
       }
@@ -19359,7 +19259,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         });
         if (opSeq !== accountAuthOpSeq) return;
         syncViewModeFromSnapshot(snapshot);
-        await syncProLicenseStatus(true);
         if (opSeq !== accountAuthOpSeq) return;
         if (modal === cur) {
           cur.password = "";
@@ -19453,68 +19352,23 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const opSeq = accountAuthOpSeq;
       cur.error = undefined;
       cur.hint = undefined;
-      void syncProLicenseStatus(true).then(() => {
-        if (opSeq === accountAuthOpSeq && modal === cur) {
-          return refreshAccountDevicesInModal(cur);
-        }
-        return undefined;
-      });
-    });
-
-    document.querySelector("#account-pro-activate-btn")?.addEventListener("click", async () => {
-      const cur = modal;
-      if (cur.kind !== "account" || cur.proBusy) return;
-      const code = cur.proCode.trim();
-      if (!code) {
-        cur.error = t("请输入 Pro 兑换码或授权码");
-        render();
-        return;
-      }
-      cur.proBusy = true;
-      cur.error = undefined;
-      cur.hint = undefined;
-      render();
-      try {
-        proLicenseStatus = await invoke<ProLicenseStatusSnapshot>("plugin:pro|activate_pro_license", {
-          token: code,
-        });
-        proPluginAvailable = true;
-        snapshot = await invoke<ManagerSnapshot>("account_refresh_profile");
-        if (modal === cur) {
-          cur.proCode = "";
-          cur.hint = t("Pro 会员授权激活成功");
-          await refreshAccountDevicesInModal(cur);
-        }
-      } catch (err) {
-        if (modal === cur) cur.error = String(err);
-      } finally {
-        if (modal === cur) {
-          cur.proBusy = false;
-          render();
-        }
+      if (opSeq === accountAuthOpSeq && modal === cur) {
+        void refreshAccountDevicesInModal(cur);
       }
     });
 
-    document.querySelector("#account-pro-unbind-btn")?.addEventListener("click", async () => {
+    document.querySelector("#account-pro-activate-btn")?.addEventListener("click", () => {
       const cur = modal;
-      if (cur.kind !== "account" || cur.proBusy) return;
-      cur.proBusy = true;
-      cur.error = undefined;
-      cur.hint = undefined;
+      if (cur.kind !== "account") return;
+      cur.error = t("该功能在此版本不可用（无 Pro 插件）");
       render();
-      try {
-        proLicenseStatus = await invoke<ProLicenseStatusSnapshot>("plugin:pro|clear_pro_license");
-        if (modal === cur) {
-          cur.hint = t("已解除本机授权绑定");
-        }
-      } catch (err) {
-        if (modal === cur) cur.error = String(err);
-      } finally {
-        if (modal === cur) {
-          cur.proBusy = false;
-          render();
-        }
-      }
+    });
+
+    document.querySelector("#account-pro-unbind-btn")?.addEventListener("click", () => {
+      const cur = modal;
+      if (cur.kind !== "account") return;
+      cur.error = t("该功能在此版本不可用（无 Pro 插件）");
+      render();
     });
 
     document.querySelector("#account-open-sync-btn")?.addEventListener("click", async () => {
@@ -19563,7 +19417,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       try {
         snapshot = await invoke<ManagerSnapshot>("account_logout");
         syncViewModeFromSnapshot(snapshot);
-        await syncProLicenseStatus(false);
         if (modal === cur) {
           cur.devices = null;
           cur.password = "";
@@ -20414,6 +20267,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const inputEl = ev.currentTarget as HTMLInputElement;
     const file = inputEl.files?.[0];
     if (!file) return;
+    if (file.size > 50 * 1024 * 1024) {
+      cur.error = t("备份文件超过 50MB 上限，未读入");
+      render();
+      return;
+    }
     try {
       const text = await file.text();
       if (modal !== cur) return;
@@ -21453,6 +21311,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         try {
           const uploadAttachments = await rebuildAttachmentsFromMessageMedia(msg.media);
           if (!msg.content.trim() && uploadAttachments.length === 0) return;
+          const resendGuard = new ScopeGuard();
+          resendGuard.capture({ kind: "direct", providerId: activeDirectPid, uuid: activeCueUuid });
+          const curAcc = snapshot?.activeAccount;
+          if (!curAcc || !resendGuard.verify({ kind: "direct", providerId: curAcc.providerId, uuid: curAcc.uuid })) {
+            cueStageError = t("已切换账号，为防串号已取消重发");
+            return;
+          }
           snapshot = await invoke<ManagerSnapshot>("send_direct_message", {
             providerId: activeDirectPid,
             uuid: activeCueUuid,
@@ -21930,7 +21795,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       rerenderPreservingScroll();
       try {
         const curAcc = snapshot?.activeAccount;
-        if (curAcc && !prismGuard.verify({ kind: "direct", providerId: curAcc.providerId, uuid: curAcc.uuid })) {
+        if (!curAcc || !prismGuard.verify({ kind: "direct", providerId: curAcc.providerId, uuid: curAcc.uuid })) {
           cueStageError = t("已切换账号，为防串号已取消发送，草稿已保留");
           return;
         }
@@ -23289,6 +23154,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (currentModal.kind !== "add" || currentModal.saving) return;
     const files = Array.from((ev.currentTarget as HTMLInputElement).files ?? []);
     if (files.length === 0) return;
+    if (files.length > 100 || files.some((f) => f.size > 5 * 1024 * 1024)
+      || files.reduce((sum, f) => sum + f.size, 0) > 20 * 1024 * 1024) {
+      currentModal.error = t("批量 Cookie 文件过多或过大（最多 100 个、单文件 5MB、总计 20MB），未读入");
+      render();
+      return;
+    }
     const loaded: BatchCookieItemDraft[] = [];
     for (const f of files) {
       const text = await f.text();
@@ -23742,40 +23613,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.tplStepsDraft = g.members[0] ? [{ member: { ...g.members[0] }, stagePrompt: "", expectedDeliverable: "" }] : [];
     render();
   });
-  document.querySelector("#modal-tpl-save-btn")?.addEventListener("click", async () => {
+  document.querySelector("#modal-tpl-save-btn")?.addEventListener("click", () => {
     const cur = modal;
-    if (cur.kind !== "group-knowledge" || cur.saving) return;
-    if (!cur.tplNameDraft.trim()) {
-      cur.error = t("请填写接力模板名称");
-      render();
-      return;
-    }
-    cur.saving = true;
-    cur.error = undefined;
+    if (cur.kind !== "group-knowledge") return;
+    cur.error = t("该功能在此版本不可用（无 Pro 插件）");
     render();
-    try {
-      const ok = await callCommand("plugin:pro|save_group_relay_template", {
-        groupId: cur.group.id,
-        template: {
-          id: cur.editingTemplateId ?? "",
-          name: cur.tplNameDraft.trim(),
-          description: cur.tplDescDraft.trim(),
-          steps: cur.tplStepsDraft,
-          createdAtMs: 0,
-          updatedAtMs: 0,
-        } satisfies GroupRelayTemplate,
-      });
-      if (ok && modal === cur) {
-        const g = state.groupChats.find((x) => x.id === cur.group.id) ?? cur.group;
-        cur.editingTemplateId = null;
-        cur.tplNameDraft = "";
-        cur.tplDescDraft = "";
-        cur.tplStepsDraft = g.members[0] ? [{ member: { ...g.members[0] }, stagePrompt: "", expectedDeliverable: "" }] : [];
-      }
-    } finally {
-      cur.saving = false;
-      if (modal === cur) render();
-    }
   });
   document.querySelectorAll<HTMLButtonElement>("[data-edit-relay-tpl-id]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -23793,19 +23635,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
   document.querySelectorAll<HTMLButtonElement>("[data-delete-relay-tpl-id]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       const cur = modal;
-      if (cur.kind !== "group-knowledge" || cur.saving) return;
-      const tid = btn.dataset.deleteRelayTplId;
-      if (!tid) return;
-      cur.saving = true;
+      if (cur.kind !== "group-knowledge") return;
+      cur.error = t("该功能在此版本不可用（无 Pro 插件）");
       render();
-      try {
-        await callCommand("plugin:pro|delete_group_relay_template", { groupId: cur.group.id, templateId: tid });
-      } finally {
-        cur.saving = false;
-        if (modal === cur) render();
-      }
     });
   });
 
@@ -23836,20 +23670,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector<HTMLInputElement>("#modal-auto-report-brain")?.addEventListener("change", (ev) => {
     if (modal.kind === "group-knowledge") modal.autoDraft.dailyReportUseBrain = (ev.currentTarget as HTMLInputElement).checked;
   });
-  document.querySelector("#modal-trigger-daily-report-btn")?.addEventListener("click", async () => {
+  document.querySelector("#modal-trigger-daily-report-btn")?.addEventListener("click", () => {
     const cur = modal;
-    if (cur.kind !== "group-knowledge" || cur.saving) return;
-    cur.saving = true;
+    if (cur.kind !== "group-knowledge") return;
+    cur.error = t("该功能在此版本不可用（无 Pro 插件）");
     render();
-    try {
-      const ok = await callCommand("plugin:pro|trigger_group_daily_report", { groupId: cur.group.id });
-      if (ok && snapshot) {
-        snapshot = { ...snapshot, notice: t("已生成今日汇报并写入群聊") };
-      }
-    } finally {
-      cur.saving = false;
-      if (modal === cur) render();
-    }
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-reset-thread-provider]").forEach((btn) => {
@@ -24973,62 +24798,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const timezone = currentModal.timezoneDraft.trim();
 
       if (currentModal.kind === "add" && currentModal.batchMode) {
-        const items = parseBatchCookieItems(
-          currentModal.batchTextDraft ?? "",
-          currentModal.batchFiles ?? []
-        );
-        if (items.length === 0) {
-          currentModal.error = t("请先粘贴批量 Cookie 或选择 Cookie 文件");
-          render();
-          return;
-        }
-        if (items.length > 100) {
-          currentModal.error = t("单次批量导入最多支持 100 个账号");
-          render();
-          return;
-        }
-        currentModal.error = undefined;
-        currentModal.batchResult = null;
-        currentModal.saving = true;
+        currentModal.error = t("该功能在此版本不可用（无 Pro 插件）");
         render();
-        const proxyViaRelay = supportsProxy && !proxyPoolId ? Boolean(currentModal.proxyViaRelayDraft) : undefined;
-        let done = false;
-        try {
-          const res = await invoke<BatchImportAccountsUiResult & { snapshot: ManagerSnapshot }>(
-            "plugin:pro|batch_import_accounts",
-            {
-              providerId: currentModal.providerId,
-              items,
-              proxyUrl: proxyUrl ?? "",
-              timezone,
-              proxyPoolId: proxyPoolId || undefined,
-              proxyPoolNodeId: proxyPoolNodeId || undefined,
-              proxyViaRelay,
-            }
-          );
-          snapshot = res.snapshot;
-          syncViewModeFromSnapshot(snapshot);
-          currentModal.batchResult = {
-            total: res.total,
-            succeeded: res.succeeded,
-            failed: res.failed,
-            results: res.results,
-          };
-          done = res.failed === 0;
-        } catch (err) {
-          currentModal.error = String(err);
-        } finally {
-          currentModal.saving = false;
-          if (modal === currentModal) {
-            render();
-            if (!done) {
-              document.querySelector("#modal-error-box")?.scrollIntoView({ block: "nearest" });
-            }
-          }
-        }
-        if (done && modal === currentModal) {
-          await setModal({ kind: "none" });
-        }
         return;
       }
 
@@ -25248,29 +25019,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       render();
       let saved = false;
       try {
-        if (hasProExtensions() && hasTemplateDraft) {
-          const tplOk = await callCommand("plugin:pro|save_group_relay_template", {
-            groupId: currentModal.group.id,
-            template: {
-              id: currentModal.editingTemplateId ?? "",
-              name: currentModal.tplNameDraft.trim(),
-              description: currentModal.tplDescDraft.trim(),
-              steps: currentModal.tplStepsDraft,
-              createdAtMs: 0,
-              updatedAtMs: 0,
-            } satisfies GroupRelayTemplate,
-          });
-          if (!tplOk) {
-            return;
-          }
-          if (modal === currentModal) {
-            const g = state.groupChats.find((x) => x.id === currentModal.group.id) ?? currentModal.group;
-            currentModal.editingTemplateId = null;
-            currentModal.tplNameDraft = "";
-            currentModal.tplDescDraft = "";
-            currentModal.tplStepsDraft = g.members[0] ? [{ member: { ...g.members[0] }, stagePrompt: "", expectedDeliverable: "" }] : [];
-          }
-        }
         const knowledgeOk = await callCommand("update_group_knowledge", {
           groupId: currentModal.group.id,
           sharedContext: currentModal.contextDraft.trim(),
@@ -25288,33 +25036,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (!knowledgeOk) {
           return;
         }
-        if (hasProExtensions()) {
-          const latestGroup =
-            state.groupChats.find((x) => x.id === currentModal.group.id) ?? currentModal.group;
-          const origAuto = latestGroup.automation;
-          const nextAuto = currentModal.autoDraft;
-          const autoChanged =
-            nextAuto.stallRemindEnabled !== Boolean(origAuto?.stallRemindEnabled) ||
-            nextAuto.stallRemindMins !== (origAuto?.stallRemindMins ?? 30) ||
-            nextAuto.stallEscalateMins !== (origAuto?.stallEscalateMins ?? 30) ||
-            nextAuto.dndEnabled !== Boolean(origAuto?.dndEnabled) ||
-            nextAuto.dndStart !== (origAuto?.dndStart ?? "23:00") ||
-            nextAuto.dndEnd !== (origAuto?.dndEnd ?? "08:00") ||
-            nextAuto.dailyReportEnabled !== Boolean(origAuto?.dailyReportEnabled) ||
-            nextAuto.dailyReportTime !== (origAuto?.dailyReportTime ?? "20:00") ||
-            nextAuto.dailyReportUseBrain !== Boolean(origAuto?.dailyReportUseBrain) ||
-            nextAuto.dailyReportPushIm !== Boolean(origAuto?.dailyReportPushIm);
-          if (currentModal.tab === "automation" || autoChanged) {
-            saved = await callCommand("plugin:pro|update_group_automation", {
-              groupId: currentModal.group.id,
-              automation: currentModal.autoDraft,
-            });
-          } else {
-            saved = true;
-          }
-        } else {
-          saved = true;
-        }
+        saved = true;
       } finally {
         currentModal.saving = false;
         if (modal === currentModal && !saved) {
@@ -26793,19 +26515,6 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  void listen<ProLicenseStatusSnapshot>("pro-license-updated", (event) => {
-    const prevSig = JSON.stringify(proLicenseStatus ?? null);
-    const nextSig = JSON.stringify(event.payload ?? null);
-    proPluginAvailable = true;
-    proLicenseStatus = event.payload;
-    if (snapshot && prevSig !== nextSig) {
-      if (modal.kind !== "none" && modal.kind !== "account") {
-        return;
-      }
-      rerenderPreservingScroll();
-    }
-  });
-
   try {
     snapshot = await invoke<ManagerSnapshot>("get_manager_state");
   } catch (error) {
@@ -26901,11 +26610,9 @@ async function bootstrap(): Promise<void> {
   syncDesktopLeftPaneWidthToBackend(true);
   scheduleDesktopLayoutSyncAfterZoom();
   void (async () => {
-    await syncProLicenseStatus(Boolean(snapshot?.cloudAccount?.loggedIn));
     if (snapshot?.cloudAccount?.loggedIn) {
       try {
         snapshot = await invoke<ManagerSnapshot>("account_refresh_profile");
-        await syncProLicenseStatus(true);
       } catch {
       }
     }

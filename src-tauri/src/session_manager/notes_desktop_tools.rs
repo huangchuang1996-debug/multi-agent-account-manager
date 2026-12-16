@@ -60,6 +60,7 @@ impl SessionManager {
     pinned: bool,
     raw_source_label: Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_write("保存笔记").await?;
     let trimmed_title: String = raw_title.trim().chars().take(120).collect();
     let content: String = raw_content.trim_end().chars().take(50_000).collect();
     if trimmed_title.is_empty() && content.trim().is_empty() {
@@ -168,6 +169,7 @@ impl SessionManager {
     app: &AppHandle,
     note_id: &str,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_write("删除笔记").await?;
     let clean_id = note_id.trim();
     let snap = {
       let mut locked = self.inner.lock().await;
@@ -199,6 +201,7 @@ impl SessionManager {
     app: &AppHandle,
     note_id: &str,
   ) -> Result<ExportChatMarkdownResponse, String> {
+    self.require_team_write("导出笔记").await?;
     let note = {
       let locked = self.inner.lock().await;
       locked
@@ -241,6 +244,7 @@ impl SessionManager {
     app: &AppHandle,
     enabled: bool,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_admin("修改 AI 笔记访问开关").await?;
     let snap = {
       let mut locked = self.inner.lock().await;
       if locked.store.settings.ai_note_access_enabled != enabled {
@@ -1145,6 +1149,14 @@ impl SessionManager {
     if actions.is_empty() {
       return None;
     }
+    // Team-mode readonly/anonymous sessions may not drive the desktop.
+    if !self.team_actor_can_write().await {
+      return Some((
+        "团队模式下只读/未登录状态不能执行电脑操控，已拒绝。".to_string(),
+        Vec::new(),
+        false,
+      ));
+    }
     #[allow(unused_variables)]
     let (cu_settings, remote_hosts, webdav_cfg, app_data_dir, local_dev_id) = {
       let locked = self.inner.lock().await;
@@ -1824,6 +1836,11 @@ impl SessionManager {
     use crate::storage::ComputerUseApprovalMode;
 
     let actions = parse_desktop_action_json(&raw_json);
+    let actions = if self.team_actor_can_write().await {
+      actions
+    } else {
+      Vec::new()
+    };
     let mut needs_approval = false;
     let (res_ok, host_label, summary_text) = if actions.is_empty() {
       (false, "本机".to_string(), "未解析到有效的 diehao-desktop 指令".to_string())
@@ -2940,6 +2957,41 @@ impl SessionManager {
     role_method_injection_enabled: Option<bool>,
   ) -> Result<ManagerSnapshot, String> {
     self.require_team_write("修改应用设置").await?;
+    // Sensitive fields are admin-only in team mode: auto-approve
+    // (computer-use approval bypass), download directory, role-method
+    // injection switch and translation account binding. Members may
+    // still save ordinary UI preferences; echoing the current values
+    // (full settings form) does not count as a change.
+    if !self.team_actor_is_admin().await {
+      let current = {
+        let locked = self.inner.lock().await;
+        locked.store.settings.clone()
+      };
+      let sensitive_changed = auto_approve.is_some_and(|v| v != current.auto_approve)
+        || role_method_injection_enabled
+          .is_some_and(|v| v != current.role_method_injection_enabled)
+        || translation_muse_uuids.as_ref().is_some_and(|uuids| {
+          let clean: Vec<String> = uuids
+            .iter()
+            .map(|u| u.trim().to_ascii_lowercase())
+            .filter(|u| !u.is_empty())
+            .collect();
+          clean != current.translation_muse_uuids
+        })
+        || download_directory.as_ref().is_some_and(|raw| {
+          let next = if raw.trim().is_empty() {
+            None
+          } else {
+            Some(PathBuf::from(raw.trim()))
+          };
+          next != current.download_directory
+        });
+      if sensitive_changed {
+        self
+          .require_team_admin("修改敏感应用设置（自动批准/下载目录/方法注入/翻译账号）")
+          .await?;
+      }
+    }
     let shortcut = raw_shortcut.trim().to_string();
     if shortcut.chars().count() > 80 {
       return Err("全局快捷键长度过长".to_string());

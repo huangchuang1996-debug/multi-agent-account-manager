@@ -162,6 +162,7 @@ pub fn build_openai_models_endpoint(base_url: &str) -> Result<String, String> {
 
 pub async fn fetch_openai_models(base_url: &str, api_key: &str) -> Result<Vec<String>, String> {
   let endpoint = build_openai_models_endpoint(base_url)?;
+  crate::prism_team::ensure_outbound_host_allowed(&endpoint).await?;
   let client = crate::platform::new_reqwest_client_builder()
     .connect_timeout(Duration::from_secs(10))
     .timeout(Duration::from_secs(15))

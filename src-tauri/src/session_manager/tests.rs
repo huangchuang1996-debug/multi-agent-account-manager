@@ -2070,12 +2070,12 @@
       zip_p.display()
     );
     let (cleaned, media) = SessionManager::extract_and_cache_local_markdown_media(&app_dir, &md);
-    assert_eq!(media.len(), 4);
+    // zip is not on the auto-attach extension whitelist (B-06).
+    assert_eq!(media.len(), 3);
     assert_eq!(media[0].kind, "image");
     assert!(media[0].url.starts_with("data:image/png;base64,"));
     assert_eq!(media[1].kind, "document");
     assert_eq!(media[2].kind, "video");
-    assert_eq!(media[3].kind, "file");
     assert!(cleaned.contains("https://example.com"));
     assert!(!cleaned.contains(&png_p.to_string_lossy().to_string()));
     assert!(cleaned.contains("报告"));
