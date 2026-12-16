@@ -464,8 +464,8 @@ pub fn append_team_audit(
   audit.push(TeamAuditEntry {
     id: format!("audit-{}", Uuid::new_v4().simple()),
     ts_ms: now_ms(),
-    username: username.trim().to_string(),
-    action: action.trim().to_string(),
+    username: username.trim().chars().take(64).collect(),
+    action: action.trim().chars().take(64).collect(),
     detail: detail.trim().chars().take(500).collect(),
   });
   if audit.len() > MAX_TEAM_AUDIT_ENTRIES {

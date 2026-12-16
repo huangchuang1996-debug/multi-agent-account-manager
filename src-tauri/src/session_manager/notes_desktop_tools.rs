@@ -1150,6 +1150,10 @@ impl SessionManager {
       return None;
     }
     // Team-mode readonly/anonymous sessions may not drive the desktop.
+    // R2-03: non-admin members always get an approval prompt for
+    // Gui/HighRisk actions — global auto_approve and AutoAll do not
+    // silently cover member-triggered shell/write/send_file.
+    let force_member_approval = !self.team_actor_is_admin().await;
     if !self.team_actor_can_write().await {
       return Some((
         "团队模式下只读/未登录状态不能执行电脑操控，已拒绝。".to_string(),
@@ -1237,7 +1241,11 @@ impl SessionManager {
       let (allow_gui, allow_high_risk) = get_chat_desktop_session_allows(chat_key);
       let global_auto = self.auto_approve.load(Ordering::SeqCst)
         && !Self::is_catastrophic_desktop_command(&act.tool, &act.args);
-      let need_approval = if global_auto {
+      let need_approval = if force_member_approval
+        && risk != DesktopToolRisk::ReadOnly
+      {
+        true
+      } else if global_auto {
         false
       } else {
         match (cu_settings.approval_mode, risk) {
@@ -1868,21 +1876,24 @@ impl SessionManager {
         )
       } else {
         let global_auto_enabled = self.auto_approve.load(Ordering::SeqCst);
+        let force_member_approval = !self.team_actor_is_admin().await;
         let mut need_confirm_labels: Vec<String> = Vec::new();
         for act in &actions {
           let risk = classify_tool_risk(&act.tool, &act.args);
-          let auto_pass = global_auto_enabled
+          let auto_pass = !force_member_approval
+            && global_auto_enabled
             && !Self::is_catastrophic_desktop_command(&act.tool, &act.args);
           let must_ask = !approved_by_user
             && !auto_pass
-            && match (cu_settings.approval_mode, risk) {
+            && (force_member_approval && risk != DesktopToolRisk::ReadOnly
+              || match (cu_settings.approval_mode, risk) {
               (_, DesktopToolRisk::ReadOnly) => false,
               (ComputerUseApprovalMode::AutoAll, _) => false,
               (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::Gui) => false,
               (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::HighRisk) => true,
               (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::Gui) => true,
               (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => true,
-            };
+              });
           if must_ask {
             need_confirm_labels.push(summarize_tool_call(&act.tool, &act.args));
           }
@@ -2985,7 +2996,36 @@ impl SessionManager {
             Some(PathBuf::from(raw.trim()))
           };
           next != current.download_directory
-        });
+        })
+        // R2-17: global-behaviour fields are admin-only too —
+        // shortcut hijack, protocol transport, sync cadence, warm
+        // pool sizing, custom reply-sound payload, translation
+        // engine/language routing, tray behaviour.
+        || raw_shortcut.trim() != current.global_shortcut
+        || minimize_to_tray != current.minimize_to_tray
+        || enable_protocol_transport
+          .is_some_and(|v| v != current.enable_protocol_transport)
+        || silent_sync_interval_mins
+          .is_some_and(|v| v != current.silent_sync_interval_mins)
+        || max_warm_desktop_views
+          .is_some_and(|v| v != current.max_warm_desktop_views)
+        || idle_reclaim_mins.is_some_and(|v| v != current.idle_reclaim_mins)
+        || isolate_same_proxy_keep_alive
+          .is_some_and(|v| v != current.isolate_same_proxy_keep_alive)
+        || clear_reply_sound_custom.is_some_and(|v| v)
+        || reply_sound_custom_data_url.as_ref().is_some_and(|v| {
+          Some(v.clone()) != current.reply_sound_custom_data_url
+            && !v.trim().is_empty()
+        })
+        || translation_engine
+          .as_ref()
+          .is_some_and(|v| v.trim() != current.translation_engine)
+        || translation_target_lang
+          .as_ref()
+          .is_some_and(|v| v.trim() != current.translation_target_lang)
+        || translation_secondary_lang
+          .as_ref()
+          .is_some_and(|v| v.trim() != current.translation_secondary_lang);
       if sensitive_changed {
         self
           .require_team_admin("修改敏感应用设置（自动批准/下载目录/方法注入/翻译账号）")

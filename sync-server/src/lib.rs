@@ -1,6 +1,6 @@
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -27,6 +27,12 @@ use uuid::Uuid;
 
 const PASSWORD_PBKDF2_ITERS: u32 = 200_000;
 const MAX_EVENTS_BATCH: usize = 200;
+// R2-11 quotas (per team scope).
+const MAX_EVENTS_PER_TEAM: i64 = 200_000;
+const MAX_EVENT_BYTES_PER_TEAM: i64 = 512 * 1024 * 1024;
+const MAX_EVENTS_BATCH_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BLOBS_PER_TEAM: i64 = 20_000;
+const MAX_BLOB_BYTES_PER_TEAM: i64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -482,11 +488,29 @@ fn auth_rate_limited(state: &AppState, key: &str, limit: usize, window_ms: i64) 
 
 fn record_auth_failure(state: &AppState, key: &str) {
   if let Ok(mut guard) = state.auth_failures.lock() {
-    guard
-      .entry(key.to_string())
-      .or_default()
-      .push(now_ms() as i64);
+    // Bound memory: prune stale keys; refuse new keys past the cap
+    // (existing keys still record, so active attackers stay limited).
+    if guard.len() > 10_000 {
+      let now = now_ms() as i64;
+      guard.retain(|_, stamps| stamps.iter().any(|t| now - *t < 3_600_000));
+      if guard.len() > 20_000 && !guard.contains_key(key) {
+        return;
+      }
+    }
+    let stamps = guard.entry(key.to_string()).or_default();
+    stamps.push(now_ms() as i64);
+    if stamps.len() > 200 {
+      let excess = stamps.len() - 200;
+      stamps.drain(..excess);
+    }
   }
+}
+
+fn peer_ip(peer: &Option<ConnectInfo<std::net::SocketAddr>>) -> String {
+  peer
+    .as_ref()
+    .map(|ConnectInfo(addr)| addr.ip().to_string())
+    .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn clear_auth_failures(state: &AppState, key: &str) {
@@ -775,16 +799,26 @@ struct RegisterReq {
 
 async fn register_handler(
   State(state): State<Arc<AppState>>,
+  peer: Option<ConnectInfo<std::net::SocketAddr>>,
   Json(req): Json<RegisterReq>,
 ) -> Response {
   let username = match normalize_username(&req.username) {
     Ok(u) => u,
     Err(resp) => return resp,
   };
-  let register_key = format!("register:{username}");
+  // R2-11: limit by IP as well as IP+username, so rotating usernames
+  // cannot brute-force the invite code.
+  let ip = peer_ip(&peer);
+  let register_key = format!("register:{ip}:{username}");
+  let register_ip_key = format!("register-ip:{ip}");
   if auth_rate_limited(
     &state,
     &register_key,
+    REGISTER_FAILURE_LIMIT,
+    REGISTER_FAILURE_WINDOW_MS,
+  ) || auth_rate_limited(
+    &state,
+    &register_ip_key,
     REGISTER_FAILURE_LIMIT,
     REGISTER_FAILURE_WINDOW_MS,
   ) {
@@ -798,6 +832,7 @@ async fn register_handler(
     let provided = req.invite_code.as_deref().unwrap_or("").trim();
     if !constant_time_eq(provided.as_bytes(), expected_invite.as_bytes()) {
       record_auth_failure(&state, &register_key);
+      record_auth_failure(&state, &register_ip_key);
       return json_error(StatusCode::FORBIDDEN, "invalid_invite_code", "注册邀请码无效");
     }
   }
@@ -892,21 +927,36 @@ struct LoginReq {
 
 async fn login_handler(
   State(state): State<Arc<AppState>>,
+  peer: Option<ConnectInfo<std::net::SocketAddr>>,
   Json(req): Json<LoginReq>,
 ) -> Response {
   let username = match normalize_username(&req.username) {
     Ok(u) => u,
     Err(resp) => return resp,
   };
-  let login_key = format!("login:{username}");
+  // R2-11: IP+username is the primary limit (10/15min); per-IP caps
+  // credential stuffing across accounts; a high username-only backstop
+  // (100/15min) slows distributed guessing without letting one
+  // attacker trivially lock the victim out.
+  let ip = peer_ip(&peer);
+  let login_key = format!("login:{ip}:{username}");
+  let login_ip_key = format!("login-ip:{ip}");
+  let login_user_key = format!("login-user:{username}");
   if auth_rate_limited(
     &state,
     &login_key,
     LOGIN_FAILURE_LIMIT,
     LOGIN_FAILURE_WINDOW_MS,
-  ) {
+  ) || auth_rate_limited(&state, &login_ip_key, 50, LOGIN_FAILURE_WINDOW_MS)
+    || auth_rate_limited(&state, &login_user_key, 100, LOGIN_FAILURE_WINDOW_MS)
+  {
     return rate_limited_response();
   }
+  let record_login_failure = |state: &AppState| {
+    record_auth_failure(state, &login_key);
+    record_auth_failure(state, &login_ip_key);
+    record_auth_failure(state, &login_user_key);
+  };
   // Fetch the row, then verify the (deliberately slow) password hash
   // WITHOUT holding the global DB lock, so a login flood cannot
   // block every other request.
@@ -935,19 +985,22 @@ async fn login_handler(
       .flatten()
   };
   let Some((user_id, pwd_hash, role, team_id, disabled, positions)) = row else {
-    record_auth_failure(&state, &login_key);
+    record_login_failure(&state);
     // Burn comparable time for unknown users to blunt enumeration.
     let _ = verify_password(&req.password, "v1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
     return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
   };
   if !verify_password(&req.password, &pwd_hash) {
-    record_auth_failure(&state, &login_key);
+    record_login_failure(&state);
     return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
   }
   if disabled != 0 {
-    return json_error(StatusCode::FORBIDDEN, "account_disabled", "该账号已被管理员停用");
+    // R2-11: same response as a wrong password — no correctness oracle.
+    record_login_failure(&state);
+    return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
   }
   clear_auth_failures(&state, &login_key);
+  clear_auth_failures(&state, &login_user_key);
   let role = normalize_role(role.as_deref());
   let conn = match state.db.lock() {
     Ok(c) => c,
@@ -1180,7 +1233,20 @@ async fn put_snapshot_handler(
       .ok()
       .flatten()
       .unwrap_or(0);
-    if let Some(exp) = req.expected_revision {
+    // R2-11: expectedRevision is mandatory; blind overwrite of a
+    // newer snapshot is refused.
+    let Some(exp) = req.expected_revision else {
+      return (
+        StatusCode::CONFLICT,
+        Json(json!({
+          "error": "expected_revision_required",
+          "message": "上传快照必须携带 expectedRevision，请先拉取云端版本后重试",
+          "currentRevision": current_rev,
+        })),
+      )
+        .into_response();
+    };
+    {
       if exp != current_rev {
         return (
           StatusCode::CONFLICT,
@@ -1284,6 +1350,14 @@ async fn post_events_handler(
       "单次最多提交 200 条增量事件",
     );
   }
+  let batch_bytes: usize = req.events.iter().map(|e| e.ciphertext.len()).sum();
+  if batch_bytes > MAX_EVENTS_BATCH_BYTES {
+    return json_error(
+      StatusCode::PAYLOAD_TOO_LARGE,
+      "events_too_large",
+      "单批事件总大小超出限制",
+    );
+  }
   for ev in &req.events {
     if ev.kind.trim().to_ascii_lowercase().starts_with("remote_") {
       return json_error(
@@ -1314,6 +1388,23 @@ async fn post_events_handler(
       Ok(t) => t,
       Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_tx", "事务开启失败"),
     };
+    // R2-11: per-team event quota.
+    let (event_count, event_bytes): (i64, i64) = tx
+      .query_row(
+        "SELECT COUNT(*), COALESCE(SUM(LENGTH(ciphertext)), 0) FROM events WHERE user_id = ?1",
+        params![authed.scope()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+      )
+      .unwrap_or((0, 0));
+    if event_count + req.events.len() as i64 > MAX_EVENTS_PER_TEAM
+      || event_bytes + batch_bytes as i64 > MAX_EVENT_BYTES_PER_TEAM
+    {
+      return json_error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "quota_exceeded",
+        "团队事件配额已满，请联系管理员清理",
+      );
+    }
     let ts = now_ms() as i64;
     let mut inserted = Vec::new();
     for ev in &req.events {
@@ -1618,6 +1709,27 @@ async fn put_blob_handler(
     return json_error(StatusCode::BAD_REQUEST, "sha256_mismatch", "内容 SHA-256 与路径不一致");
   }
   let path = blob_path_for(&state.blobs_dir, authed.scope(), &hash);
+  if !path.exists() {
+    // R2-11: per-team blob quota for new blobs.
+    if let Ok(conn) = state.db.lock() {
+      let (blob_count, blob_bytes): (i64, i64) = conn
+        .query_row(
+          "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM blobs WHERE user_id = ?1",
+          params![authed.scope()],
+          |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, 0));
+      if blob_count + 1 > MAX_BLOBS_PER_TEAM
+        || blob_bytes + body.len() as i64 > MAX_BLOB_BYTES_PER_TEAM
+      {
+        return json_error(
+          StatusCode::PAYLOAD_TOO_LARGE,
+          "quota_exceeded",
+          "团队 Blob 配额已满，请联系管理员清理",
+        );
+      }
+    }
+  }
   if let Some(parent) = path.parent() {
     if tokio::fs::create_dir_all(parent).await.is_err() {
       return json_error(StatusCode::INTERNAL_SERVER_ERROR, "fs_mkdir", "创建 Blob 目录失败");

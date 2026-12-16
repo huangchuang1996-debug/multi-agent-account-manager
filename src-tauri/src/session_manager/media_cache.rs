@@ -233,31 +233,110 @@ impl SessionManager {
     )
   }
 
-  /// Roots an AI reply may auto-attach from: the app cache, the OS
-  /// temp dir (CLI/tool outputs) and the user's standard media /
-  /// document folders — never arbitrary locations such as ~/.ssh,
-  /// project trees or system dirs.
+  fn path_under_roots(roots: &[std::path::PathBuf], canonical: &std::path::Path) -> bool {
+    roots.iter().any(|root| {
+      let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+      canonical.starts_with(&root)
+    })
+  }
+
+  fn home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+      .or_else(|| std::env::var_os("USERPROFILE"))
+      .map(std::path::PathBuf::from)
+  }
+
+  /// Roots an AI reply may auto-attach from (R2-08): only files this
+  /// app generated/cached (media_cache) and the OS temp dir (CLI/tool
+  /// outputs). The user's Documents/Desktop/Downloads are NOT roots:
+  /// prompt injection must not turn a markdown link into an upload
+  /// of ~/Documents/护照.pdf. Sending those needs desktop_send_file
+  /// (HighRisk approval) or the user's own picker selection.
   #[cfg(desktop)]
   fn local_auto_attach_root_allowed(
     app_data_dir: &std::path::Path,
     canonical: &std::path::Path,
   ) -> bool {
-    let mut roots: Vec<std::path::PathBuf> = vec![
-      app_data_dir.to_path_buf(),
-      std::env::temp_dir(),
-    ];
-    if let Some(home) = std::env::var_os("HOME")
-      .or_else(|| std::env::var_os("USERPROFILE"))
-      .map(std::path::PathBuf::from)
-    {
+    Self::path_under_roots(
+      &[app_data_dir.join("media_cache"), std::env::temp_dir()],
+      canonical,
+    )
+  }
+
+  /// Roots a user-picked large attachment may live under (R2-02):
+  /// standard user folders + app data + temp. Explicit picker choice
+  /// outside these roots still works inline (<=50MiB base64); only
+  /// the signed local-path marker is root-restricted.
+  fn picked_attachment_root_allowed(
+    app_data_dir: &std::path::Path,
+    canonical: &std::path::Path,
+  ) -> bool {
+    let mut roots: Vec<std::path::PathBuf> =
+      vec![app_data_dir.to_path_buf(), std::env::temp_dir()];
+    if let Some(home) = Self::home_dir() {
       for name in ["Downloads", "Desktop", "Documents", "Pictures", "Movies", "Music"] {
         roots.push(home.join(name));
       }
     }
-    roots.iter().any(|root| {
-      let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-      canonical.starts_with(&root)
-    })
+    Self::path_under_roots(&roots, canonical)
+  }
+
+  /// Validate a local file for signed-marker attachment: canonical,
+  /// regular file, size cap, not sensitive, not hard-linked, under
+  /// a picked-attachment root. Returns (canonical, size).
+  fn validate_local_attachment_file(
+    app_data_dir: &std::path::Path,
+    raw_path: &str,
+  ) -> Result<(std::path::PathBuf, u64), String> {
+    let canonical = std::fs::canonicalize(raw_path.trim())
+      .map_err(|_| format!("附件文件不存在或不可访问：{}", raw_path.trim()))?;
+    let meta = std::fs::metadata(&canonical)
+      .map_err(|e| format!("读取附件文件信息失败: {e}"))?;
+    if !meta.is_file() {
+      return Err("附件不是普通文件".to_string());
+    }
+    if meta.len() > 200 * 1024 * 1024 {
+      return Err("本地路径附件超过 200MB 上限".to_string());
+    }
+    if let Some(reason) = crate::desktop_tools::detect_sensitive_file_path(&canonical) {
+      return Err(format!(
+        "安全策略拒绝把敏感路径作为附件发送（{reason}）：{}",
+        canonical.display()
+      ));
+    }
+    if crate::desktop_tools::file_has_multiple_hardlinks(&canonical) {
+      return Err("安全策略拒绝把多硬链接文件作为附件发送".to_string());
+    }
+    if !Self::picked_attachment_root_allowed(app_data_dir, &canonical) {
+      return Err(
+        "本地路径附件仅允许位于下载/桌面/文档/图片/影片/音乐/临时目录内；其他位置请使用 50MB 以内的内联附件"
+          .to_string(),
+      );
+    }
+    Ok((canonical, meta.len()))
+  }
+
+  /// R2-02: register paths the user explicitly chose in the native
+  /// picker, bound to the current actor for 30 minutes. Only these
+  /// may later be signed as local-path markers.
+  pub(crate) async fn register_picked_attachment_paths(&self, paths: &[std::path::PathBuf]) {
+    let mut locked = self.inner.lock().await;
+    let actor_key = super::team_accounts::locked_actor_key(&locked);
+    let app_data_dir = locked.app_data_dir.clone();
+    let now = now_ms();
+    locked
+      .picked_attachment_paths
+      .retain(|_, (_, expiry)| *expiry > now);
+    for path in paths {
+      if let Ok((canonical, _)) =
+        Self::validate_local_attachment_file(&app_data_dir, &path.to_string_lossy())
+      {
+        locked.picked_attachment_paths.insert(
+          canonical.to_string_lossy().to_string(),
+          (actor_key.clone(), now + 30 * 60 * 1000),
+        );
+      }
+    }
   }
 
   #[cfg(desktop)]
@@ -267,6 +346,7 @@ impl SessionManager {
   ) -> bool {
     Self::local_auto_attach_ext_allowed(canonical)
       && crate::desktop_tools::detect_sensitive_file_path(canonical).is_none()
+      && !crate::desktop_tools::file_has_multiple_hardlinks(canonical)
       && Self::local_auto_attach_root_allowed(app_data_dir, canonical)
   }
 
@@ -806,9 +886,16 @@ impl SessionManager {
         if let Some(abs_path) =
           Self::verified_local_path_marker(app_data_dir, m.text_preview.as_deref())
         {
+          // Re-validate at exposure time (file may have been swapped
+          // for a sensitive/hard-linked target since signing).
+          let (canonical, _) =
+            Self::validate_local_attachment_file(app_data_dir, &abs_path).ok()?;
           return Some(format!(
             "- {} ({}, {}, 未经 Base64 上传，请使用本地工具读取) => {}",
-            disp_name, m.kind, mime, abs_path
+            disp_name,
+            m.kind,
+            mime,
+            canonical.display()
           ));
         }
         if !include_cached {
@@ -835,9 +922,14 @@ impl SessionManager {
     }
   }
 
+  /// `picked` is the picker registry + current actor key (R2-02).
+  /// Callers without a picker provenance (remote/IM/sync tasks) pass
+  /// None, and empty-dataBase64 localPath attachments are rejected
+  /// outright instead of being signed on trust.
   pub(super) fn cache_user_upload_attachments(
     app_data_dir: &std::path::Path,
     atts: &[crate::protocol_client::DirectUploadAttachment],
+    mut picked: Option<(&mut HashMap<String, (String, u64)>, &str)>,
   ) -> Result<Vec<GroupMediaAttachment>, String> {
     use base64::Engine as _;
     let cache_dir = app_data_dir.join("media_cache");
@@ -852,27 +944,60 @@ impl SessionManager {
       };
       let kind = crate::protocol_client::classify_media_kind("", mime_opt, Some(&att.name));
       if att.data_base64.trim().is_empty() {
-        if let Some(ref abs_path) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-          let fallback_ext = Self::safe_media_cache_ext(mime_opt, Some(&att.name), &att.name);
-          let resolved_mime = mime_opt
-            .map(ToString::to_string)
-            .unwrap_or_else(|| Self::mime_from_cache_filename(&format!("file.{fallback_ext}")).to_string());
-          out.push(GroupMediaAttachment {
-            kind: kind.to_string(),
-            url: String::new(),
-            mime_type: Some(resolved_mime),
-            name: Some(att.name.clone()),
-            local_path: None,
-            text_preview: Some(Self::sign_local_path_marker(app_data_dir, abs_path)),
-            size_bytes: Some(att.size as u64),
-            sync_blob_sha256: None,
-          });
-          continue;
+        // R2-02 signing oracle closed: an empty-dataBase64 localPath
+        // is only signed when this actor explicitly picked that exact
+        // canonical file moments ago (registry, one-time) and it
+        // passes sensitive/root/hardlink/size validation. Forged IPC
+        // paths, other users' picks and remote-task paths reject.
+        let Some(abs_path) = att
+          .local_path
+          .as_deref()
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+        else {
+          return Err(format!("附件「{}」缺少文件内容", att.name));
+        };
+        let (canonical, size) =
+          Self::validate_local_attachment_file(app_data_dir, abs_path)?;
+        let canonical_str = canonical.to_string_lossy().to_string();
+        let registered = match picked.as_mut() {
+          Some((registry, actor_key)) => {
+            let now = now_ms();
+            match registry.remove(&canonical_str) {
+              Some((owner, expiry)) => owner == *actor_key && expiry > now,
+              None => false,
+            }
+          }
+          None => false,
+        };
+        if !registered {
+          return Err(format!(
+            "附件「{}」的本地路径未经文件选择器确认，已拒绝；请重新选择文件",
+            att.name
+          ));
         }
+        let fallback_ext = Self::safe_media_cache_ext(mime_opt, Some(&att.name), &att.name);
+        let resolved_mime = mime_opt
+          .map(ToString::to_string)
+          .unwrap_or_else(|| Self::mime_from_cache_filename(&format!("file.{fallback_ext}")).to_string());
+        out.push(GroupMediaAttachment {
+          kind: kind.to_string(),
+          url: String::new(),
+          mime_type: Some(resolved_mime),
+          name: Some(att.name.clone()),
+          local_path: None,
+          text_preview: Some(Self::sign_local_path_marker(app_data_dir, &canonical_str)),
+          size_bytes: Some(size),
+          sync_blob_sha256: None,
+        });
+        continue;
       }
       let bytes = base64::engine::general_purpose::STANDARD
         .decode(att.data_base64.trim())
         .map_err(|e| format!("解析上传附件「{}」失败: {e}", att.name))?;
+      if bytes.len() > 50 * 1024 * 1024 {
+        return Err(format!("文件「{}」体积超过 50MB 限制", att.name));
+      }
       let ext = Self::safe_media_cache_ext(mime_opt, Some(&att.name), &att.name);
       let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
       let cache_path = cache_dir.join(&cache_name);
@@ -958,12 +1083,12 @@ impl SessionManager {
         if let Some(raw_abs) =
           Self::verified_local_path_marker(app_data_dir, item.text_preview.as_deref())
         {
-          let abs_path = std::path::PathBuf::from(&raw_abs);
-          let canonical =
-            std::fs::canonicalize(&abs_path).unwrap_or_else(|_| abs_path.clone());
-          if crate::desktop_tools::detect_sensitive_file_path(&canonical).is_none() {
-            if let Ok(meta) = std::fs::metadata(&abs_path) {
-              if meta.is_file() && meta.len() <= 200 * 1024 * 1024 {
+          if let Ok((abs_path, size)) =
+            Self::validate_local_attachment_file(app_data_dir, &raw_abs)
+          {
+            {
+              let meta_len = size;
+              if meta_len <= 200 * 1024 * 1024 {
               let name = item
                 .name
                 .clone()
@@ -977,9 +1102,9 @@ impl SessionManager {
                 crate::protocol_client::DirectUploadAttachment {
                   name,
                   mime_type,
-                  size: meta.len() as usize,
+                  size: meta_len as usize,
                   data_base64: String::new(),
-                  local_path: Some(raw_abs.to_string()),
+                  local_path: Some(abs_path.to_string_lossy().to_string()),
                   extracted_text: None,
                 },
                 abs_path,
@@ -994,12 +1119,25 @@ impl SessionManager {
         continue;
       }
       let path = cache_dir.join(local_name);
-      let Ok(bytes) = std::fs::read(&path) else {
+      // R2-19: a symlinked/hard-linked cache entry must not read
+      // outside media_cache; size-check before reading.
+      let Ok(canonical) = std::fs::canonicalize(&path) else {
         continue;
       };
-      if bytes.len() > 50 * 1024 * 1024 {
+      let cache_canonical =
+        std::fs::canonicalize(&cache_dir).unwrap_or_else(|_| cache_dir.clone());
+      if !canonical.starts_with(&cache_canonical)
+        || crate::desktop_tools::file_has_multiple_hardlinks(&canonical)
+      {
         continue;
       }
+      match std::fs::metadata(&canonical) {
+        Ok(meta) if meta.is_file() && meta.len() <= 50 * 1024 * 1024 => {}
+        _ => continue,
+      }
+      let Ok(bytes) = std::fs::read(&canonical) else {
+        continue;
+      };
       let name = item
         .name
         .clone()

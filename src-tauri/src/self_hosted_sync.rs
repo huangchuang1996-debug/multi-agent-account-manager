@@ -840,10 +840,31 @@ pub async fn push_snapshot(
   let clean_base = normalize_self_hosted_url(base_url)?;
   let headers = bearer_headers(token, true)?;
   let url = format!("{clean_base}/v1/snapshot");
+  // R2-11: server requires expectedRevision. When the caller does not
+  // track one, read the current revision first; the PUT then fails
+  // with 409 if another device raced us, instead of blind overwrite.
+  let expected_revision = match expected_revision {
+    Some(rev) => rev,
+    None => {
+      let (status, body) =
+        cloud_http_request(app, "GET", &url, headers.clone(), None, false).await?;
+      if status == 401 {
+        return Err("自建同步登录已失效，请重新登录".to_string());
+      }
+      if !(200..300).contains(&status) {
+        return Err(parse_error_message(
+          &body,
+          format!("读取云端快照版本失败（HTTP {status}）"),
+        ));
+      }
+      serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("revision").and_then(|r| r.as_u64()))
+        .unwrap_or(0)
+    }
+  };
   let mut req_body = json!({ "payload": encrypted_json });
-  if let Some(rev) = expected_revision {
-    req_body["expectedRevision"] = json!(rev);
-  }
+  req_body["expectedRevision"] = json!(expected_revision);
   let (status, body) =
     cloud_http_request(app, "PUT", &url, headers, Some(req_body.to_string()), false).await?;
   if status == 401 {

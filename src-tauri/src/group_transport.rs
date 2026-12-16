@@ -166,6 +166,7 @@ pub async fn fetch_openai_models(base_url: &str, api_key: &str) -> Result<Vec<St
   let client = crate::platform::new_reqwest_client_builder()
     .connect_timeout(Duration::from_secs(10))
     .timeout(Duration::from_secs(15))
+    .redirect(crate::prism_team::outbound_redirect_policy(&endpoint))
     .build()
     .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
   let mut req = client.get(&endpoint);
@@ -420,9 +421,11 @@ where
   F: FnMut(String),
 {
   let endpoint = build_openai_endpoint(&agent.base_url);
+  crate::prism_team::ensure_outbound_host_allowed(&endpoint).await?;
   let client = crate::platform::new_reqwest_client_builder()
     .connect_timeout(Duration::from_secs(15))
     .timeout(Duration::from_secs(120))
+    .redirect(crate::prism_team::outbound_redirect_policy(&endpoint))
     .build()
     .map_err(|e| format!("初始化 API HTTP 客户端失败: {e}"))?;
 
@@ -610,9 +613,11 @@ where
 
   reset_emergency_stop();
   let endpoint = build_openai_endpoint(&agent.base_url);
+  crate::prism_team::ensure_outbound_host_allowed(&endpoint).await?;
   let client = crate::platform::new_reqwest_client_builder()
     .connect_timeout(Duration::from_secs(15))
     .timeout(Duration::from_secs(120))
+    .redirect(crate::prism_team::outbound_redirect_policy(&endpoint))
     .build()
     .map_err(|e| format!("初始化 API HTTP 客户端失败: {e}"))?;
 

@@ -1302,6 +1302,23 @@ impl SessionManager {
       uuid: uuid.clone(),
     };
     if provider_id.is_external() {
+      // R2-03: non-admin team members may not trigger LocalCli /
+      // computer-use agents in direct chat either.
+      if !self.team_actor_is_admin().await {
+        let is_exec = {
+          let locked = self.inner.lock().await;
+          locked
+            .store
+            .external_agents
+            .iter()
+            .any(|e| e.account_key() == key && e.is_execution_agent())
+        };
+        if is_exec {
+          return Err(
+            "成员不能触发本地 CLI / 电脑操控智能体，请联系管理员".to_string(),
+          );
+        }
+      }
       let pre_remote_sync = {
         let locked = self.inner.lock().await;
         locked
@@ -1395,7 +1412,13 @@ impl SessionManager {
       let user_media = if atts.is_empty() {
         Vec::new()
       } else {
-        Self::cache_user_upload_attachments(&locked.app_data_dir, &atts)?
+        let app_data_dir = locked.app_data_dir.clone();
+        let actor_key = super::team_accounts::locked_actor_key(&locked);
+        Self::cache_user_upload_attachments(
+          &app_data_dir,
+          &atts,
+          Some((&mut locked.picked_attachment_paths, &actor_key)),
+        )?
       };
       #[cfg(desktop)]
       let cached_attach_note = if !user_media.is_empty() {

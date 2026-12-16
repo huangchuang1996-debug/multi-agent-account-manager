@@ -1229,6 +1229,25 @@ impl SessionManager {
     stage_instruction: Option<&str>,
     hop_depth: u8,
   ) -> Option<String> {
+    // R2-03 execution-time guard: relay/commander/automation hops
+    // must not recruit a LocalCli / computer-use agent while a
+    // non-admin team session (or anonymous) is the local actor.
+    if agent.is_execution_agent() && !self.team_actor_is_admin().await {
+      self
+        .update_group_message_state(
+          app,
+          group_id,
+          msg_id,
+          GroupReplyStatus::Error,
+          None,
+          Some(Some(
+            "成员/未登录状态不能触发本地 CLI / 电脑操控智能体，已拒绝".to_string(),
+          )),
+          true,
+        )
+        .await;
+      return None;
+    }
     if !self
       .update_group_message_state(
         app,

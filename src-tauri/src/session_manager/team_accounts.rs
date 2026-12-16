@@ -43,6 +43,20 @@ fn actor_of(locked: &InnerState) -> TeamActor {
   )
 }
 
+/// Locked-state actor checks shared by sibling modules (group_chat,
+/// accounts_proxy, media_cache) that already hold the inner lock.
+pub(crate) fn locked_actor(locked: &InnerState) -> TeamActor {
+  actor_of(locked)
+}
+
+pub(crate) fn locked_actor_key(locked: &InnerState) -> String {
+  match session_user(locked) {
+    Some(user) => format!("team:{}", user.id),
+    None if locked.store.settings.team_mode_enabled => "anonymous".to_string(),
+    None => "local-operator".to_string(),
+  }
+}
+
 fn actor_username(locked: &InnerState) -> String {
   match session_user(locked) {
     Some(user) => user.username.clone(),
@@ -63,7 +77,18 @@ pub(crate) fn audit_team_write_locked(
     return false;
   }
   let username = actor_username(locked);
-  append_team_audit(&mut locked.store.team_audit, &username, action, detail);
+  // R2-14: collapse identical success entries within 5s so a member
+  // spamming one write cannot evict older audit evidence.
+  let now = now_ms();
+  let duplicate = locked.store.team_audit.iter().rev().take(200).any(|e| {
+    e.username == username
+      && e.action == action
+      && e.detail == detail.trim().chars().take(500).collect::<String>()
+      && now.saturating_sub(e.ts_ms) < 5_000
+  });
+  if !duplicate {
+    append_team_audit(&mut locked.store.team_audit, &username, action, detail);
+  }
   true
 }
 
@@ -71,17 +96,27 @@ pub(crate) fn audit_team_write_locked(
 /// denial within a minute so a probing client cannot flood the
 /// capped audit log and evict older evidence.
 fn append_denied_audit(locked: &mut InnerState, username: &str, detail: &str) {
+  // R2-14: aggregate repeats of the same (user, detail) denial within
+  // a minute anywhere in the recent tail — alternating two denied
+  // commands must not flood the capped audit log and evict evidence.
   let now = now_ms();
-  if let Some(last) = locked.store.team_audit.last() {
-    if last.action == "denied"
-      && last.username == username
-      && last.detail == detail
-      && now.saturating_sub(last.ts_ms) < 60_000
-    {
-      return;
-    }
+  let username: String = username.chars().take(64).collect();
+  let duplicate = locked
+    .store
+    .team_audit
+    .iter()
+    .rev()
+    .take(200)
+    .any(|entry| {
+      entry.action == "denied"
+        && entry.username == username
+        && entry.detail == detail
+        && now.saturating_sub(entry.ts_ms) < 60_000
+    });
+  if duplicate {
+    return;
   }
-  append_team_audit(&mut locked.store.team_audit, username, "denied", detail);
+  append_team_audit(&mut locked.store.team_audit, &username, "denied", detail);
 }
 
 fn clean_project_ids(raw: &[String]) -> Vec<String> {
@@ -159,7 +194,6 @@ impl SessionManager {
       "get_manager_state"
       | "team_login"
       | "team_logout"
-      | "select_provider"
       | "set_modal_active"
       | "set_ui_zoom"
       | "set_desktop_drawer_open"
@@ -184,6 +218,10 @@ impl SessionManager {
       | "list_group_files"
       | "get_storage_usage"
       | "select_group_chat"
+      // R2-01: selecting a provider can restore a warm logged-in
+      // account webview; never anonymous. Warm restore itself
+      // additionally requires a write-capable actor (accounts_proxy).
+      | "select_provider"
       | "check_desktop_control_permissions" => Level::Read,
       // Ordinary member writes. Group-scoped ones additionally pass
       // require_team_project_access in their handlers.
@@ -605,6 +643,19 @@ impl SessionManager {
 
   async fn audit_team_event(&self, username: &str, action: &str, detail: &str) {
     let mut locked = self.inner.lock().await;
+    // R2-14: login-failure flooding must not evict audit evidence.
+    if action == "login_failed" {
+      let now = now_ms();
+      let clean_user: String = username.trim().chars().take(64).collect();
+      let duplicate = locked.store.team_audit.iter().rev().take(200).any(|e| {
+        e.action == "login_failed"
+          && e.username == clean_user
+          && now.saturating_sub(e.ts_ms) < 60_000
+      });
+      if duplicate {
+        return;
+      }
+    }
     append_team_audit(&mut locked.store.team_audit, username, action, detail);
     let _ = locked.persist_metadata();
     self.mark_store_dirty();
@@ -620,6 +671,20 @@ impl SessionManager {
         let username = actor_username(&locked);
         locked.current_team_user_id = None;
         locked.current_team_server_token = None;
+        // R2-01: logout must not leave a logged-in account webview in
+        // the foreground or warm-restorable for the next passer-by.
+        locked.picked_attachment_paths.clear();
+        let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.hide_foreground_slot(app, next_seq, &mut locked).await;
+        #[cfg(desktop)]
+        {
+          locked.last_active_per_provider.clear();
+          let warm: Vec<_> = locked.warm_pool.drain().map(|(_, e)| e).collect();
+          for entry in warm {
+            Self::close_warm_entry(app, entry);
+          }
+          locked.prewarm_failed.clear();
+        }
         append_team_audit(&mut locked.store.team_audit, &username, "logout", "退出登录");
         locked.persist_metadata()?;
         self.mark_store_dirty();

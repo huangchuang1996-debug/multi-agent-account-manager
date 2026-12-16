@@ -1024,9 +1024,9 @@ impl SessionManager {
       let locked = self.inner.lock().await;
       config.api_key = locked.store.settings.local_gateway.api_key.clone();
     }
-    if config.allow_lan && config.api_key.trim().is_empty() && !regenerate_key {
-      // LAN binding must never run with an empty key; generate one
-      // below instead of persisting an unauthenticated LAN gateway.
+    if config.allow_lan && config.api_key.trim().chars().count() < 16 && !regenerate_key {
+      // R2-10: LAN binding must never run with an empty/weak key;
+      // generate a strong one below instead.
       regenerate_key = true;
     }
     if regenerate_key || config.api_key.trim().is_empty() {

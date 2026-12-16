@@ -55,9 +55,17 @@ export function t(source: string, ...values: MessageValue[]): string {
   return interpolate(message, values);
 }
 
+/**
+ * HTML 上下文文案：源文案与每个插值参数默认转义（R2 根源修复）。
+ * 调用方不要再对参数预转义（escapeHtml(tHtml 参数) 会双重转义）；
+ * 需要插入可信 HTML 时不要用 tHtml，改用模板拼接并对用户数据单独转义。
+ */
 export function tHtml(source: string, ...values: MessageValue[]): string {
-  const message = language === "en" && Object.hasOwn(translations, source) ? escapeHtml(translations[source]) : source;
-  return interpolate(message, values);
+  const message = language === "en" && Object.hasOwn(translations, source) ? translations[source] : source;
+  return interpolate(
+    escapeHtml(message),
+    values.map((v) => (v === null || v === undefined ? v : escapeHtml(String(v))))
+  );
 }
 
 const CJK_RE = /[\u4e00-\u9fff]/;

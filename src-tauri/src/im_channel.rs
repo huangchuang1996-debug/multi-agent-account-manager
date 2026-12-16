@@ -1474,6 +1474,7 @@ async fn handle_inbound_message(
           target_members,
           cfg.reply_mode,
           cancel_rx,
+          is_im_admin(&cfg, &msg.sender_id),
         )
         .await
     }
@@ -1496,6 +1497,7 @@ async fn handle_inbound_message(
           &[],
           None,
           cancel_rx,
+          is_im_admin(&cfg, &msg.sender_id),
         )
         .await
     }

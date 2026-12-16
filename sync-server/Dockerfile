@@ -17,7 +17,9 @@ USER diehao
 WORKDIR /data
 ENV BIND_ADDR=0.0.0.0:8787
 ENV DATA_DIR=/data
-ENV ALLOW_REGISTER=first_only
+# Default closed (R2-F11): direct `docker run` must not revive first-come registration;
+# compose / explicit -e ALLOW_REGISTER=... opts in deliberately.
+ENV ALLOW_REGISTER=false
 EXPOSE 8787
 VOLUME ["/data"]
 CMD ["/usr/local/bin/diehao-sync-server"]

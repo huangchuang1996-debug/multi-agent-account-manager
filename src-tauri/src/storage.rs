@@ -739,7 +739,9 @@ pub struct AppSettings {
   pub ui_zoom_percent: u16,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub download_directory: Option<PathBuf>,
-  #[serde(default = "default_true")]
+  // R2-03: default off. Auto-approve bypasses computer-use approval
+  // for shell/write actions; an admin must opt in explicitly.
+  #[serde(default)]
   pub auto_approve: bool,
   #[serde(default)]
   pub isolate_same_proxy_keep_alive: bool,
@@ -812,7 +814,7 @@ impl Default for AppSettings {
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
       download_directory: None,
-      auto_approve: true,
+      auto_approve: false,
       isolate_same_proxy_keep_alive: false,
       max_warm_desktop_views: default_max_warm_desktop_views(),
       idle_reclaim_mins: default_idle_reclaim_mins(),
@@ -1638,6 +1640,13 @@ impl ExternalAgentRecord {
       return ip6.is_loopback();
     }
     false
+  }
+
+  /// Execution-type agent: runs a local CLI process or can drive the
+  /// desktop via computer-use tool calls. Team members must not add
+  /// or trigger these (R2-03); only admins / single-user may.
+  pub fn is_execution_agent(&self) -> bool {
+    self.kind == ExternalAgentKind::LocalCli || self.enable_computer_use
   }
 
   pub fn requires_host_binding(&self) -> bool {
@@ -4533,7 +4542,8 @@ mod tests {
     assert_eq!(roundtrip.external_agents, store.external_agents);
     assert_eq!(roundtrip.group_chats[0].workflow_mode, GroupWorkflowMode::Review);
     assert_eq!(roundtrip.group_chats[0].thread_bindings, g.thread_bindings);
-    assert!(roundtrip.settings.auto_approve);
+    // R2-03: auto-approve defaults off unless explicitly stored.
+    assert!(!roundtrip.settings.auto_approve);
 
     let with_auto = serde_json::json!({
       "version": 1,

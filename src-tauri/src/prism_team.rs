@@ -73,7 +73,11 @@ fn ip_is_private_or_loopback(ip: std::net::IpAddr) -> bool {
 }
 
 fn host_is_blocked(host: &str) -> bool {
-  let lower = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+  let lower = host
+    .trim()
+    .trim_matches(['[', ']'])
+    .trim_end_matches('.')
+    .to_ascii_lowercase();
   if lower == "metadata.google.internal" || lower == "metadata" {
     return true;
   }
@@ -135,6 +139,56 @@ pub async fn ensure_outbound_host_allowed(raw: &str) -> Result<(), String> {
     }
   }
   Ok(())
+}
+
+/// R2-09: shared redirect policy for every outbound client. The
+/// initial URL is admin-configured (private/loopback model endpoints
+/// allowed), but a redirect may not move the request to a metadata /
+/// link-local / private / loopback / localhost target, carry embedded
+/// credentials, downgrade https->http to another host, or exceed 3
+/// hops — unless it stays on the exact initial host.
+pub fn outbound_redirect_policy(initial_url: &str) -> reqwest::redirect::Policy {
+  let initial = url::Url::parse(initial_url.trim()).ok();
+  let initial_host = initial
+    .as_ref()
+    .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()));
+  let initial_scheme = initial
+    .as_ref()
+    .map(|u| u.scheme().to_ascii_lowercase())
+    .unwrap_or_default();
+  reqwest::redirect::Policy::custom(move |attempt| {
+    if attempt.previous().len() >= 3 {
+      return attempt.stop();
+    }
+    let url = attempt.url();
+    if !matches!(url.scheme(), "http" | "https")
+      || !url.username().is_empty()
+      || url.password().is_some()
+    {
+      return attempt.error("重定向目标不合规，已拒绝");
+    }
+    let host = url
+      .host_str()
+      .map(|h| h.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase())
+      .unwrap_or_default();
+    if host.is_empty() || host_is_blocked(&host) {
+      return attempt.error("重定向目标为云元数据/链路本地地址，已拒绝");
+    }
+    let same_host = initial_host.as_deref() == Some(host.as_str());
+    if !same_host {
+      let private = host == "localhost"
+        || host
+          .parse::<std::net::IpAddr>()
+          .is_ok_and(ip_is_private_or_loopback);
+      if private {
+        return attempt.error("重定向到私网/环回地址，已拒绝");
+      }
+      if initial_scheme == "https" && url.scheme() == "http" {
+        return attempt.error("重定向降级到 http，已拒绝");
+      }
+    }
+    attempt.follow()
+  })
 }
 
 fn constant_time_eq_str(a: &str, b: &str) -> bool {
@@ -276,7 +330,7 @@ pub fn default_tool_registry() -> Vec<ToolRegistryEntry> {
       "dreamina",
       &["{{input}}"],
       900,
-      true,
+      false,
       "需先在终端完成 dreamina 登录授权；生成消耗会员/积分。参数按 dreamina --help 调整，{{input}} 为运行输入。",
     ),
     tool_entry(
@@ -286,7 +340,7 @@ pub fn default_tool_registry() -> Vec<ToolRegistryEntry> {
       "dreamina-canvas",
       &["{{input}}"],
       900,
-      true,
+      false,
       "需先完成登录授权；生成消耗会员/积分。参数按 dreamina-canvas --help 调整，{{input}} 为运行输入。",
     ),
     tool_entry(
@@ -296,7 +350,7 @@ pub fn default_tool_registry() -> Vec<ToolRegistryEntry> {
       "libtv",
       &["{{input}}"],
       900,
-      true,
+      false,
       "需先完成网页登录授权；生成消耗积分。参数按 libtv --help 调整，{{input}} 为运行输入。",
     ),
     tool_entry(
@@ -585,10 +639,25 @@ fn truncate_output(text: String) -> String {
   format!("{kept}\n…[输出已截断]")
 }
 
+/// R2-13: global cap on concurrent registry tool runs (CLI + MCP).
+static REGISTRY_TOOL_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+const REGISTRY_TOOL_MAX_CONCURRENT: usize = 4;
+
 pub async fn run_registry_tool(entry: &ToolRegistryEntry, input: &str) -> ToolRunResult {
   if !entry.enabled {
     return ToolRunResult::fail(format!("工具「{}」未启用，请先在工具注册表中启用", entry.name));
   }
+  if REGISTRY_TOOL_ACTIVE.fetch_add(1, Ordering::SeqCst) >= REGISTRY_TOOL_MAX_CONCURRENT {
+    REGISTRY_TOOL_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    return ToolRunResult::fail("工具并发已达上限（4），请等当前任务结束后再试");
+  }
+  struct ActiveGuard;
+  impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+      REGISTRY_TOOL_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+  }
+  let _guard = ActiveGuard;
   match entry.kind {
     ToolKind::Cli => run_cli_tool(entry, input).await,
     ToolKind::McpStdio | ToolKind::McpHttp => run_mcp_tool(entry, input).await,
@@ -653,7 +722,25 @@ fn run_cli_blocking(
     }
   }
   for (k, v) in env {
+    // R2-13: entry env must not hijack the loader/interpreter.
+    let upper = k.to_ascii_uppercase();
+    if upper == "PATH"
+      || upper.starts_with("LD_")
+      || upper.starts_with("DYLD_")
+      || matches!(
+        upper.as_str(),
+        "NODE_OPTIONS" | "PYTHONPATH" | "PYTHONSTARTUP" | "RUBYOPT" | "PERL5OPT" | "JAVA_TOOL_OPTIONS" | "_JAVA_OPTIONS"
+      )
+    {
+      continue;
+    }
     cmd.env(k, v);
+  }
+  // R2-13: own process group so timeout kills grandchildren too.
+  #[cfg(unix)]
+  {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
   }
   if let Some(dir) = workdir {
     cmd.current_dir(dir);
@@ -668,8 +755,9 @@ fn run_cli_blocking(
   };
   // Drain pipes on side threads so a chatty child cannot deadlock on a
   // full pipe buffer while we poll for exit / timeout.
+  let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
   let mut out_pipe = child.stdout.take();
-  let out_thread = std::thread::spawn(move || {
+  let _out_thread = std::thread::spawn(move || {
     let mut buf = Vec::new();
     if let Some(pipe) = out_pipe.as_mut() {
       // Bounded read: a chatty tool cannot exhaust memory; excess is
@@ -683,10 +771,11 @@ fn run_cli_blocking(
         }
       }
     }
-    buf
+    let _ = out_tx.send(buf);
   });
+  let (err_tx, err_rx) = std::sync::mpsc::channel::<Vec<u8>>();
   let mut err_pipe = child.stderr.take();
-  let err_thread = std::thread::spawn(move || {
+  let _err_thread = std::thread::spawn(move || {
     let mut buf = Vec::new();
     if let Some(pipe) = err_pipe.as_mut() {
       let _ = pipe.by_ref().take(1024 * 1024).read_to_end(&mut buf);
@@ -698,14 +787,25 @@ fn run_cli_blocking(
         }
       }
     }
-    buf
+    let _ = err_tx.send(buf);
   });
+  let child_pid = child.id();
   let deadline = std::time::Instant::now() + timeout;
   let status = loop {
     match child.try_wait() {
       Ok(Some(status)) => break Some(status),
       Ok(None) => {
         if std::time::Instant::now() >= deadline {
+          // Kill the whole process group first (grandchildren inherit
+          // the pipes and would otherwise hold the readers forever).
+          #[cfg(unix)]
+          {
+            let _ = std::process::Command::new("/bin/kill")
+              .args(["-KILL", &format!("-{child_pid}")])
+              .stdout(Stdio::null())
+              .stderr(Stdio::null())
+              .status();
+          }
           let _ = child.kill();
           let _ = child.wait();
           break None;
@@ -717,8 +817,20 @@ fn run_cli_blocking(
       }
     }
   };
-  let stdout = String::from_utf8_lossy(&out_thread.join().unwrap_or_default()).into_owned();
-  let stderr = String::from_utf8_lossy(&err_thread.join().unwrap_or_default()).into_owned();
+  // Bounded wait: a grandchild that escaped the group (setsid) and
+  // holds a pipe must not block the runner forever.
+  let stdout = String::from_utf8_lossy(
+    &out_rx
+      .recv_timeout(Duration::from_secs(2))
+      .unwrap_or_default(),
+  )
+  .into_owned();
+  let stderr = String::from_utf8_lossy(
+    &err_rx
+      .recv_timeout(Duration::from_secs(2))
+      .unwrap_or_default(),
+  )
+  .into_owned();
   let mut output = stdout;
   if !stderr.trim().is_empty() {
     if !output.is_empty() && !output.ends_with('\n') {
@@ -869,6 +981,8 @@ pub struct LocalGatewayRuntime {
   last_error: StdMutex<Option<String>>,
   total_requests: AtomicU64,
   active_requests: AtomicUsize,
+  active_connections: AtomicUsize,
+  auth_failures: StdMutex<HashMap<std::net::IpAddr, (u32, std::time::Instant)>>,
   pool_cursor: AtomicUsize,
   stop: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
   handle: tokio::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
@@ -883,6 +997,8 @@ impl LocalGatewayRuntime {
       last_error: StdMutex::new(None),
       total_requests: AtomicU64::new(0),
       active_requests: AtomicUsize::new(0),
+      active_connections: AtomicUsize::new(0),
+      auth_failures: StdMutex::new(HashMap::new()),
       pool_cursor: AtomicUsize::new(0),
       stop: StdMutex::new(None),
       handle: tokio::sync::Mutex::new(None),
@@ -958,11 +1074,13 @@ impl LocalGatewayRuntime {
     // here with allow_lan + empty key (import/restore/hand-edited
     // store) is downgraded to loopback instead of serving the LAN
     // unauthenticated.
-    let lan_without_key = config.allow_lan && config.api_key.trim().is_empty();
+    // R2-10: LAN requires a strong key (>=16 chars), not just any key.
+    let lan_without_key =
+      config.allow_lan && config.api_key.trim().chars().count() < 16;
     if lan_without_key {
       if let Ok(mut err) = self.last_error.lock() {
         *err = Some(
-          "已开启局域网访问但网关 API Key 为空，已降级为仅本机访问；请设置 Key 后重新启用"
+          "已开启局域网访问但网关 API Key 为空或过弱（需至少 16 位），已降级为仅本机访问；请设置强 Key 后重新启用"
             .to_string(),
         );
       }
@@ -994,10 +1112,17 @@ impl LocalGatewayRuntime {
           _ = &mut stop_rx => break,
           accepted = listener.accept() => {
             match accepted {
-              Ok((stream, _)) => {
+              Ok((stream, peer)) => {
+                // R2-10: cap unauthenticated connection flood.
+                if runtime.active_connections.fetch_add(1, Ordering::SeqCst) >= 64 {
+                  runtime.active_connections.fetch_sub(1, Ordering::SeqCst);
+                  drop(stream);
+                  continue;
+                }
                 let rt = Arc::clone(&runtime);
                 tauri::async_runtime::spawn(async move {
-                  handle_gateway_http(stream, rt).await;
+                  handle_gateway_http(stream, peer, rt).await;
+                  rt.active_connections.fetch_sub(1, Ordering::SeqCst);
                 });
               }
               Err(err) => {
@@ -1137,19 +1262,7 @@ async fn forward_chat_completion(
   let client = crate::platform::new_reqwest_client_builder()
     .connect_timeout(Duration::from_secs(10))
     .timeout(Duration::from_secs(180))
-    .redirect(reqwest::redirect::Policy::custom(|attempt| {
-      let blocked = attempt
-        .url()
-        .host_str()
-        .is_some_and(|host| host_is_blocked(host));
-      if blocked {
-        attempt.error("重定向目标为云元数据/链路本地地址，已拒绝")
-      } else if attempt.previous().len() >= 3 {
-        attempt.stop()
-      } else {
-        attempt.follow()
-      }
-    }))
+    .redirect(outbound_redirect_policy(&url))
     .build()
     .map_err(|e| format!("初始化上游客户端失败: {e}"))?;
   let mut req = client.post(&url).json(&body);
@@ -1238,7 +1351,11 @@ fn resolve_gateway_route<'a>(
   Err((404, format!("模型「{model}」未在任何启用上游的 modelMap 或账号池别名中配置")))
 }
 
-async fn handle_gateway_http(mut stream: TcpStream, runtime: Arc<LocalGatewayRuntime>) {
+async fn handle_gateway_http(
+  mut stream: TcpStream,
+  peer: std::net::SocketAddr,
+  runtime: Arc<LocalGatewayRuntime>,
+) {
   let (req_line, headers, body) = match read_http_request(&mut stream).await {
     Ok(parts) => parts,
     Err(_) => return,
@@ -1249,7 +1366,26 @@ async fn handle_gateway_http(mut stream: TcpStream, runtime: Arc<LocalGatewayRun
   let raw_path = parts.next().unwrap_or("/");
   let path = raw_path.split('?').next().unwrap_or("/");
 
-  if config.allow_lan && config.api_key.trim().is_empty() {
+  // R2-10: per-IP auth-failure lockout (10 failures / 5 min).
+  {
+    let now = std::time::Instant::now();
+    if let Ok(mut failures) = runtime.auth_failures.lock() {
+      failures.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(300));
+      if failures.len() > 4096 {
+        failures.clear();
+      }
+      if failures.get(&peer.ip()).is_some_and(|(count, _)| *count >= 10) {
+        let _ = write_http_json(
+          &mut stream,
+          429,
+          &json!({ "error": { "message": "too many authentication failures", "type": "rate_limit_error" } }),
+        )
+        .await;
+        return;
+      }
+    }
+  }
+  if config.allow_lan && config.api_key.trim().chars().count() < 16 {
     // Defense in depth (sync() already downgrades the bind): never
     // serve a LAN-configured gateway without a key.
     let _ = write_http_json(
@@ -1276,6 +1412,13 @@ async fn handle_gateway_http(mut stream: TcpStream, runtime: Arc<LocalGatewayRun
       .map(str::trim)
       .unwrap_or("");
     if !constant_time_eq_str(presented, config.api_key.trim()) {
+      if let Ok(mut failures) = runtime.auth_failures.lock() {
+        let entry = failures
+          .entry(peer.ip())
+          .or_insert((0, std::time::Instant::now()));
+        entry.0 += 1;
+        entry.1 = std::time::Instant::now();
+      }
       let _ = write_http_json(
         &mut stream,
         401,

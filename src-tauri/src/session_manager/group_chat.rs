@@ -76,13 +76,27 @@ impl SessionManager {
         continue;
       }
       if key.provider_id.is_external() {
-        if !locked
+        let Some(agent) = locked
           .store
           .external_agents
           .iter()
-          .any(|e| e.account_key() == key)
-        {
+          .find(|e| e.account_key() == key)
+        else {
           return Err("所选 API/CLI 成员不存在或已被移除".to_string());
+        };
+        // R2-03: a team member must not pull a LocalCli / computer-use
+        // agent into a group they create or edit. Agents an admin
+        // already placed (allowed_existing) may stay; triggering them
+        // is separately gated at send/execution time.
+        let already_member = allowed_existing.is_some_and(|ex| ex.contains(&key));
+        if agent.is_execution_agent()
+          && !already_member
+          && !super::team_accounts::locked_actor(locked).is_admin()
+        {
+          return Err(format!(
+            "成员不能把本地 CLI / 电脑操控智能体「{}」拉入群聊，请联系管理员添加",
+            agent.name
+          ));
         }
         members.push(key);
         continue;
@@ -483,7 +497,33 @@ impl SessionManager {
             .ok_or_else(|| "未找到对应的群聊".to_string())?;
           Some(found)
         }
-        None => locked.store.group_chats.first().cloned(),
+        // R2-06: None resolves to the first group the actor is
+        // authorized for, never an arbitrary first group.
+        None => {
+          let actor = super::team_accounts::locked_actor(&locked);
+          if actor.is_admin() {
+            locked.store.group_chats.first().cloned()
+          } else {
+            let projects: Vec<String> = locked
+              .current_team_user_id
+              .as_deref()
+              .and_then(|id| {
+                locked
+                  .store
+                  .team_users
+                  .iter()
+                  .find(|u| u.id == id && !u.disabled)
+              })
+              .map(|u| u.project_ids.clone())
+              .unwrap_or_default();
+            locked
+              .store
+              .group_chats
+              .iter()
+              .find(|g| projects.iter().any(|p| p == &g.id))
+              .cloned()
+          }
+        }
       };
 
       self.hide_foreground_slot(app, next_seq, &mut locked).await;
@@ -1860,8 +1900,10 @@ impl SessionManager {
     self.require_team_write("发送群消息").await?;
     self.require_team_project_access("发送群消息", &group_id, true).await?;
     let audit_group_id = group_id.clone();
+    // R2-03: non-admin team members may not trigger execution agents.
+    let restrict_exec_agents = !self.team_actor_is_admin().await;
     let (snap, _user_msg_id) = self
-      .send_group_message_inner(app, group_id, content, target_members, auto_channels, None, attachments, reply_to_id, template_id, None)
+      .send_group_message_inner(app, group_id, content, target_members, auto_channels, None, attachments, reply_to_id, template_id, None, restrict_exec_agents)
       .await?;
     self
       .audit_team_write(
@@ -1885,6 +1927,7 @@ impl SessionManager {
     reply_to_id: Option<String>,
     template_id: Option<String>,
     linked_task_card_id: Option<String>,
+    restrict_exec_agents: bool,
   ) -> Result<(ManagerSnapshot, String), String> {
       let trimmed = content.trim().to_string();
       let atts = attachments.unwrap_or_default();
@@ -1930,7 +1973,44 @@ impl SessionManager {
           .position(|g| g.id == group_id)
           .ok_or_else(|| "未找到对应的群聊".to_string())?;
 
-        let eligible_members = Self::collect_group_eligible_members_locked(&locked, g_idx);
+        let all_eligible_members =
+          Self::collect_group_eligible_members_locked(&locked, g_idx);
+        let is_exec_key = |locked: &InnerState, key: &AccountKey| {
+          locked
+            .store
+            .external_agents
+            .iter()
+            .any(|e| &e.account_key() == key && e.is_execution_agent())
+        };
+        if restrict_exec_agents {
+          // Explicitly targeting an execution agent is an error, not
+          // a silent drop; untargeted dispatch simply excludes them.
+          let explicit_exec = target_members
+            .as_ref()
+            .is_some_and(|targets| targets.iter().any(|k| is_exec_key(&locked, k)))
+            || auto_channels
+              .as_ref()
+              .is_some_and(|chs| chs.iter().any(|c| c.trim().eq_ignore_ascii_case("cli")));
+          let (mention_all_pre, mentioned_pre) =
+            Self::parse_at_mentions(&trimmed, &all_eligible_members);
+          let _ = mention_all_pre;
+          if explicit_exec
+            || mentioned_pre.iter().any(|k| is_exec_key(&locked, k))
+          {
+            return Err(
+              "成员不能触发本地 CLI / 电脑操控智能体，请联系管理员或改选普通成员"
+                .to_string(),
+            );
+          }
+        }
+        let eligible_members: Vec<(AccountKey, String)> = if restrict_exec_agents {
+          all_eligible_members
+            .into_iter()
+            .filter(|(k, _)| !is_exec_key(&locked, k))
+            .collect()
+        } else {
+          all_eligible_members
+        };
         if eligible_members.is_empty() {
           return Err("没有可接收消息的可用成员（请检查成员登录或配置状态）".to_string());
         }
@@ -1989,7 +2069,13 @@ impl SessionManager {
         let user_media = if atts.is_empty() {
           Vec::new()
         } else {
-          Self::cache_user_upload_attachments(&locked.app_data_dir, &atts)?
+          let app_data_dir = locked.app_data_dir.clone();
+          let actor_key = super::team_accounts::locked_actor_key(&locked);
+          Self::cache_user_upload_attachments(
+            &app_data_dir,
+            &atts,
+            Some((&mut locked.picked_attachment_paths, &actor_key)),
+          )?
         };
         let workflow_mode = if active_template.is_some() || linked_task_card_id.is_some() {
           GroupWorkflowMode::A2aRelay

@@ -21,6 +21,19 @@ const EXPECTED_ARCHIVE_SHA256 = {
   "x86_64-pc-windows-msvc": "",
 };
 
+// Binary pin (R2-F10): the stamp file next to the binary is NOT a trust root
+// (a pre-planted binary + forged stamp would self-certify). An existing
+// binary is reused only when its SHA256 matches a pin from this script or
+// SING_BOX_BINARY_SHA256_<TARGET>; with no binary pin the archive is always
+// re-downloaded, archive-verified and re-extracted, replacing whatever was
+// on disk. Fill these after a verified fetch (script prints binary sha256).
+const EXPECTED_BINARY_SHA256 = {
+  "aarch64-apple-darwin": "",
+  "x86_64-apple-darwin": "",
+  "x86_64-pc-windows-msvc": "",
+};
+const MAX_ARCHIVE_BYTES = 128 * 1024 * 1024;
+
 function sha256Hex(data) {
   return createHash("sha256").update(data).digest("hex");
 }
@@ -47,6 +60,13 @@ function expectedArchiveSha256(target) {
   return hash;
 }
 
+function expectedBinarySha256(target) {
+  const envName = `SING_BOX_BINARY_SHA256_${target.toUpperCase().replaceAll("-", "_")}`;
+  const raw = (process.env[envName] || EXPECTED_BINARY_SHA256[target] || "").trim().toLowerCase();
+  const hash = raw.replace(/^sha256:/, "");
+  return /^[0-9a-f]{64}$/.test(hash) ? hash : "";
+}
+
 function readStamp(stampPath) {
   if (!existsSync(stampPath)) return null;
   const lines = readFileSync(stampPath, "utf8").split("\n").map((s) => s.trim()).filter(Boolean);
@@ -58,13 +78,32 @@ function readStamp(stampPath) {
   return stamp;
 }
 
-function verifiedExistingBinary(destPath, stampPath, expectedArchiveHash) {
+function verifiedExistingBinary(destPath, stampPath, expectedArchiveHash, target) {
+  // Trust root is the pinned binary hash, never the stamp (R2-F10).
+  const pinnedBinary = expectedBinarySha256(target);
+  if (!pinnedBinary) return false;
   const stamp = readStamp(stampPath);
   if (!stamp || stamp.version !== SING_BOX_VERSION) return false;
   if (!existsSync(destPath) || statSync(destPath).size <= 1024 * 1024) return false;
   if (!stamp.archiveSha256 || !hashesEqual(stamp.archiveSha256, expectedArchiveHash)) return false;
-  if (!stamp.binarySha256) return false;
-  return hashesEqual(sha256Hex(readFileSync(destPath)), stamp.binarySha256);
+  return hashesEqual(sha256Hex(readFileSync(destPath)), pinnedBinary);
+}
+
+/** Reject archive members with absolute or parent-traversing paths before extraction. */
+function assertSafeArchiveMembers(archivePath, isZip) {
+  let listing;
+  try {
+    listing = execFileSync("tar", [isZip ? "-tf" : "-tzf", archivePath], { encoding: "utf8" });
+  } catch {
+    if (!isZip) throw new Error(`[sing-box] cannot list archive members: ${archivePath}`);
+    listing = execFileSync("unzip", ["-Z1", archivePath], { encoding: "utf8" });
+  }
+  for (const name of listing.split("\n").map((x) => x.trim()).filter(Boolean)) {
+    const norm = name.replaceAll("\\", "/");
+    if (norm.startsWith("/") || /^[a-zA-Z]:/.test(norm) || norm.split("/").includes("..")) {
+      throw new Error(`[sing-box] unsafe archive member path, refusing to extract: ${name}`);
+    }
+  }
 }
 const TARGET_ASSETS = {
   "aarch64-apple-darwin": {
@@ -117,7 +156,7 @@ async function fetchBinaryForTarget(target, binDir) {
   const stampPath = join(binDir, `.sing-box-version-${target}`);
   // Resolve the expected hash first: fail closed before any download/reuse.
   const expectedHash = expectedArchiveSha256(target);
-  if (verifiedExistingBinary(destPath, stampPath, expectedHash)) {
+  if (verifiedExistingBinary(destPath, stampPath, expectedHash, target)) {
     console.log(
       `[sing-box] already present and hash-verified (v${SING_BOX_VERSION}, archive sha256=${expectedHash}): ${destPath}`
     );
@@ -130,7 +169,14 @@ async function fetchBinaryForTarget(target, binDir) {
   if (!resp.ok) {
     throw new Error(`Failed to download ${url}: HTTP ${resp.status}`);
   }
+  const declared = Number(resp.headers.get("content-length") || 0);
+  if (declared > MAX_ARCHIVE_BYTES) {
+    throw new Error(`[sing-box] archive too large (${declared} bytes > ${MAX_ARCHIVE_BYTES}), refusing.`);
+  }
   const bytes = Buffer.from(await resp.arrayBuffer());
+  if (bytes.length > MAX_ARCHIVE_BYTES) {
+    throw new Error(`[sing-box] archive too large (${bytes.length} bytes > ${MAX_ARCHIVE_BYTES}), refusing.`);
+  }
   const actualHash = sha256Hex(bytes);
   if (!hashesEqual(actualHash, expectedHash)) {
     throw new Error(
@@ -147,6 +193,7 @@ async function fetchBinaryForTarget(target, binDir) {
   writeFileSync(archivePath, bytes);
 
   try {
+    assertSafeArchiveMembers(archivePath, spec.isZip);
     if (spec.isZip) {
       if (process.platform === "win32") {
         try {
@@ -179,6 +226,13 @@ async function fetchBinaryForTarget(target, binDir) {
       chmodSync(stagingPath, 0o755);
     }
     const binaryHash = sha256Hex(readFileSync(stagingPath));
+    const pinnedBinary = expectedBinarySha256(target);
+    if (pinnedBinary && !hashesEqual(binaryHash, pinnedBinary)) {
+      rmSync(stagingPath, { force: true });
+      throw new Error(
+        `[sing-box] binary SHA256 mismatch for ${target}: expected pinned ${pinnedBinary}, got ${binaryHash}. Refusing to package.`
+      );
+    }
     renameSync(stagingPath, destPath);
     writeFileSync(
       stampPath,
@@ -215,13 +269,20 @@ async function main() {
     const arm64Ready = bothPresent && verifiedExistingBinary(
       arm64Bin,
       arm64Stamp,
-      expectedArchiveSha256("aarch64-apple-darwin")
+      expectedArchiveSha256("aarch64-apple-darwin"),
+      "aarch64-apple-darwin"
     );
     const x64Ready = bothPresent && verifiedExistingBinary(
       x64Bin,
       x64Stamp,
-      expectedArchiveSha256("x86_64-apple-darwin")
+      expectedArchiveSha256("x86_64-apple-darwin"),
+      "x86_64-apple-darwin"
     );
+    if (!(arm64Ready && x64Ready) && existsSync(universalBin)) {
+      // Never package a stale universal binary built from unverified slices.
+      rmSync(universalBin, { force: true });
+      console.log(`[sing-box] removed stale universal binary (slices not both pin-verified): ${universalBin}`);
+    }
     if (arm64Ready && x64Ready) {
       const universalTmp = `${universalBin}.tmp-${process.pid}`;
       execFileSync("lipo", ["-create", "-output", universalTmp, arm64Bin, x64Bin], {

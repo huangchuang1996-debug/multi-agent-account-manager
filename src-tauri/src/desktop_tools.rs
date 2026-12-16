@@ -1216,6 +1216,13 @@ pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str
       "keychains" | "keyrings" => return Some("系统钥匙串目录"),
       ".password-store" => return Some("密码库目录"),
       "gcloud" => return Some("云凭据目录"),
+      // R2-07: AI CLI / dev-tool credential stores.
+      ".codex" => return Some("Codex 凭据目录"),
+      ".claude" => return Some("Claude 配置/凭据目录"),
+      ".config" => {
+        // Only known credential subtrees under .config are handled
+        // by the joined-marker checks below (gh, google-chrome...).
+      }
       // This app's own data directory (accounts/settings/cookies).
       "com.ldjx.accountmanager" => return Some("叠号应用数据目录"),
       _ => {}
@@ -1225,13 +1232,23 @@ pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str
   let joined = components.join("/");
   for marker in [
     "google/chrome",
+    // R2-07: Linux profile dirs use hyphens, not spaces/slashes.
+    "google-chrome",
     "chromium",
     "mozilla/firefox",
+    ".mozilla",
     "bravesoftware",
+    "brave-browser",
     "microsoft edge",
+    "microsoft-edge",
     "arc/user data",
     "library/safari",
     "library/cookies",
+    // R2-07: gh CLI hosts.yml, git config with token URLs.
+    ".config/gh",
+    "application support/code/user",
+    ".config/op",
+    ".local/share/keyrings",
   ] {
     if joined.contains(marker) {
       return Some("浏览器凭据目录");
@@ -1244,6 +1261,26 @@ pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str
     || normalized.ends_with("etc/sudoers")
   {
     return Some("系统敏感权限文件");
+  }
+  // R2-07: procfs/sysfs/dev special files (environ, mem, zero...).
+  if matches!(
+    components.first().map(String::as_str),
+    Some("proc") | Some("sys") | Some("dev")
+  ) {
+    return Some("系统特殊文件");
+  }
+  // R2-07: ~/.git/config may embed token URLs; hooks are persistence.
+  if normalized.contains("/.git/config")
+    || normalized.ends_with(".git/config")
+    || normalized.contains("/.git/hooks/")
+    || normalized.contains("/.git/credentials")
+  {
+    return Some("Git 凭据/钩子");
+  }
+  if normalized.contains("/.config/gh/")
+    || normalized.ends_with("hosts.yml") && normalized.contains("gh/")
+  {
+    return Some("GitHub CLI 凭据");
   }
 
   if let Some(fname) = path
@@ -1274,6 +1311,20 @@ pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str
         | "accounts.db"
         | "accounts.json"
         | "accounts.json.bak"
+        // R2-07: shell history + browser/CLI credential files.
+        | ".bash_history"
+        | ".zsh_history"
+        | ".sh_history"
+        | ".python_history"
+        | ".node_repl_history"
+        | ".psql_history"
+        | ".mysql_history"
+        | "local state"
+        | "auth.json"
+        | "hosts.yml"
+        | ".git-credentials"
+        | "shadow"
+        | "gshadow"
     ) {
       return Some("敏感凭据或密钥文件");
     }
@@ -1294,6 +1345,23 @@ pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str
     }
   }
   None
+}
+
+/// R2-07: a hard link under an innocent name canonicalizes to
+/// itself, so name-based sensitive checks cannot see the source.
+/// Files with multiple hard links are refused by read/send/attach
+/// paths (legitimate user documents are almost never hard-linked).
+pub fn file_has_multiple_hardlinks(path: &std::path::Path) -> bool {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::MetadataExt as _;
+    return std::fs::metadata(path).map(|m| m.nlink() > 1).unwrap_or(false);
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = path;
+    false
+  }
 }
 
 fn expand_home_for_risk(raw: &str) -> std::path::PathBuf {
@@ -1335,6 +1403,19 @@ pub fn classify_tool_risk(name: &str, args: &Value) -> DesktopToolRisk {
       {
         // Reading/list­ing a sensitive path is not a harmless read.
         DesktopToolRisk::HighRisk
+      } else if action == "list"
+        && args.get("path").and_then(|v| v.as_str()).is_some_and(|raw| {
+          // R2-08: enumerating the user's document folders feeds
+          // prompt-injection exfiltration; Gui-level approval instead
+          // of a free read.
+          let p = expand_home_for_risk(raw);
+          let lower = p.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+          ["/documents", "/desktop", "/downloads"]
+            .iter()
+            .any(|suffix| lower.ends_with(suffix) || lower.contains(&format!("{suffix}/")))
+        })
+      {
+        DesktopToolRisk::Gui
       } else {
         DesktopToolRisk::ReadOnly
       }
@@ -2246,14 +2327,33 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
         // Hard deny sensitive paths for every action (read/list/write),
         // resolving symlinks where the target exists so a link into
         // ~/.ssh etc. cannot slip past the name check.
+        // Canonicalize the deepest existing ancestor, then re-append
+        // the nonexistent tail: a symlinked parent with several new
+        // levels (link/newdir/x.plist) must still resolve into the
+        // real target tree for the sensitive/persistence checks.
         let check_path = std::fs::canonicalize(&path).unwrap_or_else(|_| {
-          path
-            .parent()
-            .and_then(|parent| std::fs::canonicalize(parent).ok())
-            .map(|parent| {
-              parent.join(path.file_name().unwrap_or_default())
-            })
-            .unwrap_or_else(|| path.clone())
+          let mut ancestor = path.as_path();
+          let mut tail: Vec<std::ffi::OsString> = Vec::new();
+          loop {
+            match std::fs::canonicalize(ancestor) {
+              Ok(mut resolved) => {
+                for part in tail.iter().rev() {
+                  resolved.push(part);
+                }
+                break resolved;
+              }
+              Err(_) => match ancestor.file_name() {
+                Some(name) => {
+                  tail.push(name.to_os_string());
+                  match ancestor.parent() {
+                    Some(parent) => ancestor = parent,
+                    None => break path.clone(),
+                  }
+                }
+                None => break path.clone(),
+              },
+            }
+          }
         });
         if let Some(reason) = detect_sensitive_file_path(&check_path) {
           return Err(format!(
@@ -2268,11 +2368,21 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
           if lower.contains("/launchagents/")
+            || lower.contains("/launchdaemons/")
             || lower.contains("/.config/autostart/")
             || lower.contains("/.config/systemd/user/")
+            || lower.contains("/.config/fish/")
+            || lower.contains("/.git/hooks/")
+            || lower.contains("/.claude/")
+            || lower.contains("/.codex/")
+            || lower.contains("/.local/bin/")
+            || lower.contains("/appdata/roaming/microsoft/windows/start menu/programs/startup/")
             || matches!(
               fname.as_str(),
               ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" | ".zprofile"
+                | ".zshenv" | ".zlogin" | ".bash_login" | ".bash_logout"
+                | "config.fish" | "microsoft.powershell_profile.ps1"
+                | "profile.ps1" | ".claude.json"
             )
           {
             return Err(format!(
@@ -2280,6 +2390,30 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
               check_path.display()
             ));
           }
+        }
+        // R2-07: refuse special files (device/fifo/socket) and
+        // hard-linked files for read/list; write must not follow a
+        // hard link into a sensitive target either.
+        if action != "write" {
+          if let Ok(meta) = std::fs::metadata(&check_path) {
+            if !meta.is_file() && !meta.is_dir() {
+              return Err(format!(
+                "安全策略拒绝访问特殊文件：{}",
+                check_path.display()
+              ));
+            }
+          }
+          if file_has_multiple_hardlinks(&check_path) {
+            return Err(format!(
+              "安全策略拒绝访问多硬链接文件（可能指向敏感源）：{}",
+              check_path.display()
+            ));
+          }
+        } else if file_has_multiple_hardlinks(&check_path) {
+          return Err(format!(
+            "安全策略拒绝写入多硬链接文件：{}",
+            check_path.display()
+          ));
         }
         match action {
           "list" => {
@@ -2299,11 +2433,26 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
             })
           }
           "read" => {
-            let bytes = std::fs::read(&path)
+            // R2-07: bounded streaming read — never fs::read a huge
+            // or special file into memory just to show 32KiB.
+            use std::io::Read as _;
+            let meta = std::fs::metadata(&check_path)
               .map_err(|e| format!("读取文件 {} 失败: {e}", path.display()))?;
-            let slice = &bytes[..bytes.len().min(32 * 1024)];
-            let mut content = String::from_utf8_lossy(slice).to_string();
-            if bytes.len() > 32 * 1024 {
+            if !meta.is_file() {
+              return Err(format!("目标不是普通文件：{}", path.display()));
+            }
+            let mut file = std::fs::File::open(&check_path)
+              .map_err(|e| format!("读取文件 {} 失败: {e}", path.display()))?;
+            let mut bytes = Vec::new();
+            file
+              .by_ref()
+              .take(32 * 1024 + 1)
+              .read_to_end(&mut bytes)
+              .map_err(|e| format!("读取文件 {} 失败: {e}", path.display()))?;
+            let truncated = bytes.len() > 32 * 1024;
+            bytes.truncate(32 * 1024);
+            let mut content = String::from_utf8_lossy(&bytes).to_string();
+            if truncated {
               content.push_str("\n...[已截断，仅展示前 32KB]");
             }
             Ok(DesktopToolOutput {
@@ -2314,10 +2463,13 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
           }
           "write" => {
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(parent) = path.parent().filter(|p| p != &Path::new("")) {
+            if content.len() > 5 * 1024 * 1024 {
+              return Err("写入内容超过 5MB 上限".to_string());
+            }
+            if let Some(parent) = check_path.parent().filter(|p| p != &Path::new("")) {
               let _ = std::fs::create_dir_all(parent);
             }
-            std::fs::write(&path, content.as_bytes())
+            std::fs::write(&check_path, content.as_bytes())
               .map_err(|e| format!("写入文件 {} 失败: {e}", path.display()))?;
             Ok(DesktopToolOutput {
               text: format!("ok: wrote {} bytes to {}", content.len(), path.display()),
@@ -2353,6 +2505,12 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
         if let Some(reason) = detect_sensitive_file_path(&canonical) {
           return Err(format!(
             "安全策略拒绝发送敏感凭据文件（{reason}）：{}",
+            canonical.display()
+          ));
+        }
+        if file_has_multiple_hardlinks(&canonical) {
+          return Err(format!(
+            "安全策略拒绝发送多硬链接文件（可能指向敏感源）：{}",
             canonical.display()
           ));
         }
@@ -2887,7 +3045,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
           resp_opt = Some(r);
           break;
         }
-        let resp = resp_opt.ok_or_else(|| "网页重定向次数过多".to_string())?;
+        let mut resp = resp_opt.ok_or_else(|| "网页重定向次数过多".to_string())?;
         let final_url = resp.url().to_string();
         let status = resp.status();
         let ctype = resp
@@ -2896,10 +3054,22 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
           .and_then(|v| v.to_str().ok())
           .unwrap_or("")
           .to_ascii_lowercase();
-        let body = resp
-          .text()
-          .await
-          .map_err(|e| format!("读取网页内容失败: {e}"))?;
+        // Bounded read (2 MiB): hostile pages cannot exhaust memory.
+        let mut body_bytes: Vec<u8> = Vec::new();
+        loop {
+          match resp.chunk().await {
+            Ok(Some(chunk)) => {
+              let room = 2 * 1024 * 1024usize.saturating_sub(body_bytes.len());
+              if room == 0 {
+                break;
+              }
+              body_bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            Ok(None) => break,
+            Err(e) => return Err(format!("读取网页内容失败: {e}")),
+          }
+        }
+        let body = String::from_utf8_lossy(&body_bytes).into_owned();
         if !status.is_success() {
           return Err(format!("网页返回 HTTP {status}"));
         }
@@ -2925,7 +3095,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
         let mut search_url = url::Url::parse("https://html.duckduckgo.com/html/")
           .map_err(|e| e.to_string())?;
         search_url.query_pairs_mut().append_pair("q", query);
-        let resp = client
+        let mut resp = client
           .get(search_url)
           .header(
             reqwest::header::USER_AGENT,
@@ -2934,10 +3104,21 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
           .send()
           .await
           .map_err(|e| format!("后台搜索失败: {e}"))?;
-        let body = resp
-          .text()
-          .await
-          .map_err(|e| format!("读取搜索结果失败: {e}"))?;
+        let mut body_bytes: Vec<u8> = Vec::new();
+        loop {
+          match resp.chunk().await {
+            Ok(Some(chunk)) => {
+              let room = 2 * 1024 * 1024usize.saturating_sub(body_bytes.len());
+              if room == 0 {
+                break;
+              }
+              body_bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            Ok(None) => break,
+            Err(e) => return Err(format!("读取搜索结果失败: {e}")),
+          }
+        }
+        let body = String::from_utf8_lossy(&body_bytes).into_owned();
         let results = parse_duckduckgo_results(&body);
         Ok(DesktopToolOutput {
           text: json!({ "query": query, "results": results }).to_string(),

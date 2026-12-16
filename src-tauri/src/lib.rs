@@ -895,6 +895,7 @@ async fn pick_local_attachment_files(
     };
     const INLINE_UPLOAD_LIMIT: u64 = 50 * 1024 * 1024;
     let mut out = Vec::new();
+    let mut picked_paths: Vec<std::path::PathBuf> = Vec::new();
     for fp in file_paths.into_iter().take(cap) {
       let Ok(path) = fp.into_path() else {
         continue;
@@ -902,9 +903,18 @@ async fn pick_local_attachment_files(
       let Ok(meta) = std::fs::metadata(&path) else {
         continue;
       };
-      if !meta.is_file() {
+      if !meta.is_file() || meta.len() > 200 * 1024 * 1024 {
         continue;
       }
+      // R2-02: even an explicit pick must not read/sign sensitive or
+      // hard-linked credential files into a chat attachment.
+      let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+      if crate::desktop_tools::detect_sensitive_file_path(&canonical).is_some()
+        || crate::desktop_tools::file_has_multiple_hardlinks(&canonical)
+      {
+        continue;
+      }
+      picked_paths.push(canonical);
       let size = meta.len();
       let name = path
         .file_name()
@@ -965,6 +975,9 @@ async fn pick_local_attachment_files(
         local_path: Some(abs_str),
       });
     }
+    // Bind these explicit picks to the current actor; only they may
+    // be signed as local-path markers at send time (R2-02).
+    mgr.register_picked_attachment_paths(&picked_paths).await;
     Ok(out)
   }
   #[cfg(not(desktop))]

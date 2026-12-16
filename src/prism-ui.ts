@@ -33,7 +33,10 @@ import {
   effectiveTeamTemplates,
   groupAutoTeamPaused,
   groupForTemplate,
+  hasAutoTeamDoneMark,
   hasDismissTeamMarker,
+  parsePrismRoleLabel,
+  stripSystemMarks,
   leadMember,
   memberForPosition,
   memberOrSynthetic,
@@ -1930,35 +1933,85 @@ const markerBaseline = new Map<string, Set<string>>(); // groupId -> 已见消�
 const markerSessionStartMs = Date.now();
 const markerAttempts = new Map<string, number>();
 const markerPendingDone = new Map<string, { groupId: string; msgId: string }>();
-const markerRecruitTimes = new Map<string, number[]>(); // groupId -> 招募时间（频次上限）
-const markerProcessed: Set<string> = (() => {
+// 已处理集与招募频次按团队用户隔离并落盘（R2-F03/F06）：重启不重置、换人不串号。
+let markerOwner = "";
+let markerProcessed = new Set<string>();
+interface MarkerRateStore { global: number[]; groups: Record<string, number[]>; dismiss: Record<string, number[]> }
+let markerRates: MarkerRateStore = { global: [], groups: {}, dismiss: {} };
+function syncMarkerOwner(state: ManagerSnapshot): void {
+  const owner = prismOwnerKey(state);
+  if (markerOwner === owner) return;
+  markerOwner = owner;
+  markerProcessed = new Set();
+  markerRates = { global: [], groups: {}, dismiss: {} };
   try {
-    const raw = JSON.parse(localStorage.getItem("prism-auto-team-processed") ?? "[]") as unknown;
-    return new Set(Array.isArray(raw) ? raw.filter((x): x is string => typeof x === "string") : []);
-  } catch {
-    return new Set<string>();
-  }
-})();
-function persistMarkerProcessed(): void {
-  try {
-    localStorage.setItem("prism-auto-team-processed", JSON.stringify([...markerProcessed].slice(-500)));
+    localStorage.removeItem("prism-auto-team-processed"); // 旧全局键无法归属，清除防串号
+    const rawP = JSON.parse(localStorage.getItem(`prism-auto-team-processed:${owner}`) ?? "[]") as unknown;
+    if (Array.isArray(rawP)) markerProcessed = new Set(rawP.filter((x): x is string => typeof x === "string"));
+    const rawR = JSON.parse(localStorage.getItem(`prism-auto-team-rates:${owner}`) ?? "null") as Partial<MarkerRateStore> | null;
+    if (rawR && typeof rawR === "object") {
+      const nums = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is number => typeof x === "number") : []);
+      const rec = (v: unknown) => {
+        const out: Record<string, number[]> = {};
+        if (v && typeof v === "object") for (const [k, val] of Object.entries(v as Record<string, unknown>)) out[k] = nums(val);
+        return out;
+      };
+      markerRates = { global: nums(rawR.global), groups: rec(rawR.groups), dismiss: rec(rawR.dismiss) };
+    }
   } catch { /* ignore */ }
 }
-/** 发送者是否为本群总监（lead）绑定账号；无 lead 绑定时认成员库总监的绑定账号，其余一律不触发。 */
+function persistMarkerProcessed(): void {
+  try {
+    localStorage.setItem(`prism-auto-team-processed:${markerOwner}`, JSON.stringify([...markerProcessed].slice(-500)));
+  } catch { /* ignore */ }
+}
+function persistMarkerRates(): void {
+  try {
+    localStorage.setItem(`prism-auto-team-rates:${markerOwner}`, JSON.stringify(markerRates));
+  } catch { /* ignore */ }
+}
+/** 频次检查并计数（落盘）：招募同群 4 次/小时 + 全局 8 次/小时；失败也计数（调用前先记）。 */
+function consumeMarkerRate(kind: "recruit" | "dismiss", groupId: string): boolean {
+  const now = Date.now();
+  const fresh = (arr: number[]) => arr.filter((t) => now - t < 3600_000);
+  markerRates.global = fresh(markerRates.global);
+  markerRates.groups[groupId] = fresh(markerRates.groups[groupId] ?? []);
+  markerRates.dismiss[groupId] = fresh(markerRates.dismiss[groupId] ?? []);
+  if (kind === "dismiss") {
+    if (markerRates.dismiss[groupId].length >= 4) { persistMarkerRates(); return false; }
+    markerRates.dismiss[groupId].push(now);
+  } else {
+    if (markerRates.groups[groupId].length >= 4 || markerRates.global.length >= 8) {
+      persistMarkerRates();
+      return false;
+    }
+    markerRates.groups[groupId].push(now);
+    markerRates.global.push(now);
+  }
+  persistMarkerRates();
+  return true;
+}
+/**
+ * 发送者是否为本群总监（lead）绑定账号（R2-F01/F02 fail-closed）：
+ * 无 lead 绑定不触发（无成员库兜底）；lead 绑定须唯一、非临时、且账号仍在群内。
+ */
 function isLeadSender(state: ManagerSnapshot, group: GroupChatRecord, sender: AccountKey | null): boolean {
+  void state;
   if (!sender) return false;
-  const leadBindings = (group.memberRoles ?? [])
-    .filter((r) => parsePrismRoleId(r.role) === "lead")
-    .map((r) => r.member);
-  const candidates = leadBindings.length ? leadBindings : [leadMember(state).account].filter(Boolean) as AccountKey[];
-  return candidates.some((a) => accountKeyId(a) === accountKeyId(sender));
+  if (!group.members.some((m) => accountKeyId(m) === accountKeyId(sender))) return false;
+  const leadBindings = (group.memberRoles ?? []).filter((r) => {
+    const label = parsePrismRoleLabel(r.role);
+    return label?.roleId === "lead" && !label.temporary;
+  });
+  if (leadBindings.length !== 1) return false;
+  return accountKeyId(leadBindings[0].member) === accountKeyId(sender);
 }
 async function writeMarkerDone(ctx: PrismUiCtx, groupId: string, msgId: string): Promise<boolean> {
   const doneMark = autoTeamDoneMark(msgId);
   for (let attempt = 0; attempt < 3; attempt++) {
     const group = ctx.getState()?.groupChats.find((g) => g.id === groupId);
     if (!group) return false;
-    if ((group.sharedContext ?? "").includes(doneMark)) return true;
+    if (hasAutoTeamDoneMark(group, msgId)) return true;
     try {
       await snapshotInvoke(ctx, "update_group_knowledge", {
         groupId,
@@ -1973,9 +2026,28 @@ async function writeMarkerDone(ctx: PrismUiCtx, groupId: string, msgId: string):
   }
   return false;
 }
+let markerScanRunning = false;
+let markerScanPending = false;
+/** 扫描单飞串行化（R2-F03）：渲染并发触发只排队重扫一轮，招募不并发竞态。 */
 async function scanAgentMarkers(ctx: PrismUiCtx): Promise<void> {
+  if (markerScanRunning) {
+    markerScanPending = true;
+    return;
+  }
+  markerScanRunning = true;
+  try {
+    do {
+      markerScanPending = false;
+      await scanAgentMarkersOnce(ctx);
+    } while (markerScanPending);
+  } finally {
+    markerScanRunning = false;
+  }
+}
+async function scanAgentMarkersOnce(ctx: PrismUiCtx): Promise<void> {
   const state = ctx.getState();
   if (!state) return;
+  syncMarkerOwner(state);
   // 水位基线：首次见到群（含导入/同步新出现的群）只登记现有消息 id，本轮不执行任何标记
   const primedNow = new Set<string>();
   for (const group of state.groupChats) {
@@ -2010,7 +2082,7 @@ async function scanAgentMarkers(ctx: PrismUiCtx): Promise<void> {
       const settle = () => { baseline.add(msg.id); markerAttempts.delete(flightKey); };
       // 只认本会话启动后产生的新消息，导入/同步进来的历史消息不触发
       if (msg.role !== "assistant" || msg.createdAtMs < markerSessionStartMs - 60_000) { settle(); continue; }
-      if (markerProcessed.has(flightKey) || (group.sharedContext ?? "").includes(autoTeamDoneMark(msg.id))) { settle(); continue; }
+      if (markerProcessed.has(flightKey) || hasAutoTeamDoneMark(group, msg.id)) { settle(); continue; }
       const auto = parseAutoTeamMarker(msg.content);
       const recruit = auto ? null : parseRecruitMarker(msg.content);
       const dismiss = !auto && !recruit && hasDismissTeamMarker(msg.content);
@@ -2028,20 +2100,20 @@ async function scanAgentMarkers(ctx: PrismUiCtx): Promise<void> {
           continue;
         }
         if (dismiss) {
-          // 不自动删群：只提示真实成员确认，解散须手动操作
+          // 不自动删群：只提示真实成员确认，解散须手动操作；提示限频防刷屏挤出已处理集
           markerProcessed.add(flightKey);
           persistMarkerProcessed();
-          ctx.notice(`总监建议解散团队「${cur.name}」：系统不会自动删群，请真实成员确认后在群设置中手动解散。`);
+          if (consumeMarkerRate("dismiss", group.id)) {
+            ctx.notice(`总监建议解散团队「${cur.name}」：系统不会自动删群，请真实成员确认后在群设置中手动解散。`);
+          }
           if (!(await writeMarkerDone(ctx, group.id, msg.id))) {
             markerPendingDone.set(flightKey, { groupId: group.id, msgId: msg.id });
           }
           settle();
           continue;
         }
-        // 招募频次上限：同群每小时最多 4 次自动招募
-        const now = Date.now();
-        const times = (markerRecruitTimes.get(group.id) ?? []).filter((t) => now - t < 3600_000);
-        if (times.length >= 4) {
+        // 招募频次上限（落盘）：同群 4 次/小时 + 全局 8 次/小时，执行前计数、失败也计数
+        if (!consumeMarkerRate("recruit", group.id)) {
           ctx.notice(`「${cur.name}」自动招募已达每小时上限，本次标记未执行，可手动加人。`);
           markerProcessed.add(flightKey);
           persistMarkerProcessed();
@@ -2051,9 +2123,7 @@ async function scanAgentMarkers(ctx: PrismUiCtx): Promise<void> {
         const marker = (auto ?? recruit)!;
         const result = await recruitIntoGroup(ctx, group.id, marker.positionIds,
           auto ? `总监自主开团：${marker.summary || "复杂任务需要专长支援"}` : `总监临时招募：${marker.summary || "需要专长支援"}`,
-          { temporary: Boolean(recruit), summary: marker.summary || group.name });
-        times.push(now);
-        markerRecruitTimes.set(group.id, times);
+          { temporary: Boolean(recruit), summary: marker.summary || group.name, markerDriven: true });
         // 先落本地已处理集再写 done：done 失败重试期间绝不重复招募
         markerProcessed.add(flightKey);
         persistMarkerProcessed();
@@ -2346,8 +2416,16 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
         name: groupName,
         members: bound.map((b) => b.account),
       });
-      // 只按新建群 id 定位，绝不按群名回退（同名旧群会被误覆盖）
-      const group = ctx.getState()?.groupChats.find((g) => !beforeIds.has(g.id));
+      // 防串号（R2-F09）：新 id + 群名 + 成员集一致且候选唯一才认领，
+      // 并发同步/导入新增的他群不覆盖其 sharedContext/memberRoles。
+      const wantMembers = new Set(bound.map((b) => accountKeyId(b.account)));
+      const candidates = (ctx.getState()?.groupChats ?? []).filter((g) =>
+        !beforeIds.has(g.id) &&
+        g.name === groupName &&
+        g.members.length === wantMembers.size &&
+        g.members.every((m) => wantMembers.has(accountKeyId(m)))
+      );
+      const group = candidates.length === 1 ? candidates[0] : undefined;
       if (!group) throw new Error("群已创建但未定位到新群 id，请到「发起对话·全部群聊」确认，不要重复发送以免建重复群");
       createdGroupId = group.id;
       await snapshotInvoke(ctx, "update_group_knowledge", {
@@ -2391,7 +2469,11 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
       const announceGuard = new ScopeGuard();
       announceGuard.capture({ kind: "group", groupId: group.id });
       const curGroup = ctx.getState()?.groupChats.find((g) => g.id === group.id);
-      if (curGroup && announceGuard.verify({ kind: "group", groupId: curGroup.id })) {
+      if (
+        curGroup &&
+        announceGuard.verify({ kind: "group", groupId: curGroup.id }) &&
+        bound.every((b) => curGroup.members.some((m) => accountKeyId(m) === accountKeyId(b.account)))
+      ) {
         await snapshotInvoke(ctx, "send_group_message", {
           groupId: group.id,
           content: announce,
@@ -2773,7 +2855,7 @@ const form = document.querySelector<HTMLElement>("[data-pr-member-form]");
 if (!state ||!form) return;
 const get = (sel: string) =>
 form.querySelector<HTMLInputElement | HTMLSelectElement>(sel)?.value?? "";
-const name = get("[data-member-name]").trim();
+const name = stripSystemMarks(get("[data-member-name]")).replace(/[\[\]\r\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 64);
 if (!name) { prismPage.memberNotice = "请填成员名称。"; ctx.rerender(); return;}
 const editing = prismPage.editingMemberId!== "new"
 ? effectivePrismMembers(state).find((m) => m.id === prismPage.editingMemberId)
@@ -2782,7 +2864,7 @@ const now = Date.now();
 const member: PrismMember = {
 id: editing?.id?? `member-${now.toString(36)}`,
 name,
-title: get("[data-member-title]").trim() || teamPositionName(state, get("[data-member-position]")),
+title: stripSystemMarks(get("[data-member-title]")).replace(/[\[\]\r\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 64) || teamPositionName(state, get("[data-member-position]")),
 positionId: get("[data-member-position]"),
 avatarChar: Array.from(get("[data-member-avatar]").trim() || name)[0]?? "成",
 account: parseAccountKeyId(get("[data-member-account]")),
@@ -2861,7 +2943,7 @@ document.querySelectorAll<HTMLElement>("[data-pr-group-rename-save]").forEach((e
 el.addEventListener("click", async () => {
 const groupId = el.dataset.prGroupRenameSave;
 const form = el.closest<HTMLElement>("[data-pr-group-form]");
-const name = form?.querySelector<HTMLInputElement>("[data-group-name]")?.value.trim()?? "";
+const name = stripSystemMarks(form?.querySelector<HTMLInputElement>("[data-group-name]")?.value?? "").replace(/[\r\n]+/g, " ").trim();
 const group = ctx.getState()?.groupChats.find((g) => g.id === groupId);
 if (!groupId ||!group ||!name) { ctx.notice("群名不能为空"); return;}
 try {
@@ -2885,7 +2967,7 @@ const checked = Array.from(form.querySelectorAll<HTMLInputElement>("[data-group-
 if (!checked.length) { ctx.notice("至少保留一位成员"); return;}
 const bindings = checked.flatMap((account) => {
 const memberId = form.querySelector<HTMLSelectElement>(
-`[data-group-member-role="${accountKeyId(account)}"]`)?.value?? "";
+`[data-group-member-role="${CSS.escape(accountKeyId(account))}"]`)?.value?? "";
 const member = effectivePrismMembers(state).find((m) => m.id === memberId);
 return member? [{ account, slot: memberSlot(member)}]: [];
 });
@@ -3160,7 +3242,6 @@ const reason = form?.querySelector<HTMLTextAreaElement>("[data-wo-return-reason]
 const order = ctx.getState()?.workOrders?.find((o) => o.id === id);
 if (!id ||!order) return;
 if (!reason) { ctx.notice("退回必须填写理由"); return;}
-const stamp = new Date().toLocaleString("zh-CN", { hour12: false});
 try {
 await snapshotInvoke(ctx, "update_work_order", {
 id,
@@ -3580,11 +3661,26 @@ return;
 }
 const guard = new ScopeGuard();
 guard.capture({ kind: "group", groupId });
-if (!ctx.getState()?.groupChats.some((g) => g.id === groupId && guard.verify({ kind: "group", groupId: g.id }))) {
-ctx.notice("目标群不存在或已切换，为防串号已取消上传。");
+const startState = ctx.getState();
+const startOwner = startState? prismOwnerKey(startState): "";
+if (!startState?.groupChats.some((g) => g.id === groupId) || !teamPerms(startState).canWrite) {
+ctx.notice("目标群不存在或无写权限，为防串号已取消上传。");
 return;
 }
 const buf = await file.arrayBuffer();
+// 真校验（R2-F09）：读文件期间群被删、团队账号切换、或已切到另一群的文件页，都取消发送
+const curState = ctx.getState();
+const curFilesGroupId = document.querySelector<HTMLElement>("[data-pr-group-drop]")?.dataset.prGroupDrop;
+if (
+!curState ||
+prismOwnerKey(curState)!== startOwner ||
+!teamPerms(curState).canWrite ||
+!curState.groupChats.some((g) => g.id === groupId && guard.verify({ kind: "group", groupId: g.id })) ||
+(curFilesGroupId && curFilesGroupId!== groupId)
+) {
+ctx.notice("目标群已切换或账号已变更，为防串号已取消上传。");
+return;
+}
 let binary = "";
 const bytes = new Uint8Array(buf);
 for (let i = 0; i < bytes.length; i += 8192) {

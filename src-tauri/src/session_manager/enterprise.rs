@@ -141,9 +141,11 @@ fn strip_secrets(value: &mut Value, include_secrets: bool) {
 
 /// Merge imported JSON over existing JSON, preserving existing secret
 /// values wherever the import carries a blank/absent secret (a
-/// no-secrets backup must not wipe live credentials). Arrays of equal
-/// length merge item-wise (im_channels / mcp_servers inside settings);
-/// otherwise the imported array wins.
+/// no-secrets backup must not wipe live credentials). Arrays merge
+/// item-wise ONLY by matching `id` (R2-04d): positional merging let a
+/// reordered im_channels/mcp_servers array graft a live token onto an
+/// imported entry pointing at an attacker's URL. Entries without a
+/// matching id keep their imported (blank) secrets.
 fn merge_preserving_secrets(existing: &Value, incoming: &Value) -> Value {
   match (existing, incoming) {
     (Value::Object(old), Value::Object(new)) => {
@@ -169,11 +171,20 @@ fn merge_preserving_secrets(existing: &Value, incoming: &Value) -> Value {
       }
       Value::Object(out)
     }
-    (Value::Array(old), Value::Array(new)) if old.len() == new.len() => Value::Array(
-      old
+    (Value::Array(old), Value::Array(new)) => Value::Array(
+      new
         .iter()
-        .zip(new.iter())
-        .map(|(o, n)| merge_preserving_secrets(o, n))
+        .map(|n| {
+          let id = n.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+          match id.and_then(|id| {
+            old.iter().find(|o| {
+              o.get("id").and_then(Value::as_str).map(str::trim) == Some(id)
+            })
+          }) {
+            Some(o) => merge_preserving_secrets(o, n),
+            None => n.clone(),
+          }
+        })
         .collect(),
     ),
     _ => incoming.clone(),
@@ -185,6 +196,12 @@ fn merge_preserving_secrets(existing: &Value, incoming: &Value) -> Value {
 /// end of line; pbkdf2 hashes and sk- style keys are masked whole.
 fn redact_secrets_text(input: &str) -> String {
   const KEYWORDS: &[&str] = &[
+    // R2-16: URL query credential params beyond token/key names.
+    "sig",
+    "signature",
+    "x-amz-signature",
+    "x-goog-signature",
+    "accesskeyid",
     "api_key",
     "api-key",
     "apikey",
@@ -210,6 +227,21 @@ fn redact_secrets_text(input: &str) -> String {
   let mut out = String::with_capacity(input.len());
   let mut i = 0usize;
   while i < bytes.len() {
+    // R2-16: PEM private-key blocks, masked whole.
+    if lower_bytes[i..].starts_with(b"-----begin")
+      && lower[i..].chars().take(64).collect::<String>().contains("private key")
+    {
+      if let Some(end_rel) = lower[i..].find("-----end") {
+        let after_end = i + end_rel;
+        let line_end = input[after_end..]
+          .find('\n')
+          .map(|p| after_end + p)
+          .unwrap_or(input.len());
+        out.push_str("-----BEGIN PRIVATE KEY-----***");
+        i = line_end;
+        continue;
+      }
+    }
     // URL userinfo password: scheme://user:pass@host
     if lower_bytes[i..].starts_with(b"://") {
       let auth_start = i + 3;
@@ -461,6 +493,96 @@ fn scrub_member_export(root: &mut Value) {
     .and_then(|s| s.get_mut("mcpServers"))
   {
     blank_execution_fields(servers);
+  }
+  // R2-16: member exports must not carry the full settings shape,
+  // endpoint URLs, env key names, or local attachment paths.
+  fn blank_url_fields(value: &mut Value) {
+    match value {
+      Value::Object(map) => {
+        for (key, child) in map.iter_mut() {
+          match key.as_str() {
+            "url" | "baseUrl" | "base_url" | "subscriptionUrl" => {
+              if child.is_string() {
+                *child = Value::String(String::new());
+              }
+            }
+            "env" => {
+              *child = Value::Object(serde_json::Map::new());
+            }
+            "accountKeys" | "account_keys" => {
+              *child = Value::Array(Vec::new());
+            }
+            _ => blank_url_fields(child),
+          }
+        }
+      }
+      Value::Array(items) => {
+        for item in items {
+          blank_url_fields(item);
+        }
+      }
+      _ => {}
+    }
+  }
+  for key in ["toolRegistry", "externalAgents", "gatewayUpstreams"] {
+    if let Some(section) = root.get_mut(key) {
+      blank_url_fields(section);
+    }
+  }
+  if let Some(settings) = root.get_mut("settings") {
+    if let Value::Object(map) = settings {
+      // Keep only innocuous UI preference keys for member exports.
+      let keep = [
+        "minimizeToTray",
+        "uiZoomPercent",
+        "replyNotificationEnabled",
+        "replySoundEnabled",
+        "replySoundPreset",
+        "replySoundVolume",
+        "notifyOnlyWhenBackground",
+        "translationTargetLang",
+        "translationSecondaryLang",
+        "providerOrder",
+        "teamModeEnabled",
+      ];
+      map.retain(|key, _| keep.contains(&key.as_str()));
+    }
+  }
+  // Group message media: strip local paths / signed markers.
+  fn scrub_media(value: &mut Value) {
+    match value {
+      Value::Object(map) => {
+        for (key, child) in map.iter_mut() {
+          if key == "localPath" || key == "local_path" {
+            *child = Value::Null;
+          } else if (key == "textPreview" || key == "text_preview")
+            && child
+              .as_str()
+              .is_some_and(|t| t.starts_with("本地大文件路径："))
+          {
+            *child = Value::Null;
+          } else {
+            scrub_media(child);
+          }
+        }
+      }
+      Value::Array(items) => {
+        for item in items {
+          scrub_media(item);
+        }
+      }
+      _ => {}
+    }
+  }
+  if let Some(groups) = root.get_mut("groupChats") {
+    scrub_media(groups);
+  }
+  // Global shared collections are not project-scoped; member export
+  // drops them instead of leaking the full roster/todos/calendar.
+  if let Value::Object(map) = root {
+    for key in ["prismMembers", "homeTodos", "calendarEvents"] {
+      map.insert(key.to_string(), Value::Array(Vec::new()));
+    }
   }
 }
 
@@ -783,8 +905,17 @@ impl SessionManager {
           {
             item.url.clear();
           }
-          // Preserve live env secrets blanked in a no-secrets backup.
-          if let Some(existing) = store.tool_registry.iter().find(|t| t.id == item.id) {
+          // Preserve live env secrets blanked in a no-secrets backup,
+          // only when command/url destination is unchanged (R2-18).
+          if let Some(existing) = store
+            .tool_registry
+            .iter()
+            .find(|t| {
+              t.id == item.id
+                && t.command.trim() == item.command.trim()
+                && t.url.trim() == item.url.trim()
+            })
+          {
             for (key, value) in item.env.iter_mut() {
               if value.trim().is_empty() {
                 if let Some(old) = existing.env.get(key) {
@@ -806,9 +937,9 @@ impl SessionManager {
             item.base_url.clear();
           }
           if item.api_key.trim().is_empty() {
-            if let Some(existing) =
-              store.gateway_upstreams.iter().find(|u| u.id == item.id)
-            {
+            if let Some(existing) = store.gateway_upstreams.iter().find(|u| {
+              u.id == item.id && u.base_url.trim() == item.base_url.trim()
+            }) {
               item.api_key = existing.api_key.clone();
             }
           }
@@ -818,25 +949,35 @@ impl SessionManager {
       if let Some(items) = external_agents {
         counts.push(format!("externalAgents={}", items.len()));
         for mut item in items {
-          // Imported LocalCli agents must not become a persistence
-          // execution path: strip the command until an admin
-          // re-configures it in the UI.
+          // R2-04a: imported agents arrive inert. LocalCli command is
+          // stripped and computer-use is cleared for EVERY kind — an
+          // imported OpenAI-API agent with enableComputerUse=true and
+          // an attacker baseUrl otherwise becomes a desktop-control
+          // loop the moment a member messages it.
+          item.enable_computer_use = false;
           if matches!(item.kind, crate::storage::ExternalAgentKind::LocalCli) {
             item.command.clear();
             item.args.clear();
             item.workdir = None;
-            item.enable_computer_use = false;
           }
           if !item.base_url.trim().is_empty()
             && crate::prism_team::validate_outbound_url(&item.base_url).is_err()
           {
             item.base_url.clear();
           }
+          let existing = store
+            .external_agents
+            .iter()
+            .find(|a| a.id == item.id)
+            .cloned();
           if item.api_key.trim().is_empty() {
-            if let Some(existing) =
-              store.external_agents.iter().find(|a| a.id == item.id)
-            {
-              item.api_key = existing.api_key.clone();
+            if let Some(existing) = &existing {
+              // R2-18: only preserve the live key when the destination
+              // is unchanged; a same-id baseUrl swap must not receive
+              // the old credential.
+              if existing.base_url.trim() == item.base_url.trim() {
+                item.api_key = existing.api_key.clone();
+              }
             }
           }
           upsert_by_id(&mut store.external_agents, vec![item], |a| &a.id);
@@ -857,22 +998,16 @@ impl SessionManager {
             .iter()
             .find(|u| u.id == item.id)
             .or_else(|| store.team_users.iter().find(|u| u.username == item.username))
-            .map(|u| {
-              (
-                u.id.clone(),
-                u.password_hash.clone(),
-                u.role,
-                u.server_managed,
-                u.server_team_id.clone(),
-              )
-            });
+            .cloned();
           item.positions = crate::team_accounts::clean_positions(&item.positions);
           match local {
-            Some((local_id, local_hash, local_role, server_managed, server_team_id)) => {
-              item.id = local_id;
-              item.password_hash = local_hash;
-              // No privilege escalation via backup: an existing
-              // user's role can only stay or decrease.
+            Some(local_user) => {
+              // R2-04b: an existing user can only lose privilege via
+              // import — never gain projects/positions, never be
+              // re-enabled, never be renamed onto another username.
+              item.id = local_user.id.clone();
+              item.username = local_user.username.clone();
+              item.password_hash = local_user.password_hash.clone();
               fn role_rank(role: crate::storage::TeamRole) -> u8 {
                 match role {
                   crate::storage::TeamRole::Admin => 2,
@@ -880,23 +1015,39 @@ impl SessionManager {
                   crate::storage::TeamRole::Readonly => 0,
                 }
               }
-              if role_rank(item.role) > role_rank(local_role) {
-                item.role = local_role;
+              if role_rank(item.role) > role_rank(local_user.role) {
+                item.role = local_user.role;
               }
-              item.server_managed = server_managed;
-              item.server_team_id = server_team_id;
+              item.project_ids.retain(|p| local_user.project_ids.contains(p));
+              item.positions.retain(|p| local_user.positions.contains(p));
+              if local_user.disabled {
+                item.disabled = true;
+              }
+              item.server_managed = local_user.server_managed;
+              item.server_team_id = local_user.server_team_id.clone();
+              item.created_at_ms = local_user.created_at_ms;
+              item.last_login_at_ms = local_user.last_login_at_ms;
             }
             None => {
               if store.team_users.len() >= crate::team_accounts::MAX_TEAM_USERS {
                 continue;
               }
-              // Brand-new imported users start inert: member role,
-              // disabled, no local password, not server-managed.
+              // Username uniqueness: a new id must not shadow an
+              // existing username (login finds the first match).
+              if store.team_users.iter().any(|u| u.username == item.username) {
+                continue;
+              }
+              // Brand-new imported users start fully inert: member,
+              // disabled, no password, and no pre-granted projects or
+              // positions waiting for the day an admin enables them.
               item.password_hash = String::new();
               item.role = crate::storage::TeamRole::Member;
               item.disabled = true;
+              item.project_ids.clear();
+              item.positions.clear();
               item.server_managed = false;
               item.server_team_id.clear();
+              item.last_login_at_ms = None;
             }
           }
           upsert_by_id(&mut store.team_users, vec![item], |u| &u.id);
@@ -996,6 +1147,8 @@ impl SessionManager {
         }
         for channel in &mut next.im_channels {
           channel.enabled = false;
+          // R2-15: allow-all never arrives via import.
+          channel.allow_all_senders = false;
         }
         next.local_mcp.enabled = false;
         next.local_gateway.enabled = false;
@@ -1004,6 +1157,50 @@ impl SessionManager {
         next.computer_use.enabled = false;
         next.computer_use.allow_remote_control = false;
         next.webdav.auto_sync_enabled = false;
+        // R2-04c: known-credential / dangerous-switch fields do not
+        // ride in with a backup. Tokens/keys keep the LOCAL value
+        // (merge already preserved blanks; a non-blank imported value
+        // is attacker-known and must not replace it), approval
+        // switches keep the local value, and traffic-redirect /
+        // shortcut / download-dir / translation bindings stay local.
+        next.local_gateway.api_key = store.settings.local_gateway.api_key.clone();
+        next.local_mcp.token = store.settings.local_mcp.token.clone();
+        next.browser_bridge.token = store.settings.browser_bridge.token.clone();
+        next.auto_approve = store.settings.auto_approve;
+        next.computer_use.approval_mode = store.settings.computer_use.approval_mode;
+        next.download_directory = store.settings.download_directory.clone();
+        next.global_shortcut = store.settings.global_shortcut.clone();
+        next.relay_proxy = store.settings.relay_proxy.clone();
+        next.translation_muse_uuids = store.settings.translation_muse_uuids.clone();
+        next.reply_sound_custom_data_url =
+          store.settings.reply_sound_custom_data_url.clone();
+        next.reply_sound_custom_name = store.settings.reply_sound_custom_name.clone();
+        // MCP/IM bearer secrets: keep local only for same-id entries
+        // whose destination is unchanged; otherwise blank them.
+        for server in &mut next.mcp_servers {
+          let local = store.settings.mcp_servers.iter().find(|s| {
+            s.id == server.id
+              && s.url.trim() == server.url.trim()
+              && s.command.trim() == server.command.trim()
+          });
+          server.bearer_token = local
+            .map(|s| s.bearer_token.clone())
+            .unwrap_or_default();
+        }
+        for channel in &mut next.im_channels {
+          let local = store
+            .settings
+            .im_channels
+            .iter()
+            .find(|c| c.id == channel.id && c.kind == channel.kind);
+          channel.wechat_bot_token = local
+            .map(|c| c.wechat_bot_token.clone())
+            .unwrap_or_default();
+          channel.qq_client_secret = local
+            .map(|c| c.qq_client_secret.clone())
+            .unwrap_or_default();
+          channel.wechat_updates_buf.clear();
+        }
         if !store.settings.webdav.url.trim().is_empty()
           && next.webdav.url.trim() != store.settings.webdav.url.trim()
         {
@@ -1012,6 +1209,15 @@ impl SessionManager {
           next.webdav.password = store.settings.webdav.password.clone();
           next.webdav.auth_token = store.settings.webdav.auth_token.clone();
           next.webdav.sync_passphrase = store.settings.webdav.sync_passphrase.clone();
+        } else if store.settings.webdav.url.trim().is_empty()
+          && !next.webdav.url.trim().is_empty()
+        {
+          // R2-04c: fresh destination from a backup arrives without
+          // credentials; the admin must re-enter them before sync
+          // can send anything there.
+          next.webdav.password.clear();
+          next.webdav.auth_token.clear();
+          next.webdav.sync_passphrase.clear();
         }
         store.settings = next;
         counts.push("settings=1".to_string());

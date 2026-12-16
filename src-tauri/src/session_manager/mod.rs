@@ -492,6 +492,12 @@ pub(crate) struct InnerState {
   /// only so an admin can mirror member creation to the server during
   /// this session. Never persisted, never exposed in the snapshot.
   pub(crate) current_team_server_token: Option<String>,
+  /// R2-02: canonical paths the signed-in user explicitly chose via
+  /// the native file picker, bound to the actor key with an expiry.
+  /// Only these may be signed as local-path attachment markers; a
+  /// forged empty-dataBase64 localPath in IPC is rejected. Consumed
+  /// on use. In-memory only.
+  pub(crate) picked_attachment_paths: HashMap<String, (String, u64)>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1264,6 +1270,7 @@ impl SessionManager {
         last_direct_stream_push_ms: HashMap::new(),
         current_team_user_id: None,
         current_team_server_token: None,
+        picked_attachment_paths: HashMap::new(),
       }),
     }
   }
@@ -2286,13 +2293,48 @@ impl SessionManager {
       for upstream in &mut gateway_upstreams {
         upstream.api_key = mask_secret(&upstream.api_key);
         upstream.base_url = mask_url_credentials(&upstream.base_url);
+        upstream.account_keys.clear();
       }
-    }
-    if anonymous {
+      // R2-05: restricted members do not need sync identity, IM
+      // allowlists/bindings, local paths, or endpoint hosts.
       settings.webdav.username.clear();
       settings.webdav.gist_id.clear();
       settings.webdav.slot_id.clear();
+      settings.webdav.sync_device_id.clear();
       settings.download_directory = None;
+      settings.translation_muse_uuids.clear();
+      settings.reply_sound_custom_data_url = None;
+      settings.reply_sound_custom_name = None;
+      for channel in &mut settings.im_channels {
+        channel.allowed_senders.clear();
+        channel.target_group_id = None;
+        channel.target_account = None;
+      }
+      for agent in &mut external_agents {
+        agent.base_url.clear();
+      }
+      for tool in &mut tool_registry {
+        tool.url.clear();
+        tool.env.clear();
+      }
+      for upstream in &mut gateway_upstreams {
+        upstream.base_url.clear();
+      }
+      for server in &mut settings.mcp_servers {
+        server.url.clear();
+      }
+    }
+    if anonymous {
+      // R2-05: anonymous gets a settings skeleton only — team mode +
+      // server URL + innocuous UI prefs. No IM/MCP/gateway/computer-
+      // use/download/translation/reply-sound details.
+      let mut skeleton = crate::storage::AppSettings::default();
+      skeleton.team_mode_enabled = settings.team_mode_enabled;
+      skeleton.team_server_url = settings.team_server_url.clone();
+      skeleton.provider_order = settings.provider_order.clone();
+      skeleton.ui_zoom_percent = settings.ui_zoom_percent;
+      skeleton.minimize_to_tray = settings.minimize_to_tray;
+      settings = skeleton;
       accounts.clear();
       external_agents.clear();
       proxy_pools.clear();
@@ -2341,7 +2383,7 @@ impl SessionManager {
       last_committed: if anonymous { None } else { locked.store.last_committed.clone() },
       pending_cleanup: if anonymous { Vec::new() } else { locked.store.pending_cleanup.clone() },
       conflicts: if anonymous { Vec::new() } else { locked.conflicts.clone() },
-      notice: locked.notice.clone(),
+      notice: if anonymous { None } else { locked.notice.clone() },
       modal_active: locked.modal_active,
       settings,
       global_shortcut_active: locked.global_shortcut_active,
@@ -2353,9 +2395,9 @@ impl SessionManager {
       cue_direct_chats: if anonymous { Vec::new() } else { locked.store.cue_direct_chats.clone() },
       proxy_pools,
       account_errors: if anonymous { Vec::new() } else { account_errors },
-      cue_browser_waiting_uuid: locked.cue_browser_waiting_uuid.clone(),
-      hark_browser_waiting_uuid: locked.hark_browser_waiting_uuid.clone(),
-      dot_browser_waiting_uuid: locked.dot_browser_waiting_uuid.clone(),
+      cue_browser_waiting_uuid: if anonymous { None } else { locked.cue_browser_waiting_uuid.clone() },
+      hark_browser_waiting_uuid: if anonymous { None } else { locked.hark_browser_waiting_uuid.clone() },
+      dot_browser_waiting_uuid: if anonymous { None } else { locked.dot_browser_waiting_uuid.clone() },
       dot_oauth_authorize_url: if anonymous { None } else { locked.dot_oauth_authorize_url.clone() },
       official_relay_url: crate::sync_bundle::official_relay_url(),
       official_server_url: crate::self_hosted_sync::official_server_url(),
@@ -2363,8 +2405,16 @@ impl SessionManager {
       custom_providers: if anonymous { Vec::new() } else { locked.store.custom_providers.clone() },
       prompt_templates: if anonymous { Vec::new() } else { locked.store.prompt_templates.clone() },
       notes: if anonymous { Vec::new() } else { locked.store.notes.clone() },
-      self_hosted_sync_status: locked.self_hosted_sync_status.clone(),
-      local_device_id: locked.store.settings.webdav.sync_device_id.clone(),
+      self_hosted_sync_status: if anonymous {
+        Default::default()
+      } else {
+        locked.self_hosted_sync_status.clone()
+      },
+      local_device_id: if restricted {
+        String::new()
+      } else {
+        locked.store.settings.webdav.sync_device_id.clone()
+      },
       local_device_name: crate::self_hosted_sync::default_device_name(),
       remote_control_sync_allowed: crate::extensions::is_remote_control_sync_allowed(
         &locked.store.settings.webdav.url,
@@ -2380,10 +2430,48 @@ impl SessionManager {
       team_audit,
       team_positions: crate::team_accounts::team_positions(),
       prism_members: if anonymous { Vec::new() } else { locked.store.prism_members.clone() },
-      home_todos: if anonymous { Vec::new() } else { locked.store.home_todos.clone() },
-      calendar_events: if anonymous { Vec::new() } else { locked.store.calendar_events.clone() },
-      activity_prefs: locked.store.activity_prefs.clone(),
-      project_card_prefs: locked.store.project_card_prefs.clone(),
+      home_todos: if anonymous {
+        Vec::new()
+      } else if restricted {
+        let positions: Vec<String> = team_session_user
+          .map(|u| u.positions.clone())
+          .unwrap_or_default();
+        locked
+          .store
+          .home_todos
+          .iter()
+          .filter(|t| t.position_id.trim().is_empty() || positions.contains(&t.position_id))
+          .cloned()
+          .collect()
+      } else {
+        locked.store.home_todos.clone()
+      },
+      calendar_events: if anonymous {
+        Vec::new()
+      } else if restricted {
+        let positions: Vec<String> = team_session_user
+          .map(|u| u.positions.clone())
+          .unwrap_or_default();
+        locked
+          .store
+          .calendar_events
+          .iter()
+          .filter(|e| e.position_id.trim().is_empty() || positions.contains(&e.position_id))
+          .cloned()
+          .collect()
+      } else {
+        locked.store.calendar_events.clone()
+      },
+      activity_prefs: if anonymous {
+        Default::default()
+      } else {
+        locked.store.activity_prefs.clone()
+      },
+      project_card_prefs: if anonymous {
+        Default::default()
+      } else {
+        locked.store.project_card_prefs.clone()
+      },
       remote_hosts: if !anonymous && crate::extensions::is_remote_control_sync_allowed(
         &locked.store.settings.webdav.url,
       ) {

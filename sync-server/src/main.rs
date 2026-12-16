@@ -17,6 +17,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let state = AppState::new(config)?;
   let app = build_router(state);
   let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-  axum::serve(listener, app).await?;
+  axum::serve(
+    listener,
+    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+  )
+  .await?;
   Ok(())
 }

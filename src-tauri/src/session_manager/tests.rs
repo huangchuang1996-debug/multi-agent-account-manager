@@ -2590,7 +2590,8 @@
       local_path: None,
       extracted_text: Some(long_text),
     };
-    let cached = SessionManager::cache_user_upload_attachments(&tmp, &[att]).expect("cache");
+    let cached =
+      SessionManager::cache_user_upload_attachments(&tmp, &[att], None).expect("cache");
     let preview = cached[0].text_preview.as_deref().unwrap_or("");
     assert_eq!(preview.chars().count(), 1500);
     let _ = std::fs::remove_dir_all(&tmp);

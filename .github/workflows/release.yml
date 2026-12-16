@@ -27,7 +27,19 @@ permissions:
   contents: read
 
 jobs:
+  gate:
+    name: Distribution gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Gate - distribution copy must not point at the upstream author
+        run: bash scripts/check-distribution.sh
+
   desktop:
+    needs: gate
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 70
@@ -117,6 +129,7 @@ jobs:
 
   android:
     name: Android
+    needs: gate
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     env:
@@ -239,6 +252,7 @@ jobs:
 
   ios:
     name: iOS (Unsigned IPA)
+    needs: gate
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -290,11 +304,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Gate - distribution copy must not point at the upstream author
-        run: |
-          if grep -rnE 'ldjx7/|ghcr\.io/ldjx7|t\.me/\+MvesIGdQFGxiODk9|1134249277' website README.md README.en.md community.json sync-server/README.md; then
-            echo "::error::Upstream-author distribution reference found; releases must point at the fork only."
-            exit 1
-          fi
+        run: bash scripts/check-distribution.sh
       - uses: actions/download-artifact@v7
         with:
           name: macos-universal-dmg

@@ -451,9 +451,11 @@ async fn http_jsonrpc_exchange(
   if url.is_empty() {
     return Err("HTTP MCP URL 不能为空".to_string());
   }
+  crate::prism_team::ensure_outbound_host_allowed(url).await?;
   let client = crate::platform::new_reqwest_client_builder()
     .connect_timeout(Duration::from_secs(8))
     .timeout(timeout)
+    .redirect(crate::prism_team::outbound_redirect_policy(url))
     .build()
     .map_err(|e| format!("初始化 HTTP MCP 客户端失败: {e}"))?;
 
@@ -601,9 +603,11 @@ impl McpClientPool {
         if url.is_empty() {
           return Err("HTTP MCP URL 不能为空".to_string());
         }
+        crate::prism_team::ensure_outbound_host_allowed(url).await?;
         let client = crate::platform::new_reqwest_client_builder()
           .connect_timeout(Duration::from_secs(8))
           .timeout(MCP_HTTP_DISCOVER_TIMEOUT)
+          .redirect(crate::prism_team::outbound_redirect_policy(url))
           .build()
           .map_err(|e| format!("初始化 HTTP MCP 客户端失败: {e}"))?;
         let session_id = http_initialize_session(&client, srv, url).await?;
@@ -711,9 +715,11 @@ impl McpClientPool {
         if url.is_empty() {
           return Err("HTTP MCP URL 不能为空".to_string());
         }
+        crate::prism_team::ensure_outbound_host_allowed(url).await?;
         let client = crate::platform::new_reqwest_client_builder()
           .connect_timeout(Duration::from_secs(8))
           .timeout(MCP_CALL_TIMEOUT)
+          .redirect(crate::prism_team::outbound_redirect_policy(url))
           .build()
           .map_err(|e| format!("初始化 HTTP MCP 客户端失败: {e}"))?;
         let mut sid = self.http_sessions.lock().await.get(&binding.server.id).cloned();

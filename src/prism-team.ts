@@ -62,12 +62,83 @@ export const PRISM_DEFAULT_TEAM_TEMPLATES: TeamTemplate[] = [
 ];
 
 export function prismRoleLabel(slot: TeamRoleSlot): string {
-  return `${slot.name} · ${slot.title} [prism-role:${slot.roleId}]`;
+  const clean = (v: string) =>
+    stripSystemMarks(v).replace(/[\[\]\r\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 64) || "成员";
+  return `${clean(slot.name)} · ${clean(slot.title)} [prism-role:${slot.roleId}]`;
+}
+
+export interface PrismRoleLabel {
+  roleId: string;
+  name: string;
+  title: string;
+  temporary: boolean;
+}
+
+/**
+ * 系统角色标签精确匹配（R2-F01 防伪）：只认系统写入的完整格式
+ * 「名称 · 职位 [prism-role:id]」或带「（临时）」后缀，子串/任意位置出现不算。
+ * 名称/职位不得含方括号或换行（成员名保存时已剥离系统标记）。
+ */
+export function parsePrismRoleLabel(role: string | null | undefined): PrismRoleLabel | null {
+  const m = /^([^\[\]\n·]{1,64}) · ([^\[\]\n]{1,64}) \[prism-role:([a-z0-9_-]{1,64})\](（临时）)?$/.exec(
+    (role ?? "").trim()
+  );
+  if (!m) return null;
+  return { name: m[1].trim(), title: m[2].trim(), roleId: m[3], temporary: Boolean(m[4]) };
 }
 
 export function parsePrismRoleId(role: string | null | undefined): string | null {
-  const m = /\[prism-role:([a-z0-9_-]+)\]/i.exec(role ?? "");
-  return m ? m[1] : null;
+  return parsePrismRoleLabel(role)?.roleId ?? null;
+}
+
+/** 剥离 bidi/零宽控制符（Trojan Source 式视觉重排防护，R2-F07）。 */
+export function stripBidiControls(text: string): string {
+  return (text ?? "").replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u00ad]/g, "");
+}
+
+/**
+ * 中和系统标记（R2-F01）：AI 消息沉淀、笔记、成员名等自由文本进入
+ * sharedContext / 角色标签前，把系统标记的左括号换成全角，原文可读但不生效。
+ */
+export function stripSystemMarks(text: string): string {
+  return stripBidiControls(text ?? "")
+    .replace(/\[(prism-(?:role|temp|template|auto-team(?:-protocol|-done)?)(?::[^\]]*)?)\]/g, "［$1］")
+    .replace(/\[(auto-team|recruit|dismiss-team)(?::[^\]]*)?\]/g, "［$1］");
+}
+
+const SYSTEM_MARK_LINE_RE =
+  /^(?:\[prism-auto-team-protocol v\d+\]|\[(?:prism-(?:temp|template|auto-team(?::paused)?|auto-team-done)(?::[^\]]*)?)\])/;
+
+/**
+ * 群知识弹窗保存 sharedContext 时的防伪（R2-F01）：原有系统标记行原样保留
+ * （暂停/临时/模板/done/协议不被编辑误删），新写入的系统标记一律中和，
+ * 自由文本编辑不能伪造 temp/template/paused/done。
+ */
+export function sanitizeSharedContextEdit(original: string, edited: string): string {
+  const kept = new Map<string, number>();
+  for (const line of (original ?? "").split("\n")) {
+    if (SYSTEM_MARK_LINE_RE.test(line.trim())) kept.set(line, (kept.get(line) ?? 0) + 1);
+  }
+  return (edited ?? "")
+    .split("\n")
+    .map((line) => {
+      // 只处理含系统标记的行；协议正文里的标记示例等普通文本原样保留
+      if (!/\[prism-(?:role|temp|template|auto-team)/.test(line)) return line;
+      const n = kept.get(line) ?? 0;
+      if (n > 0 && SYSTEM_MARK_LINE_RE.test(line.trim())) {
+        kept.set(line, n - 1);
+        return line;
+      }
+      return stripSystemMarks(line);
+    })
+    .join("\n");
+}
+
+/** 角色文本编辑防伪：与原值完全一致才保留系统标签，改动后剥离 [prism-role:*]。 */
+export function sanitizeRoleTextEdit(original: string, edited: string): string {
+  const next = (edited ?? "").trim();
+  if (next === (original ?? "").trim() && parsePrismRoleLabel(next)) return next;
+  return stripSystemMarks(next).replace(/\s+/g, " ").trim();
 }
 
 export function effectiveTeamTemplates(state: ManagerSnapshot): TeamTemplate[] {
@@ -459,6 +530,7 @@ account: AccountKey;
 export interface BindResult {
 bound: BoundSlot[];
 unbound: PrismMember[];
+notes: string[];
 }
 
 export function accountKeyId(k: AccountKey): string {
@@ -471,12 +543,16 @@ members: PrismMember[],
 opts: {
 isEligible?: (state: ManagerSnapshot, acc: AccountRecord) => boolean;
 exclude?: AccountKey[];
+/** 标记驱动招募传 false：外部 API/CLI 智能体（含电脑控制）不自动绑号，须真实成员手动组队才可用（R2-F04）。 */
+allowExternalAgents?: boolean;
 } = {}
 ): BindResult {
 const eligible = state.accounts
 .filter((a) => (opts.isEligible? opts.isEligible(state, a): a.authState === "authenticated"))
 .sort((a, b) => (a.quotaPercent?? 50) - (b.quotaPercent?? 50));
-const ext: AccountKey[] = (state.externalAgents?? []).map((e) => ({
+const ext: AccountKey[] = opts.allowExternalAgents === false
+? []
+: (state.externalAgents?? []).map((e) => ({
 providerId: e.kind === "openai_api"? "api": "cli",
 uuid: e.id,
 }));
@@ -506,15 +582,23 @@ else unbound.push(m);
 }
 // 恢复传入顺序（总监在前）
 bound.sort((a, b) => members.indexOf(a.member) - members.indexOf(b.member));
-return { bound, unbound};
+const notes: string[] = [];
+for (const b of bound) {
+if (b.member.account && accountKeyId(b.member.account)!== accountKeyId(b.account)) {
+notes.push(`${b.member.name}绑定账号不可用，已自动换号。`);
+} else if (b.account.providerId === "api" || b.account.providerId === "cli") {
+notes.push(`${b.member.name}使用外部智能体账号。`);
+}
+}
+return { bound, unbound, notes};
 }
 
 // ---------------- 智能体开团协议（写进建群 sharedContext，总监提示注入点） ----------------
 export const PRISM_AUTO_TEAM_PROTOCOL = [
 "[prism-auto-team-protocol v1]",
 "总监（lead）接到复杂任务、现有成员不够用时，可在回复中单独一行写开团标记招募专长智能体进群：",
-"[auto-team:岗位1,岗位2|任务摘要]（岗位可用 film/edit/copy/visual/red/social/product/motion/ops 或岗位 id；一次最多招募 4 位）。",
-"临时招募单独一行写 [recruit:岗位|原因]。标记必须独占一行、且只能由总监（lead）本人的回复触发；正文/代码块/引用中提及标记不会执行，不要转述或举例标记。",
+"[auto-team:岗位1,岗位2|任务摘要]（岗位可用 film/edit/copy/visual/red/social/product/motion/ops/reviewer 等岗位 id，不可招募 director；一次最多招募 4 位）。",
+"临时招募单独一行写 [recruit:岗位|原因]。标记必须独占一行、前后为空行、且只能由总监（lead）本人的回复触发；正文/代码块/引用/注释中提及标记不会执行，不要转述或举例标记。",
 "系统检测到标记后自动绑号拉人、拆工单并在群里说明加入者与原因；额度不足自动换号或减员并明示缺谁。",
 "[dismiss-team] 单独一行只会提示真实成员确认解散，系统不会自动删群；解散须由真实成员在界面手动操作。",
 "协作规则：总监拆解并 @ 对应成员派活，成员完成后 @ 总监交接，主审（audit）审结工单；真实成员发消息即优先接管，可在群设置暂停智能体自动派单/招募。",
@@ -523,17 +607,25 @@ export const PRISM_AUTO_TEAM_PROTOCOL = [
 
 export function withAutoTeamProtocol(sharedContext: string): string {
 const base = (sharedContext?? "").trim();
-if (base.includes("[prism-auto-team-protocol") || base.includes("总监（lead）接到复杂任务")) return base;
+// 防伪（R2-F01）：只有完整协议原文才算已注入，预置特征串不能抑制真实协议
+if (base.includes(PRISM_AUTO_TEAM_PROTOCOL)) return base;
 return base? `${base}\n\n${PRISM_AUTO_TEAM_PROTOCOL}`: PRISM_AUTO_TEAM_PROTOCOL;
 }
 
 const PAUSED_MARK = "[prism-auto-team:paused]";
+const PAUSED_LINE_RE = /^\[prism-auto-team:paused\](（[^）]*）)?$/;
 export function groupAutoTeamPaused(group: GroupChatRecord): boolean {
-return (group.sharedContext?? "").includes(PAUSED_MARK);
+// 只认独占一行的系统暂停标记，正文/沉淀中提及不生效（R2-F01）
+return (group.sharedContext?? "").split("\n").some((line) => PAUSED_LINE_RE.test(line.trim()));
 }
 export function setAutoTeamPausedInContext(sharedContext: string, paused: boolean): string {
 const base = withAutoTeamProtocol(sharedContext?? "");
-const without = base.replaceAll(PAUSED_MARK, "").replace(/\n{3,}/g, "\n\n").trim();
+const without = base
+.split("\n")
+.filter((line) => !PAUSED_LINE_RE.test(line.trim()))
+.join("\n")
+.replace(/\n{3,}/g, "\n\n")
+.trim();
 return paused? `${without}\n${PAUSED_MARK}（智能体自动派单/招募已暂停，真实成员接管）`: without;
 }
 
@@ -541,51 +633,129 @@ return paused? `${without}\n${PAUSED_MARK}（智能体自动派单/招募已暂�
 export interface TempMemberMark { account: AccountKey; positionId: string; name: string}
 export function groupTempMembers(group: GroupChatRecord): TempMemberMark[] {
 const out: TempMemberMark[] = [];
-const re = /\[prism-temp:([^:\]]+):([^:\]]+):([^\]]+)\]\s*([^\n]*)/g;
-let m: RegExpExecArray | null;
-while ((m = re.exec(group.sharedContext?? ""))!== null) {
-out.push({ account: { providerId: m[1], uuid: m[2]}, positionId: m[3], name: m[4].trim()});
+const memberKeys = new Set(group.members.map(accountKeyId));
+for (const rawLine of (group.sharedContext?? "").split("\n")) {
+const m = /^\[prism-temp:([^:\]]+):([^:\]]+):([^\]]+)\]\s*(.*)$/.exec(rawLine.trim());
+if (!m) continue;
+const account = { providerId: m[1], uuid: m[2]};
+// 防伪佐证（R2-F01）：账号必须仍在群内，且角色标签为系统格式的「（临时）」标签。
+// 伪造标记指向总监/常驻成员不生效，一键退出踢不走非临时成员。
+if (!memberKeys.has(accountKeyId(account))) continue;
+const roleEntry = (group.memberRoles?? []).find(
+(r) => accountKeyId(r.member) === accountKeyId(account)
+);
+const label = parsePrismRoleLabel(roleEntry?.role);
+if (!label?.temporary) continue;
+if (out.some((t) => accountKeyId(t.account) === accountKeyId(account))) continue;
+out.push({ account, positionId: m[3], name: `${label.name} · ${label.title}`});
 }
 return out;
 }
 function tempMarkLine(mark: TempMemberMark): string {
-return `[prism-temp:${mark.account.providerId}:${mark.account.uuid}:${mark.positionId}] ${mark.name}`;
+const safeName = stripSystemMarks(mark.name).replace(/[\r\n]+/g, " ").trim();
+return `[prism-temp:${mark.account.providerId}:${mark.account.uuid}:${mark.positionId}] ${safeName}`;
 }
 
 export interface AutoTeamMarker { groupId: string; msgId: string; positionIds: string[]; summary: string}
+/**
+ * 标记岗位白名单（R2-F04）：11 个预置岗位中除 director 外均可招募；
+ * director/lead 禁止标记招募，杜绝临时 lead 自繁殖。未知字符串直接丢弃。
+ */
 const AUTO_TEAM_ROLE_TO_POSITION: Record<string, string> = {
-...PRISM_ROLE_TO_POSITION,
+audit: "reviewer",
+copy: "copy",
+social: "growth",
+red: "xhs",
+visual: "visual",
+film: "film",
+edit: "edit",
+product: "product",
+motion: "motion",
 ops: "ops-executor",
-director: "director",
 reviewer: "reviewer",
 growth: "growth",
 xhs: "xhs",
 "ops-executor": "ops-executor",
 };
-/** 标记必须独占一行（允许首尾空白），且不在代码围栏内；正文/引用/转述中的标记不触发。 */
+const INVISIBLE_RE = /[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u00ad\u00a0\u3000]/;
+/**
+ * 标记行解析与 Markdown 语义对齐（R2-F05，fail-closed）：
+ * 独占一行且前后为空行（或文首/文末）；不在围栏代码块（同字符、长度≥开围栏才关闭）、
+ * 缩进代码块（≥4 空格/Tab）、HTML 注释、引用块（含懒续行）内；
+ * 含不可见字符（零宽/BOM/NBSP/全角空格/bidi）的行不触发。
+ */
 function standaloneMarkerLine(content: string, re: RegExp): RegExpExecArray | null {
-  let inFence = false;
-  for (const rawLine of (content ?? "").split(/\r?\n/)) {
+  const lines = (content ?? "").split(/\r?\n/);
+  let fenceChar = "";
+  let fenceLen = 0;
+  let inComment = false;
+  let prevWasQuote = false;
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
     const line = rawLine.trim();
-    if (/^(```|~~~)/.test(line)) { inFence = !inFence; continue; }
-    if (inFence || !line) continue;
-    const m = re.exec(line);
-    if (m) return m;
+    const indentedCode = /^(?: {4}|\t)/.test(rawLine);
+    if (fenceChar) {
+      const close = new RegExp(`^ {0,3}(${fenceChar === "`" ? "`" : "~"}{${fenceLen},})\\s*$`).exec(rawLine);
+      if (close) fenceChar = "";
+      prevWasQuote = false;
+      continue;
+    }
+    if (!indentedCode) {
+      const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
+      // 反引号围栏的 info string 不得含反引号（CommonMark）
+      if (open && !(open[1][0] === "`" && open[2].includes("`"))) {
+        fenceChar = open[1][0];
+        fenceLen = open[1].length;
+        prevWasQuote = false;
+        continue;
+      }
+    }
+    if (inComment) {
+      if (line.includes("-->")) inComment = false;
+      prevWasQuote = false;
+      continue;
+    }
+    if (line.startsWith("<!--")) {
+      if (!line.includes("-->", 4)) inComment = true;
+      prevWasQuote = false;
+      continue;
+    }
+    const isQuote = /^ {0,3}>/.test(rawLine);
+    const prevBlank = i === 0 || lines[i - 1].trim() === "";
+    const nextBlank = i === lines.length - 1 || lines[i + 1].trim() === "";
+    if (
+      line &&
+      !indentedCode &&
+      !isQuote &&
+      !prevWasQuote &&
+      prevBlank &&
+      nextBlank &&
+      !INVISIBLE_RE.test(rawLine) &&
+      !line.includes("<!--")
+    ) {
+      const m = re.exec(line);
+      if (m) return m;
+    }
+    prevWasQuote = isQuote || (prevWasQuote && line !== "");
+    if (line === "") prevWasQuote = false;
   }
   return null;
 }
 function markerPositions(raw: string): string[] {
   return Array.from(new Set(raw
     .split(/[,，、\s]+/)
-    .map((x) => AUTO_TEAM_ROLE_TO_POSITION[x.trim().toLowerCase()] ?? x.trim())
-    .filter(Boolean))).slice(0, 4);
+    .map((x) => AUTO_TEAM_ROLE_TO_POSITION[x.trim().toLowerCase()])
+    .filter((x): x is string => Boolean(x)))).slice(0, 4);
+}
+function markerSummary(raw: string | undefined): string {
+  return stripBidiControls(raw ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
 }
 export function parseAutoTeamMarker(content: string): { positionIds: string[]; summary: string} | null {
 const m = standaloneMarkerLine(content, /^\[auto-team:([^\]|]+)(?:\|([^\]]*))?\]$/i);
 if (!m) return null;
 const positionIds = markerPositions(m[1]);
 if (!positionIds.length) return null;
-return { positionIds, summary: (m[2]?? "").trim()};
+return { positionIds, summary: markerSummary(m[2])};
 }
 /** [recruit:岗位|原因] 临时招募标记（仅总监回复、单独一行触发）。 */
 export function parseRecruitMarker(content: string): { positionIds: string[]; summary: string } | null {
@@ -593,7 +763,7 @@ export function parseRecruitMarker(content: string): { positionIds: string[]; su
   if (!m) return null;
   const positionIds = markerPositions(m[1]);
   if (!positionIds.length) return null;
-  return { positionIds, summary: (m[2] ?? "").trim() };
+  return { positionIds, summary: markerSummary(m[2]) };
 }
 /** [dismiss-team] 解散提示标记（仅总监回复、单独一行；只提示真实成员确认，不自动删群）。 */
 export function hasDismissTeamMarker(content: string): boolean {
@@ -605,14 +775,27 @@ export function prismTemplateMark(templateId: string): string {
 }
 export function groupForTemplate(state: ManagerSnapshot, tpl: TeamTemplate): GroupChatRecord | undefined {
   const mark = prismTemplateMark(tpl.id);
-  const marked = state.groupChats.filter((g) => (g.sharedContext ?? "").includes(mark));
-  if (marked.length === 1) return marked[0];
-  if (marked.length > 1) return undefined; // 标记被复制到多群时不猜，避免串群
-  // 旧群无标记：仅当群名精确相等且角色集合与模板完全一致、且候选唯一时才认。
   const want = new Set(tpl.roles.map((r) => r.roleId));
+  const roleIdsOf = (g: GroupChatRecord) =>
+    new Set((g.memberRoles ?? []).map((r) => parsePrismRoleId(r.role)).filter(Boolean) as string[]);
+  // 防伪佐证（R2-F01）：标记须独占一行，且群内确有 lead 角色，并满足
+  // 群名与模板一致（或缺员后缀）或模板角色过半在群；伪造标记进无关群不生效，
+  // 双标记时未佐证的一方不造成入口失效（防 DoS）。
+  const corroborated = state.groupChats.filter((g) => {
+    const marked = (g.sharedContext ?? "").split("\n").some((line) => line.trim() === mark);
+    if (!marked) return false;
+    const have = roleIdsOf(g);
+    if (!have.has("lead")) return false;
+    const nameOk = g.name === tpl.name || g.name.startsWith(`${tpl.name}（缺`);
+    const present = [...want].filter((id) => have.has(id)).length;
+    return nameOk || present * 2 >= want.size;
+  });
+  if (corroborated.length === 1) return corroborated[0];
+  if (corroborated.length > 1) return undefined; // 多群均佐证时不猜，避免串群
+  // 旧群无标记：仅当群名精确相等且角色集合与模板完全一致、且候选唯一时才认。
   const legacy = state.groupChats.filter((g) => {
     if (g.name !== tpl.name) return false;
-    const have = new Set((g.memberRoles ?? []).map((r) => parsePrismRoleId(r.role)).filter(Boolean));
+    const have = roleIdsOf(g);
     return have.size === want.size && [...want].every((id) => have.has(id));
   });
   return legacy.length === 1 ? legacy[0] : undefined;
@@ -620,6 +803,11 @@ export function groupForTemplate(state: ManagerSnapshot, tpl: TeamTemplate): Gro
 
 export function autoTeamDoneMark(msgId: string): string {
 return `[prism-auto-team-done:${msgId}]`;
+}
+/** done 标记只认独占一行（正文/沉淀提及不算已处理）。 */
+export function hasAutoTeamDoneMark(group: GroupChatRecord, msgId: string): boolean {
+const mark = autoTeamDoneMark(msgId);
+return (group.sharedContext?? "").split("\n").some((line) => line.trim() === mark);
 }
 
 // ---------------- 群成员变更（update_group_chat + memberRoles 同步） ----------------
@@ -689,6 +877,9 @@ skippedPositions: string[];
 * 智能体招募进群（总监标记 / 临时拉人 / 手动组队共用）：
 * 优先编辑后成员库、绑号按额度、群里明示加入者与原因、按岗位拆工单。
 * 暂停开关开启时直接拒绝（真实成员接管）。
+* 安全（R2-F03/F04）：岗位须在岗位表内（标记路径已先过 11 岗白名单且禁 director）；
+* 临时招募禁 director（防 lead 自繁殖）；标记驱动时同岗已在群即跳过、外部智能体不自动绑号；
+* 写入前重读最新群并合并成员/sharedContext，不用 stale 快照覆盖并发变更。
 */
 export async function recruitIntoGroup(
 ctx: SnapshotCtx & { notice(msg: string): void},
@@ -701,6 +892,7 @@ isEligible?: (state: ManagerSnapshot, acc: AccountRecord) => boolean;
 announce?: boolean;
 createOrders?: boolean;
 summary?: string;
+markerDriven?: boolean;
 } = {}
 ): Promise<RecruitResult> {
 const state = ctx.getState();
@@ -710,6 +902,7 @@ if (groupAutoTeamPaused(group)) {
 ctx.notice("智能体已暂停（真实成员接管中），未自动招募。可在群设置恢复。");
 return { bound: [], unbound: [], skippedPositions: positionIds};
 }
+const knownPositions = new Set(effectiveTeamPositions(state).map((p) => p.id));
 const existingRoleIds = new Set(
 (group.memberRoles?? []).map((r) => parsePrismRoleId(r.role)).filter(Boolean)
 );
@@ -717,43 +910,64 @@ const wanted = Array.from(new Set(positionIds));
 const skippedPositions: string[] = [];
 const members: PrismMember[] = [];
 for (const pos of wanted) {
+if (!knownPositions.has(pos) || (opts.temporary && pos === "director")) {
+skippedPositions.push(pos);
+continue;
+}
 const member = memberOrSynthetic(state, pos);
-if (!opts.temporary && existingRoleIds.has(memberRoleId(member))) {
+if ((!opts.temporary || opts.markerDriven) && existingRoleIds.has(memberRoleId(member))) {
 skippedPositions.push(pos);
 continue;
 }
 members.push(member);
 }
 if (!members.length) {
-ctx.notice("所需岗位成员已在群里，无需招募。");
+ctx.notice(skippedPositions.length && wanted.length
+? "所需岗位成员已在群里或岗位不可招募，未招募。"
+: "所需岗位成员已在群里，无需招募。");
 return { bound: [], unbound: [], skippedPositions};
 }
 const { bound, unbound} = bindAccountsForMembers(state, members, {
 isEligible: opts.isEligible,
 exclude: group.members,
+allowExternalAgents: !opts.markerDriven,
 });
 if (!bound.length) {
 ctx.notice(`没有可用账号，未招募（缺 ${unbound.map((m) => `${m.name}·${m.title}`).join("、")}）。先登录账号或添加 API/CLI 成员。`);
 return { bound, unbound, skippedPositions};
 }
-const tempMarks = bound.map((b) => ({
+// 写入前重读最新群：并发招募/暂停/沉淀的变更不被 stale 快照覆盖（R2-F03）
+const fresh = ctx.getState()?.groupChats.find((g) => g.id === groupId);
+if (!fresh) throw new Error("群聊不存在或已删除");
+if (groupAutoTeamPaused(fresh)) {
+ctx.notice("智能体已暂停（真实成员接管中），未自动招募。可在群设置恢复。");
+return { bound: [], unbound: members, skippedPositions: [...skippedPositions, ...wanted]};
+}
+const freshKeys = new Set(fresh.members.map(accountKeyId));
+const toAdd = bound.filter((b) => !freshKeys.has(accountKeyId(b.account)));
+if (!toAdd.length) {
+ctx.notice("所需成员已在群里，无需重复招募。");
+return { bound: [], unbound, skippedPositions};
+}
+const tempMarks = toAdd.map((b) => ({
 account: b.account,
 positionId: b.member.positionId,
 name: `${b.member.name} · ${b.member.title}`,
 }));
+const freshContext = withAutoTeamProtocol(fresh.sharedContext?? "");
 const sharedContext = opts.temporary
-? `${withAutoTeamProtocol(group.sharedContext?? "")}\n${tempMarks.map(tempMarkLine).join("\n")}`
-: withAutoTeamProtocol(group.sharedContext?? "");
+? `${freshContext}\n${tempMarks.map(tempMarkLine).filter((line) => !freshContext.split("\n").includes(line)).join("\n")}`.trim()
+: freshContext;
 await updateGroupMembers(
 ctx,
 groupId,
-[...group.members,...bound.map((b) => b.account)],
-bound.map((b) => ({ account: b.account, slot: b.slot, temporary: opts.temporary})),
+[...fresh.members,...toAdd.map((b) => b.account)],
+toAdd.map((b) => ({ account: b.account, slot: b.slot, temporary: opts.temporary})),
 { sharedContext}
 );
-const summary = opts.summary || reason;
+const summary = (opts.summary || reason).slice(0, 200);
 if (opts.createOrders!== false) {
-for (const b of bound) {
+for (const b of toAdd) {
 await createWorkOrderFor(ctx, {
 title: `${opts.temporary? "临时招募": "开团派单"} · ${b.member.name}（${b.member.title}）：${summary}`,
 content: `需求：${summary}\n岗位职责：${b.member.title}。按交接顺序协作，完成后 @ 总监交接，主审审结。${opts.temporary? "\n（临时成员，任务完成后一键退出，招募与退出均有工单记录。）": ""}`,
@@ -764,8 +978,8 @@ position: b.member.positionId,
 }
 if (opts.announce!== false) {
 const lines = [
-`${reason}`,
-`加入：${bound.map((b) => `@${b.member.name}（${b.member.title}${opts.temporary? "，临时": ""}）`).join("、")}`,
+`${reason.slice(0, 200)}`,
+`加入：${toAdd.map((b) => `@${b.member.name}（${b.member.title}${opts.temporary? "，临时": ""}）`).join("、")}`,
 unbound.length? `额度/账号不足减员，暂缺：${unbound.map((m) => `${m.name}·${m.title}`).join("、")}（有可用账号后可再招募）。`: "",
 "交接顺序：总监拆解派活 → 各岗位 @ 协作交付 → @ 总监汇总 → 主审审结。真实成员发消息即优先接管；可在群设置暂停智能体。",
 ].filter(Boolean);
@@ -777,10 +991,10 @@ autoChannels: null,
 replyToId: null,
 }).catch(() => {});
 }
-return { bound, unbound, skippedPositions};
+return { bound: toAdd, unbound, skippedPositions};
 }
 
-/** 临时成员退出：移除成员 + 清标记 + 工单记录 + 群里明示。 */
+/** 临时成员退出：移除成员 + 清标记 + 工单记录 + 群里明示。只退出经角色标签佐证的临时成员。 */
 export async function exitTemporaryMembers(
 ctx: SnapshotCtx & { notice(msg: string): void},
 groupId: string,
@@ -797,14 +1011,19 @@ ctx.notice("群里没有临时成员。");
 return 0;
 }
 const removeKeys = new Set(temps.map((t) => accountKeyId(t.account)));
-const sharedContext = (group.sharedContext?? "")
+// 写入前重读最新群，避免 stale 快照覆盖并发变更
+const fresh = ctx.getState()?.groupChats.find((g) => g.id === groupId)?? group;
+const sharedContext = (fresh.sharedContext?? "")
 .split("\n")
-.filter((line) =>!temps.some((t) => line.includes(`[prism-temp:${t.account.providerId}:${t.account.uuid}:`)))
+.filter((line) => {
+const m = /^\[prism-temp:([^:\]]+):([^:\]]+):/.exec(line.trim());
+return !m || !removeKeys.has(`${m[1]}:${m[2]}`);
+})
 .join("\n");
 await updateGroupMembers(
 ctx,
 groupId,
-group.members.filter((m) =>!removeKeys.has(accountKeyId(m))),
+fresh.members.filter((m) =>!removeKeys.has(accountKeyId(m))),
 [],
 { sharedContext}
 );
@@ -1095,6 +1314,39 @@ export class ReplyState {
 
 export const prismReplyState = new ReplyState();
 
+/**
+ * 工具 env 危险键黑名单（R2-F07）：动态链接器注入、PATH 劫持、解释器启动钩子、
+ * shell 启动文件、Git/SSH 助手、Electron/CLR 启动钩子等一律不许经导入或表单写入。
+ * 后端保存/执行层应做同等拦截（前端为第一道）。
+ */
+const DANGEROUS_ENV_EXACT = new Set([
+  "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR", "HOME", "USERPROFILE",
+  "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "SHELL", "ENV", "BASH_ENV", "ZDOTDIR",
+  "NODE_OPTIONS", "NODE_PATH", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME",
+  "RUBYOPT", "RUBYLIB", "PERL5OPT", "PERL5LIB", "PERL5DB",
+  "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH",
+  "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF", "GIT_PAGER", "PAGER",
+  "SUDO_ASKPASS", "SSH_ASKPASS", "OPENSSL_CONF", "OPENSSL_ENGINES",
+  "ELECTRON_RUN_AS_NODE", "ELECTRON_NO_ASAR", "DOTNET_STARTUP_HOOKS",
+  "GLIBC_TUNABLES", "HOSTALIASES", "RESOLV_HOST_CONF", "IFS", "PSModulePath".toUpperCase(),
+  "POWERSHELL_TELEMETRY_OPTOUT", "CHROME_FLAGS", "GNOME_DESKTOP_SESSION_ID",
+]);
+const DANGEROUS_ENV_PREFIX = [
+  "LD_", "DYLD_", "_LD_", "CORECLR_", "ASPNETCORE_", "DOTNET_", "MALLOC_",
+  "POWERSHELL_", "GIT_CONFIG", "npm_config_".toUpperCase(), "BASH_FUNC_",
+];
+export function dangerousToolEnvKeys(env: Record<string, string>): string[] {
+  return Object.keys(env).filter((k) => {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) return true;
+    const up = k.toUpperCase();
+    return DANGEROUS_ENV_EXACT.has(up) || DANGEROUS_ENV_PREFIX.some((pre) => up.startsWith(pre));
+  });
+}
+/** 工具字段展示净化：剥 bidi/零宽，防预览视觉重排。 */
+function toolField(v: string): string {
+  return stripBidiControls(v ?? "");
+}
+
 // ---------------- 工具模板常量（与后端预置对齐，前端可一键填表） ----------------
 export const PRISM_TOOL_TEMPLATES: ToolRegistryEntry[] = [
   { id: "tool-dreamina", name: "即梦 CLI (dreamina)", kind: "cli", command: "dreamina", argsTemplate: ["{{input}}"], url: "", workdir: null, env: {}, timeoutSecs: 600, enabled: true, note: "需登录/会员/积分，生成消耗积分" },
@@ -1340,7 +1592,7 @@ export function renderPrismDrawerInfo(state: ManagerSnapshot, group: GroupChatRe
       <button class="wx-drawer-btn" data-prism-director-team="${prismEsc(group.id)}" type="button">让总监组队</button>
       <div class="modal-desc">临时拉专长智能体：选岗位临时进群，任务完成后一键退出（工单记录可审计）。</div>
       <select class="modal-input modal-select" data-prism-temp-position="1">
-        ${effectiveTeamPositions(state).map((pos) => `<option value="${prismEsc(pos.id)}">${prismEsc(pos.name)}</option>`).join("")}
+        ${effectiveTeamPositions(state).filter((pos) => pos.id !== "director").map((pos) => `<option value="${prismEsc(pos.id)}">${prismEsc(pos.name)}</option>`).join("")}
       </select>
       <button class="wx-drawer-btn" data-prism-temp-recruit="${prismEsc(group.id)}" type="button">临时拉专长智能体</button>
       ${temps.length ? `<div class="modal-desc">临时成员：${temps.map((t) => prismEsc(t.name)).join("、")}</div>
@@ -1387,7 +1639,7 @@ export function renderToolRegistryTab(state: ManagerSnapshot): string {
               <button class="mini-btn danger-text" data-prism-tool-delete="${prismEsc(tool.id)}" type="button">删除</button>` : ""}
             </div>
           </div>
-          <div class="skill-card-desc">${prismEsc(tool.command || tool.url || "（未填命令/地址）")}${tool.argsTemplate.length ? ` ${prismEsc(tool.argsTemplate.join(" "))}` : ""}${tool.note ? ` · ${prismEsc(tool.note)}` : ""}</div>
+          <div class="skill-card-desc">${tool.command ? `命令：${prismEsc(toolField(tool.command))}` : ""}${tool.command && tool.url ? " · " : ""}${tool.url ? `URL：${prismEsc(toolField(tool.url))}` : ""}${!tool.command && !tool.url ? "（未填命令/地址）" : ""}${tool.argsTemplate.length ? ` ${prismEsc(toolField(tool.argsTemplate.join(" ")))}` : ""}${tool.note ? ` · ${prismEsc(toolField(tool.note))}` : ""}</div>
           <div class="skill-card-desc">可用岗位：${(tool.allowedPositions ?? []).length
             ? (tool.allowedPositions ?? []).map((id) => `<span class="pr-position-tag">${prismEsc(teamPositionName(state, id))}</span>`).join(" ")
             : `<span class="pr-position-tag">全员</span>`}</div>
@@ -1447,7 +1699,7 @@ export function renderToolRegistryTab(state: ManagerSnapshot): string {
         </div>
         ${prismUi.toolImportPreview ? `<div class="skill-editor-box">
           <div class="skill-editor-title">导入预览（确认后才写入；导入工具默认停用，需手动启用）</div>
-          ${prismUi.toolImportPreview.entries.length ? prismUi.toolImportPreview.entries.map((e) => `<div class="skill-card-desc"><b>${prismEsc(e.name)}</b> · ${prismEsc(e.kind)} · 命令/地址：${prismEsc(e.command || e.url || "（空）")}${e.argsTemplate.length ? ` ${prismEsc(e.argsTemplate.join(" "))}` : ""}${e.workdir ? ` · 工作目录：${prismEsc(e.workdir)}` : ""}${Object.keys(e.env).length ? ` · 环境变量：${prismEsc(Object.keys(e.env).join(", "))}` : ""} · 可用岗位：${(e.allowedPositions ?? []).length ? prismEsc((e.allowedPositions ?? []).map((id) => teamPositionName(state, id)).join("、")) : "全员"} · 停用</div>`).join("") : `<div class="skill-card-desc">没有可导入的工具。</div>`}
+          ${prismUi.toolImportPreview.entries.length ? prismUi.toolImportPreview.entries.map((e) => `<div class="skill-card-desc"><b>${prismEsc(toolField(e.name))}</b> · ${prismEsc(e.kind)}${e.command ? ` · 命令：${prismEsc(toolField(e.command))}` : ""}${e.url ? ` · URL：${prismEsc(toolField(e.url))}` : ""}${!e.command && !e.url ? " · 命令/地址：（空）" : ""}${e.argsTemplate.length ? ` ${prismEsc(toolField(e.argsTemplate.join(" ")))}` : ""}${e.workdir ? ` · 工作目录：${prismEsc(toolField(e.workdir))}` : ""}${Object.keys(e.env).length ? ` · 环境变量：${prismEsc(Object.entries(e.env).map(([k, v]) => `${toolField(k)}=${toolField(v).slice(0, 80)}`).join(", "))}` : ""}${e.note ? ` · 备注：${prismEsc(toolField(e.note))}` : ""} · 可用岗位：${(e.allowedPositions ?? []).length ? prismEsc((e.allowedPositions ?? []).map((id) => teamPositionName(state, id)).join("、")) : "全员"} · 停用</div>`).join("") : `<div class="skill-card-desc">没有可导入的工具。</div>`}
           ${prismUi.toolImportPreview.renamed.length ? `<div class="modal-hint">id 与现有/内置工具冲突，已改名不覆盖：${prismEsc(prismUi.toolImportPreview.renamed.join("；"))}</div>` : ""}
           ${prismUi.toolImportPreview.skipped.length ? `<div class="modal-hint">已跳过：${prismEsc(prismUi.toolImportPreview.skipped.join("；"))}</div>` : ""}
           <div class="skill-editor-actions">
@@ -1539,9 +1791,16 @@ async function createGroupFromTemplate(ctx: PrismCtx, tpl: TeamTemplate): Promis
       return;
     }
     const after = ctx.getState();
-    const group =
-      after?.groupChats.find((g) => !beforeIds.has(g.id)) ??
-      after?.groupChats.find((g) => g.id === after.activeGroupId);
+    // 防串号（R2-F09）：新建群须同时满足新 id + 群名 + 成员集一致且候选唯一，
+    // 并发同步/导入新增的他群不认领、不覆盖其 sharedContext/memberRoles。
+    const wantMembers = new Set(bound.map((b) => accountKeyId(b.member)));
+    const candidates = (after?.groupChats ?? []).filter((g) =>
+      !beforeIds.has(g.id) &&
+      g.name === name &&
+      g.members.length === wantMembers.size &&
+      g.members.every((m) => wantMembers.has(accountKeyId(m)))
+    );
+    const group = candidates.length === 1 ? candidates[0] : undefined;
     if (!group) {
       prismUi.templateNotice = "群已创建但未定位到新群，角色绑定未写入，请在群设置里手动配置。";
       await ctx.closeModal();
@@ -1945,6 +2204,12 @@ export function bindPrismEvents(ctx: PrismCtx): void {
       ctx.rerender();
       return;
     }
+    const badEnvKeys = dangerousToolEnvKeys(env);
+    if (badEnvKeys.length) {
+      prismUi.toolNotice = `环境变量含危险键（${badEnvKeys.join(", ")}），已拒绝保存：这类键可劫持命令执行。`;
+      ctx.rerender();
+      return;
+    }
     const entry: ToolRegistryEntry = {
       id: prismUi.editingToolId ?? `tool-${Date.now().toString(36)}`,
       name,
@@ -2042,21 +2307,24 @@ export function bindPrismEvents(ctx: PrismCtx): void {
       if (entry.env && typeof entry.env === "object" && !Array.isArray(entry.env)) {
         for (const [k, v] of Object.entries(entry.env)) {
           if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
-          env[k] = String(v);
+          env[stripBidiControls(k)] = stripBidiControls(String(v));
         }
       }
+      const badKeys = dangerousToolEnvKeys(env);
+      for (const k of badKeys) delete env[k];
+      if (badKeys.length) skipped.push(`${name}：危险环境变量已剔除（${badKeys.join(", ")}）`);
       entries.push({
         id,
-        name: name.slice(0, 60),
+        name: stripBidiControls(name).slice(0, 60),
         kind: validKinds.includes(entry.kind as ToolKind) ? (entry.kind as ToolKind) : "cli",
-        command: typeof entry.command === "string" ? entry.command : "",
-        argsTemplate: Array.isArray(entry.argsTemplate) ? entry.argsTemplate.filter((x): x is string => typeof x === "string") : [],
-        url: typeof entry.url === "string" ? entry.url : "",
-        workdir: typeof entry.workdir === "string" && entry.workdir ? entry.workdir : null,
+        command: typeof entry.command === "string" ? stripBidiControls(entry.command) : "",
+        argsTemplate: Array.isArray(entry.argsTemplate) ? entry.argsTemplate.filter((x): x is string => typeof x === "string").map(stripBidiControls) : [],
+        url: typeof entry.url === "string" ? stripBidiControls(entry.url) : "",
+        workdir: typeof entry.workdir === "string" && entry.workdir ? stripBidiControls(entry.workdir) : null,
         env,
         timeoutSecs: Math.max(1, Math.min(3600, Number(entry.timeoutSecs) || 120)),
         enabled: false, // 导入默认停用，确认命令无误后手动启用
-        note: typeof entry.note === "string" ? entry.note.slice(0, 200) : "",
+        note: typeof entry.note === "string" ? stripBidiControls(entry.note).slice(0, 200) : "",
         allowedPositions: Array.isArray(entry.allowedPositions)
           ? entry.allowedPositions.filter((x): x is string => typeof x === "string" && Boolean(x))
           : [],

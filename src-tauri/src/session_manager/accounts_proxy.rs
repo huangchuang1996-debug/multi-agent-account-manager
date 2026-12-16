@@ -17,7 +17,11 @@ impl SessionManager {
       locked.active_group_id = None;
       locked.selected_provider_id = provider_id.clone();
       self.hide_foreground_slot(app, next_seq, &mut locked).await;
-      if spec.info.enabled && locked.conflicts.is_empty() {
+      // R2-01: warm restore brings a logged-in account to the
+      // foreground — write-capable actors only (member/admin/
+      // single-user). Readonly/anonymous merely switch provider.
+      let can_restore = super::team_accounts::locked_actor(&locked).can_write();
+      if can_restore && spec.info.enabled && locked.conflicts.is_empty() {
         locked
           .last_active_per_provider
           .get(&provider_id)

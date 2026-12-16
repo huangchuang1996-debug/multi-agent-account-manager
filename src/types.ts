@@ -1048,19 +1048,6 @@ export interface WebDavPushResult {
   sizeBytes: number;
 }
 
-export interface CommunityQrInfo {
-  title: string;
-  subtitle: string;
-  qrDataUrl: string | null;
-  wechatQrDataUrl: string | null;
-  wechatId: string;
-  telegramUrl: string;
-  groupTip: string;
-  githubUrl: string;
-  updatedAt: string | null;
-  source: string;
-}
-
 // ---- Top3+四项（折光团队/工单/工具注册表/网关上游，契约 top3-contract.md） ----
 export interface TeamRoleSlot {
   roleId: string;

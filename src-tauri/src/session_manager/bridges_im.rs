@@ -54,6 +54,7 @@ impl SessionManager {
     attachments: &[crate::protocol_client::DirectUploadAttachment],
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    allow_exec_agent: bool,
   ) -> Result<String, String> {
     let uuid = if provider_id.is_external() {
       let trimmed = raw_uuid.trim();
@@ -79,6 +80,13 @@ impl SessionManager {
           .find(|e| e.account_key() == key)
           .ok_or_else(|| "未找到对应的 API / CLI 成员配置".to_string())?
           .clone();
+        // R2-15: IM allow-all senders who are not IM admins must not
+        // trigger LocalCli / computer-use agents.
+        if ext.is_execution_agent() && !allow_exec_agent {
+          return Err(
+            "该发送者无权触发本地 CLI / 电脑操控智能体".to_string(),
+          );
+        }
         (None, None, Some(ext), None, locked.app_data_dir.clone())
       } else {
         let spec =
@@ -696,6 +704,7 @@ impl SessionManager {
     target_members: Option<Vec<AccountKey>>,
     reply_mode: crate::storage::ImChannelReplyMode,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    sender_is_im_admin: bool,
   ) -> Result<String, String> {
     let (_, user_msg_id) = self
       .send_group_message_inner(
@@ -709,6 +718,8 @@ impl SessionManager {
         None,
         None,
         None,
+        // R2-15: non-admin IM senders cannot trigger execution agents.
+        !sender_is_im_admin,
       )
       .await?;
 

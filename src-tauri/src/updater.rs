@@ -14,33 +14,36 @@ const RELEASES_PAGE_URL: &str =
   "https://github.com/huangchuang1996-debug/multi-agent-account-manager/releases";
 // Hardened build: no author update server.
 const RAW_SERVER_URL: &str = "";
+const MAX_UPDATE_BYTES: u64 = 500 * 1024 * 1024;
 
-fn is_allowed_http_loopback(url: &Url) -> bool {
-  url.scheme() == "http"
-    && url
-      .host_str()
-      .is_some_and(|h| h.eq_ignore_ascii_case("127.0.0.1") || h.eq_ignore_ascii_case("localhost"))
-}
-
+// R2-F13: no http-loopback update source, ever.
 fn server_releases_url() -> Option<String> {
   let clean = RAW_SERVER_URL.trim().trim_end_matches('/');
   let parsed = Url::parse(clean).ok()?;
-  if parsed.scheme() == "https" || is_allowed_http_loopback(&parsed) {
+  if parsed.scheme() == "https" {
     Some(format!("{clean}/v1/releases/latest"))
   } else {
     None
   }
 }
 
-fn is_allowed_server_host(host: &str) -> bool {
-  let clean = RAW_SERVER_URL.trim();
-  if clean.is_empty() {
-    return false;
+const FORK_REPO_PATH: &str = "/huangchuang1996-debug/multi-agent-account-manager";
+
+fn validate_release_page_url(raw: Option<&str>) -> String {
+  if let Some(parsed) = raw.and_then(|u| Url::parse(u.trim()).ok()) {
+    if parsed.scheme() == "https"
+      && parsed.host_str().is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+      && (parsed.path() == format!("{FORK_REPO_PATH}/releases")
+        || parsed
+          .path()
+          .starts_with(&format!("{FORK_REPO_PATH}/releases/")))
+      && parsed.username().is_empty()
+      && parsed.password().is_none()
+    {
+      return parsed.to_string();
+    }
   }
-  Url::parse(clean)
-    .ok()
-    .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(host)))
-    .unwrap_or(false)
+  RELEASES_PAGE_URL.to_string()
 }
 
 static UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -190,22 +193,25 @@ fn is_newer_version(current: &str, latest: &str) -> bool {
   c.is_prerelease && !l.is_prerelease
 }
 
-fn is_allowed_github_host(host: &str) -> bool {
-  let lower = host.to_ascii_lowercase();
-  lower == "github.com"
-    || lower.ends_with(".github.com")
-    || lower == "githubusercontent.com"
-    || lower.ends_with(".githubusercontent.com")
-}
-
+/// R2-F13: downloads only from the user's own Fork releases. The
+/// initial URL must be exactly the Fork's releases/download prefix;
+/// GitHub's asset CDN hosts are reachable only via redirect (checked
+/// per hop in build_http_client).
 fn validate_download_url(raw: &str) -> Result<Url, String> {
   let parsed = Url::parse(raw.trim()).map_err(|_| "无效的更新包下载地址".to_string())?;
-  if parsed.scheme() != "https" && !is_allowed_http_loopback(&parsed) {
+  if parsed.scheme() != "https" {
     return Err("仅允许通过 HTTPS 下载更新包".to_string());
   }
+  if !parsed.username().is_empty() || parsed.password().is_some() {
+    return Err("更新地址不能内嵌凭据".to_string());
+  }
   let host = parsed.host_str().ok_or_else(|| "更新地址缺少主机名".to_string())?;
-  if !is_allowed_github_host(host) && !is_allowed_server_host(host) {
-    return Err(format!("不支持的更新源主机: {host}"));
+  if !host.eq_ignore_ascii_case("github.com")
+    || !parsed
+      .path()
+      .starts_with(&format!("{FORK_REPO_PATH}/releases/download/"))
+  {
+    return Err("更新包仅允许来自本 Fork 的 Releases".to_string());
   }
   Ok(parsed)
 }
@@ -314,7 +320,29 @@ fn build_http_client(user_agent: &str, timeout_secs: u64) -> Result<reqwest::Cli
     .user_agent(user_agent)
     .connect_timeout(std::time::Duration::from_secs(15))
     .timeout(std::time::Duration::from_secs(timeout_secs))
-    .redirect(reqwest::redirect::Policy::limited(10))
+    .redirect(reqwest::redirect::Policy::custom(|attempt| {
+      // R2-F13: re-validate every hop.
+      let url = attempt.url();
+      let host_ok = url.host_str().is_some_and(|h| {
+        matches!(
+          h.to_ascii_lowercase().as_str(),
+          "github.com"
+            | "api.github.com"
+            | "release-assets.githubusercontent.com"
+            | "objects.githubusercontent.com"
+        )
+      });
+      if attempt.previous().len() >= 5
+        || url.scheme() != "https"
+        || !host_ok
+        || !url.username().is_empty()
+        || url.password().is_some()
+      {
+        attempt.error("更新重定向目标不合规，已拒绝")
+      } else {
+        attempt.follow()
+      }
+    }))
     .build()
     .map_err(|e| format!("创建网络客户端失败: {e}"))
 }
@@ -341,11 +369,22 @@ async fn fetch_text_with_status(
       return Err("更新响应重定向到了非 HTTPS 地址".to_string());
     }
     let status = resp.status().as_u16();
-    let body = resp
-      .text()
-      .await
-      .map_err(|e| format!("读取更新响应内容失败: {e}"))?;
-    Ok((status, body))
+    // Bounded read: manifest/API responses are small JSON.
+    let mut resp = resp;
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+      match resp.chunk().await {
+        Ok(Some(chunk)) => {
+          if bytes.len() + chunk.len() > 2 * 1024 * 1024 {
+            return Err("更新响应体积超出限制".to_string());
+          }
+          bytes.extend_from_slice(&chunk);
+        }
+        Ok(None) => break,
+        Err(e) => return Err(format!("读取更新响应内容失败: {e}")),
+      }
+    }
+    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
   }
 
   #[cfg(mobile)]
@@ -373,13 +412,13 @@ fn manifest_to_update_result(
     has_update,
     release_notes: manifest.notes,
     pub_date: manifest.pub_date,
-    download_url: asset.map(|a| a.url.clone()),
+    download_url: asset.and_then(|a| {
+      validate_download_url(&a.url).ok().map(|u| u.to_string())
+    }),
     sha256: asset.and_then(|a| extract_sha256_digest(a.sha256.as_deref())),
     filename: asset.and_then(|a| a.filename.clone()),
     size: asset.and_then(|a| a.size),
-    release_page_url: manifest
-      .release_page_url
-      .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
+    release_page_url: validate_release_page_url(manifest.release_page_url.as_deref()),
   })
 }
 
@@ -457,13 +496,15 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
     has_update,
     release_notes: release.body.unwrap_or_default(),
     pub_date: release.published_at,
-    download_url: asset.map(|a| a.browser_download_url.clone()),
+    download_url: asset.and_then(|a| {
+      validate_download_url(&a.browser_download_url)
+        .ok()
+        .map(|u| u.to_string())
+    }),
     sha256: asset.and_then(|a| extract_sha256_digest(a.digest.as_deref())),
     filename: asset.map(|a| a.name.clone()),
     size: asset.map(|a| a.size),
-    release_page_url: release
-      .html_url
-      .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
+    release_page_url: validate_release_page_url(release.html_url.as_deref()),
   })
 }
 
@@ -508,14 +549,22 @@ async fn download_to_updates_cache(
   std::fs::create_dir_all(&updates_dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
 
   let dest_path = updates_dir.join(filename);
-  let expected_hex = extract_sha256_digest(expected_sha256);
+  // R2-F13: sha256 is mandatory; no unverified install path.
+  let expected_hex = extract_sha256_digest(expected_sha256)
+    .ok_or_else(|| "更新包缺少有效的 SHA-256，拒绝下载安装".to_string())?;
 
-  if let Some(ref want) = expected_hex {
-    if dest_path.is_file() {
+  {
+    let want = &expected_hex;
+    let is_plain_file = std::fs::symlink_metadata(&dest_path)
+      .map(|m| m.file_type().is_file())
+      .unwrap_or(false);
+    if is_plain_file {
       if let Ok(actual) = compute_file_sha256_hex(&dest_path) {
         if actual == *want {
           let len = std::fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
-          return Ok((dest_path, len));
+          if len <= MAX_UPDATE_BYTES {
+            return Ok((dest_path, len));
+          }
         }
       }
     }
@@ -541,6 +590,9 @@ async fn download_to_updates_cache(
   }
 
   let total = resp.content_length().filter(|&n| n > 0);
+  if total.is_some_and(|n| n > MAX_UPDATE_BYTES) {
+    return Err("更新包体积超出上限，已拒绝".to_string());
+  }
   let mut file =
     std::fs::File::create(&part_path).map_err(|e| format!("创建临时更新文件失败: {e}"))?;
   let mut hasher = Sha256::new();
@@ -562,6 +614,10 @@ async fn download_to_updates_cache(
     })?;
     hasher.update(&chunk);
     downloaded = downloaded.saturating_add(chunk.len() as u64);
+    if downloaded > MAX_UPDATE_BYTES {
+      let _ = std::fs::remove_file(&part_path);
+      return Err("更新包体积超出上限，已中止".to_string());
+    }
 
     let pct = total.map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
     if last_emit.elapsed() >= std::time::Duration::from_millis(150) || (pct.is_some() && pct != last_percent) {
@@ -584,11 +640,9 @@ async fn download_to_updates_cache(
   );
 
   let actual_hex = format!("{:x}", hasher.finalize());
-  if let Some(want) = expected_hex {
-    if actual_hex != want {
-      let _ = std::fs::remove_file(&part_path);
-      return Err("更新包 SHA-256 校验失败，请重试".to_string());
-    }
+  if actual_hex != expected_hex {
+    let _ = std::fs::remove_file(&part_path);
+    return Err("更新包 SHA-256 校验失败，请重试".to_string());
   }
 
   if dest_path.exists() {
@@ -603,10 +657,15 @@ async fn download_to_updates_cache(
     for entry in entries.flatten() {
       let p = entry.path();
       if p != dest_path {
-        if p.is_dir() {
-          let _ = std::fs::remove_dir_all(&p);
-        } else {
-          let _ = std::fs::remove_file(&p);
+        // Never follow symlinks during cleanup.
+        match std::fs::symlink_metadata(&p) {
+          Ok(meta) if meta.file_type().is_dir() => {
+            let _ = std::fs::remove_dir_all(&p);
+          }
+          Ok(_) => {
+            let _ = std::fs::remove_file(&p);
+          }
+          Err(_) => {}
         }
       }
     }
@@ -704,20 +763,57 @@ async fn install_macos_update(
     .to_path_buf();
   let extract_dir = parent_dir.join(format!(
     "extract-{}",
-    std::time::SystemTime::now()
-      .duration_since(std::time::UNIX_EPOCH)
-      .map(|d| d.as_secs())
-      .unwrap_or(0)
+    uuid::Uuid::new_v4().simple()
   ));
   let archive_path = dest_path.to_path_buf();
   let extract_dir_for_task = extract_dir.clone();
 
   let extracted_app = tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, String> {
-    if extract_dir_for_task.exists() {
-      let _ = std::fs::remove_dir_all(&extract_dir_for_task);
-    }
-    std::fs::create_dir_all(&extract_dir_for_task)
+    // Exclusive create with a random name: no pre-planted symlink dir.
+    std::fs::create_dir(&extract_dir_for_task)
       .map_err(|e| format!("创建解压目录失败: {e}"))?;
+
+    // R2-F13: validate tar members before extraction — no absolute
+    // paths, no .. components, no device/fifo, no link targets
+    // escaping the extract dir.
+    let listing = std::process::Command::new("/usr/bin/tar")
+      .arg("-tvzf")
+      .arg(&archive_path)
+      .output()
+      .map_err(|e| format!("读取更新包目录失败: {e}"))?;
+    if !listing.status.success() {
+      return Err("更新包目录读取失败".to_string());
+    }
+    for line in String::from_utf8_lossy(&listing.stdout).lines() {
+      let kind = line.chars().next().unwrap_or(' ');
+      if matches!(kind, 'b' | 'c' | 'p') {
+        return Err("更新包包含设备/管道文件，已拒绝".to_string());
+      }
+      for marker in [" -> ", " link to "] {
+        if let Some((_, target)) = line.split_once(marker) {
+          let target = target.trim();
+          if target.starts_with('/')
+            || target.split('/').any(|c| c == "..")
+          {
+            return Err("更新包包含指向外部的链接，已拒绝".to_string());
+          }
+        }
+      }
+    }
+    let names = std::process::Command::new("/usr/bin/tar")
+      .arg("-tzf")
+      .arg(&archive_path)
+      .output()
+      .map_err(|e| format!("读取更新包目录失败: {e}"))?;
+    if !names.status.success() {
+      return Err("更新包目录读取失败".to_string());
+    }
+    for name in String::from_utf8_lossy(&names.stdout).lines() {
+      let name = name.trim();
+      if name.starts_with('/') || name.split('/').any(|c| c == "..") {
+        return Err("更新包包含越界路径，已拒绝".to_string());
+      }
+    }
 
     let status = std::process::Command::new("/usr/bin/tar")
       .arg("-xzf")

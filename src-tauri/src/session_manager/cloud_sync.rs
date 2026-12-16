@@ -3233,7 +3233,9 @@ impl SessionManager {
             let user_media = if attachments.is_empty() {
               Vec::new()
             } else {
-              Self::cache_user_upload_attachments(&locked.app_data_dir, &attachments)
+              // Remote-task attachments have no picker provenance:
+              // empty-dataBase64 localPath is rejected (R2-02).
+              Self::cache_user_upload_attachments(&locked.app_data_dir, &attachments, None)
                 .unwrap_or_default()
             };
             #[cfg(desktop)]
