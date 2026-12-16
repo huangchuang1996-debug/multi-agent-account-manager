@@ -647,6 +647,8 @@ export interface PickedLocalAttachment {
   dataBase64?: string;
   previewDataUrl?: string;
   localPath?: string;
+  /** R3-09: picker skipped this file; reason shown to the user. */
+  skippedReason?: string;
 }
 
 export type AiNoteActionKind = "create" | "append" | "replace" | "delete" | "read";

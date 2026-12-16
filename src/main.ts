@@ -18393,7 +18393,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         maxCount: remaining,
       });
       if (!picked || picked.length === 0) return;
+      // R3-09: surface picker-skipped files instead of dropping them silently
+      const skipped = picked.filter((item) => item.skippedReason);
+      if (skipped.length > 0) {
+        onError(
+          `已跳过 ${skipped.length} 个文件：${skipped
+            .map((item) => `${item.name}（${item.skippedReason}）`)
+            .join("；")}`
+        );
+      }
       for (const item of picked) {
+        if (item.skippedReason) continue;
         if (current.length >= 6) break;
         current.push({
           name: item.name,
@@ -24950,7 +24960,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           translationEngine: currentModal.translationEngine,
           translationTargetLang: currentModal.translationTargetLang,
           translationSecondaryLang: currentModal.translationSecondaryLang,
-          translationMuseUuids: currentModal.translationMuseUuids,
+          // R3-01: members see a redacted [] here; only send when the
+          // form actually differs from the snapshot (like the download
+          // directory above) so an echo is never read as a change.
+          translationMuseUuids:
+            JSON.stringify(currentModal.translationMuseUuids) !==
+            JSON.stringify(snapshot?.settings.translationMuseUuids ?? [])
+              ? currentModal.translationMuseUuids
+              : undefined,
           roleMethodInjectionEnabled: snapshot?.settings.roleMethodInjectionEnabled ?? true,
         });
         if (saved && bridgeChanged) {

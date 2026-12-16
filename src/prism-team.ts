@@ -1349,9 +1349,9 @@ function toolField(v: string): string {
 
 // ---------------- 工具模板常量（与后端预置对齐，前端可一键填表） ----------------
 export const PRISM_TOOL_TEMPLATES: ToolRegistryEntry[] = [
-  { id: "tool-dreamina", name: "即梦 CLI (dreamina)", kind: "cli", command: "dreamina", argsTemplate: ["{{input}}"], url: "", workdir: null, env: {}, timeoutSecs: 600, enabled: true, note: "需登录/会员/积分，生成消耗积分" },
-  { id: "tool-dreamina-canvas", name: "即梦画布 CLI (dreamina-canvas)", kind: "cli", command: "dreamina-canvas", argsTemplate: ["{{input}}"], url: "", workdir: null, env: {}, timeoutSecs: 600, enabled: true, note: "需登录/会员/积分" },
-  { id: "tool-libtv", name: "LibTV CLI (libtv)", kind: "cli", command: "libtv", argsTemplate: ["{{input}}"], url: "", workdir: null, env: {}, timeoutSecs: 600, enabled: true, note: "需网页登录授权，生成消耗积分" },
+  { id: "tool-dreamina", name: "即梦 CLI (dreamina)", kind: "cli", command: "dreamina", argsTemplate: ["{{input}}"], url: "", workdir: null, env: {}, timeoutSecs: 600, enabled: false, note: "默认禁用：确认已登录授权后手动启用。需登录/会员/积分，生成消耗积分" },
+  { id: "tool-dreamina-canvas", name: "即梦画布 CLI (dreamina-canvas)", kind: "cli", command: "dreamina-canvas", argsTemplate: ["{{input}}"], url: "", workdir: null, env: {}, timeoutSecs: 600, enabled: false, note: "默认禁用：确认已登录授权后手动启用。需登录/会员/积分" },
+  { id: "tool-libtv", name: "LibTV CLI (libtv)", kind: "cli", command: "libtv", argsTemplate: ["{{input}}"], url: "", workdir: null, env: {}, timeoutSecs: 600, enabled: false, note: "默认禁用：确认已登录授权后手动启用。需网页登录授权，生成消耗积分" },
   { id: "tool-jianying-mcp", name: "剪映 MCP（占位）", kind: "mcp_stdio", command: "", argsTemplate: [], url: "", workdir: null, env: {}, timeoutSecs: 120, enabled: false, note: "待填命令/地址；本地只有草稿技能无官方 MCP 配置" },
 ];
 

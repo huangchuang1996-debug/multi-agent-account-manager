@@ -59,6 +59,14 @@ pub struct ServerConfig {
   pub invite_code: Option<String>,
   pub max_snapshot_bytes: usize,
   pub max_blob_bytes: usize,
+  /// R3-07: trust X-Forwarded-For from any peer (only safe when the
+  /// server port is reachable exclusively through your reverse proxy,
+  /// which must overwrite — not append — the header).
+  pub trust_proxy: bool,
+  /// R3-07: trust X-Forwarded-For only from these peer IPs/CIDRs
+  /// (e.g. "127.0.0.1,172.16.0.0/12"). Takes precedence over
+  /// `trust_proxy` when non-empty.
+  pub trusted_proxies: Vec<String>,
 }
 
 impl ServerConfig {
@@ -88,12 +96,25 @@ impl ServerConfig {
       .and_then(|s| s.trim().parse::<usize>().ok())
       .filter(|&n| n >= 64 * 1024)
       .unwrap_or(20 * 1024 * 1024);
+    let trust_proxy = std::env::var("TRUST_PROXY")
+      .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+      .unwrap_or(false);
+    let trusted_proxies = std::env::var("TRUSTED_PROXIES")
+      .map(|s| {
+        s.split(',')
+          .map(|p| p.trim().to_string())
+          .filter(|p| !p.is_empty())
+          .collect()
+      })
+      .unwrap_or_default();
     Self {
       data_dir,
       allow_register,
       invite_code,
       max_snapshot_bytes,
       max_blob_bytes,
+      trust_proxy,
+      trusted_proxies,
     }
   }
 }
@@ -290,6 +311,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
       "/v1/team/members",
       post(create_team_member_handler).get(list_team_members_handler),
     )
+    .route("/v1/team/cleanup", post(team_cleanup_handler))
     .route("/v1/team/members/:id/disable", post(disable_team_member_handler))
     .route(
       "/v1/team/members/:id/reset-password",
@@ -511,6 +533,73 @@ fn peer_ip(peer: &Option<ConnectInfo<std::net::SocketAddr>>) -> String {
     .as_ref()
     .map(|ConnectInfo(addr)| addr.ip().to_string())
     .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// True when `ip` equals `entry` or falls inside the CIDR `entry`
+/// ("172.16.0.0/12", "::1/128"). Unparseable entries never match.
+fn ip_matches_trusted(ip: std::net::IpAddr, entry: &str) -> bool {
+  let entry = entry.trim();
+  if let Some((base, prefix)) = entry.split_once('/') {
+    let (Ok(base_ip), Ok(prefix_len)) =
+      (base.trim().parse::<std::net::IpAddr>(), prefix.trim().parse::<u32>())
+    else {
+      return false;
+    };
+    let (ip_bits, base_bits, max_bits): (u128, u128, u32) = match (ip, base_ip) {
+      (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) => {
+        (u32::from(a) as u128, u32::from(b) as u128, 32)
+      }
+      (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) => {
+        (u128::from(a), u128::from(b), 128)
+      }
+      _ => return false,
+    };
+    if prefix_len > max_bits {
+      return false;
+    }
+    if prefix_len == 0 {
+      return true;
+    }
+    let shift = max_bits - prefix_len;
+    (ip_bits >> shift) == (base_bits >> shift)
+  } else {
+    entry.parse::<std::net::IpAddr>().is_ok_and(|e| e == ip)
+  }
+}
+
+/// R3-07: rate-limit key IP. Behind the recommended HTTPS reverse
+/// proxy every client shares the proxy's TCP peer IP, so one member's
+/// failed logins locked out the whole team. When the peer is a
+/// configured trusted proxy (TRUSTED_PROXIES list, or TRUST_PROXY=true
+/// for proxy-only deployments), take the first X-Forwarded-For entry
+/// instead. Untrusted peers cannot spoof the header.
+fn client_ip(
+  config: &ServerConfig,
+  headers: &HeaderMap,
+  peer: &Option<ConnectInfo<std::net::SocketAddr>>,
+) -> String {
+  let peer_addr = peer.as_ref().map(|ConnectInfo(addr)| addr.ip());
+  let trusted = match peer_addr {
+    Some(ip) if !config.trusted_proxies.is_empty() => config
+      .trusted_proxies
+      .iter()
+      .any(|entry| ip_matches_trusted(ip, entry)),
+    Some(_) => config.trust_proxy,
+    None => false,
+  };
+  if trusted {
+    if let Some(forwarded) = headers
+      .get("x-forwarded-for")
+      .and_then(|v| v.to_str().ok())
+    {
+      for part in forwarded.split(',') {
+        if let Ok(ip) = part.trim().parse::<std::net::IpAddr>() {
+          return ip.to_string();
+        }
+      }
+    }
+  }
+  peer_ip(peer)
 }
 
 fn clear_auth_failures(state: &AppState, key: &str) {
@@ -800,6 +889,7 @@ struct RegisterReq {
 async fn register_handler(
   State(state): State<Arc<AppState>>,
   peer: Option<ConnectInfo<std::net::SocketAddr>>,
+  headers: HeaderMap,
   Json(req): Json<RegisterReq>,
 ) -> Response {
   let username = match normalize_username(&req.username) {
@@ -808,7 +898,7 @@ async fn register_handler(
   };
   // R2-11: limit by IP as well as IP+username, so rotating usernames
   // cannot brute-force the invite code.
-  let ip = peer_ip(&peer);
+  let ip = client_ip(&state.config, &headers, &peer);
   let register_key = format!("register:{ip}:{username}");
   let register_ip_key = format!("register-ip:{ip}");
   if auth_rate_limited(
@@ -902,6 +992,9 @@ async fn register_handler(
   if tx.commit().is_err() {
     return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_commit", "提交失败");
   }
+  // R3-07: successful registration clears its failure buckets too.
+  clear_auth_failures(&state, &register_key);
+  clear_auth_failures(&state, &register_ip_key);
 
   Json(json!({
     "userId": user_id,
@@ -928,6 +1021,7 @@ struct LoginReq {
 async fn login_handler(
   State(state): State<Arc<AppState>>,
   peer: Option<ConnectInfo<std::net::SocketAddr>>,
+  headers: HeaderMap,
   Json(req): Json<LoginReq>,
 ) -> Response {
   let username = match normalize_username(&req.username) {
@@ -938,7 +1032,7 @@ async fn login_handler(
   // credential stuffing across accounts; a high username-only backstop
   // (100/15min) slows distributed guessing without letting one
   // attacker trivially lock the victim out.
-  let ip = peer_ip(&peer);
+  let ip = client_ip(&state.config, &headers, &peer);
   let login_key = format!("login:{ip}:{username}");
   let login_ip_key = format!("login-ip:{ip}");
   let login_user_key = format!("login-user:{username}");
@@ -999,7 +1093,11 @@ async fn login_handler(
     record_login_failure(&state);
     return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
   }
+  // R3-07: a successful login clears every failure bucket for this
+  // client, including the per-IP one — otherwise a shared NAT/proxy
+  // IP stays one typo away from locking out the whole team.
   clear_auth_failures(&state, &login_key);
+  clear_auth_failures(&state, &login_ip_key);
   clear_auth_failures(&state, &login_user_key);
   let role = normalize_role(role.as_deref());
   let conn = match state.db.lock() {
@@ -1301,6 +1399,104 @@ async fn put_snapshot_handler(
   .into_response()
 }
 
+/// R3-06: rolling eviction of the oldest events in a scope until
+/// `excess_count` rows and `excess_bytes` ciphertext bytes are freed.
+/// Events are an incremental log beside the snapshot; evicting the
+/// oldest keeps sync alive at the quota cap instead of failing every
+/// push with 413 forever (there was previously no cleanup path at
+/// all). Returns rows deleted.
+fn evict_oldest_events(
+  conn: &Connection,
+  scope: &str,
+  excess_count: i64,
+  excess_bytes: i64,
+) -> i64 {
+  if excess_count <= 0 && excess_bytes <= 0 {
+    return 0;
+  }
+  let mut threshold_seq: Option<i64> = None;
+  {
+    let Ok(mut stmt) = conn.prepare(
+      "SELECT seq, LENGTH(ciphertext) FROM events WHERE user_id = ?1 ORDER BY seq ASC",
+    ) else {
+      return 0;
+    };
+    let Ok(mut rows) = stmt.query(params![scope]) else {
+      return 0;
+    };
+    let (mut freed_count, mut freed_bytes) = (0i64, 0i64);
+    while let Ok(Some(row)) = rows.next() {
+      let Ok(seq) = row.get::<_, i64>(0) else { break };
+      let len = row.get::<_, i64>(1).unwrap_or(0);
+      threshold_seq = Some(seq);
+      freed_count += 1;
+      freed_bytes += len;
+      if freed_count >= excess_count && freed_bytes >= excess_bytes {
+        break;
+      }
+    }
+  }
+  match threshold_seq {
+    Some(seq) => conn
+      .execute(
+        "DELETE FROM events WHERE user_id = ?1 AND seq <= ?2",
+        params![scope, seq],
+      )
+      .map(|n| n as i64)
+      .unwrap_or(0),
+    None => 0,
+  }
+}
+
+/// R3-06: rolling eviction of the oldest blobs in a scope; returns
+/// the deleted sha256 list so the caller can remove the files.
+fn evict_oldest_blobs(
+  conn: &Connection,
+  scope: &str,
+  excess_count: i64,
+  excess_bytes: i64,
+) -> Vec<String> {
+  if excess_count <= 0 && excess_bytes <= 0 {
+    return Vec::new();
+  }
+  let mut doomed: Vec<String> = Vec::new();
+  {
+    let Ok(mut stmt) = conn.prepare(
+      "SELECT sha256, size_bytes FROM blobs WHERE user_id = ?1 ORDER BY created_at_ms ASC, sha256 ASC",
+    ) else {
+      return Vec::new();
+    };
+    let Ok(mut rows) = stmt.query(params![scope]) else {
+      return Vec::new();
+    };
+    let (mut freed_count, mut freed_bytes) = (0i64, 0i64);
+    while let Ok(Some(row)) = rows.next() {
+      let Ok(sha) = row.get::<_, String>(0) else { break };
+      let size = row.get::<_, i64>(1).unwrap_or(0);
+      doomed.push(sha);
+      freed_count += 1;
+      freed_bytes += size;
+      if freed_count >= excess_count && freed_bytes >= excess_bytes {
+        break;
+      }
+    }
+  }
+  let mut deleted = Vec::new();
+  for sha in doomed {
+    if conn
+      .execute(
+        "DELETE FROM blobs WHERE user_id = ?1 AND sha256 = ?2",
+        params![scope, sha],
+      )
+      .map(|n| n > 0)
+      .unwrap_or(false)
+    {
+      deleted.push(sha);
+    }
+  }
+  deleted
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PostEventsReq {
@@ -1388,7 +1584,28 @@ async fn post_events_handler(
       Ok(t) => t,
       Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_tx", "事务开启失败"),
     };
-    // R2-11: per-team event quota.
+    // R3-06: quota counts only genuinely new events. Idempotent
+    // retries (same event_id re-pushed after a timeout) insert
+    // nothing and must not consume quota or be rejected at the cap.
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    let (mut new_count, mut new_bytes) = (0i64, 0i64);
+    for ev in &req.events {
+      let clean_id = ev.event_id.trim();
+      if !seen_ids.insert(clean_id) {
+        continue;
+      }
+      let exists: i64 = tx
+        .query_row(
+          "SELECT EXISTS(SELECT 1 FROM events WHERE user_id = ?1 AND event_id = ?2)",
+          params![authed.scope(), clean_id],
+          |r| r.get(0),
+        )
+        .unwrap_or(0);
+      if exists == 0 {
+        new_count += 1;
+        new_bytes += ev.ciphertext.trim().len() as i64;
+      }
+    }
     let (event_count, event_bytes): (i64, i64) = tx
       .query_row(
         "SELECT COUNT(*), COALESCE(SUM(LENGTH(ciphertext)), 0) FROM events WHERE user_id = ?1",
@@ -1396,15 +1613,15 @@ async fn post_events_handler(
         |r| Ok((r.get(0)?, r.get(1)?)),
       )
       .unwrap_or((0, 0));
-    if event_count + req.events.len() as i64 > MAX_EVENTS_PER_TEAM
-      || event_bytes + batch_bytes as i64 > MAX_EVENT_BYTES_PER_TEAM
-    {
-      return json_error(
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "quota_exceeded",
-        "团队事件配额已满，请联系管理员清理",
-      );
-    }
+    // R3-06: at the cap, evict the oldest events to make room
+    // (rolling retention) instead of 413-ing every push forever.
+    // Admins can also trim proactively via POST /v1/team/cleanup.
+    evict_oldest_events(
+      &tx,
+      authed.scope(),
+      event_count + new_count - MAX_EVENTS_PER_TEAM,
+      event_bytes + new_bytes - MAX_EVENT_BYTES_PER_TEAM,
+    );
     let ts = now_ms() as i64;
     let mut inserted = Vec::new();
     for ev in &req.events {
@@ -1710,8 +1927,11 @@ async fn put_blob_handler(
   }
   let path = blob_path_for(&state.blobs_dir, authed.scope(), &hash);
   if !path.exists() {
-    // R2-11: per-team blob quota for new blobs.
-    if let Ok(conn) = state.db.lock() {
+    // R3-06: per-team blob quota with rolling eviction of the oldest
+    // blobs (rows + files) instead of a permanent 413 at the cap.
+    // Re-putting an existing blob never reaches here (path exists),
+    // so idempotent retries consume no quota.
+    let evicted = if let Ok(conn) = state.db.lock() {
       let (blob_count, blob_bytes): (i64, i64) = conn
         .query_row(
           "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM blobs WHERE user_id = ?1",
@@ -1719,15 +1939,17 @@ async fn put_blob_handler(
           |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap_or((0, 0));
-      if blob_count + 1 > MAX_BLOBS_PER_TEAM
-        || blob_bytes + body.len() as i64 > MAX_BLOB_BYTES_PER_TEAM
-      {
-        return json_error(
-          StatusCode::PAYLOAD_TOO_LARGE,
-          "quota_exceeded",
-          "团队 Blob 配额已满，请联系管理员清理",
-        );
-      }
+      evict_oldest_blobs(
+        &conn,
+        authed.scope(),
+        blob_count + 1 - MAX_BLOBS_PER_TEAM,
+        blob_bytes + body.len() as i64 - MAX_BLOB_BYTES_PER_TEAM,
+      )
+    } else {
+      Vec::new()
+    };
+    for sha in evicted {
+      let _ = tokio::fs::remove_file(blob_path_for(&state.blobs_dir, authed.scope(), &sha)).await;
     }
   }
   if let Some(parent) = path.parent() {
@@ -1773,6 +1995,114 @@ async fn get_blob_handler(
     return json_error(StatusCode::NOT_FOUND, "blob_not_found", "未找到目标 Blob");
   };
   ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CleanupReq {
+  /// Keep only the most recent N events (default 50_000).
+  retain_events: Option<i64>,
+  /// Keep only the most recent N blobs (default 5_000).
+  retain_blobs: Option<i64>,
+}
+
+/// R3-06: admin cleanup — trim the team's event log / blob store to
+/// the most recent N entries. Complements the automatic rolling
+/// eviction at the hard quota caps with a controlled, auditable
+/// (response counts) way to reclaim space before hitting them.
+async fn team_cleanup_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  body: Option<Json<CleanupReq>>,
+) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  if let Err(resp) = require_admin(&authed) {
+    return resp;
+  }
+  let req = body.map(|Json(r)| r);
+  let retain_events = req
+    .as_ref()
+    .and_then(|r| r.retain_events)
+    .unwrap_or(50_000)
+    .clamp(0, MAX_EVENTS_PER_TEAM);
+  let retain_blobs = req
+    .as_ref()
+    .and_then(|r| r.retain_blobs)
+    .unwrap_or(5_000)
+    .clamp(0, MAX_BLOBS_PER_TEAM);
+  let (deleted_events, deleted_blobs, remaining) = {
+    let conn = match state.db.lock() {
+      Ok(c) => c,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+    };
+    let (event_count, blob_count): (i64, i64) = (
+      conn
+        .query_row(
+          "SELECT COUNT(*) FROM events WHERE user_id = ?1",
+          params![authed.scope()],
+          |r| r.get(0),
+        )
+        .unwrap_or(0),
+      conn
+        .query_row(
+          "SELECT COUNT(*) FROM blobs WHERE user_id = ?1",
+          params![authed.scope()],
+          |r| r.get(0),
+        )
+        .unwrap_or(0),
+    );
+    let deleted_events =
+      evict_oldest_events(&conn, authed.scope(), event_count - retain_events, 0);
+    let deleted_blobs =
+      evict_oldest_blobs(&conn, authed.scope(), blob_count - retain_blobs, 0);
+    let remaining: (i64, i64, i64, i64) = (
+      conn
+        .query_row(
+          "SELECT COUNT(*) FROM events WHERE user_id = ?1",
+          params![authed.scope()],
+          |r| r.get(0),
+        )
+        .unwrap_or(0),
+      conn
+        .query_row(
+          "SELECT COALESCE(SUM(LENGTH(ciphertext)), 0) FROM events WHERE user_id = ?1",
+          params![authed.scope()],
+          |r| r.get(0),
+        )
+        .unwrap_or(0),
+      conn
+        .query_row(
+          "SELECT COUNT(*) FROM blobs WHERE user_id = ?1",
+          params![authed.scope()],
+          |r| r.get(0),
+        )
+        .unwrap_or(0),
+      conn
+        .query_row(
+          "SELECT COALESCE(SUM(size_bytes), 0) FROM blobs WHERE user_id = ?1",
+          params![authed.scope()],
+          |r| r.get(0),
+        )
+        .unwrap_or(0),
+    );
+    (deleted_events, deleted_blobs, remaining)
+  };
+  for sha in &deleted_blobs {
+    let _ = tokio::fs::remove_file(blob_path_for(&state.blobs_dir, authed.scope(), sha)).await;
+  }
+  Json(json!({
+    "ok": true,
+    "deletedEvents": deleted_events,
+    "deletedBlobs": deleted_blobs.len(),
+    "remainingEvents": remaining.0,
+    "remainingEventBytes": remaining.1,
+    "remainingBlobs": remaining.2,
+    "remainingBlobBytes": remaining.3,
+  }))
+  .into_response()
 }
 
 // ---- Team members （团队成员管理，仅管理员） ----

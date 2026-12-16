@@ -26,6 +26,12 @@ services:
       INVITE_CODE: "${INVITE_CODE:-}"
       MAX_SNAPSHOT_BYTES: "${MAX_SNAPSHOT_BYTES:-16777216}"
       MAX_BLOB_BYTES: "${MAX_BLOB_BYTES:-20971520}"
+      # Behind an HTTPS reverse proxy, set TRUSTED_PROXIES to the
+      # proxy IP/CIDR (or TRUST_PROXY=true when only the proxy can
+      # reach this port) so auth rate limiting keys on the real
+      # client IP from X-Forwarded-For instead of the shared proxy IP.
+      TRUST_PROXY: "${TRUST_PROXY:-false}"
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-}"
     volumes:
       - ./data:/data
     read_only: true

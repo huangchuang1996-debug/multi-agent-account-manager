@@ -122,6 +122,7 @@ export const prismPage = {
   editingTeamUserId: "" as string, // 空=新增
   teamNotice: "",
   teamBusy: false,
+  teamRecoverArmed: false, // R3-04 误开团队模式恢复关闭的两段确认
   confirmDeleteTeamUserId: "",
   // 可编辑实体 UI 状态
   openMenu: "" as string, // group:<id>|project:<id>|activity:<id>
@@ -499,6 +500,9 @@ function renderTeamLoginForm(state: ManagerSnapshot, compact = false): string {
     ${prismPage.loginNotice ? `<p class="pr-form-notice" role="alert">${esc(prismPage.loginNotice)}</p>` : ""}
     <button class="pr-btn primary full" data-prism-login-submit="1" type="button" ${prismPage.teamBusy ? "disabled" : ""}>
       ${prismPage.teamBusy ? "登录中…" : "登录"}</button>
+    ${switching ? "" : `<p class="pr-muted">误开了团队模式、服务器地址填错或连不上？
+      <button class="pr-link-btn" data-prism-team-recover="1" type="button" ${prismPage.teamBusy ? "disabled" : ""}>${prismPage.teamRecoverArmed ? "确认关闭团队模式，恢复单人模式" : "关闭团队模式恢复"}</button>
+      <br/>仅当本机尚无任何团队账号且未连接服务器时可恢复；已有账号时后端会拒绝，请用管理员账号登录后关闭。</p>`}
   </div>`;
 }
 
@@ -2044,23 +2048,32 @@ async function scanAgentMarkers(ctx: PrismUiCtx): Promise<void> {
     markerScanRunning = false;
   }
 }
+/** R3-02: 只有终态消息才推进水位/执行标记。流式中的 assistant 消息内容未完整，
+ * 提前 settle 会把完成后补上的开团标记静默吞掉；标记在流式中途先出现也可能被
+ * 后续内容改口。queued/sending/streaming/waiting_approval/needs_auth 均未终态，
+ * 下一轮扫描重看同一 id。 */
+function markerMsgSettled(status: string): boolean {
+  return status === "done" || status === "error";
+}
 async function scanAgentMarkersOnce(ctx: PrismUiCtx): Promise<void> {
   const state = ctx.getState();
   if (!state) return;
   syncMarkerOwner(state);
-  // 水位基线：首次见到群（含导入/同步新出现的群）只登记现有消息 id，本轮不执行任何标记
+  // 水位基线：首次见到群（含导入/同步新出现的群）只登记现有终态消息 id，本轮不执行
+  // 任何标记；正在流式的消息不登记，完成后按新消息正常扫描（R3-02）。
   const primedNow = new Set<string>();
   for (const group of state.groupChats) {
     if (!markerBaseline.has(group.id)) {
-      markerBaseline.set(group.id, new Set(group.messages.map((m) => m.id)));
+      markerBaseline.set(group.id, new Set(group.messages.filter((m) => markerMsgSettled(m.status)).map((m) => m.id)));
       primedNow.add(group.id);
     }
   }
   if (!teamPerms(state).canWrite) {
-    // 只读/未登录期间的消息登记水位，恢复写权限后不回放执行
+    // 只读/未登录期间的终态消息登记水位，恢复写权限后不回放执行；
+    // 未终态不登记，避免流式完成后的标记被水位吞掉（R3-02）。
     for (const group of state.groupChats) {
       const baseline = markerBaseline.get(group.id)!;
-      for (const m of group.messages) baseline.add(m.id);
+      for (const m of group.messages) if (markerMsgSettled(m.status)) baseline.add(m.id);
     }
     return;
   }
@@ -2072,14 +2085,16 @@ async function scanAgentMarkersOnce(ctx: PrismUiCtx): Promise<void> {
     const baseline = markerBaseline.get(group.id)!;
     if (primedNow.has(group.id)) continue;
     if (groupAutoTeamPaused(group)) {
-      // 暂停期间的标记登记水位，恢复后不回放执行
-      for (const m of group.messages) baseline.add(m.id);
+      // 暂停期间完成的标记登记水位，恢复后不回放执行；仍在流式的不登记（R3-02）
+      for (const m of group.messages) if (markerMsgSettled(m.status)) baseline.add(m.id);
       continue;
     }
     const fresh = group.messages.filter((m) => !baseline.has(m.id));
     for (const msg of fresh) {
       const flightKey = `${group.id}:${msg.id}`;
       const settle = () => { baseline.add(msg.id); markerAttempts.delete(flightKey); };
+      // R3-02: 未终态不 settle、不解析、不执行，下一轮重扫同一 id
+      if (!markerMsgSettled(msg.status)) continue;
       // 只认本会话启动后产生的新消息，导入/同步进来的历史消息不触发
       if (msg.role !== "assistant" || msg.createdAtMs < markerSessionStartMs - 60_000) { settle(); continue; }
       if (markerProcessed.has(flightKey) || hasAutoTeamDoneMark(group, msg.id)) { settle(); continue; }
@@ -2099,6 +2114,8 @@ async function scanAgentMarkersOnce(ctx: PrismUiCtx): Promise<void> {
           settle();
           continue;
         }
+        // R3-02: 复核时消息又回到非终态（重试/续流）则不执行、不 settle，下轮重扫
+        if (!markerMsgSettled(curMsg.status)) continue;
         if (dismiss) {
           // 不自动删群：只提示真实成员确认，解散须手动操作；提示限频防刷屏挤出已处理集
           markerProcessed.add(flightKey);
@@ -2665,6 +2682,33 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
       });
       if (input.dataset.teamLoginUsername) {
         input.addEventListener("input", () => { prismPage.loginUsername = input.value; });
+      }
+    });
+  });
+  // R3-04: 误开团队模式恢复关闭（两段确认；后端只在零用户+无服务器会话时放行）
+  document.querySelectorAll<HTMLElement>("[data-prism-team-recover]").forEach((el) => {
+    el.addEventListener("click", async () => {
+      if (prismPage.teamBusy) return;
+      if (!prismPage.teamRecoverArmed) {
+        prismPage.teamRecoverArmed = true;
+        prismPage.loginNotice = "再次点击确认：关闭团队模式并恢复单人免登录。已有团队账号时后端会拒绝。";
+        ctx.rerender();
+        return;
+      }
+      prismPage.teamBusy = true;
+      ctx.rerender();
+      try {
+        await teamInvoke(ctx, "team_set_team_mode", { enabled: false, serverUrl: "" });
+        prismPage.teamRecoverArmed = false;
+        prismPage.loginOpen = false;
+        prismPage.loginNotice = "";
+        ctx.notice("已关闭团队模式，恢复单人免登录。");
+      } catch (err) {
+        prismPage.teamRecoverArmed = false;
+        prismPage.loginNotice = `恢复失败：${String(err)}`;
+      } finally {
+        prismPage.teamBusy = false;
+        ctx.rerender();
       }
     });
   });

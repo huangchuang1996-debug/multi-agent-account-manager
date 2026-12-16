@@ -1,6 +1,110 @@
 use super::team_accounts::audit_team_write_locked;
 use super::*;
 
+/// R3-10: truncate shared_context to `limit` chars without eating
+/// the system region. The auto-team protocol block, paused/temp/
+/// template marks and done marks live in the same string as user
+/// knowledge; naive head/tail truncation dropped the protocol (lead
+/// never sees how to recruit) or the done marks (replay window on
+/// another device). System lines are partitioned out, user text is
+/// truncated to the remaining budget (head for full replace, tail
+/// for append), then the system region is re-attached. Oldest done
+/// marks are dropped first when they alone would crowd out the rest
+/// (the local processed-set still guards replays).
+pub(super) fn truncate_shared_context(raw: &str, limit: usize, keep_tail: bool) -> String {
+  let trimmed = raw.trim();
+  if trimmed.chars().count() <= limit {
+    return trimmed.to_string();
+  }
+  fn is_system_line(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("[prism-auto-team:paused]")
+      || t.starts_with("[prism-temp:")
+      || t.starts_with("[prism-template:")
+      || t.starts_with("[prism-template]")
+  }
+  fn is_done_line(line: &str) -> bool {
+    line.trim().starts_with("[prism-auto-team-done:")
+  }
+  fn is_protocol_header(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("[prism-auto-team-protocol") || t == "[自主开团协议]"
+  }
+  let lines: Vec<&str> = trimmed.lines().collect();
+  let mut protocol_block: Option<String> = None;
+  let mut system_lines: Vec<String> = Vec::new();
+  let mut done_lines: Vec<String> = Vec::new();
+  let mut user_lines: Vec<&str> = Vec::new();
+  let mut i = 0;
+  while i < lines.len() {
+    let line = lines[i];
+    if is_protocol_header(line) && protocol_block.is_none() {
+      // Protocol block: header plus its following non-empty,
+      // non-system lines (the v1 text is 7 lines; cap at 12).
+      let mut block = vec![line.trim().to_string()];
+      let mut j = i + 1;
+      while j < lines.len()
+        && block.len() <= 12
+        && !lines[j].trim().is_empty()
+        && !is_system_line(lines[j])
+        && !is_done_line(lines[j])
+        && !is_protocol_header(lines[j])
+      {
+        block.push(lines[j].trim().to_string());
+        j += 1;
+      }
+      protocol_block = Some(block.join("\n"));
+      i = j;
+      continue;
+    }
+    if is_done_line(line) {
+      done_lines.push(line.trim().to_string());
+    } else if is_system_line(line) {
+      system_lines.push(line.trim().to_string());
+    } else {
+      user_lines.push(line);
+    }
+    i += 1;
+  }
+  // Done marks get at most a quarter of the budget, newest kept.
+  let done_budget = limit / 4;
+  let mut done_chars: usize = done_lines.iter().map(|l| l.chars().count() + 1).sum();
+  while done_chars > done_budget && !done_lines.is_empty() {
+    let dropped = done_lines.remove(0);
+    done_chars -= dropped.chars().count() + 1;
+  }
+  let mut system_parts: Vec<String> = Vec::new();
+  if let Some(block) = protocol_block {
+    system_parts.push(block);
+  }
+  system_parts.extend(system_lines);
+  system_parts.extend(done_lines);
+  let system_text = system_parts.join("\n");
+  let system_chars = system_text.chars().count();
+  if system_chars >= limit {
+    // Pathological: system region alone overflows. Keep its head
+    // (protocol first) rather than dropping it entirely.
+    return system_text.chars().take(limit).collect();
+  }
+  let user_text = user_lines.join("\n");
+  let user_text = user_text.trim();
+  let separator = if system_text.is_empty() || user_text.is_empty() { 0 } else { 2 };
+  let user_budget = limit - system_chars - separator;
+  let truncated_user: String = if user_text.chars().count() <= user_budget {
+    user_text.to_string()
+  } else if keep_tail {
+    let skip = user_text.chars().count() - user_budget;
+    user_text.chars().skip(skip).collect::<String>().trim_start().to_string()
+  } else {
+    user_text.chars().take(user_budget).collect::<String>().trim_end().to_string()
+  };
+  match (truncated_user.is_empty(), system_text.is_empty()) {
+    (true, _) => system_text,
+    (_, true) => truncated_user,
+    _ => format!("{truncated_user}\n\n{system_text}"),
+  }
+}
+
 impl SessionManager {
   pub(crate) fn normalize_group_member_key(raw: &AccountKey) -> Option<AccountKey> {
     if raw.provider_id.is_cue() {
@@ -729,7 +833,8 @@ impl SessionManager {
     shared_skills: Vec<GroupSharedSkill>,
     member_roles: Vec<GroupMemberRole>,
   ) -> Result<ManagerSnapshot, String> {
-    let clean_context: String = shared_context.trim().chars().take(8000).collect();
+    // R3-10: keep the protocol/done system region when truncating.
+    let clean_context: String = truncate_shared_context(&shared_context, 8000, false);
     self.require_team_project_access("编辑群知识", &group_id, true).await?;
 
     let mut clean_skills = Vec::new();
@@ -867,12 +972,9 @@ impl SessionManager {
     } else {
       format!("{}\n\n{}", prev.trim(), clean_snippet)
     };
-    let final_ctx: String = if combined.chars().count() > 8000 {
-      let skip = combined.chars().count() - 8000;
-      combined.chars().skip(skip).collect()
-    } else {
-      combined
-    };
+    // R3-10: append keeps the newest user text but never truncates
+    // away the protocol header/system marks at the head.
+    let final_ctx: String = truncate_shared_context(&combined, 8000, true);
 
     locked.store.group_chats[idx].shared_context = final_ctx;
     if let Err(err) = locked.persist_metadata() {

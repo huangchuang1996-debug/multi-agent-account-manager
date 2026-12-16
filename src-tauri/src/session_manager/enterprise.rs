@@ -1167,6 +1167,9 @@ impl SessionManager {
         next.local_mcp.token = store.settings.local_mcp.token.clone();
         next.browser_bridge.token = store.settings.browser_bridge.token.clone();
         next.auto_approve = store.settings.auto_approve;
+        // R3-08: an imported backup must not mark the security-defaults
+        // migration as done on this machine.
+        next.security_defaults_migrated = store.settings.security_defaults_migrated;
         next.computer_use.approval_mode = store.settings.computer_use.approval_mode;
         next.download_directory = store.settings.download_directory.clone();
         next.global_shortcut = store.settings.global_shortcut.clone();

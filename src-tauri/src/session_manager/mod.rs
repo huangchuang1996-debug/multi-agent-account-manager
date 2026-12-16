@@ -1081,8 +1081,24 @@ pub struct SessionManager {
 
 impl SessionManager {
   pub fn new(app_data_dir: PathBuf) -> Self {
+    // R3-03: let the sensitive-path check exempt exactly our own
+    // media_cache subtree (canonical prefix), nothing else in app data.
+    crate::desktop_tools::register_own_media_cache_root(&app_data_dir);
     let mut loaded = load_or_migrate_store(&app_data_dir.join("accounts.json"));
     let mut startup_store_dirty = crate::prism_team::ensure_prism_defaults(&mut loaded.store);
+    // R3-08: legacy auto_approve / seeded-CLI defaults tighten once
+    // for team-mode stores, with a visible startup notice.
+    let (migration_changed, migration_notice) =
+      crate::prism_team::apply_security_defaults_migration(&mut loaded.store);
+    if migration_changed {
+      startup_store_dirty = true;
+    }
+    if let Some(migration_notice) = migration_notice {
+      loaded.startup_notice = Some(match loaded.startup_notice.take() {
+        Some(existing) => format!("{existing}；{migration_notice}"),
+        None => migration_notice,
+      });
+    }
     let prev_device_id = loaded.store.settings.webdav.sync_device_id.clone();
     let _local_device_id = loaded.store.settings.webdav.ensure_device_id();
     if loaded.store.settings.webdav.sync_device_id != prev_device_id {

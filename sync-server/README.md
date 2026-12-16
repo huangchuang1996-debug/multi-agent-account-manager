@@ -42,6 +42,18 @@ After deploying, set `ALLOW_REGISTER` / `INVITE_CODE` in the Cloudflare Dashboar
 | `INVITE_CODE` | *(empty)* | Optional invite code required by `/v1/auth/register` |
 | `MAX_SNAPSHOT_BYTES` | `16777216` | Maximum snapshot JSON size (16 MiB) |
 | `MAX_BLOB_BYTES` | `20971520` | Maximum encrypted blob size (20 MiB) |
+| `TRUST_PROXY` | `false` | Trust `X-Forwarded-For` for auth rate limiting from any peer. Only enable when the port is reachable **exclusively** through your reverse proxy, and configure the proxy to overwrite (not append) `X-Forwarded-For` |
+| `TRUSTED_PROXIES` | *(empty)* | Comma-separated proxy IPs/CIDRs allowed to supply `X-Forwarded-For` (e.g. `127.0.0.1,172.16.0.0/12`). Preferred over `TRUST_PROXY`; takes precedence when set |
+
+> **Behind an HTTPS reverse proxy**, set `TRUSTED_PROXIES` (or
+> `TRUST_PROXY=true` for proxy-only deployments). Otherwise every
+> member shares the proxy's IP in the login/register rate-limit
+> buckets and one person's failed logins can lock out the team.
+>
+> **Quota cleanup:** per-team event/blob quotas evict the oldest
+> entries automatically at the cap (rolling retention), and an admin
+> can trim proactively with `POST /v1/team/cleanup`
+> (`{"retainEvents": 50000, "retainBlobs": 5000}`, admin token).
 
 ## Team Mode （团队模式）
 

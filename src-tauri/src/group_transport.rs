@@ -1247,6 +1247,33 @@ where
   let (final_args, stdin_payload) = build_cli_args_and_stdin(&agent.args, full_prompt);
   let mut cmd = Command::new(&agent.command);
   cmd.args(&final_args);
+  // R3-13: strip loader/interpreter hijack variables from the
+  // inherited environment (PATH is set explicitly below; ordinary
+  // variables such as provider API keys the operator configured in
+  // their shell keep working).
+  for (key, _) in std::env::vars_os() {
+    if let Some(key_str) = key.to_str() {
+      // Identity/location variables a CLI legitimately needs stay;
+      // only hijack-style keys are stripped.
+      let keep = matches!(
+        key_str.to_ascii_uppercase().as_str(),
+        "PATH"
+          | "HOME"
+          | "USERPROFILE"
+          | "APPDATA"
+          | "LOCALAPPDATA"
+          | "PROGRAMDATA"
+          | "SYSTEMROOT"
+          | "WINDIR"
+          | "COMSPEC"
+          | "PATHEXT"
+          | "SHELL"
+      );
+      if !keep && crate::prism_team::dangerous_tool_env_key(key_str) {
+        cmd.env_remove(&key);
+      }
+    }
+  }
   if let Some(dir) = agent.workdir.as_deref().filter(|d| !d.trim().is_empty()) {
     cmd.current_dir(dir);
   }

@@ -20,6 +20,8 @@ async fn spawn_test_server(mode: RegisterMode, invite: Option<&str>) -> (String,
     invite_code: invite.map(ToString::to_string),
     max_snapshot_bytes: 2 * 1024 * 1024,
     max_blob_bytes: 2 * 1024 * 1024,
+    trust_proxy: false,
+    trusted_proxies: Vec::new(),
   };
   let state = AppState::new(cfg).expect("init state");
   let app = build_router(state);
@@ -319,5 +321,78 @@ async fn login_dedups_same_device_id_and_stale_offline_same_platform() {
   let blocked_body: Value = blocked_remote_resp.json().await.unwrap();
   assert_eq!(blocked_body["error"], json!("remote_control_unsupported"));
 
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn idempotent_event_retry_and_admin_cleanup() {
+  // R3-06: re-pushing existing events is a no-op success, and the
+  // admin cleanup endpoint trims the log to the retained tail.
+  let (base, dir) = spawn_test_server(RegisterMode::FirstOnly, None).await;
+  let http = reqwest::Client::new();
+  let reg: Value = http
+    .post(format!("{base}/v1/auth/register"))
+    .json(&json!({ "username": "admin", "password": "secret123" }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  let tok = reg["accessToken"].as_str().unwrap().to_string();
+  let batch = json!({
+    "events": [
+      { "eventId": "ev-a", "kind": "group_upsert", "entityId": "g1", "ciphertext": "ct-a" },
+      { "eventId": "ev-b", "kind": "group_upsert", "entityId": "g1", "ciphertext": "ct-b" },
+      { "eventId": "ev-c", "kind": "group_upsert", "entityId": "g1", "ciphertext": "ct-c" }
+    ]
+  });
+  let first: Value = http
+    .post(format!("{base}/v1/events"))
+    .bearer_auth(&tok)
+    .json(&batch)
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(first["accepted"], json!(3));
+  // Idempotent retry of the identical batch: accepted 0, still 200.
+  let retry = http
+    .post(format!("{base}/v1/events"))
+    .bearer_auth(&tok)
+    .json(&batch)
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(retry.status().as_u16(), 200);
+  let retry_json: Value = retry.json().await.unwrap();
+  assert_eq!(retry_json["accepted"], json!(0));
+  // Cleanup retaining only the newest event.
+  let cleanup: Value = http
+    .post(format!("{base}/v1/team/cleanup"))
+    .bearer_auth(&tok)
+    .json(&json!({ "retainEvents": 1, "retainBlobs": 0 }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(cleanup["deletedEvents"], json!(2));
+  assert_eq!(cleanup["remainingEvents"], json!(1));
+  let pull: Value = http
+    .get(format!("{base}/v1/events?since=0&limit=50"))
+    .bearer_auth(&tok)
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  let events = pull["events"].as_array().unwrap();
+  assert_eq!(events.len(), 1);
+  assert_eq!(events[0]["eventId"], json!("ev-c"));
   let _ = std::fs::remove_dir_all(&dir);
 }

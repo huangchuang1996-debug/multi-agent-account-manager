@@ -2973,11 +2973,20 @@ impl SessionManager {
     // injection switch and translation account binding. Members may
     // still save ordinary UI preferences; echoing the current values
     // (full settings form) does not count as a change.
-    if !self.team_actor_is_admin().await {
+    let actor_is_admin = self.team_actor_is_admin().await;
+    if !actor_is_admin {
       let current = {
         let locked = self.inner.lock().await;
         locked.store.settings.clone()
       };
+      // R3-01: the restricted snapshot CLEARS translation_muse_uuids /
+      // download_directory / reply-sound-custom for members, so the
+      // settings form echoes back [] / "" / null. An empty echo is the
+      // redacted value coming home, not a change — never count it as a
+      // sensitive edit (it locked members out of saving ANY setting
+      // once an admin had bound translation accounts). The apply phase
+      // below likewise treats empty echoes as "keep current" for
+      // non-admins, so the real values survive the save.
       let sensitive_changed = auto_approve.is_some_and(|v| v != current.auto_approve)
         || role_method_injection_enabled
           .is_some_and(|v| v != current.role_method_injection_enabled)
@@ -2987,15 +2996,11 @@ impl SessionManager {
             .map(|u| u.trim().to_ascii_lowercase())
             .filter(|u| !u.is_empty())
             .collect();
-          clean != current.translation_muse_uuids
+          !clean.is_empty() && clean != current.translation_muse_uuids
         })
         || download_directory.as_ref().is_some_and(|raw| {
-          let next = if raw.trim().is_empty() {
-            None
-          } else {
-            Some(PathBuf::from(raw.trim()))
-          };
-          next != current.download_directory
+          !raw.trim().is_empty()
+            && Some(PathBuf::from(raw.trim())) != current.download_directory
         })
         // R2-17: global-behaviour fields are admin-only too —
         // shortcut hijack, protocol transport, sync cadence, warm
@@ -3032,6 +3037,27 @@ impl SessionManager {
           .await?;
       }
     }
+    // R3-01 (apply side): a non-admin echoing the redacted empty
+    // values must not wipe the real binding/directory on save. Admins
+    // keep the ability to genuinely clear both fields.
+    let translation_muse_uuids = if !actor_is_admin
+      && translation_muse_uuids
+        .as_ref()
+        .is_some_and(|uuids| uuids.iter().all(|u| u.trim().is_empty()))
+    {
+      None
+    } else {
+      translation_muse_uuids
+    };
+    let download_directory = if !actor_is_admin
+      && download_directory
+        .as_ref()
+        .is_some_and(|raw| raw.trim().is_empty())
+    {
+      None
+    } else {
+      download_directory
+    };
     let shortcut = raw_shortcut.trim().to_string();
     if shortcut.chars().count() > 80 {
       return Err("全局快捷键长度过长".to_string());

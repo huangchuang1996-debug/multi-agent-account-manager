@@ -194,6 +194,10 @@ impl SessionManager {
       "get_manager_state"
       | "team_login"
       | "team_logout"
+      // R3-04: handler enforces admin-or-recovery (zero users + no
+      // server session may close a mistakenly enabled team mode);
+      // the central gate must let the anonymous login screen reach it.
+      | "team_set_team_mode"
       | "set_modal_active"
       | "set_ui_zoom"
       | "set_desktop_drawer_open"
@@ -548,6 +552,10 @@ impl SessionManager {
       };
       user.last_login_at_ms = Some(now_ms());
       let username = user.username.clone();
+      // R3-05: switching accounts without logging out first must not
+      // hand the previous user's warm/foreground webviews to the new
+      // session — same cleanup as logout.
+      self.clear_team_session_surfaces(app, &mut locked).await;
       locked.current_team_user_id = Some(candidate.id.clone());
       locked.current_team_server_token = None;
       let detail = fallback_note.unwrap_or_else(|| "本地账号登录".to_string());
@@ -619,6 +627,10 @@ impl SessionManager {
           id
         }
       };
+      // R3-05: same warm/foreground/picker cleanup as logout, so a
+      // direct account switch cannot inherit the previous session's
+      // logged-in account webviews.
+      self.clear_team_session_surfaces(app, &mut locked).await;
       locked.current_team_user_id = Some(user_id);
       locked.current_team_server_token = Some(auth.access_token.clone());
       let detail = if auth.team_id.trim().is_empty() {
@@ -661,6 +673,29 @@ impl SessionManager {
     self.mark_store_dirty();
   }
 
+  /// R2-01/R3-05: drop every surface bound to the previous team
+  /// session — picker registry, foreground slot, warm pool — so the
+  /// next actor (after logout OR a direct login switch) cannot
+  /// warm-restore the previous user's logged-in account webviews.
+  async fn clear_team_session_surfaces(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    locked: &mut InnerState,
+  ) {
+    locked.picked_attachment_paths.clear();
+    let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    self.hide_foreground_slot(app, next_seq, locked).await;
+    #[cfg(desktop)]
+    {
+      locked.last_active_per_provider.clear();
+      let warm: Vec<_> = locked.warm_pool.drain().map(|(_, e)| e).collect();
+      for entry in warm {
+        Self::close_warm_entry(app, entry);
+      }
+      locked.prewarm_failed.clear();
+    }
+  }
+
   pub async fn team_logout(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -671,20 +706,7 @@ impl SessionManager {
         let username = actor_username(&locked);
         locked.current_team_user_id = None;
         locked.current_team_server_token = None;
-        // R2-01: logout must not leave a logged-in account webview in
-        // the foreground or warm-restorable for the next passer-by.
-        locked.picked_attachment_paths.clear();
-        let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        self.hide_foreground_slot(app, next_seq, &mut locked).await;
-        #[cfg(desktop)]
-        {
-          locked.last_active_per_provider.clear();
-          let warm: Vec<_> = locked.warm_pool.drain().map(|(_, e)| e).collect();
-          for entry in warm {
-            Self::close_warm_entry(app, entry);
-          }
-          locked.prewarm_failed.clear();
-        }
+        self.clear_team_session_surfaces(app, &mut locked).await;
         append_team_audit(&mut locked.store.team_audit, &username, "logout", "退出登录");
         locked.persist_metadata()?;
         self.mark_store_dirty();
@@ -1063,10 +1085,48 @@ impl SessionManager {
     } else {
       crate::self_hosted_sync::normalize_self_hosted_url(server_url.trim())?
     };
+    // R3-04 (prevention): enabling team mode with zero local users
+    // against a server URL used to lock the operator out when the URL
+    // was wrong/unreachable (anonymous actor, bootstrap refused, no
+    // way back in the UI). Verify the server answers /health before
+    // committing to that state; a local admin account remains the
+    // offline-safe alternative.
+    if enabled && !clean_url.is_empty() {
+      let needs_probe = {
+        let locked = self.inner.lock().await;
+        !locked.store.settings.team_mode_enabled
+          && locked.store.team_users.is_empty()
+          && locked.current_team_user_id.is_none()
+      };
+      if needs_probe {
+        crate::self_hosted_sync::test_connection(app, &clean_url, "")
+          .await
+          .map_err(|err| {
+            format!(
+              "团队服务器不可达，未开启团队模式（{err}）。请核对服务器地址，或先在本机创建第一个管理员账号再开启。"
+            )
+          })?;
+      }
+    }
     {
       let mut locked = self.inner.lock().await;
       let actor = actor_of(&locked);
-      if !actor.can_administer() {
+      // R3-04 (recovery): team mode on, zero local users, and no
+      // server session ever established — nobody can log in and the
+      // machine is locked out of its own data. Allow closing team
+      // mode from the login screen in exactly that state. Once any
+      // user exists (local or a server shadow from a real login) the
+      // admin gate applies as before, so this cannot be used to
+      // bypass a configured team.
+      let recovery_disable = !enabled
+        && locked.store.settings.team_mode_enabled
+        && locked.store.team_users.is_empty()
+        && locked.current_team_user_id.is_none()
+        && locked
+          .current_team_server_token
+          .as_deref()
+          .is_none_or(|t| t.trim().is_empty());
+      if !actor.can_administer() && !recovery_disable {
         let operator = actor_username(&locked);
         append_team_audit(
           &mut locked.store.team_audit,
@@ -1098,7 +1158,25 @@ impl SessionManager {
         locked.current_team_user_id = None;
         locked.current_team_server_token = None;
       }
-      if was_enabled != enabled || enabled {
+      // R3-08: switching team mode on is the other migration trigger
+      // (single-user convenience settings tighten once, with notice).
+      let mut migration_notice: Option<String> = None;
+      if enabled {
+        let (_, notice) =
+          crate::prism_team::apply_security_defaults_migration(&mut locked.store);
+        migration_notice = notice;
+        self
+          .auto_approve
+          .store(locked.store.settings.auto_approve, Ordering::SeqCst);
+      }
+      if recovery_disable {
+        append_team_audit(
+          &mut locked.store.team_audit,
+          &operator,
+          "team_mode_recovery_disabled",
+          "零用户且无服务器会话，登录页恢复关闭团队模式",
+        );
+      } else if was_enabled != enabled || enabled {
         append_team_audit(
           &mut locked.store.team_audit,
           &operator,
@@ -1109,6 +1187,15 @@ impl SessionManager {
             format!("团队服务器 {clean_url}")
           },
         );
+      }
+      if let Some(notice) = &migration_notice {
+        append_team_audit(
+          &mut locked.store.team_audit,
+          &operator,
+          "security_defaults_migration",
+          notice,
+        );
+        locked.notice = Some(notice.clone());
       }
       locked.persist_metadata()?;
       self.mark_store_dirty();

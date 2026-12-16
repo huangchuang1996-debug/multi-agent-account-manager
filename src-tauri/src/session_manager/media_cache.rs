@@ -963,9 +963,16 @@ impl SessionManager {
         let registered = match picked.as_mut() {
           Some((registry, actor_key)) => {
             let now = now_ms();
-            match registry.remove(&canonical_str) {
-              Some((owner, expiry)) => owner == *actor_key && expiry > now,
-              None => false,
+            // R3-14: only the owning actor consumes (removes) the
+            // registration. A different actor guessing the exact path
+            // must not void someone else's pick (one-time-consume DoS).
+            match registry.get(&canonical_str) {
+              Some((owner, expiry)) if owner == *actor_key => {
+                let valid = *expiry > now;
+                registry.remove(&canonical_str);
+                valid
+              }
+              _ => false,
             }
           }
           None => false,

@@ -809,6 +809,11 @@ struct PickedLocalAttachment {
   preview_data_url: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   local_path: Option<String>,
+  /// R3-09: set when the picker skipped this file (sensitive path,
+  /// hard link, >200MB, unreadable...) so the UI can tell the user
+  /// instead of silently dropping their selection.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  skipped_reason: Option<String>,
 }
 
 #[cfg(desktop)]
@@ -896,31 +901,64 @@ async fn pick_local_attachment_files(
     const INLINE_UPLOAD_LIMIT: u64 = 50 * 1024 * 1024;
     let mut out = Vec::new();
     let mut picked_paths: Vec<std::path::PathBuf> = Vec::new();
+    // R3-09: skipped picks come back with a reason instead of
+    // vanishing silently.
+    fn skipped(name: String, size: u64, reason: &str) -> PickedLocalAttachment {
+      PickedLocalAttachment {
+        name,
+        mime_type: "application/octet-stream".to_string(),
+        size,
+        is_binary: true,
+        text_content: None,
+        data_base64: None,
+        preview_data_url: None,
+        local_path: None,
+        skipped_reason: Some(reason.to_string()),
+      }
+    }
+    let picked_name = |path: &std::path::Path| {
+      path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "file.bin".to_string())
+    };
+    let over_cap = file_paths.len().saturating_sub(cap);
     for fp in file_paths.into_iter().take(cap) {
       let Ok(path) = fp.into_path() else {
+        out.push(skipped("未知文件".to_string(), 0, "无法解析所选文件路径"));
         continue;
       };
+      let name = picked_name(&path);
       let Ok(meta) = std::fs::metadata(&path) else {
+        out.push(skipped(name, 0, "文件不存在或不可访问"));
         continue;
       };
-      if !meta.is_file() || meta.len() > 200 * 1024 * 1024 {
+      if !meta.is_file() {
+        out.push(skipped(name, meta.len(), "不是普通文件"));
+        continue;
+      }
+      if meta.len() > 200 * 1024 * 1024 {
+        out.push(skipped(name, meta.len(), "超过 200MB 上限"));
         continue;
       }
       // R2-02: even an explicit pick must not read/sign sensitive or
       // hard-linked credential files into a chat attachment.
       let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-      if crate::desktop_tools::detect_sensitive_file_path(&canonical).is_some()
-        || crate::desktop_tools::file_has_multiple_hardlinks(&canonical)
-      {
+      if let Some(reason) = crate::desktop_tools::detect_sensitive_file_path(&canonical) {
+        out.push(skipped(
+          name,
+          meta.len(),
+          &format!("敏感路径（{reason}），安全策略拒绝作为附件"),
+        ));
+        continue;
+      }
+      if crate::desktop_tools::file_has_multiple_hardlinks(&canonical) {
+        out.push(skipped(name, meta.len(), "多硬链接文件，安全策略拒绝作为附件"));
         continue;
       }
       picked_paths.push(canonical);
       let size = meta.len();
-      let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "file.bin".to_string());
       let abs_str = path.to_string_lossy().to_string();
       let mime = infer_picked_mime(&path).to_string();
       let is_img = mime.starts_with("image/");
@@ -936,11 +974,13 @@ async fn pick_local_attachment_files(
           data_base64: None,
           preview_data_url: None,
           local_path: Some(abs_str),
+          skipped_reason: None,
         });
         continue;
       }
 
       let Ok(bytes) = std::fs::read(&path) else {
+        out.push(skipped(name, size, "读取文件失败"));
         continue;
       };
       if !is_media && bytes.len() <= 60 * 1024 && !bytes.contains(&0) {
@@ -954,6 +994,7 @@ async fn pick_local_attachment_files(
             data_base64: None,
             preview_data_url: None,
             local_path: Some(abs_str),
+            skipped_reason: None,
           });
           continue;
         }
@@ -973,7 +1014,15 @@ async fn pick_local_attachment_files(
         data_base64: Some(b64),
         preview_data_url,
         local_path: Some(abs_str),
+        skipped_reason: None,
       });
+    }
+    if over_cap > 0 {
+      out.push(skipped(
+        format!("其余 {over_cap} 个文件"),
+        0,
+        "超过单次可选数量上限",
+      ));
     }
     // Bind these explicit picks to the current actor; only they may
     // be signed as local-path markers at send time (R2-02).

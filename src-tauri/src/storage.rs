@@ -805,6 +805,12 @@ pub struct AppSettings {
   /// http://192.168.1.20:8787). Empty = local team accounts only.
   #[serde(default)]
   pub team_server_url: String,
+  /// R3-08: one-shot tightening of legacy defaults (auto_approve /
+  /// seeded CLI tools) has run for team mode. Single-user installs
+  /// keep their convenience settings and leave this false until team
+  /// mode is first enabled.
+  #[serde(default)]
+  pub security_defaults_migrated: bool,
 }
 
 impl Default for AppSettings {
@@ -844,6 +850,7 @@ impl Default for AppSettings {
       role_method_injection_enabled: true,
       team_mode_enabled: false,
       team_server_url: String::new(),
+      security_defaults_migrated: false,
     }
   }
 }

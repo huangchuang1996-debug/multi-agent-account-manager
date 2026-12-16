@@ -1198,7 +1198,57 @@ pub fn desktop_tool_schemas() -> Vec<Value> {
   ]
 }
 
+/// R3-03: the app's own media_cache root, registered by
+/// SessionManager at startup. Files the app itself generated/cached
+/// there (AI outputs, upload cache) must be attachable/sendable, but
+/// the app-data component (`com.ldjx.accountmanager`) is on the
+/// sensitive list, which made the media_cache auto-attach root dead.
+/// The exemption is a precise canonical-prefix match against this
+/// registered root only — a lookalike `media_cache` directory
+/// elsewhere, or any other subtree of app data, stays sensitive, and
+/// the filename/credential checks below still apply inside the cache.
+static OWN_MEDIA_CACHE_ROOT: std::sync::RwLock<Option<std::path::PathBuf>> =
+  std::sync::RwLock::new(None);
+
+pub fn register_own_media_cache_root(app_data_dir: &std::path::Path) {
+  if let Ok(mut guard) = OWN_MEDIA_CACHE_ROOT.write() {
+    *guard = Some(app_data_dir.join("media_cache"));
+  }
+}
+
+/// Canonicalize as much as exists: the path itself, else its parent
+/// plus the final component (write targets that do not exist yet).
+fn canonicalize_best_effort(path: &std::path::Path) -> Option<std::path::PathBuf> {
+  if let Ok(canonical) = std::fs::canonicalize(path) {
+    return Some(canonical);
+  }
+  let parent = path.parent()?;
+  let name = path.file_name()?;
+  std::fs::canonicalize(parent).ok().map(|p| p.join(name))
+}
+
+fn is_own_media_cache_path(path: &std::path::Path) -> bool {
+  let root = match OWN_MEDIA_CACHE_ROOT.read() {
+    Ok(guard) => match guard.as_ref() {
+      Some(root) => root.clone(),
+      None => return false,
+    },
+    Err(_) => return false,
+  };
+  let (Some(canonical_root), Some(canonical_path)) = (
+    canonicalize_best_effort(&root),
+    canonicalize_best_effort(path),
+  ) else {
+    return false;
+  };
+  canonical_path.starts_with(&canonical_root)
+}
+
 pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str> {
+  // R3-03: inside our own media_cache the app-data component alone is
+  // not sensitive; every other rule (credential dirs nested inside,
+  // sensitive filenames, .env, key material) still applies.
+  let in_own_media_cache = is_own_media_cache_path(path);
   let components: Vec<String> = path
     .components()
     .filter_map(|c| c.as_os_str().to_str())
@@ -1223,8 +1273,11 @@ pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str
         // Only known credential subtrees under .config are handled
         // by the joined-marker checks below (gh, google-chrome...).
       }
-      // This app's own data directory (accounts/settings/cookies).
-      "com.ldjx.accountmanager" => return Some("叠号应用数据目录"),
+      // This app's own data directory (accounts/settings/cookies),
+      // except the registered media_cache subtree (R3-03).
+      "com.ldjx.accountmanager" if !in_own_media_cache => {
+        return Some("叠号应用数据目录")
+      }
       _ => {}
     }
   }
@@ -3238,6 +3291,38 @@ mod tests {
       classify_tool_risk("desktop_shell", &json!({"command": "ls"})),
       DesktopToolRisk::HighRisk
     );
+  }
+
+  #[test]
+  fn own_media_cache_exempt_but_app_data_stays_sensitive() {
+    // R3-03: registered media_cache subtree is attachable; sibling
+    // app-data files and lookalike dirs elsewhere stay sensitive, and
+    // sensitive filenames inside the cache are still refused.
+    let base = std::env::temp_dir().join(format!(
+      "diehao-media-cache-test-{}",
+      std::process::id()
+    ));
+    let app_data = base.join("com.ldjx.accountmanager");
+    let cache = app_data.join("media_cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let generated = cache.join("generated.png");
+    std::fs::write(&generated, b"png").unwrap();
+    let accounts = app_data.join("accounts.json");
+    std::fs::write(&accounts, b"{}").unwrap();
+    let lookalike = base
+      .join("elsewhere")
+      .join("com.ldjx.accountmanager")
+      .join("media_cache");
+    std::fs::create_dir_all(&lookalike).unwrap();
+    let lookalike_file = lookalike.join("generated.png");
+    std::fs::write(&lookalike_file, b"png").unwrap();
+    register_own_media_cache_root(&app_data);
+    assert_eq!(detect_sensitive_file_path(&generated), None);
+    assert!(detect_sensitive_file_path(&lookalike_file).is_some());
+    assert!(detect_sensitive_file_path(&accounts).is_some());
+    assert!(detect_sensitive_file_path(&cache.join("accounts.json")).is_some());
+    assert!(detect_sensitive_file_path(&cache.join(".env")).is_some());
+    let _ = std::fs::remove_dir_all(&base);
   }
 
   #[test]

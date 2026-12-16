@@ -331,7 +331,7 @@ pub fn default_tool_registry() -> Vec<ToolRegistryEntry> {
       &["{{input}}"],
       900,
       false,
-      "需先在终端完成 dreamina 登录授权；生成消耗会员/积分。参数按 dreamina --help 调整，{{input}} 为运行输入。",
+      "默认禁用，确认登录授权后在工具注册表手动启用。需先在终端完成 dreamina 登录授权；生成消耗会员/积分。参数按 dreamina --help 调整，{{input}} 为运行输入。",
     ),
     tool_entry(
       "dreamina-canvas-cli",
@@ -341,7 +341,7 @@ pub fn default_tool_registry() -> Vec<ToolRegistryEntry> {
       &["{{input}}"],
       900,
       false,
-      "需先完成登录授权；生成消耗会员/积分。参数按 dreamina-canvas --help 调整，{{input}} 为运行输入。",
+      "默认禁用，确认登录授权后在工具注册表手动启用。需先完成登录授权；生成消耗会员/积分。参数按 dreamina-canvas --help 调整，{{input}} 为运行输入。",
     ),
     tool_entry(
       "libtv-cli",
@@ -351,7 +351,7 @@ pub fn default_tool_registry() -> Vec<ToolRegistryEntry> {
       &["{{input}}"],
       900,
       false,
-      "需先完成网页登录授权；生成消耗积分。参数按 libtv --help 调整，{{input}} 为运行输入。",
+      "默认禁用，确认登录授权后在工具注册表手动启用。需先完成网页登录授权；生成消耗积分。参数按 libtv --help 调整，{{input}} 为运行输入。",
     ),
     tool_entry(
       "jianying-mcp",
@@ -394,6 +394,64 @@ pub fn ensure_prism_defaults(store: &mut AccountsStoreFile) -> bool {
     changed = true;
   }
   changed
+}
+
+/// R3-08: one-shot tightening of legacy defaults for TEAM mode.
+/// `auto_approve` defaulting off and seeded CLI tools defaulting
+/// disabled only ever applied to fresh installs; a store created
+/// before those defaults kept `autoApprove=true` and enabled
+/// dreamina/libtv entries (runnable by every member, since seeded
+/// entries have no position restriction). When team mode is on (at
+/// startup, or the moment it is switched on) and this migration has
+/// not run yet, turn both off once and report what changed so the
+/// admin sees a notice. Single-user mode is untouched — the lone
+/// operator's convenience settings stay, and the flag stays unset so
+/// enabling team mode later still tightens. After the migration an
+/// admin may deliberately re-enable either; the flag prevents the
+/// migration from fighting that choice on every launch.
+/// Returns (store changed — the one-shot flag was set, admin notice).
+pub fn apply_security_defaults_migration(
+  store: &mut AccountsStoreFile,
+) -> (bool, Option<String>) {
+  if store.settings.security_defaults_migrated
+    || !store.settings.team_mode_enabled
+  {
+    return (false, None);
+  }
+  store.settings.security_defaults_migrated = true;
+  let mut tightened: Vec<String> = Vec::new();
+  if store.settings.auto_approve {
+    store.settings.auto_approve = false;
+    tightened.push("自动批准已关闭".to_string());
+  }
+  // Only the seeded entries (id + stock command); an admin's own
+  // tools, or a seeded id repurposed to another command, stay as-is.
+  const SEEDED_CLI: [(&str, &str); 3] = [
+    ("dreamina-cli", "dreamina"),
+    ("dreamina-canvas-cli", "dreamina-canvas"),
+    ("libtv-cli", "libtv"),
+  ];
+  for tool in &mut store.tool_registry {
+    if tool.enabled
+      && SEEDED_CLI
+        .iter()
+        .any(|(id, command)| tool.id == *id && tool.command.trim() == *command)
+    {
+      tool.enabled = false;
+      tightened.push(format!("预置工具「{}」已禁用", tool.name));
+    }
+  }
+  if tightened.is_empty() {
+    (true, None)
+  } else {
+    (
+      true,
+      Some(format!(
+        "团队模式安全迁移：{}。如需继续使用，请管理员在设置/工具注册表中手动重新开启（仅迁移一次，之后不再自动关闭）。",
+        tightened.join("；")
+      )),
+    )
+  }
 }
 
 /// ROLE_DEFS role id -> team position id (team_accounts::TEAM_POSITIONS).
@@ -692,6 +750,44 @@ async fn run_cli_tool(entry: &ToolRegistryEntry, input: &str) -> ToolRunResult {
   }
 }
 
+/// R3-13: dangerous tool-env keys, mirroring the frontend blacklist
+/// (prism-team.ts DANGEROUS_ENV_EXACT/PREFIX) so saving an entry via
+/// direct IPC or importing a backup cannot smuggle loader/interpreter
+/// hijack variables past the UI check. Enforced both when an entry
+/// is saved and again at execution time.
+pub fn dangerous_tool_env_key(key: &str) -> bool {
+  let valid_name = !key.is_empty()
+    && key
+      .chars()
+      .next()
+      .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+  if !valid_name {
+    return true;
+  }
+  let upper = key.to_ascii_uppercase();
+  const EXACT: &[&str] = &[
+    "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR", "HOME",
+    "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "SHELL",
+    "ENV", "BASH_ENV", "ZDOTDIR", "NODE_OPTIONS", "NODE_PATH",
+    "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "RUBYOPT", "RUBYLIB",
+    "PERL5OPT", "PERL5LIB", "PERL5DB", "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH", "GIT_SSH",
+    "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF", "GIT_PAGER", "PAGER",
+    "SUDO_ASKPASS", "SSH_ASKPASS", "OPENSSL_CONF", "OPENSSL_ENGINES",
+    "ELECTRON_RUN_AS_NODE", "ELECTRON_NO_ASAR", "DOTNET_STARTUP_HOOKS",
+    "GLIBC_TUNABLES", "HOSTALIASES", "RESOLV_HOST_CONF", "IFS",
+    "PSMODULEPATH", "POWERSHELL_TELEMETRY_OPTOUT", "CHROME_FLAGS",
+    "GNOME_DESKTOP_SESSION_ID",
+  ];
+  const PREFIX: &[&str] = &[
+    "LD_", "DYLD_", "_LD_", "CORECLR_", "ASPNETCORE_", "DOTNET_",
+    "MALLOC_", "POWERSHELL_", "GIT_CONFIG", "NPM_CONFIG_", "BASH_FUNC_",
+  ];
+  EXACT.contains(&upper.as_str())
+    || PREFIX.iter().any(|pre| upper.starts_with(pre))
+}
+
 fn run_cli_blocking(
   command: &str,
   args: &[String],
@@ -722,16 +818,9 @@ fn run_cli_blocking(
     }
   }
   for (k, v) in env {
-    // R2-13: entry env must not hijack the loader/interpreter.
-    let upper = k.to_ascii_uppercase();
-    if upper == "PATH"
-      || upper.starts_with("LD_")
-      || upper.starts_with("DYLD_")
-      || matches!(
-        upper.as_str(),
-        "NODE_OPTIONS" | "PYTHONPATH" | "PYTHONSTARTUP" | "RUBYOPT" | "PERL5OPT" | "JAVA_TOOL_OPTIONS" | "_JAVA_OPTIONS"
-      )
-    {
+    // R2-13/R3-13: entry env must not hijack the loader/interpreter
+    // (full frontend-aligned blacklist, not just the original nine).
+    if dangerous_tool_env_key(k) {
       continue;
     }
     cmd.env(k, v);
@@ -1426,6 +1515,11 @@ async fn handle_gateway_http(
       )
       .await;
       return;
+    }
+    // R3-11: successful auth clears this IP's failure count, so a
+    // shared NAT address is not left one typo from a 5-minute lockout.
+    if let Ok(mut failures) = runtime.auth_failures.lock() {
+      failures.remove(&peer.ip());
     }
   }
 

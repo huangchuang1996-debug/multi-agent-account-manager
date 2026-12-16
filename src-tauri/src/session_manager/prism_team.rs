@@ -392,6 +392,20 @@ impl SessionManager {
       .map(|w| w.trim().to_string())
       .filter(|w| !w.is_empty());
     entry.allowed_positions = crate::team_accounts::clean_positions(&entry.allowed_positions);
+    // R3-13: backend env blacklist aligned with the frontend — direct
+    // IPC / imported entries cannot store loader-hijack variables.
+    let dangerous_env: Vec<&str> = entry
+      .env
+      .keys()
+      .filter(|k| crate::prism_team::dangerous_tool_env_key(k))
+      .map(String::as_str)
+      .collect();
+    if !dangerous_env.is_empty() {
+      return Err(format!(
+        "工具环境变量包含危险键（{}），已拒绝保存",
+        dangerous_env.join("、")
+      ));
+    }
     if !entry.url.is_empty() {
       crate::prism_team::validate_outbound_url(&entry.url)?;
     }
