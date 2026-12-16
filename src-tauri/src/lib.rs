@@ -26,6 +26,7 @@ mod singbox_sidecar;
 mod site_adapters;
 mod storage;
 mod sync_bundle;
+mod team_accounts;
 mod updater;
 
 use platform::ProxyTestResult;
@@ -3074,6 +3075,7 @@ async fn create_work_order(
   account: Option<AccountKey>,
   workflow_mode: Option<String>,
   root_msg_id: Option<String>,
+  position: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   require_manager_webview(&webview)?;
   mgr
@@ -3086,6 +3088,7 @@ async fn create_work_order(
       account,
       workflow_mode,
       root_msg_id,
+      position,
     )
     .await
 }
@@ -3204,6 +3207,73 @@ async fn test_local_gateway_pool(
 ) -> Result<LocalGatewayPoolTestResult, String> {
   require_manager_webview(&webview)?;
   Ok(mgr.test_local_gateway_pool(&pool_id).await)
+}
+
+// ---- Team account commands （团队账号） ----
+
+#[tauri::command]
+async fn team_login(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  username: String,
+  password: String,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.team_login(&app, username, password).await
+}
+
+#[tauri::command]
+async fn team_logout(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.team_logout(&app).await
+}
+
+#[tauri::command]
+async fn team_save_user(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  user: team_accounts::TeamUserInput,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.team_save_user(&app, user).await
+}
+
+#[tauri::command]
+async fn team_delete_user(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.team_delete_user(&app, &id).await
+}
+
+#[tauri::command]
+async fn team_set_team_mode(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  enabled: bool,
+  server_url: String,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.team_set_team_mode(&app, enabled, server_url).await
+}
+
+#[tauri::command]
+async fn team_export_audit(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<String, String> {
+  require_manager_webview(&webview)?;
+  mgr.team_export_audit().await
 }
 
 pub fn run() {
@@ -3609,6 +3679,12 @@ pub fn run() {
       get_local_gateway_status,
       update_local_gateway_config,
       test_local_gateway_pool,
+      team_login,
+      team_logout,
+      team_save_user,
+      team_delete_user,
+      team_set_team_mode,
+      team_export_audit,
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")

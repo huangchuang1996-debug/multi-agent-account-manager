@@ -35,6 +35,7 @@ impl SessionManager {
     app: &AppHandle,
     mut template: TeamTemplate,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_admin("保存团队模板").await?;
     template.id = template.id.trim().to_string();
     if template.id.is_empty() {
       template.id = format!("team-{}", Uuid::new_v4().simple());
@@ -78,6 +79,7 @@ impl SessionManager {
     app: &AppHandle,
     id: &str,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_admin("删除团队模板").await?;
     {
       let mut locked = self.inner.lock().await;
       locked.store.team_templates.retain(|t| t.id != id);
@@ -91,6 +93,7 @@ impl SessionManager {
     app: &AppHandle,
     methods: Vec<RoleMethod>,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_admin("保存岗位方法").await?;
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut cleaned: Vec<RoleMethod> = Vec::new();
     for mut method in methods {
@@ -125,7 +128,33 @@ impl SessionManager {
     account: Option<AccountKey>,
     workflow_mode: Option<String>,
     root_msg_id: Option<String>,
+    position: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_write("创建工单").await?;
+    let position = position
+      .map(|p| p.trim().to_ascii_lowercase())
+      .filter(|p| !p.is_empty());
+    if let Some(required) = position.as_deref() {
+      if !crate::team_accounts::is_known_position(required) {
+        return Err(format!("未知岗位：{required}"));
+      }
+      // Dispatching to a position needs can_dispatch (director/admin),
+      // unless the member assigns it to their own position.
+      let (actor, positions, username) = self.team_actor_context().await;
+      if !crate::team_accounts::can_dispatch(actor, &positions)
+        && !crate::team_accounts::has_position(&positions, required)
+      {
+        self
+          .audit_team_denied(
+            &username,
+            &format!("创建工单派单给岗位 {required}：无派单权限且非本人岗位"),
+          )
+          .await;
+        return Err(format!(
+          "无派单权限，不能把工单派给岗位 {required}（需部门总监/管理员，或派给本人岗位）"
+        ));
+      }
+    }
     let dedupe_key = crate::prism_team::work_order_dedupe_key(
       source_kind,
       group_id.as_deref(),
@@ -133,6 +162,7 @@ impl SessionManager {
       &content,
     );
     let now = now_ms();
+    let (_, _, creator_username) = self.team_actor_context().await;
     {
       let mut locked = self.inner.lock().await;
       // Dedupe: reuse an active order with the same key instead of
@@ -146,6 +176,9 @@ impl SessionManager {
         existing.updated_at_ms = now;
         if existing.root_msg_id.is_none() {
           existing.root_msg_id = root_msg_id.clone();
+        }
+        if existing.position.is_none() {
+          existing.position = position.clone();
         }
       } else {
         let title = {
@@ -167,6 +200,8 @@ impl SessionManager {
           status: WorkOrderStatus::Pending,
           workflow_mode: workflow_mode.filter(|w| !w.trim().is_empty()),
           root_msg_id: root_msg_id.filter(|r| !r.trim().is_empty()),
+          position: position.clone(),
+          created_by: Some(creator_username.clone()).filter(|u| !u.trim().is_empty()),
           last_error: None,
           created_at_ms: now,
           updated_at_ms: now,
@@ -196,6 +231,57 @@ impl SessionManager {
     id: &str,
     status: WorkOrderStatus,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_write("更新工单状态").await?;
+    let (actor, positions, username) = self.team_actor_context().await;
+    let (order_position, order_created_by) = {
+      let locked = self.inner.lock().await;
+      match locked.store.work_orders.iter().find(|o| o.id == id) {
+        Some(order) => (order.position.clone(), order.created_by.clone()),
+        None => return Err("工单不存在（可能已被清理）".to_string()),
+      }
+    };
+    // SoD (super-ops approval_sod self_approval): creator cannot
+    // approve their own order; admin/single-user exempt.
+    if status == WorkOrderStatus::Done
+      && !actor.is_admin()
+      && order_created_by.as_deref() == Some(username.as_str())
+      && !username.trim().is_empty()
+    {
+      self
+        .audit_team_denied(&username, "审结自己创建的工单：SoD 自审禁止")
+        .await;
+      return Err("不能审结自己创建的工单（职责分离），请交独立主审/部门总监".to_string());
+    }
+    if !crate::team_accounts::position_matches(actor, &positions, order_position.as_deref()) {
+      self
+        .audit_team_denied(
+          &username,
+          &format!(
+            "更新工单状态：工单岗位 {} 与本人岗位不匹配",
+            order_position.as_deref().unwrap_or("")
+          ),
+        )
+        .await;
+      return Err(format!(
+        "该工单属于岗位 {}，本人岗位不匹配，不能接单/改状态（管理员/部门总监豁免）",
+        order_position.as_deref().unwrap_or("")
+      ));
+    }
+    if status == WorkOrderStatus::Done
+      && !crate::team_accounts::can_approve(actor, &positions)
+    {
+      // No pending-review status in the state machine yet: members may
+      // advance an order but only reviewer/director (or admin) close it.
+      self
+        .audit_team_denied(
+          &username,
+          "更新工单状态为 done：普通成员不可审结（状态机暂无待审状态），需 reviewer/director 审结",
+        )
+        .await;
+      return Err(
+        "普通成员不能把工单标为完成（审结需独立主审/部门总监或管理员）；请推进后交审".to_string(),
+      );
+    }
     {
       let mut locked = self.inner.lock().await;
       let Some(order) = locked.store.work_orders.iter_mut().find(|o| o.id == id) else {
@@ -220,6 +306,7 @@ impl SessionManager {
     status: GroupTaskCardStatus,
     owner: Option<AccountKey>,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_write("更新任务卡状态").await?;
     {
       let mut locked = self.inner.lock().await;
       let Some(group) = locked
@@ -247,6 +334,7 @@ impl SessionManager {
     app: &AppHandle,
     mut entry: ToolRegistryEntry,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_admin("保存工具注册表").await?;
     entry.id = entry.id.trim().to_string();
     if entry.id.is_empty() {
       entry.id = format!("tool-{}", Uuid::new_v4().simple());
@@ -262,6 +350,7 @@ impl SessionManager {
       .workdir
       .map(|w| w.trim().to_string())
       .filter(|w| !w.is_empty());
+    entry.allowed_positions = crate::team_accounts::clean_positions(&entry.allowed_positions);
     {
       let mut locked = self.inner.lock().await;
       let list = &mut locked.store.tool_registry;
@@ -282,6 +371,7 @@ impl SessionManager {
     app: &AppHandle,
     id: &str,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_admin("删除工具注册表条目").await?;
     {
       let mut locked = self.inner.lock().await;
       locked.store.tool_registry.retain(|t| t.id != id);
@@ -290,6 +380,13 @@ impl SessionManager {
   }
 
   pub async fn run_registry_tool(&self, id: &str, input: &str) -> ToolRunResult {
+    if let Err(err) = self.require_team_write("运行注册工具").await {
+      return ToolRunResult {
+        ok: false,
+        output: String::new(),
+        error: Some(err),
+      };
+    }
     let entry = {
       let locked = self.inner.lock().await;
       locked
@@ -300,7 +397,34 @@ impl SessionManager {
         .cloned()
     };
     match entry {
-      Some(entry) => crate::prism_team::run_registry_tool(&entry, input).await,
+      Some(entry) => {
+        let (actor, positions, username) = self.team_actor_context().await;
+        if !crate::team_accounts::tool_position_allowed(
+          actor,
+          &positions,
+          &entry.allowed_positions,
+        ) {
+          self
+            .audit_team_denied(
+              &username,
+              &format!(
+                "运行注册工具 {}：岗位不匹配（允许 {}）",
+                entry.id,
+                entry.allowed_positions.join("、")
+              ),
+            )
+            .await;
+          return ToolRunResult {
+            ok: false,
+            output: String::new(),
+            error: Some(format!(
+              "该工具仅限岗位 {} 使用，本人岗位不匹配",
+              entry.allowed_positions.join("、")
+            )),
+          };
+        }
+        crate::prism_team::run_registry_tool(&entry, input).await
+      }
       None => ToolRunResult {
         ok: false,
         output: String::new(),
@@ -325,6 +449,7 @@ impl SessionManager {
     app: &AppHandle,
     mut upstream: GatewayUpstream,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_admin("保存网关上游").await?;
     upstream.id = upstream.id.trim().to_string();
     if upstream.id.is_empty() {
       upstream.id = format!("upstream-{}", Uuid::new_v4().simple());
@@ -368,6 +493,7 @@ impl SessionManager {
     app: &AppHandle,
     id: &str,
   ) -> Result<ManagerSnapshot, String> {
+    self.require_team_admin("删除网关上游").await?;
     {
       let mut locked = self.inner.lock().await;
       locked.store.gateway_upstreams.retain(|u| u.id != id);
@@ -393,6 +519,7 @@ impl SessionManager {
     mut config: LocalGatewayConfig,
     regenerate_key: bool,
   ) -> Result<LocalGatewayStatus, String> {
+    self.require_team_admin("更新本地网关配置").await?;
     if config.port < 1024 {
       config.port = crate::storage::default_local_gateway_port();
     }

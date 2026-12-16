@@ -101,6 +101,7 @@ enum WsOutbound {
 #[derive(Clone)]
 struct WsClientHandle {
   conn_id: u64,
+  user_id: String,
   device_id: String,
   tx: mpsc::UnboundedSender<WsOutbound>,
 }
@@ -137,7 +138,11 @@ impl AppState {
           id TEXT PRIMARY KEY,
           username TEXT UNIQUE NOT NULL,
           password_hash TEXT NOT NULL,
-          created_at_ms INTEGER NOT NULL
+          created_at_ms INTEGER NOT NULL,
+          role TEXT,
+          team_id TEXT,
+          disabled INTEGER NOT NULL DEFAULT 0,
+          positions TEXT NOT NULL DEFAULT '[]'
         );
 
         CREATE TABLE IF NOT EXISTS devices (
@@ -188,6 +193,20 @@ impl AppState {
       )
       .map_err(|e| format!("failed to initialize sqlite schema: {e}"))?;
 
+    // Team columns on pre-existing databases (additive, tolerant).
+    // team_id is the founding admin's user id: snapshots/events/blobs
+    // keep their FK to users(id) and legacy single-user data (stored
+    // under the founder's id) becomes the team's shared data as-is.
+    for (column, ddl) in [
+      ("role", "ALTER TABLE users ADD COLUMN role TEXT"),
+      ("team_id", "ALTER TABLE users ADD COLUMN team_id TEXT"),
+      ("disabled", "ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0"),
+      ("positions", "ALTER TABLE users ADD COLUMN positions TEXT NOT NULL DEFAULT '[]'"),
+    ] {
+      ensure_column(&conn, "users", column, ddl)
+        .map_err(|e| format!("failed to migrate users.{column}: {e}"))?;
+    }
+
     Ok(Arc::new(Self {
       db: Mutex::new(conn),
       blobs_dir,
@@ -197,6 +216,8 @@ impl AppState {
     }))
   }
 
+  /// Broadcast to every connection in a data scope (team_id, falling
+  /// back to the founder/single user_id for legacy accounts).
   fn broadcast_user(&self, user_id: &str, exclude_device_id: Option<&str>, text: &str) {
     let targets: Vec<mpsc::UnboundedSender<WsOutbound>> = {
       let guard = match self.ws_clients.lock() {
@@ -226,15 +247,11 @@ impl AppState {
         Err(_) => return,
       };
       guard
-        .get(user_id)
-        .map(|list| {
-          list
-            .iter()
-            .filter(|c| c.device_id == device_id)
-            .map(|c| c.tx.clone())
-            .collect()
-        })
-        .unwrap_or_default()
+        .values()
+        .flat_map(|list| list.iter())
+        .filter(|c| c.user_id == user_id && c.device_id == device_id)
+        .map(|c| c.tx.clone())
+        .collect()
     };
     for tx in targets {
       let _ = tx.send(WsOutbound::Close);
@@ -260,12 +277,74 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     .route("/v1/events", get(get_events_handler).post(post_events_handler))
     .route("/v1/ws", get(ws_handler))
     .route(
+      "/v1/team/members",
+      post(create_team_member_handler).get(list_team_members_handler),
+    )
+    .route("/v1/team/members/:id/disable", post(disable_team_member_handler))
+    .route(
+      "/v1/team/members/:id/reset-password",
+      post(reset_team_member_password_handler),
+    )
+    .route(
       "/v1/blobs/:sha256",
       get(get_blob_handler).put(put_blob_handler).head(head_blob_handler),
     )
     .layer(DefaultBodyLimit::max(max_body))
     .layer(cors)
     .with_state(state)
+}
+
+fn ensure_column(
+  conn: &Connection,
+  table: &str,
+  column: &str,
+  ddl: &str,
+) -> rusqlite::Result<()> {
+  let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+  let names: Vec<String> = stmt
+    .query_map([], |r| r.get::<_, String>(1))?
+    .flatten()
+    .collect();
+  if names.iter().any(|n| n == column) {
+    return Ok(());
+  }
+  conn.execute_batch(ddl)
+}
+
+/// Normalize a stored role; legacy rows (NULL/empty) are the founding
+/// single user, i.e. admin of their own team.
+fn normalize_role(raw: Option<&str>) -> String {
+  match raw.map(str::trim).unwrap_or("") {
+    "member" => "member".to_string(),
+    "readonly" => "readonly".to_string(),
+    _ => "admin".to_string(),
+  }
+}
+
+fn parse_positions(raw: &str) -> Vec<String> {
+  serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+}
+
+/// Position ids are client-defined （岗位表）; the server only sanitizes
+/// shape so new positions need no server change.
+fn sanitize_positions(raw: &[String]) -> Vec<String> {
+  let mut out: Vec<String> = Vec::new();
+  for item in raw {
+    let clean = item.trim().to_ascii_lowercase();
+    if !clean.is_empty()
+      && clean.len() <= 32
+      && clean
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+      && !out.contains(&clean)
+    {
+      out.push(clean);
+    }
+    if out.len() >= 20 {
+      break;
+    }
+  }
+  out
 }
 
 fn now_ms() -> u64 {
@@ -393,6 +472,49 @@ struct AuthedDevice {
   user_id: String,
   username: String,
   device_id: String,
+  role: String,
+  team_id: String,
+  positions: Vec<String>,
+}
+
+impl AuthedDevice {
+  /// Data scope for snapshots/events/blobs/ws: the team id, falling
+  /// back to the user id for legacy single-user accounts.
+  fn scope(&self) -> &str {
+    if self.team_id.trim().is_empty() {
+      &self.user_id
+    } else {
+      &self.team_id
+    }
+  }
+
+  fn is_admin(&self) -> bool {
+    self.role == "admin"
+  }
+}
+
+fn require_admin(authed: &AuthedDevice) -> Result<(), Response> {
+  if authed.is_admin() {
+    Ok(())
+  } else {
+    Err(json_error(
+      StatusCode::FORBIDDEN,
+      "admin_required",
+      "仅团队管理员可执行此操作",
+    ))
+  }
+}
+
+fn require_write(authed: &AuthedDevice) -> Result<(), Response> {
+  if authed.role == "readonly" {
+    Err(json_error(
+      StatusCode::FORBIDDEN,
+      "readonly",
+      "只读成员不可写入同步数据",
+    ))
+  } else {
+    Ok(())
+  }
 }
 
 fn authenticate_request(state: &AppState, headers: &HeaderMap, query_token: Option<&str>) -> Result<AuthedDevice, Response> {
@@ -407,26 +529,44 @@ fn authenticate_request(state: &AppState, headers: &HeaderMap, query_token: Opti
   let conn = state.db.lock().map_err(|_| {
     json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务内部繁忙")
   })?;
-  let row: Option<(String, String, String)> = conn
+  let row: Option<(String, String, String, Option<String>, Option<String>, i64, String)> = conn
     .query_row(
       r#"
-      SELECT d.id, d.user_id, u.username
+      SELECT d.id, d.user_id, u.username, u.role, u.team_id,
+             COALESCE(u.disabled, 0), COALESCE(u.positions, '[]')
       FROM devices d
       JOIN users u ON u.id = d.user_id
       WHERE d.token_hash = ?1
       "#,
       params![token_hash],
-      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+      |r| {
+        Ok((
+          r.get(0)?,
+          r.get(1)?,
+          r.get(2)?,
+          r.get(3)?,
+          r.get(4)?,
+          r.get(5)?,
+          r.get(6)?,
+        ))
+      },
     )
     .optional()
     .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "数据库读取失败"))?;
-  let Some((device_id, user_id, username)) = row else {
+  let Some((device_id, user_id, username, role, team_id, disabled, positions)) = row else {
     return Err(json_error(
       StatusCode::UNAUTHORIZED,
       "invalid_token",
       "登录令牌已失效或设备已被下线",
     ));
   };
+  if disabled != 0 {
+    return Err(json_error(
+      StatusCode::FORBIDDEN,
+      "account_disabled",
+      "该账号已被管理员停用",
+    ));
+  }
   let _ = conn.execute(
     "UPDATE devices SET last_seen_ms = ?1 WHERE id = ?2",
     params![now_ms() as i64, device_id],
@@ -435,6 +575,9 @@ fn authenticate_request(state: &AppState, headers: &HeaderMap, query_token: Opti
     user_id,
     username,
     device_id,
+    role: normalize_role(role.as_deref()),
+    team_id: team_id.unwrap_or_default(),
+    positions: parse_positions(&positions),
   })
 }
 
@@ -455,11 +598,13 @@ fn active_device_ids_for_user(state: &AppState, user_id: &str) -> HashSet<String
   state
     .ws_clients
     .lock()
-    .ok()
-    .and_then(|clients| {
+    .map(|clients| {
       clients
-        .get(user_id)
-        .map(|list| list.iter().map(|c| c.device_id.clone()).collect())
+        .values()
+        .flat_map(|list| list.iter())
+        .filter(|c| c.user_id == user_id)
+        .map(|c| c.device_id.clone())
+        .collect()
     })
     .unwrap_or_default()
 }
@@ -634,11 +779,14 @@ async fn register_handler(
   }
 
   let user_id = Uuid::new_v4().to_string();
+  // The registrant founds a new team and is its admin. team_id is the
+  // founder's user id (see AppState::new migration note).
+  let team_id = user_id.clone();
   let ts = now_ms() as i64;
   if tx
     .execute(
-      "INSERT INTO users (id, username, password_hash, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
-      params![user_id, username, pwd_hash, ts],
+      "INSERT INTO users (id, username, password_hash, created_at_ms, role, team_id, disabled, positions) VALUES (?1, ?2, ?3, ?4, 'admin', ?5, 0, '[]')",
+      params![user_id, username, pwd_hash, ts, team_id],
     )
     .is_err()
   {
@@ -664,6 +812,9 @@ async fn register_handler(
     "username": username,
     "deviceId": device_id,
     "accessToken": token,
+    "role": "admin",
+    "teamId": team_id,
+    "positions": Vec::<String>::new(),
   }))
   .into_response()
 }
@@ -690,21 +841,48 @@ async fn login_handler(
     Ok(c) => c,
     Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
   };
-  let row: Option<(String, String)> = conn
+  let row: Option<(String, String, Option<String>, Option<String>, i64, String)> = conn
     .query_row(
-      "SELECT id, password_hash FROM users WHERE username = ?1",
+      "SELECT id, password_hash, role, team_id, COALESCE(disabled, 0), COALESCE(positions, '[]') FROM users WHERE username = ?1",
       params![username],
-      |r| Ok((r.get(0)?, r.get(1)?)),
+      |r| {
+        Ok((
+          r.get(0)?,
+          r.get(1)?,
+          r.get(2)?,
+          r.get(3)?,
+          r.get(4)?,
+          r.get(5)?,
+        ))
+      },
     )
     .optional()
     .ok()
     .flatten();
-  let Some((user_id, pwd_hash)) = row else {
+  let Some((user_id, pwd_hash, role, team_id, disabled, positions)) = row else {
     return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
   };
   if !verify_password(&req.password, &pwd_hash) {
     return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
   }
+  if disabled != 0 {
+    return json_error(StatusCode::FORBIDDEN, "account_disabled", "该账号已被管理员停用");
+  }
+  let role = normalize_role(role.as_deref());
+  // Legacy single-user rows get their team backfilled on login: they
+  // found (and admin) a team whose id is their own user id, so all
+  // previously synced data stays in scope unchanged.
+  let team_id = match team_id.filter(|t| !t.trim().is_empty()) {
+    Some(existing) => existing,
+    None => {
+      let _ = conn.execute(
+        "UPDATE users SET team_id = id, role = COALESCE(NULLIF(TRIM(role), ''), 'admin') WHERE id = ?1",
+        params![user_id],
+      );
+      user_id.clone()
+    }
+  };
+  let positions = parse_positions(&positions);
   let active_ids = active_device_ids_for_user(&state, &user_id);
   let Ok((device_id, token)) = upsert_device_session(
     &conn,
@@ -721,6 +899,9 @@ async fn login_handler(
     "username": username,
     "deviceId": device_id,
     "accessToken": token,
+    "role": role,
+    "teamId": team_id,
+    "positions": positions,
   }))
   .into_response()
 }
@@ -761,6 +942,9 @@ async fn list_devices_handler(State(state): State<Arc<AppState>>, headers: Heade
   let devices: Vec<Value> = mapped.flatten().collect();
   Json(json!({
     "username": authed.username,
+    "role": authed.role,
+    "teamId": authed.scope(),
+    "positions": authed.positions,
     "devices": devices,
   }))
   .into_response()
@@ -822,7 +1006,7 @@ async fn get_snapshot_handler(State(state): State<Arc<AppState>>, headers: Heade
   let row: Option<(i64, String, i64)> = conn
     .query_row(
       "SELECT revision, payload, updated_at_ms FROM snapshots WHERE user_id = ?1",
-      params![authed.user_id],
+      params![authed.scope()],
       |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )
     .optional()
@@ -864,6 +1048,9 @@ async fn put_snapshot_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_write(&authed) {
+    return resp;
+  }
   let clean_payload = req.payload.trim().to_string();
   if clean_payload.is_empty() {
     return json_error(StatusCode::BAD_REQUEST, "empty_payload", "快照密文不能为空");
@@ -888,7 +1075,7 @@ async fn put_snapshot_handler(
     let current_rev: i64 = tx
       .query_row(
         "SELECT revision FROM snapshots WHERE user_id = ?1",
-        params![authed.user_id],
+        params![authed.scope()],
         |r| r.get(0),
       )
       .optional()
@@ -920,7 +1107,7 @@ async fn put_snapshot_handler(
           payload = excluded.payload,
           updated_at_ms = excluded.updated_at_ms
         "#,
-        params![authed.user_id, next_rev, clean_payload, ts],
+        params![authed.scope(), next_rev, clean_payload, ts],
       )
       .is_err()
     {
@@ -939,7 +1126,7 @@ async fn put_snapshot_handler(
     "sourceDeviceId": authed.device_id,
   })
   .to_string();
-  state.broadcast_user(&authed.user_id, Some(&authed.device_id), &notify);
+  state.broadcast_user(authed.scope(), Some(&authed.device_id), &notify);
 
   Json(json!({
     "ok": true,
@@ -986,6 +1173,9 @@ async fn post_events_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_write(&authed) {
+    return resp;
+  }
   if req.events.is_empty() {
     return json_error(StatusCode::BAD_REQUEST, "empty_events", "事件列表不能为空");
   }
@@ -1036,7 +1226,7 @@ async fn post_events_handler(
       let changes = tx
         .execute(
           "INSERT OR IGNORE INTO events (user_id, event_id, device_id, kind, entity_id, ciphertext, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-          params![authed.user_id, clean_id, authed.device_id, clean_kind, clean_entity, clean_ct, ts],
+          params![authed.scope(), clean_id, authed.device_id, clean_kind, clean_entity, clean_ct, ts],
         )
         .unwrap_or(0);
       if changes > 0 {
@@ -1055,7 +1245,7 @@ async fn post_events_handler(
     let latest_seq: i64 = tx
       .query_row(
         "SELECT COALESCE(MAX(seq), 0) FROM events WHERE user_id = ?1",
-        params![authed.user_id],
+        params![authed.scope()],
         |r| r.get(0),
       )
       .unwrap_or(0);
@@ -1074,7 +1264,7 @@ async fn post_events_handler(
       "events": inserted_events,
     })
     .to_string();
-    state.broadcast_user(&authed.user_id, Some(&authed.device_id), &push_msg);
+    state.broadcast_user(authed.scope(), Some(&authed.device_id), &push_msg);
   }
 
   Json(json!({
@@ -1108,7 +1298,7 @@ async fn get_events_handler(
   let latest_seq: i64 = conn
     .query_row(
       "SELECT COALESCE(MAX(seq), 0) FROM events WHERE user_id = ?1",
-      params![authed.user_id],
+      params![authed.scope()],
       |r| r.get(0),
     )
     .unwrap_or(0);
@@ -1119,7 +1309,7 @@ async fn get_events_handler(
     Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
   };
   let rows = stmt.query_map(
-    params![authed.user_id, since, (limit + 1) as i64],
+    params![authed.scope(), since, (limit + 1) as i64],
     |r| {
       Ok(StoredEventDto {
         seq: r.get(0)?,
@@ -1169,10 +1359,12 @@ async fn ws_handler(
 async fn handle_ws_socket(state: Arc<AppState>, authed: AuthedDevice, socket: WebSocket) {
   let conn_id = state.next_conn_id.fetch_add(1, Ordering::SeqCst);
   let (tx, mut rx) = mpsc::unbounded_channel::<WsOutbound>();
+  let scope = authed.scope().to_string();
 
   if let Ok(mut clients) = state.ws_clients.lock() {
-    clients.entry(authed.user_id.clone()).or_default().push(WsClientHandle {
+    clients.entry(scope.clone()).or_default().push(WsClientHandle {
       conn_id,
+      user_id: authed.user_id.clone(),
       device_id: authed.device_id.clone(),
       tx: tx.clone(),
     });
@@ -1186,14 +1378,14 @@ async fn handle_ws_socket(state: Arc<AppState>, authed: AuthedDevice, socket: We
       let seq: i64 = conn
         .query_row(
           "SELECT COALESCE(MAX(seq), 0) FROM events WHERE user_id = ?1",
-          params![authed.user_id],
+          params![authed.scope()],
           |r| r.get(0),
         )
         .unwrap_or(0);
       let rev: i64 = conn
         .query_row(
           "SELECT revision FROM snapshots WHERE user_id = ?1",
-          params![authed.user_id],
+          params![authed.scope()],
           |r| r.get(0),
         )
         .optional()
@@ -1250,10 +1442,10 @@ async fn handle_ws_socket(state: Arc<AppState>, authed: AuthedDevice, socket: We
 
   write_task.abort();
   if let Ok(mut clients) = state.ws_clients.lock() {
-    if let Some(list) = clients.get_mut(&authed.user_id) {
+    if let Some(list) = clients.get_mut(&scope) {
       list.retain(|c| c.conn_id != conn_id);
       if list.is_empty() {
-        clients.remove(&authed.user_id);
+        clients.remove(&scope);
       }
     }
   }
@@ -1292,7 +1484,7 @@ async fn head_blob_handler(
     Ok(h) => h,
     Err(resp) => return resp,
   };
-  let path = blob_path_for(&state.blobs_dir, &authed.user_id, &hash);
+  let path = blob_path_for(&state.blobs_dir, authed.scope(), &hash);
   if path.exists() {
     StatusCode::OK.into_response()
   } else {
@@ -1310,6 +1502,9 @@ async fn put_blob_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_write(&authed) {
+    return resp;
+  }
   let hash = match validate_blob_sha256(&sha256) {
     Ok(h) => h,
     Err(resp) => return resp,
@@ -1324,7 +1519,7 @@ async fn put_blob_handler(
   if actual != hash {
     return json_error(StatusCode::BAD_REQUEST, "sha256_mismatch", "内容 SHA-256 与路径不一致");
   }
-  let path = blob_path_for(&state.blobs_dir, &authed.user_id, &hash);
+  let path = blob_path_for(&state.blobs_dir, authed.scope(), &hash);
   if let Some(parent) = path.parent() {
     if tokio::fs::create_dir_all(parent).await.is_err() {
       return json_error(StatusCode::INTERNAL_SERVER_ERROR, "fs_mkdir", "创建 Blob 目录失败");
@@ -1344,7 +1539,7 @@ async fn put_blob_handler(
   if let Ok(conn) = state.db.lock() {
     let _ = conn.execute(
       "INSERT OR IGNORE INTO blobs (user_id, sha256, size_bytes, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
-      params![authed.user_id, hash, body.len() as i64, now_ms() as i64],
+      params![authed.scope(), hash, body.len() as i64, now_ms() as i64],
     );
   }
   Json(json!({ "ok": true, "sha256": hash, "sizeBytes": body.len() })).into_response()
@@ -1363,9 +1558,308 @@ async fn get_blob_handler(
     Ok(h) => h,
     Err(resp) => return resp,
   };
-  let path = blob_path_for(&state.blobs_dir, &authed.user_id, &hash);
+  let path = blob_path_for(&state.blobs_dir, authed.scope(), &hash);
   let Ok(bytes) = tokio::fs::read(&path).await else {
     return json_error(StatusCode::NOT_FOUND, "blob_not_found", "未找到目标 Blob");
   };
   ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response()
+}
+
+// ---- Team members （团队成员管理，仅管理员） ----
+
+fn member_json(
+  id: &str,
+  username: &str,
+  role: &str,
+  team_id: &str,
+  disabled: bool,
+  positions: &[String],
+  created_at_ms: i64,
+) -> Value {
+  json!({
+    "id": id,
+    "username": username,
+    "role": role,
+    "teamId": team_id,
+    "disabled": disabled,
+    "positions": positions,
+    "createdAtMs": created_at_ms,
+  })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateTeamMemberReq {
+  username: String,
+  password: String,
+  #[serde(default)]
+  role: Option<String>,
+  #[serde(default)]
+  positions: Vec<String>,
+}
+
+async fn create_team_member_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(req): Json<CreateTeamMemberReq>,
+) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  if let Err(resp) = require_admin(&authed) {
+    return resp;
+  }
+  let username = match normalize_username(&req.username) {
+    Ok(u) => u,
+    Err(resp) => return resp,
+  };
+  let password = match validate_password(&req.password) {
+    Ok(p) => p.to_string(),
+    Err(resp) => return resp,
+  };
+  let role = match req.role.as_deref().map(str::trim).unwrap_or("member") {
+    "admin" => "admin",
+    "member" => "member",
+    "readonly" => "readonly",
+    _ => {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_role",
+        "role 需为 admin / member / readonly",
+      )
+    }
+  };
+  let positions = sanitize_positions(&req.positions);
+  let positions_json = serde_json::to_string(&positions).unwrap_or_else(|_| "[]".to_string());
+  let pwd_hash = hash_password(&password);
+  let team_id = authed.scope().to_string();
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let exists: i64 = conn
+    .query_row(
+      "SELECT COUNT(*) FROM users WHERE username = ?1",
+      params![username],
+      |r| r.get(0),
+    )
+    .unwrap_or(0);
+  if exists > 0 {
+    return json_error(StatusCode::CONFLICT, "username_taken", "用户名已存在");
+  }
+  let user_id = Uuid::new_v4().to_string();
+  let ts = now_ms() as i64;
+  if conn
+    .execute(
+      "INSERT INTO users (id, username, password_hash, created_at_ms, role, team_id, disabled, positions) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+      params![user_id, username, pwd_hash, ts, role, team_id, positions_json],
+    )
+    .is_err()
+  {
+    return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_insert", "创建成员失败");
+  }
+  Json(member_json(
+    &user_id,
+    &username,
+    role,
+    &team_id,
+    false,
+    &positions,
+    ts,
+  ))
+  .into_response()
+}
+
+async fn list_team_members_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  if let Err(resp) = require_admin(&authed) {
+    return resp;
+  }
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  // Founder row may still have team_id NULL on legacy DBs until login
+  // backfill; include it via id = scope.
+  let mut stmt = match conn.prepare(
+    "SELECT id, username, role, COALESCE(disabled, 0), COALESCE(positions, '[]'), created_at_ms \
+     FROM users WHERE team_id = ?1 OR id = ?1 ORDER BY created_at_ms ASC",
+  ) {
+    Ok(s) => s,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
+  };
+  let scope = authed.scope().to_string();
+  let rows = stmt.query_map(params![scope], |r| {
+    let id: String = r.get(0)?;
+    let username: String = r.get(1)?;
+    let role: Option<String> = r.get(2)?;
+    let disabled: i64 = r.get(3)?;
+    let positions: String = r.get(4)?;
+    let created_at_ms: i64 = r.get(5)?;
+    Ok(member_json(
+      &id,
+      &username,
+      &normalize_role(role.as_deref()),
+      &scope,
+      disabled != 0,
+      &parse_positions(&positions),
+      created_at_ms,
+    ))
+  });
+  let Ok(mapped) = rows else {
+    return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询成员失败");
+  };
+  let members: Vec<Value> = mapped.flatten().collect();
+  Json(json!({ "teamId": scope, "members": members })).into_response()
+}
+
+/// Load a team member row for admin actions; None = not in this team.
+fn load_team_member(
+  conn: &Connection,
+  scope: &str,
+  member_id: &str,
+) -> Option<(String, String, String, bool)> {
+  conn
+    .query_row(
+      "SELECT id, username, role, COALESCE(disabled, 0) FROM users \
+       WHERE id = ?1 AND (team_id = ?2 OR id = ?2)",
+      params![member_id, scope],
+      |r| {
+        let role: Option<String> = r.get(2)?;
+        Ok((
+          r.get::<_, String>(0)?,
+          r.get::<_, String>(1)?,
+          normalize_role(role.as_deref()),
+          r.get::<_, i64>(3)? != 0,
+        ))
+      },
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn disconnect_user_devices(state: &AppState, conn: &Connection, user_id: &str) {
+  let device_ids: Vec<String> = conn
+    .prepare("SELECT id FROM devices WHERE user_id = ?1")
+    .and_then(|mut stmt| {
+      let rows = stmt.query_map(params![user_id], |r| r.get::<_, String>(0))?;
+      Ok(rows.flatten().collect())
+    })
+    .unwrap_or_default();
+  let _ = conn.execute("DELETE FROM devices WHERE user_id = ?1", params![user_id]);
+  for device_id in device_ids {
+    state.disconnect_device(user_id, &device_id);
+  }
+}
+
+async fn disable_team_member_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Path(member_id): Path<String>,
+) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  if let Err(resp) = require_admin(&authed) {
+    return resp;
+  }
+  if member_id.trim() == authed.user_id {
+    return json_error(StatusCode::BAD_REQUEST, "cannot_disable_self", "不能停用自己的账号");
+  }
+  let scope = authed.scope().to_string();
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let Some((target_id, username, role, _disabled)) =
+    load_team_member(&conn, &scope, member_id.trim())
+  else {
+    return json_error(StatusCode::NOT_FOUND, "member_not_found", "未找到该团队成员");
+  };
+  if role == "admin" {
+    let other_admins: i64 = conn
+      .query_row(
+        "SELECT COUNT(*) FROM users WHERE (team_id = ?1 OR id = ?1) AND id != ?2 \
+         AND COALESCE(NULLIF(TRIM(role), ''), 'admin') = 'admin' AND COALESCE(disabled, 0) = 0",
+        params![scope, target_id],
+        |r| r.get(0),
+      )
+      .unwrap_or(0);
+    if other_admins == 0 {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "last_admin",
+        "至少保留一名启用的管理员",
+      );
+    }
+  }
+  if conn
+    .execute(
+      "UPDATE users SET disabled = 1 WHERE id = ?1",
+      params![target_id],
+    )
+    .is_err()
+  {
+    return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_write", "停用成员失败");
+  }
+  disconnect_user_devices(&state, &conn, &target_id);
+  Json(json!({ "ok": true, "id": target_id, "username": username, "disabled": true }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResetTeamMemberPasswordReq {
+  password: String,
+}
+
+async fn reset_team_member_password_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Path(member_id): Path<String>,
+  Json(req): Json<ResetTeamMemberPasswordReq>,
+) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  if let Err(resp) = require_admin(&authed) {
+    return resp;
+  }
+  let password = match validate_password(&req.password) {
+    Ok(p) => p.to_string(),
+    Err(resp) => return resp,
+  };
+  let scope = authed.scope().to_string();
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let Some((target_id, username, _role, _disabled)) =
+    load_team_member(&conn, &scope, member_id.trim())
+  else {
+    return json_error(StatusCode::NOT_FOUND, "member_not_found", "未找到该团队成员");
+  };
+  let pwd_hash = hash_password(&password);
+  if conn
+    .execute(
+      "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+      params![pwd_hash, target_id],
+    )
+    .is_err()
+  {
+    return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_write", "重置密码失败");
+  }
+  // Force re-login everywhere with the new password.
+  disconnect_user_devices(&state, &conn, &target_id);
+  Json(json!({ "ok": true, "id": target_id, "username": username })).into_response()
 }

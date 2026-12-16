@@ -339,6 +339,9 @@ export interface AppSettings {
   translationSecondaryLang?: string;
   translationMuseUuids?: string[];
   roleMethodInjectionEnabled?: boolean;
+  // 团队账号模式（默认关=单人免登录；后端并行施工，缺失按单人模式）
+  teamModeEnabled?: boolean;
+  teamServerUrl?: string;
 }
 
 export type AppearanceDensity = "comfortable" | "compact";
@@ -821,6 +824,63 @@ export interface ManagerSnapshot {
   workOrders?: WorkOrder[];
   toolRegistry?: ToolRegistryEntry[];
   gatewayUpstreams?: GatewayUpstream[];
+  teamUsers?: TeamUser[];
+  teamSession?: TeamSession | null;
+  teamAudit?: TeamAuditEntry[];
+  teamPositions?: TeamPosition[];
+}
+
+// ---------------- 团队账号（后端契约，字段可能缺失，前端防御渲染） ----------------
+export type TeamRole = "admin" | "member" | "readonly";
+
+export interface TeamUser {
+  id: string;
+  username: string;
+  displayName: string;
+  role: TeamRole;
+  disabled: boolean;
+  projectIds: string[];
+  positions: string[];
+  createdAtMs: number;
+  lastLoginAtMs: number;
+}
+
+export interface TeamSession {
+  username: string;
+  displayName: string;
+  role: TeamRole;
+  projectIds: string[];
+  positions: string[];
+}
+
+/** 岗位（权限第二维）：tools/orderTypes 为空=不限；canApprove=可审结，canDispatch=可派活。 */
+export interface TeamPosition {
+  id: string;
+  name: string;
+  tools: string[];
+  orderTypes: string[];
+  canApprove: boolean;
+  canDispatch: boolean;
+}
+
+export interface TeamAuditEntry {
+  id: string;
+  tsMs: number;
+  username: string;
+  action: string;
+  detail: string;
+}
+
+/** team_save_user 入参：新建 id 为空串、password 为初始密码；编辑 password 空串=不改密码。 */
+export interface TeamUserInput {
+  id: string;
+  username: string;
+  displayName: string;
+  role: TeamRole;
+  password: string;
+  disabled: boolean;
+  projectIds: string[];
+  positions: string[];
 }
 
 export interface UpdateCheckResult {
@@ -984,6 +1044,8 @@ export interface WorkOrder {
   workflowMode: string | null;
   rootMsgId: string | null;
   lastError: string | null;
+  position?: string | null;
+  orderType?: string | null;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -1002,6 +1064,7 @@ export interface ToolRegistryEntry {
   timeoutSecs: number;
   enabled: boolean;
   note: string;
+  allowedPositions?: string[]; // 空/缺失=全员可用
 }
 
 export interface GatewayUpstream {

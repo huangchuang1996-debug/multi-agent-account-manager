@@ -171,6 +171,12 @@ const APP_COMMANDS: &[&str] = &[
   "get_local_gateway_status",
   "update_local_gateway_config",
   "test_local_gateway_pool",
+  "team_login",
+  "team_logout",
+  "team_save_user",
+  "team_delete_user",
+  "team_set_team_mode",
+  "team_export_audit",
 ];
 
 fn main() {

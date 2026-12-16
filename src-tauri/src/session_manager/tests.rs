@@ -65,6 +65,8 @@
       work_orders: Vec::new(),
       tool_registry: Vec::new(),
       gateway_upstreams: Vec::new(),
+      team_users: Vec::new(),
+      team_audit: Vec::new(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
@@ -166,6 +168,8 @@
       work_orders: Vec::new(),
       tool_registry: Vec::new(),
       gateway_upstreams: Vec::new(),
+      team_users: Vec::new(),
+      team_audit: Vec::new(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
@@ -465,6 +469,8 @@
       work_orders: Vec::new(),
       tool_registry: Vec::new(),
       gateway_upstreams: Vec::new(),
+      team_users: Vec::new(),
+      team_audit: Vec::new(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
@@ -1171,6 +1177,8 @@
       work_orders: Vec::new(),
       tool_registry: Vec::new(),
       gateway_upstreams: Vec::new(),
+      team_users: Vec::new(),
+      team_audit: Vec::new(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
@@ -1319,6 +1327,8 @@
       work_orders: Vec::new(),
       tool_registry: Vec::new(),
       gateway_upstreams: Vec::new(),
+      team_users: Vec::new(),
+      team_audit: Vec::new(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
@@ -1536,6 +1546,8 @@
       work_orders: Vec::new(),
       tool_registry: Vec::new(),
       gateway_upstreams: Vec::new(),
+      team_users: Vec::new(),
+      team_audit: Vec::new(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
@@ -2219,6 +2231,8 @@
       work_orders: Vec::new(),
       tool_registry: Vec::new(),
       gateway_upstreams: Vec::new(),
+      team_users: Vec::new(),
+      team_audit: Vec::new(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 

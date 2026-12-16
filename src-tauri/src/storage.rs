@@ -795,6 +795,14 @@ pub struct AppSettings {
   pub translation_muse_uuids: Vec<String>,
   #[serde(default = "default_true")]
   pub role_method_injection_enabled: bool,
+  /// Team mode (叠号团队账号): default off = single-user, no login.
+  /// When on, a team session (local account or team server) gates writes.
+  #[serde(default)]
+  pub team_mode_enabled: bool,
+  /// Optional self-hosted sync/team server base URL (e.g.
+  /// http://192.168.1.20:8787). Empty = local team accounts only.
+  #[serde(default)]
+  pub team_server_url: String,
 }
 
 impl Default for AppSettings {
@@ -832,6 +840,8 @@ impl Default for AppSettings {
       translation_secondary_lang: default_translation_secondary_lang(),
       translation_muse_uuids: Vec::new(),
       role_method_injection_enabled: true,
+      team_mode_enabled: false,
+      team_server_url: String::new(),
     }
   }
 }
@@ -1218,6 +1228,13 @@ pub struct WorkOrder {
   pub workflow_mode: Option<String>,
   #[serde(default)]
   pub root_msg_id: Option<String>,
+  /// Assigned position id (team_accounts::TEAM_POSITIONS); None = anyone.
+  #[serde(default)]
+  pub position: Option<String>,
+  /// Team username that created the order (SoD: creator cannot approve
+  /// their own order; borrowed from super-ops approval_sod).
+  #[serde(default)]
+  pub created_by: Option<String>,
   #[serde(default)]
   pub last_error: Option<String>,
   #[serde(default)]
@@ -1263,6 +1280,10 @@ pub struct ToolRegistryEntry {
   pub enabled: bool,
   #[serde(default)]
   pub note: String,
+  /// Position ids allowed to run this tool; empty = all members.
+  /// Admins / single-user mode are always exempt.
+  #[serde(default)]
+  pub allowed_positions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1279,6 +1300,93 @@ pub struct GatewayUpstream {
   pub model_map: BTreeMap<String, String>,
   #[serde(default = "default_true")]
   pub enabled: bool,
+}
+
+// ---- Team accounts （团队账号）: local login identities for team mode.
+// Passwords are only ever stored as PBKDF2 hashes (see
+// crate::team_accounts); server-managed shadow records keep an empty
+// hash and authenticate against the team server instead. The snapshot
+// DTOs never expose password_hash.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TeamRole {
+  Admin,
+  #[default]
+  Member,
+  Readonly,
+}
+
+impl TeamRole {
+  pub fn as_str(&self) -> &'static str {
+    match self {
+      TeamRole::Admin => "admin",
+      TeamRole::Member => "member",
+      TeamRole::Readonly => "readonly",
+    }
+  }
+
+  pub fn parse(raw: &str) -> Option<Self> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+      "admin" => Some(TeamRole::Admin),
+      "member" => Some(TeamRole::Member),
+      "readonly" | "read_only" | "read-only" => Some(TeamRole::Readonly),
+      _ => None,
+    }
+  }
+
+  pub fn is_admin(&self) -> bool {
+    matches!(self, TeamRole::Admin)
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamUser {
+  pub id: String,
+  #[serde(default)]
+  pub username: String,
+  #[serde(default)]
+  pub display_name: String,
+  #[serde(default)]
+  pub role: TeamRole,
+  /// Self-describing PBKDF2 hash (crate::team_accounts format).
+  /// Empty for server-managed shadow records.
+  #[serde(default)]
+  pub password_hash: String,
+  #[serde(default)]
+  pub disabled: bool,
+  /// Group-chat ids this user may see in team mode (admins see all).
+  #[serde(default)]
+  pub project_ids: Vec<String>,
+  /// Position ids (crate::team_accounts::TEAM_POSITIONS), multi-post.
+  #[serde(default)]
+  pub positions: Vec<String>,
+  #[serde(default)]
+  pub created_at_ms: u64,
+  #[serde(default)]
+  pub last_login_at_ms: Option<u64>,
+  /// True when this record mirrors a team-server account (created on
+  /// first successful server login); local password check is skipped.
+  #[serde(default)]
+  pub server_managed: bool,
+  /// Team id reported by the team server, when server-managed.
+  #[serde(default)]
+  pub server_team_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamAuditEntry {
+  pub id: String,
+  #[serde(default)]
+  pub ts_ms: u64,
+  #[serde(default)]
+  pub username: String,
+  #[serde(default)]
+  pub action: String,
+  #[serde(default)]
+  pub detail: String,
 }
 
 fn default_stall_mins() -> u32 {
@@ -1909,6 +2017,10 @@ pub struct AccountsStoreFile {
   pub tool_registry: Vec<ToolRegistryEntry>,
   #[serde(default)]
   pub gateway_upstreams: Vec<GatewayUpstream>,
+  #[serde(default)]
+  pub team_users: Vec<TeamUser>,
+  #[serde(default)]
+  pub team_audit: Vec<TeamAuditEntry>,
 }
 
 impl Default for AccountsStoreFile {
@@ -1932,6 +2044,8 @@ impl Default for AccountsStoreFile {
       work_orders: Vec::new(),
       tool_registry: crate::prism_team::default_tool_registry(),
       gateway_upstreams: Vec::new(),
+      team_users: Vec::new(),
+      team_audit: Vec::new(),
     }
   }
 }
@@ -2891,6 +3005,20 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         }
       }
     }
+    if let Some(enabled) = settings_obj
+      .get("teamModeEnabled")
+      .or_else(|| settings_obj.get("team_mode_enabled"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.team_mode_enabled = enabled;
+    }
+    if let Some(url) = settings_obj
+      .get("teamServerUrl")
+      .or_else(|| settings_obj.get("team_server_url"))
+      .and_then(|v| v.as_str())
+    {
+      settings.team_server_url = url.trim().trim_end_matches('/').to_string();
+    }
   }
 
   let mut external_agents = Vec::new();
@@ -3650,6 +3778,60 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
     .get("gatewayUpstreams")
     .and_then(|v| serde_json::from_value::<Vec<GatewayUpstream>>(v.clone()).ok())
     .unwrap_or_default();
+  // Team accounts: keep only well-formed, uniquely-identified records.
+  // Password hashes round-trip verbatim; nothing here re-hashes or drops
+  // a valid hash (server-managed shadows legitimately have an empty one).
+  let mut seen_team_user_ids = HashSet::new();
+  let mut seen_team_usernames = HashSet::new();
+  let team_users: Vec<TeamUser> = root
+    .get("teamUsers")
+    .or_else(|| root.get("team_users"))
+    .and_then(|v| serde_json::from_value::<Vec<TeamUser>>(v.clone()).ok())
+    .unwrap_or_default()
+    .into_iter()
+    .filter_map(|mut user| {
+      user.id = user.id.trim().to_string();
+      user.username = user.username.trim().to_ascii_lowercase();
+      user.display_name = user.display_name.trim().to_string();
+      if user.display_name.is_empty() {
+        user.display_name = user.username.clone();
+      }
+      let mut seen_projects = HashSet::new();
+      user.project_ids.retain(|id| {
+        let clean = id.trim().to_string();
+        !clean.is_empty() && seen_projects.insert(clean)
+      });
+      user.project_ids = user
+        .project_ids
+        .iter()
+        .map(|id| id.trim().to_string())
+        .collect();
+      user.positions = crate::team_accounts::clean_positions(&user.positions);
+      if user.id.is_empty()
+        || user.username.is_empty()
+        || !seen_team_user_ids.insert(user.id.clone())
+        || !seen_team_usernames.insert(user.username.clone())
+      {
+        return None;
+      }
+      Some(user)
+    })
+    .collect();
+  let mut seen_audit_ids = HashSet::new();
+  let mut team_audit: Vec<TeamAuditEntry> = root
+    .get("teamAudit")
+    .or_else(|| root.get("team_audit"))
+    .and_then(|v| serde_json::from_value::<Vec<TeamAuditEntry>>(v.clone()).ok())
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|entry| {
+      !entry.id.trim().is_empty() && seen_audit_ids.insert(entry.id.clone())
+    })
+    .collect();
+  if team_audit.len() > crate::team_accounts::MAX_TEAM_AUDIT_ENTRIES {
+    let excess = team_audit.len() - crate::team_accounts::MAX_TEAM_AUDIT_ENTRIES;
+    team_audit.drain(..excess);
+  }
 
   Ok((
     AccountsStoreFile {
@@ -3671,6 +3853,8 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       work_orders,
       tool_registry,
       gateway_upstreams,
+      team_users,
+      team_audit,
     },
     dirty,
   ))

@@ -74,6 +74,7 @@ mod group_execution;
 mod media_cache;
 mod notes_desktop_tools;
 mod prism_team;
+mod team_accounts;
 mod webview_lifecycle;
 
 #[cfg(test)]
@@ -163,6 +164,17 @@ pub struct ManagerSnapshot {
   pub tool_registry: Vec<crate::storage::ToolRegistryEntry>,
   #[serde(default)]
   pub gateway_upstreams: Vec<crate::storage::GatewayUpstream>,
+  /// Team accounts (never contains password hashes).
+  #[serde(default)]
+  pub team_users: Vec<crate::team_accounts::TeamUserSnapshot>,
+  /// Current team session; null in single-user mode / before login.
+  #[serde(default)]
+  pub team_session: Option<crate::team_accounts::TeamSessionSnapshot>,
+  #[serde(default)]
+  pub team_audit: Vec<crate::storage::TeamAuditEntry>,
+  /// Preset position table （岗位） for pickers / permission display.
+  #[serde(default)]
+  pub team_positions: Vec<crate::team_accounts::TeamPositionDef>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -461,6 +473,13 @@ pub(crate) struct InnerState {
   self_hosted_sync_status: crate::self_hosted_sync::SelfHostedSyncStatus,
   pub(crate) remote_hosts: HashMap<String, crate::storage::RemoteHostPresence>,
   last_direct_stream_push_ms: HashMap<String, u64>,
+  /// Logged-in team user id (team mode only; None = single-user or
+  /// not yet logged in). In-memory only: restart requires re-login.
+  pub(crate) current_team_user_id: Option<String>,
+  /// Device token from a successful team-server login, kept in memory
+  /// only so an admin can mirror member creation to the server during
+  /// this session. Never persisted, never exposed in the snapshot.
+  pub(crate) current_team_server_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1231,6 +1250,8 @@ impl SessionManager {
         self_hosted_sync_status: Default::default(),
         remote_hosts: HashMap::new(),
         last_direct_stream_push_ms: HashMap::new(),
+        current_team_user_id: None,
+        current_team_server_token: None,
       }),
     }
   }
@@ -2130,6 +2151,52 @@ impl SessionManager {
       })
       .collect::<Vec<_>>();
 
+    // Team mode project filtering: a logged-in non-admin only sees
+    // group chats / work orders whose group id is in their projectIds.
+    let team_session_user = if locked.store.settings.team_mode_enabled {
+      locked.current_team_user_id.as_deref().and_then(|id| {
+        locked
+          .store
+          .team_users
+          .iter()
+          .find(|u| u.id == id && !u.disabled)
+      })
+    } else {
+      None
+    };
+    let project_filter = crate::team_accounts::project_filter(
+      locked.store.settings.team_mode_enabled,
+      team_session_user,
+    );
+    let group_chats: Vec<GroupChatRecord> = match project_filter {
+      Some(projects) => locked
+        .store
+        .group_chats
+        .iter()
+        .filter(|g| projects.iter().any(|p| p == &g.id))
+        .cloned()
+        .collect(),
+      None => locked.store.group_chats.clone(),
+    };
+    let work_orders: Vec<crate::storage::WorkOrder> = match project_filter {
+      Some(projects) => locked
+        .store
+        .work_orders
+        .iter()
+        .filter(|o| {
+          o.group_id
+            .as_deref()
+            .is_some_and(|gid| projects.iter().any(|p| p == gid))
+        })
+        .cloned()
+        .collect(),
+      None => locked.store.work_orders.clone(),
+    };
+    let active_group_id = match (&locked.active_group_id, project_filter) {
+      (Some(id), Some(projects)) if !projects.iter().any(|p| p == id) => None,
+      (other, _) => other.clone(),
+    };
+
     ManagerSnapshot {
       platform: current_platform_name(),
       providers,
@@ -2146,9 +2213,9 @@ impl SessionManager {
       settings: locked.store.settings.clone(),
       global_shortcut_active: locked.global_shortcut_active,
       global_shortcut_error: locked.global_shortcut_error.clone(),
-      group_chats: locked.store.group_chats.clone(),
+      group_chats,
       history_starts: locked.storage.history_starts(),
-      active_group_id: locked.active_group_id.clone(),
+      active_group_id,
       external_agents: locked.store.external_agents.clone(),
       cue_direct_chats: locked.store.cue_direct_chats.clone(),
       proxy_pools: locked.store.proxy_pools.clone(),
@@ -2175,9 +2242,18 @@ impl SessionManager {
         .to_snapshot(crate::self_hosted_sync::official_server_url().as_deref()),
       team_templates: locked.store.team_templates.clone(),
       role_methods: locked.store.role_methods.clone(),
-      work_orders: locked.store.work_orders.clone(),
+      work_orders,
       tool_registry: locked.store.tool_registry.clone(),
       gateway_upstreams: locked.store.gateway_upstreams.clone(),
+      team_users: locked
+        .store
+        .team_users
+        .iter()
+        .map(crate::team_accounts::TeamUserSnapshot::from)
+        .collect(),
+      team_session: team_session_user.map(crate::team_accounts::TeamSessionSnapshot::from),
+      team_audit: locked.store.team_audit.clone(),
+      team_positions: crate::team_accounts::team_positions(),
       remote_hosts: if crate::extensions::is_remote_control_sync_allowed(
         &locked.store.settings.webdav.url,
       ) {

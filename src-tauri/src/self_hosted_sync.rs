@@ -45,6 +45,17 @@ pub struct SelfHostedAuthResult {
   pub plan: String,
   #[serde(default)]
   pub plan_expires_at_ms: u64,
+  /// Team role reported by a team-aware sync server ("admin" /
+  /// "member" / "readonly"); empty from older servers.
+  #[serde(default)]
+  pub role: String,
+  /// Team id reported by a team-aware sync server; empty from older
+  /// servers (data then stays scoped to the single user).
+  #[serde(default)]
+  pub team_id: String,
+  /// Position ids reported by a team-aware server.
+  #[serde(default)]
+  pub positions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -589,6 +600,106 @@ pub async fn auth_register_or_login(
   let parsed: SelfHostedAuthResult = serde_json::from_str(&resp_body)
     .map_err(|_| "解析自建同步登录响应失败".to_string())?;
   Ok((clean_base, parsed))
+}
+
+/// Login failure classification for team mode: `unreachable` means the
+/// server could not be contacted (transport error / gateway 5xx) and
+/// the caller may fall back to local account verification; a reachable
+/// server rejecting credentials must NOT fall back.
+#[derive(Debug, Clone)]
+pub struct AuthLoginFailure {
+  pub unreachable: bool,
+  pub message: String,
+}
+
+/// POST /v1/auth/login against a team server, classifying failures.
+/// Same request shape as auth_register_or_login (device identity
+/// included) but never registers.
+pub async fn auth_login_classified(
+  app: &AppHandle,
+  base_url: &str,
+  username: &str,
+  password: &str,
+  device_id: Option<&str>,
+) -> Result<(String, SelfHostedAuthResult), AuthLoginFailure> {
+  let clean_base = normalize_self_hosted_url(base_url).map_err(|message| AuthLoginFailure {
+    unreachable: false,
+    message,
+  })?;
+  let clean_user = username.trim();
+  let fallback_id = device_id.map(str::trim).unwrap_or("");
+  let (resolved_device_id, resolved_device_name) =
+    resolve_stable_device_identity(app, fallback_id).await;
+  let mut body = json!({
+    "username": clean_user,
+    "password": password,
+    "deviceName": resolved_device_name,
+    "platform": crate::platform::current_platform_name(),
+  });
+  let effective_did = if resolved_device_id.trim().len() >= 8 {
+    resolved_device_id.trim()
+  } else {
+    fallback_id
+  };
+  if effective_did.len() >= 8 {
+    body["deviceId"] = Value::String(effective_did.to_string());
+  }
+  let mut headers = HashMap::new();
+  headers.insert(
+    "Content-Type".to_string(),
+    "application/json; charset=utf-8".to_string(),
+  );
+  let endpoint = format!("{clean_base}/v1/auth/login");
+  let (status, resp_body) =
+    cloud_http_request(app, "POST", &endpoint, headers, Some(body.to_string()), false)
+      .await
+      .map_err(|message| AuthLoginFailure {
+        unreachable: true,
+        message,
+      })?;
+  if !(200..300).contains(&status) {
+    return Err(AuthLoginFailure {
+      unreachable: matches!(status, 502 | 503 | 504),
+      message: parse_error_message(&resp_body, format!("登录失败（HTTP {status}）")),
+    });
+  }
+  let parsed: SelfHostedAuthResult =
+    serde_json::from_str(&resp_body).map_err(|_| AuthLoginFailure {
+      unreachable: false,
+      message: "解析团队服务器登录响应失败".to_string(),
+    })?;
+  Ok((clean_base, parsed))
+}
+
+/// POST /v1/team/members on a team server (admin device token required
+/// server-side). Used to mirror a locally-created member to the server.
+pub async fn create_team_member_on_server(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  username: &str,
+  password: &str,
+  role: &str,
+  positions: &[String],
+) -> Result<(), String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let headers = bearer_headers(token, true)?;
+  let url = format!("{clean_base}/v1/team/members");
+  let body = json!({
+    "username": username,
+    "password": password,
+    "role": role,
+    "positions": positions,
+  });
+  let (status, resp_body) =
+    cloud_http_request(app, "POST", &url, headers, Some(body.to_string()), false).await?;
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(
+      &resp_body,
+      format!("在团队服务器创建成员失败（HTTP {status}）"),
+    ));
+  }
+  Ok(())
 }
 
 pub async fn list_devices_with_profile(

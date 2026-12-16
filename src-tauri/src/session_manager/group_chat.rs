@@ -4106,16 +4106,44 @@ impl SessionManager {
     // regardless of full-sync state, so selection follows each query.
     let method_section: Option<String> =
       if locked.store.settings.role_method_injection_enabled {
-        my_role
-          .and_then(crate::prism_team::parse_prism_role)
-          .and_then(|role_id| {
+        // Role ids come from the member role tag ([prism-role:X]) and,
+        // in team mode, from the logged-in user's positions (position
+        // ids align with role_methods.role_id).
+        let mut role_ids: Vec<String> = Vec::new();
+        if let Some(role_id) = my_role.and_then(crate::prism_team::parse_prism_role) {
+          role_ids.push(role_id);
+        }
+        if locked.store.settings.team_mode_enabled {
+          if let Some(user) = locked.current_team_user_id.as_deref().and_then(|id| {
+            locked
+              .store
+              .team_users
+              .iter()
+              .find(|u| u.id == id && !u.disabled)
+          }) {
+            for position in &user.positions {
+              if !role_ids.contains(position) {
+                role_ids.push(position.clone());
+              }
+            }
+          }
+        }
+        let sections: Vec<String> = role_ids
+          .iter()
+          .filter_map(|role_id| {
             crate::prism_team::method_section(
               &clean_question,
-              &role_id,
+              role_id,
               &locked.store.role_methods,
               5,
             )
           })
+          .collect();
+        if sections.is_empty() {
+          None
+        } else {
+          Some(sections.join("\n"))
+        }
       } else {
         None
       };

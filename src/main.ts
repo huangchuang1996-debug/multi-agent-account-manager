@@ -39,7 +39,10 @@ import {
   type ExtensionUnreadTarget,
 } from "./extensions";
 import {
+  PRISM_ROLE_TO_POSITION,
   bindPrismEvents,
+  effectiveTeamPositions,
+  parsePrismRoleId,
   prismReplyState,
   prismScopeKey,
   renderGatewayUpstreams,
@@ -56,6 +59,7 @@ import {
   prismPageTitle,
   renderPrismPage,
   renderPrismSidebar,
+  teamPerms,
 } from "./prism-ui";
 import type {
   AccountKey,
@@ -9369,7 +9373,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const saving = Boolean(bModal.saving);
     const fetchingModels = Boolean(bModal.fetchingModels);
     const isDesktop = !isMobilePlatform(state.platform);
-    const activeTab = isDesktop ? bModal.tab : "model";
+    const brainPerms = teamPerms(state);
+    const activeTab = !isDesktop
+      ? "model"
+      : !brainPerms.canAdmin && bModal.tab === "gateway"
+        ? "workorders"
+        : bModal.tab;
     const localBrainCandidates = getLocalBrainCandidates(state);
     const configuredBrainKeys = getConfiguredLocalBrainKeys(state);
     const hasSavedBrain =
@@ -9864,7 +9873,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   <button class="settings-tab-btn${activeTab === "model" ? " active" : ""}" data-brain-tab="model" type="button" role="tab" aria-selected="${activeTab === "model" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("模型配置")}</button>
                   <button class="settings-tab-btn${activeTab === "computer" ? " active" : ""}" data-brain-tab="computer" type="button" role="tab" aria-selected="${activeTab === "computer" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("电脑控制")}</button>
                   <button class="settings-tab-btn${activeTab === "mcp" ? " active" : ""}" data-brain-tab="mcp" type="button" role="tab" aria-selected="${activeTab === "mcp" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("MCP 扩展")}</button>
-                  <button class="settings-tab-btn${activeTab === "gateway" ? " active" : ""}" data-brain-tab="gateway" type="button" role="tab" aria-selected="${activeTab === "gateway" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("API 网关")}</button>
+                  ${brainPerms.canAdmin ? `<button class="settings-tab-btn${activeTab === "gateway" ? " active" : ""}" data-brain-tab="gateway" type="button" role="tab" aria-selected="${activeTab === "gateway" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("API 网关")}</button>` : ""}
                   <button class="settings-tab-btn${activeTab === "tools" ? " active" : ""}" data-brain-tab="tools" type="button" role="tab" aria-selected="${activeTab === "tools" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("工具注册表")}</button>
                   <button class="settings-tab-btn${activeTab === "workorders" ? " active" : ""}" data-brain-tab="workorders" type="button" role="tab" aria-selected="${activeTab === "workorders" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("工单进度")}</button>
                 </div>
@@ -15222,6 +15231,11 @@ function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
   document.documentElement.dataset.platform = snapshot.platform;
+  // 团队账号权限标注（CSS 兜底隐藏写/管理入口；单人模式为 single，不隐藏任何入口）
+  const teamPerm = teamPerms(snapshot);
+  document.documentElement.dataset.teamPerm = !teamPerm.teamMode
+    ? "single"
+    : teamPerm.role ?? "unauth";
   const sameModal = modal.kind !== "none" && modal.kind === lastRenderedModalKind;
   saveScrollPosition(sameModal);
 
@@ -16106,6 +16120,10 @@ function bindGroupMessageRegionEvents(
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   bindPrismEvents(prismCtx());
   bindPrismUiEvents({
+    invoke: <T,>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args),
+    getState: () => snapshot,
+    setState: (next) => { snapshot = next; },
+    openOpsTeam: () => { changeDesktopTab("prism-ops"); rerenderPreservingScroll(); },
     openBrain: (tab) => { void openBrainModal(tab); },
     openGroup: (groupId) => {
       viewMode = "groups";
@@ -18699,6 +18717,85 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             .map((m) => ({ key: m }))
         )
       : [];
+    // 岗位维度：团队模式下 @ 候选按岗位分组（含团队成员），@岗位名可搜索找人；
+    // 单人模式保持原分类分组，仅在副标题带岗位名供搜索。
+    const teamModeOn = state.settings?.teamModeEnabled === true;
+    const positionDefs = effectiveTeamPositions(state);
+    const positionNameOf = (id: string) =>
+      positionDefs.find((pos) => pos.id === id)?.name ?? id;
+    const positionOrder = (name: string) => {
+      const idx = positionDefs.findIndex((pos) => pos.name === name);
+      return idx < 0 ? positionDefs.length : idx;
+    };
+    const aiMentionCandidates: MentionCandidate[] = activeGroup
+      ? groupByMemberCategory(
+          state,
+          activeGroup.members.map((m) => ({ key: m }))
+        ).flatMap((cat) =>
+          cat.items.map(({ key: m }) => {
+            const meta = resolveMemberMeta(state, m);
+            const tag = memberProviderTag(m.providerId);
+            const disambig = formatDisambiguatedMentionLabel(
+              meta.alias,
+              tag,
+              m.uuid,
+              composerMembers
+            );
+            const roleText = (activeGroup.memberRoles ?? []).find((r) =>
+              sameAccountKey(r.member, m)
+            )?.role;
+            const prismRoleId = parsePrismRoleId(roleText);
+            const positionId = prismRoleId ? PRISM_ROLE_TO_POSITION[prismRoleId] : undefined;
+            const positionName = positionId ? positionNameOf(positionId) : "";
+            return {
+              label: disambig,
+              sub: meta.loggedOut
+                ? t("{0} · 未登录", cat.label)
+                : meta.pageError
+                  ? t("{0} · 状态异常", cat.label)
+                  : [cat.label, positionName, roleText?.replace(/\[prism-role:[^\]]+\]/g, "").trim()]
+                      .filter(Boolean)
+                      .join(" · "),
+              insert: disambig,
+              groupLabel: teamModeOn && positionName ? positionName : cat.label,
+            };
+          })
+        )
+      : [];
+    if (teamModeOn) {
+      aiMentionCandidates.sort(
+        (a, b) => positionOrder(a.groupLabel ?? "") - positionOrder(b.groupLabel ?? "")
+      );
+    }
+    const teamRoleLabel: Record<string, string> = {
+      admin: "管理员",
+      member: "成员",
+      readonly: "只读",
+    };
+    const teamMentionCandidates: MentionCandidate[] = teamModeOn
+      ? (state.teamUsers ?? [])
+          .filter((u) => u && !u.disabled && typeof u.username === "string")
+          .flatMap((u) => {
+            const displayName = (u.displayName || u.username).trim();
+            const positions = Array.isArray(u.positions) ? u.positions : [];
+            const roleText = teamRoleLabel[u.role] ?? "成员";
+            if (positions.length === 0) {
+              return [{
+                label: displayName,
+                sub: `团队成员 · ${roleText} · @${u.username}`,
+                insert: displayName,
+                groupLabel: "团队成员",
+              }];
+            }
+            return positions.map((pid) => ({
+              label: displayName,
+              sub: `${positionNameOf(pid)} · ${roleText} · @${u.username}`,
+              insert: displayName,
+              groupLabel: positionNameOf(pid),
+            }));
+          })
+          .sort((a, b) => positionOrder(a.groupLabel ?? "") - positionOrder(b.groupLabel ?? ""))
+      : [];
     const mentionCandidates: MentionCandidate[] = activeGroup
       ? [
           {
@@ -18706,36 +18803,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             sub: t("向全部有效成员转发"),
             insert: getLanguage() === "en" ? "all" : "全体成员",
           },
-          ...groupByMemberCategory(
-            state,
-            activeGroup.members.map((m) => ({ key: m }))
-          ).flatMap((cat) =>
-            cat.items.map(({ key: m }) => {
-              const meta = resolveMemberMeta(state, m);
-              const tag = memberProviderTag(m.providerId);
-              const disambig = formatDisambiguatedMentionLabel(
-                meta.alias,
-                tag,
-                m.uuid,
-                composerMembers
-              );
-              const roleText = (activeGroup.memberRoles ?? []).find((r) =>
-                sameAccountKey(r.member, m)
-              )?.role;
-              return {
-                label: disambig,
-                sub: meta.loggedOut
-                  ? t("{0} · 未登录", cat.label)
-                  : meta.pageError
-                    ? t("{0} · 状态异常", cat.label)
-                    : roleText
-                      ? `${cat.label} · ${roleText}`
-                      : cat.label,
-                insert: disambig,
-                groupLabel: cat.label,
-              };
-            })
-          ),
+          ...aiMentionCandidates,
+          ...teamMentionCandidates,
         ]
       : [];
 
@@ -18910,7 +18979,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         (c) =>
           !q ||
           c.label.toLowerCase().includes(q) ||
-          c.sub.toLowerCase().includes(q)
+          c.sub.toLowerCase().includes(q) ||
+          (c.groupLabel ?? "").toLowerCase().includes(q)
       );
       if (matched.length === 0) {
         hideMentionMenu();

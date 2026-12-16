@@ -178,6 +178,12 @@
     "allow-delete-gateway-upstream",
     "allow-get-local-gateway-status",
     "allow-update-local-gateway-config",
-    "allow-test-local-gateway-pool"
+    "allow-test-local-gateway-pool",
+    "allow-team-login",
+    "allow-team-logout",
+    "allow-team-save-user",
+    "allow-team-delete-user",
+    "allow-team-set-team-mode",
+    "allow-team-export-audit"
   ]
 }

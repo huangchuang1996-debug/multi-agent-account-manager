@@ -140,6 +140,7 @@ fn tool_entry(
     timeout_secs,
     enabled,
     note: note.to_string(),
+    allowed_positions: Vec::new(),
   }
 }
 

@@ -9,6 +9,8 @@ import type {
   ManagerSnapshot,
   RoleMethod,
   RunRegistryToolResult,
+  TeamPosition,
+  TeamRole,
   TeamRoleSlot,
   TeamTemplate,
   ToolKind,
@@ -70,6 +72,122 @@ export function effectiveTeamTemplates(state: ManagerSnapshot): TeamTemplate[] {
 export function effectiveRoleMethods(state: ManagerSnapshot): RoleMethod[] {
   const list = state.roleMethods ?? [];
   return list.length > 0 ? list : PRISM_ROLE_METHODS;
+}
+
+// ---------------- 岗位（权限第二维：角色档位 × 岗位；后端缺失时预置兜底） ----------------
+export const TEAM_POSITION_PRESETS: TeamPosition[] = [
+  { id: "director", name: "部门总监", tools: [], orderTypes: [], canApprove: true, canDispatch: true },
+  { id: "reviewer", name: "独立主审", tools: [], orderTypes: [], canApprove: true, canDispatch: true },
+  { id: "copy", name: "策略文案", tools: [], orderTypes: [], canApprove: false, canDispatch: true },
+  { id: "growth", name: "研究增长", tools: [], orderTypes: [], canApprove: false, canDispatch: true },
+  { id: "xhs", name: "小红书编辑", tools: [], orderTypes: [], canApprove: false, canDispatch: true },
+  { id: "visual", name: "视觉设计", tools: [], orderTypes: [], canApprove: false, canDispatch: true },
+  { id: "film", name: "影视导演", tools: [], orderTypes: [], canApprove: false, canDispatch: true },
+  { id: "edit", name: "剪辑与声音", tools: [], orderTypes: [], canApprove: false, canDispatch: true },
+  { id: "product", name: "产品体验", tools: [], orderTypes: [], canApprove: false, canDispatch: true },
+  { id: "ops-executor", name: "运营执行", tools: [], orderTypes: ["collect", "publish", "reply", "schedule"], canApprove: false, canDispatch: true },
+  { id: "motion", name: "动效演示", tools: [], orderTypes: [], canApprove: false, canDispatch: true },
+];
+
+/** 折光命名角色 roleId -> 岗位 id */
+export const PRISM_ROLE_TO_POSITION: Record<string, string> = {
+  lead: "director", audit: "reviewer", copy: "copy", social: "growth", red: "xhs",
+  visual: "visual", film: "film", edit: "edit", product: "product", motion: "motion",
+};
+
+function normStrArr(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && Boolean(x)) : [];
+}
+
+export function effectiveTeamPositions(state: ManagerSnapshot): TeamPosition[] {
+  const raw = Array.isArray(state.teamPositions) ? state.teamPositions : [];
+  const list = raw
+    .filter((x) => x && typeof x.id === "string" && x.id)
+    .map((x) => {
+      const preset = TEAM_POSITION_PRESETS.find((p) => p.id === x.id);
+      return {
+        id: x.id,
+        name: typeof x.name === "string" && x.name.trim() ? x.name : preset?.name ?? x.id,
+        tools: normStrArr(x.tools),
+        orderTypes: normStrArr(x.orderTypes),
+        canApprove: typeof x.canApprove === "boolean" ? x.canApprove : preset?.canApprove ?? false,
+        canDispatch: typeof x.canDispatch === "boolean" ? x.canDispatch : preset?.canDispatch ?? true,
+      };
+    });
+  return list.length > 0 ? list : TEAM_POSITION_PRESETS;
+}
+
+export function teamPositionName(state: ManagerSnapshot, id: string): string {
+  return effectiveTeamPositions(state).find((p) => p.id === id)?.name
+    ?? TEAM_POSITION_PRESETS.find((p) => p.id === id)?.name
+    ?? id;
+}
+
+export interface TeamGate {
+  teamMode: boolean;
+  role: TeamRole | null;
+  positions: string[];
+  canAdmin: boolean;
+  canWrite: boolean;
+  canApprove: boolean; // 总监/主审岗位（或管理员/单人）显示审结入口
+  canDispatch: boolean; // 岗位 canDispatch 维度
+}
+
+/** 两维权限判定（单人模式全开不变；团队未登录全关；岗位为空不额外限制派活）。 */
+export function teamGate(state: ManagerSnapshot): TeamGate {
+  const teamMode = state.settings?.teamModeEnabled === true;
+  if (!teamMode) {
+    return { teamMode: false, role: null, positions: [], canAdmin: true, canWrite: true, canApprove: true, canDispatch: true };
+  }
+  const raw = state.teamSession as { username?: unknown; role?: unknown; positions?: unknown } | null | undefined;
+  if (!raw || typeof raw.username !== "string" || !raw.username.trim()) {
+    return { teamMode: true, role: null, positions: [], canAdmin: false, canWrite: false, canApprove: false, canDispatch: false };
+  }
+  const role: TeamRole = raw.role === "admin" || raw.role === "member" ? raw.role : "readonly";
+  const positions = normStrArr(raw.positions);
+  const defs = effectiveTeamPositions(state).filter((p) => positions.includes(p.id));
+  const canWrite = role !== "readonly";
+  return {
+    teamMode: true,
+    role,
+    positions,
+    canAdmin: role === "admin",
+    canWrite,
+    canApprove: canWrite && (role === "admin" || defs.some((p) => p.canApprove)),
+    canDispatch: canWrite && (role === "admin" || defs.length === 0 || defs.some((p) => p.canDispatch)),
+  };
+}
+
+/** 工具可见性：allowedPositions 空=全员；管理员/单人全见；其余需岗位命中。 */
+export function toolVisibleToSession(state: ManagerSnapshot, tool: ToolRegistryEntry): boolean {
+  const gate = teamGate(state);
+  if (gate.canAdmin) return true;
+  const allowed = normStrArr(tool.allowedPositions);
+  if (allowed.length === 0) return true;
+  return allowed.some((id) => gate.positions.includes(id));
+}
+
+/** 工单岗位：显式 position/orderType 优先，其次按内容中的岗位名/折光角色名推断。 */
+export function workOrderPositionId(state: ManagerSnapshot, order: WorkOrder): string {
+  const positions = effectiveTeamPositions(state);
+  const explicit = (order.position ?? "").trim();
+  if (explicit) {
+    const hit = positions.find((p) => p.id === explicit || p.name === explicit);
+    if (hit) return hit.id;
+  }
+  const orderType = (order.orderType ?? "").trim();
+  if (orderType) {
+    const hit = positions.find((p) => p.orderTypes.includes(orderType));
+    if (hit) return hit.id;
+  }
+  const text = `${order.title ?? ""} ${order.content ?? ""}`;
+  for (const role of PRISM_ROLES) {
+    if (text.includes(`@${role.name}`) || text.includes(role.title)) {
+      return PRISM_ROLE_TO_POSITION[role.roleId] ?? "";
+    }
+  }
+  const byName = positions.find((p) => text.includes(p.name));
+  return byName?.id ?? "";
 }
 
 // ---------------- 岗位方法 78 项（TSV 生成，lead/audit 无方法） ----------------
@@ -266,6 +384,7 @@ export const prismUi = {
   editingTemplateId: null as string | null,
   templateNotice: "",
   workOrderFilter: "all" as "all" | WorkOrderStatus,
+  workOrderPositionFilter: "all" as string,
   editingToolId: null as string | null,
   toolFormOpen: false,
   toolNotice: "",
@@ -367,10 +486,23 @@ export function renderTeamTemplateSection(state: ManagerSnapshot, saving: boolea
 
 // ---------------- 渲染：全局工单进度板 ----------------
 export function renderWorkOrderBoard(state: ManagerSnapshot): string {
+  const gate = teamGate(state);
   const orders = [...(state.workOrders ?? [])].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
   const counts = (s: WorkOrderStatus) => orders.filter((o) => o.status === s).length;
   const filter = prismUi.workOrderFilter;
-  const shown = filter === "all" ? orders : orders.filter((o) => o.status === filter);
+  const posFilter = prismUi.workOrderPositionFilter;
+  const shown = orders.filter(
+    (o) =>
+      (filter === "all" || o.status === filter) &&
+      (posFilter === "all" || workOrderPositionId(state, o) === posFilter)
+  );
+  const posChips = [
+    `<button class="mini-btn ${posFilter === "all" ? "primary-text" : ""}" data-prism-wo-position="all" type="button">全部岗位</button>`,
+    ...effectiveTeamPositions(state).map(
+      (pos) =>
+        `<button class="mini-btn ${posFilter === pos.id ? "primary-text" : ""}" data-prism-wo-position="${prismEsc(pos.id)}" type="button">${prismEsc(pos.name)}</button>`
+    ),
+  ].join("");
   const groupName = (o: WorkOrder) =>
     o.sourceKind === "group"
       ? state.groupChats.find((g) => g.id === o.groupId)?.name ?? "群聊"
@@ -390,7 +522,9 @@ export function renderWorkOrderBoard(state: ManagerSnapshot): string {
         ops.push(`<button class="mini-btn" data-prism-wo-status="paused" data-prism-wo-id="${prismEsc(o.id)}" type="button">暂停</button>`);
       if (o.status === "paused" || o.status === "failed")
         ops.push(`<button class="mini-btn primary-text" data-prism-wo-status="in_progress" data-prism-wo-id="${prismEsc(o.id)}" type="button">继续</button>`);
-      if (o.status !== "done")
+      if (o.status !== "done" && gate.canApprove)
+        ops.push(`<button class="mini-btn primary-text" data-prism-wo-status="done" data-prism-wo-id="${prismEsc(o.id)}" type="button">审结</button>`);
+      else if (o.status !== "done")
         ops.push(`<button class="mini-btn" data-prism-wo-status="done" data-prism-wo-id="${prismEsc(o.id)}" type="button">完成</button>`);
       return `
         <div class="skill-card">
@@ -398,7 +532,7 @@ export function renderWorkOrderBoard(state: ManagerSnapshot): string {
             <span class="skill-card-name">${prismEsc(o.title || o.content.slice(0, 40))}</span>
             <div class="skill-card-ops">${ops.join("")}</div>
           </div>
-          <div class="skill-card-desc">${WORK_ORDER_STATUS_LABEL[o.status]} · ${o.sourceKind === "group" ? "群发" : "单发"} · ${prismEsc(groupName(o))}${o.workflowMode ? ` · ${prismEsc(o.workflowMode)}` : ""} · ${fmtTime(o.updatedAtMs)}${o.lastError ? ` · ${prismEsc(o.lastError)}` : ""}</div>
+          <div class="skill-card-desc">${WORK_ORDER_STATUS_LABEL[o.status]} · ${o.sourceKind === "group" ? "群发" : "单发"} · ${prismEsc(groupName(o))}${(() => { const pid = workOrderPositionId(state, o); return pid ? ` · <span class="pr-position-tag">${prismEsc(teamPositionName(state, pid))}</span>` : ""; })()}${o.workflowMode ? ` · ${prismEsc(o.workflowMode)}` : ""} · ${fmtTime(o.updatedAtMs)}${o.lastError ? ` · ${prismEsc(o.lastError)}` : ""}</div>
           <div class="skill-card-desc">${prismEsc(o.content.slice(0, 160))}</div>
         </div>`;
     })
@@ -407,6 +541,7 @@ export function renderWorkOrderBoard(state: ManagerSnapshot): string {
     <div class="mcp-section-box">
       <div class="mcp-section-title">全局工单进度（群发/单发自动建单，同内容在途自动去重）</div>
       <div class="wx-task-filter-row">${chips}</div>
+      <div class="wx-task-filter-row">${posChips}</div>
       <div class="skills-list">${rows || `<div class="group-picker-empty">暂无工单，发一条群消息或单聊消息后自动出现</div>`}</div>
     </div>`;
 }
@@ -455,8 +590,11 @@ export function renderPrismDrawerInfo(state: ManagerSnapshot, group: GroupChatRe
 
 // ---------------- 渲染：工具注册表 ----------------
 export function renderToolRegistryTab(state: ManagerSnapshot): string {
-  const tools = state.toolRegistry ?? [];
-  const editing = prismUi.editingToolId ? tools.find((x) => x.id === prismUi.editingToolId) : undefined;
+  const gate = teamGate(state);
+  const canEdit = gate.canAdmin;
+  const allTools = state.toolRegistry ?? [];
+  const tools = allTools.filter((tool) => toolVisibleToSession(state, tool));
+  const editing = canEdit && prismUi.editingToolId ? allTools.find((x) => x.id === prismUi.editingToolId) : undefined;
   const rows = tools
     .map((tool) => {
       const res = prismUi.toolTestResults[tool.id];
@@ -470,17 +608,20 @@ export function renderToolRegistryTab(state: ManagerSnapshot): string {
           <div class="skill-card-head">
             <span class="skill-card-name">${prismEsc(tool.name)} <span class="ext-cap-badge">${prismEsc(tool.kind)}</span>${tool.enabled ? "" : "（停用）"}</span>
             <div class="skill-card-ops">
-              <button class="mini-btn" data-prism-tool-test="${prismEsc(tool.id)}" type="button" ${prismUi.toolTestingId === tool.id ? "disabled" : ""}>${prismUi.toolTestingId === tool.id ? "运行中..." : "测试运行"}</button>
-              <button class="mini-btn" data-prism-tool-edit="${prismEsc(tool.id)}" type="button">编辑</button>
-              <button class="mini-btn danger-text" data-prism-tool-delete="${prismEsc(tool.id)}" type="button">删除</button>
+              ${gate.canWrite ? `<button class="mini-btn" data-prism-tool-test="${prismEsc(tool.id)}" type="button" ${prismUi.toolTestingId === tool.id ? "disabled" : ""}>${prismUi.toolTestingId === tool.id ? "运行中..." : "测试运行"}</button>` : ""}
+              ${canEdit ? `<button class="mini-btn" data-prism-tool-edit="${prismEsc(tool.id)}" type="button">编辑</button>
+              <button class="mini-btn danger-text" data-prism-tool-delete="${prismEsc(tool.id)}" type="button">删除</button>` : ""}
             </div>
           </div>
           <div class="skill-card-desc">${prismEsc(tool.command || tool.url || "（未填命令/地址）")}${tool.argsTemplate.length ? ` ${prismEsc(tool.argsTemplate.join(" "))}` : ""}${tool.note ? ` · ${prismEsc(tool.note)}` : ""}</div>
+          <div class="skill-card-desc">可用岗位：${(tool.allowedPositions ?? []).length
+            ? (tool.allowedPositions ?? []).map((id) => `<span class="pr-position-tag">${prismEsc(teamPositionName(state, id))}</span>`).join(" ")
+            : `<span class="pr-position-tag">全员</span>`}</div>
           ${resHtml}
         </div>`;
     })
     .join("");
-  const form = prismUi.toolFormOpen
+  const form = canEdit && prismUi.toolFormOpen
     ? `
       <div class="skill-editor-box">
         <div class="skill-editor-title">${editing ? "编辑工具" : "新增工具"}</div>
@@ -497,6 +638,12 @@ export function renderToolRegistryTab(state: ManagerSnapshot): string {
         <textarea id="prism-tool-env" class="modal-textarea code" rows="2" placeholder='环境变量 JSON，如 {"KEY":"value"}'>${prismEsc(editing && Object.keys(editing.env).length ? JSON.stringify(editing.env) : "")}</textarea>
         <input id="prism-tool-timeout" class="modal-input" type="number" min="1" max="3600" value="${editing?.timeoutSecs ?? 120}" />
         <input id="prism-tool-note" class="modal-input" maxlength="200" placeholder="备注（登录/会员/积分等）" value="${prismEsc(editing?.note ?? "")}" />
+        <div class="modal-desc">可用岗位（不勾=全员可用；勾选后仅这些岗位成员可见）</div>
+        <div class="preset-chips">
+          ${effectiveTeamPositions(state).map((pos) => `<label class="preset-chip" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+            <input type="checkbox" data-prism-tool-position="${prismEsc(pos.id)}" ${(editing?.allowedPositions ?? []).includes(pos.id) ? "checked" : ""} />
+            <span>${prismEsc(pos.name)}</span></label>`).join("")}
+        </div>
         <label class="modal-check-row"><input id="prism-tool-enabled" type="checkbox" class="setting-checkbox" ${editing?.enabled === false ? "" : "checked"} /><span>启用</span></label>
         <div class="skill-editor-actions">
           <button id="prism-tool-cancel-btn" class="mini-btn" type="button">取消</button>
@@ -505,26 +652,26 @@ export function renderToolRegistryTab(state: ManagerSnapshot): string {
       </div>`
     : "";
   return `
-    ${renderMethodInjectionRow(state)}
+    ${canEdit ? renderMethodInjectionRow(state) : ""}
     <div class="mcp-section-box">
-      <div class="mcp-section-title">工具注册表（CLI / MCP，测试运行走后端 run_registry_tool）</div>
-      <div class="mcp-btn-row">
+      <div class="mcp-section-title">工具注册表（CLI / MCP，测试运行走后端 run_registry_tool）${canEdit ? "" : " · 按你的岗位显示可用工具"}</div>
+      ${canEdit ? `<div class="mcp-btn-row">
         <button id="prism-tool-new-btn" class="mini-btn primary" type="button">+ 新增工具</button>
         ${PRISM_TOOL_TEMPLATES.map((x) => `<button class="mini-btn" data-prism-tool-template="${prismEsc(x.id)}" type="button">模板：${prismEsc(x.name)}</button>`).join("")}
-      </div>
-      <label class="modal-desc">测试输入（替换参数模板 {{input}}）</label>
-      <input id="prism-tool-test-input" class="modal-input" placeholder="如 --help 或一段提示词" value="${prismEsc(prismUi.toolTestInput)}" />
-      <div class="skills-list">${rows || `<div class="group-picker-empty">暂无工具，可用上方模板一键添加（dreamina / dreamina-canvas / libtv / 剪映 MCP 占位）</div>`}</div>
+      </div>` : ""}
+      ${gate.canWrite ? `<label class="modal-desc">测试输入（替换参数模板 {{input}}）</label>
+      <input id="prism-tool-test-input" class="modal-input" placeholder="如 --help 或一段提示词" value="${prismEsc(prismUi.toolTestInput)}" />` : ""}
+      <div class="skills-list">${rows || `<div class="group-picker-empty">${canEdit ? "暂无工具，可用上方模板一键添加（dreamina / dreamina-canvas / libtv / 剪映 MCP 占位）" : "暂无你的岗位可用的工具"}</div>`}</div>
       ${form}
       ${prismUi.toolNotice ? `<div class="modal-hint">${prismEsc(prismUi.toolNotice)}</div>` : ""}
-      <div class="skill-editor-box">
+      ${canEdit ? `<div class="skill-editor-box">
         <div class="skill-editor-title">导入 / 导出 JSON</div>
         <textarea id="prism-tool-io" class="modal-textarea code" rows="4" placeholder="导出结果或待导入的工具 JSON 数组">${prismEsc(prismUi.toolIoText)}</textarea>
         <div class="skill-editor-actions">
           <button id="prism-tool-export-btn" class="mini-btn" type="button">导出到文本框</button>
           <button id="prism-tool-import-btn" class="mini-btn primary-text" type="button">从文本框导入</button>
         </div>
-      </div>
+      </div>` : ""}
     </div>`;
 }
 
@@ -748,6 +895,12 @@ export function bindPrismEvents(ctx: PrismCtx): void {
       ctx.rerender();
     });
   });
+  document.querySelectorAll<HTMLButtonElement>("[data-prism-wo-position]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      prismUi.workOrderPositionFilter = btn.dataset.prismWoPosition ?? "all";
+      ctx.rerender();
+    });
+  });
   document.querySelectorAll<HTMLButtonElement>("[data-prism-wo-status]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const id = btn.dataset.prismWoId;
@@ -833,6 +986,9 @@ export function bindPrismEvents(ctx: PrismCtx): void {
       timeoutSecs: Math.max(1, Math.min(3600, Number(val("#prism-tool-timeout")) || 120)),
       enabled: checked("#prism-tool-enabled"),
       note: val("#prism-tool-note").trim(),
+      allowedPositions: Array.from(
+        document.querySelectorAll<HTMLInputElement>("[data-prism-tool-position]:checked")
+      ).map((x) => x.dataset.prismToolPosition ?? "").filter(Boolean),
     };
     const ok = await ctx.callCommand("save_tool_registry_entry", { entry });
     prismUi.toolNotice = ok ? `工具「${name}」已保存。` : "工具保存失败，见提示。";

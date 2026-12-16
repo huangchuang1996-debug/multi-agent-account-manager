@@ -10,6 +10,7 @@ const TABLES: &[&str] = &[
   "state", "accounts", "groups", "group_members", "conversations", "topics", "proxy_pools",
   "proxy_nodes", "external_agents", "custom_providers", "prompt_templates", "notes",
   "team_templates", "role_methods", "work_orders", "tool_registry", "gateway_upstreams",
+  "team_users", "team_audit",
 ];
 const GROUP_WINDOW: usize = 120;
 const DIRECT_WINDOW: usize = 80;
@@ -207,6 +208,8 @@ impl Writer<'_> {
     self.collection("work_orders", "", &store.work_orders, |o| o.id.clone())?;
     self.collection("tool_registry", "", &store.tool_registry, |t| t.id.clone())?;
     self.collection("gateway_upstreams", "", &store.gateway_upstreams, |u| u.id.clone())?;
+    self.collection("team_users", "", &store.team_users, |u| u.id.clone())?;
+    self.collection("team_audit", "", &store.team_audit, |e| e.id.clone())?;
     for (position, pool) in store.proxy_pools.iter().enumerate() {
       let mut head = pool.clone();
       head.subscription_nodes.clear();
@@ -383,6 +386,8 @@ impl Reader<'_> {
       work_orders: reader.collection("work_orders", "")?,
       tool_registry: reader.collection("tool_registry", "")?,
       gateway_upstreams: reader.collection("gateway_upstreams", "")?,
+      team_users: reader.collection("team_users", "")?,
+      team_audit: reader.collection("team_audit", "")?,
       cloud_account,
     };
     for pool in &mut store.proxy_pools {
