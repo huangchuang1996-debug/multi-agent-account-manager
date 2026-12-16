@@ -9,6 +9,7 @@ const SCHEMA: i64 = 1;
 const TABLES: &[&str] = &[
   "state", "accounts", "groups", "group_members", "conversations", "topics", "proxy_pools",
   "proxy_nodes", "external_agents", "custom_providers", "prompt_templates", "notes",
+  "team_templates", "role_methods", "work_orders", "tool_registry", "gateway_upstreams",
 ];
 const GROUP_WINDOW: usize = 120;
 const DIRECT_WINDOW: usize = 80;
@@ -199,6 +200,13 @@ impl Writer<'_> {
     self.collection("custom_providers", "", &store.custom_providers, |provider| provider.id.clone())?;
     self.collection("prompt_templates", "", &store.prompt_templates, |template| template.id.clone())?;
     self.collection("notes", "", &store.notes, |note| note.id.clone())?;
+    self.collection("team_templates", "", &store.team_templates, |t| t.id.clone())?;
+    for (position, method) in store.role_methods.iter().enumerate() {
+      self.put("role_methods", &method.role_id, &method.id, position, method)?;
+    }
+    self.collection("work_orders", "", &store.work_orders, |o| o.id.clone())?;
+    self.collection("tool_registry", "", &store.tool_registry, |t| t.id.clone())?;
+    self.collection("gateway_upstreams", "", &store.gateway_upstreams, |u| u.id.clone())?;
     for (position, pool) in store.proxy_pools.iter().enumerate() {
       let mut head = pool.clone();
       head.subscription_nodes.clear();
@@ -285,6 +293,26 @@ impl Reader<'_> {
     Ok(items)
   }
 
+  fn role_methods(&mut self) -> DbResult<Vec<RoleMethod>> {
+    let mut statement = self.connection.prepare_cached(
+      "SELECT owner,id,position,payload FROM role_methods ORDER BY position"
+    )?;
+    let mut rows = statement.query([])?;
+    let mut items = Vec::new();
+    while let Some(row) = rows.next()? {
+      let owner: String = row.get(0)?;
+      let id: String = row.get(1)?;
+      let position: usize = row.get(2)?;
+      let payload: String = row.get(3)?;
+      self.index.rows.insert(
+        ("role_methods", owner, id),
+        (position, Sha256::digest(payload.as_bytes()).into()),
+      );
+      items.push(serde_json::from_str(&payload)?);
+    }
+    Ok(items)
+  }
+
   fn messages(&mut self, owner: String) -> DbResult<Vec<GroupChatMessage>> {
     let Some(&start) = self.index.starts.get(&owner) else {
       return Ok(Vec::new());
@@ -350,6 +378,11 @@ impl Reader<'_> {
       custom_providers: reader.collection("custom_providers", "")?,
       prompt_templates: reader.collection("prompt_templates", "")?,
       notes: reader.collection("notes", "")?,
+      team_templates: reader.collection("team_templates", "")?,
+      role_methods: reader.role_methods()?,
+      work_orders: reader.collection("work_orders", "")?,
+      tool_registry: reader.collection("tool_registry", "")?,
+      gateway_upstreams: reader.collection("gateway_upstreams", "")?,
       cloud_account,
     };
     for pool in &mut store.proxy_pools {
@@ -502,7 +535,18 @@ impl Database {
         }
         (copy, index)
       }
-      SCHEMA => Reader::load(&transaction, false)?,
+      SCHEMA => {
+        // Additive tables (prism team collections) on pre-existing DBs.
+        for table in TABLES {
+          transaction.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS {table} (
+              owner TEXT NOT NULL, id TEXT NOT NULL, position INTEGER NOT NULL,
+              payload TEXT NOT NULL, PRIMARY KEY(owner, id)
+            ) WITHOUT ROWID;"
+          ))?;
+        }
+        Reader::load(&transaction, false)?
+      }
       _ => return Err("数据库版本不兼容，请使用更新版本的叠号".into()),
     };
     transaction.commit()?;

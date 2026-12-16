@@ -22,10 +22,8 @@ use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
 const EVENT_SCOPE_DEFAULT: &str = "diehao-self-hosted-v1";
-const RAW_OFFICIAL_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
-  Some(v) => v,
-  None => "",
-};
+// Hardened build: no author-hosted sync server default; self-hosted only.
+const RAW_OFFICIAL_SERVER_URL: &str = "";
 
 pub fn official_server_url() -> Option<String> {
   let clean = RAW_OFFICIAL_SERVER_URL.trim().trim_end_matches('/');

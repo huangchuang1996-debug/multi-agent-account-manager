@@ -1,0 +1,1259 @@
+// PRISM team backend (Top3+四项): role-method selection, work-order dedupe,
+// default templates/methods/tools, tool-registry runner (CLI spawn + MCP via
+// mcp_bridge), and the native local gateway HTTP service.
+//
+// Honest scope notes:
+// - Gateway account pools only do config + account selection; actual
+//   execution forwarding goes to enabled GatewayUpstream entries (OpenAI
+//   compatible /chat/completions). Pool accounts are never executed here.
+// - Gateway streaming is not implemented: requests are forwarded with
+//   stream=false and a single JSON response is returned.
+// - MCP tool runs reuse mcp_bridge (desktop only). Entry env/workdir do not
+//   apply to MCP because McpServerConfig has no such fields.
+
+use crate::storage::{
+  AccountKey, AccountsStoreFile, GatewayRoutingStrategy, GatewayUpstream, LocalGatewayConfig,
+  LocalGatewayPool, LocalGatewayPoolTestResult, LocalGatewayStatus, RoleMethod, TeamRoleSlot,
+  TeamTemplate, ToolKind, ToolRegistryEntry, WorkOrderSourceKind,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+// ---------------------------------------------------------------------------
+// Role / template / method / tool defaults
+// ---------------------------------------------------------------------------
+
+/// (roleId, name, title) — contract-fixed roster.
+pub const ROLE_DEFS: &[(&str, &str, &str)] = &[
+  ("lead", "林岚", "部门总监"),
+  ("audit", "沈砚", "独立主审"),
+  ("copy", "南乔", "策略文案"),
+  ("social", "陆遥", "研究增长"),
+  ("red", "阿禾", "小红书编辑"),
+  ("visual", "许墨", "视觉设计"),
+  ("film", "江屿", "影视导演"),
+  ("edit", "苏弦", "剪辑声音"),
+  ("product", "程一", "产品体验"),
+  ("motion", "明川", "动效演示"),
+];
+
+fn role_slot(role_id: &str) -> TeamRoleSlot {
+  let (_, name, title) = ROLE_DEFS
+    .iter()
+    .find(|(id, _, _)| *id == role_id)
+    .copied()
+    .unwrap_or((role_id, "", ""));
+  TeamRoleSlot {
+    role_id: role_id.to_string(),
+    name: name.to_string(),
+    title: title.to_string(),
+  }
+}
+
+pub fn default_team_templates() -> Vec<TeamTemplate> {
+  let groups: &[(&str, &str, &[&str])] = &[
+    (
+      "prism-team-director-office",
+      "总监办公室",
+      &["lead", "social", "copy", "visual", "product", "audit"],
+    ),
+    (
+      "prism-team-content-growth",
+      "内容与增长",
+      &["lead", "social", "copy", "red", "visual", "audit"],
+    ),
+    (
+      "prism-team-film",
+      "影像制作",
+      &["lead", "film", "edit", "copy", "visual", "audit"],
+    ),
+    (
+      "prism-team-product-demo",
+      "产品与演示",
+      &["lead", "product", "motion", "visual", "copy", "audit"],
+    ),
+  ];
+  groups
+    .iter()
+    .map(|(id, name, roles)| TeamTemplate {
+      id: id.to_string(),
+      name: name.to_string(),
+      roles: roles.iter().map(|r| role_slot(r)).collect(),
+      workflow_mode: "commander".to_string(),
+      created_at_ms: 0,
+      updated_at_ms: 0,
+    })
+    .collect()
+}
+
+const ROLE_METHODS_TSV: &str = include_str!("../assets/role-methods.tsv");
+
+pub fn default_role_methods() -> Vec<RoleMethod> {
+  ROLE_METHODS_TSV
+    .lines()
+    .filter_map(|line| {
+      let mut parts = line.splitn(4, '\t');
+      let role_id = parts.next()?.trim();
+      let id = parts.next()?.trim();
+      let name = parts.next()?.trim();
+      let action = parts.next()?.trim();
+      if role_id.is_empty() || id.is_empty() {
+        return None;
+      }
+      Some(RoleMethod {
+        role_id: role_id.to_string(),
+        id: id.to_string(),
+        name: name.to_string(),
+        action: action.to_string(),
+        enabled: true,
+      })
+    })
+    .collect()
+}
+
+fn tool_entry(
+  id: &str,
+  name: &str,
+  kind: ToolKind,
+  command: &str,
+  args: &[&str],
+  timeout_secs: u64,
+  enabled: bool,
+  note: &str,
+) -> ToolRegistryEntry {
+  ToolRegistryEntry {
+    id: id.to_string(),
+    name: name.to_string(),
+    kind,
+    command: command.to_string(),
+    args_template: args.iter().map(|a| a.to_string()).collect(),
+    url: String::new(),
+    workdir: None,
+    env: BTreeMap::new(),
+    timeout_secs,
+    enabled,
+    note: note.to_string(),
+  }
+}
+
+pub fn default_tool_registry() -> Vec<ToolRegistryEntry> {
+  vec![
+    tool_entry(
+      "dreamina-cli",
+      "即梦 CLI (dreamina)",
+      ToolKind::Cli,
+      "dreamina",
+      &["{{input}}"],
+      900,
+      true,
+      "需先在终端完成 dreamina 登录授权；生成消耗会员/积分。参数按 dreamina --help 调整，{{input}} 为运行输入。",
+    ),
+    tool_entry(
+      "dreamina-canvas-cli",
+      "即梦全能画布 CLI (dreamina-canvas)",
+      ToolKind::Cli,
+      "dreamina-canvas",
+      &["{{input}}"],
+      900,
+      true,
+      "需先完成登录授权；生成消耗会员/积分。参数按 dreamina-canvas --help 调整，{{input}} 为运行输入。",
+    ),
+    tool_entry(
+      "libtv-cli",
+      "LibTV CLI (libtv)",
+      ToolKind::Cli,
+      "libtv",
+      &["{{input}}"],
+      900,
+      true,
+      "需先完成网页登录授权；生成消耗积分。参数按 libtv --help 调整，{{input}} 为运行输入。",
+    ),
+    tool_entry(
+      "jianying-mcp",
+      "剪映 MCP（占位）",
+      ToolKind::McpStdio,
+      "",
+      &[],
+      300,
+      false,
+      "待填命令/地址；本地只有草稿技能，无官方 MCP 配置。填好 command 后再启用。",
+    ),
+  ]
+}
+
+/// Seed defaults when a collection is empty (first run / pre-existing store
+/// without these tables). Returns true when anything changed. Note: if the
+/// user deletes every entry, defaults reappear on next launch — same
+/// trade-off as the empty-check seeding used for prompt templates.
+pub fn ensure_prism_defaults(store: &mut AccountsStoreFile) -> bool {
+  let mut changed = false;
+  if store.team_templates.is_empty() {
+    store.team_templates = default_team_templates();
+    changed = true;
+  }
+  if store.role_methods.is_empty() {
+    store.role_methods = default_role_methods();
+    changed = true;
+  }
+  if store.tool_registry.is_empty() {
+    store.tool_registry = default_tool_registry();
+    changed = true;
+  }
+  changed
+}
+
+// ---------------------------------------------------------------------------
+// Role-method selection (lexical + IDF, simplified port of the 折光 scorer)
+// ---------------------------------------------------------------------------
+
+/// Extract `X` from a member role string containing `[prism-role:X]`.
+pub fn parse_prism_role(role: &str) -> Option<String> {
+  let start = role.find("[prism-role:")? + "[prism-role:".len();
+  let rest = &role[start..];
+  let end = rest.find(']')?;
+  let id = rest[..end].trim();
+  if id.is_empty() || id.chars().count() > 64 {
+    None
+  } else {
+    Some(id.to_string())
+  }
+}
+
+fn tokenize(text: &str) -> Vec<String> {
+  let lower = text.to_lowercase();
+  let mut tokens: Vec<String> = Vec::new();
+  let mut word = String::new();
+  let mut cjk: Vec<char> = Vec::new();
+  let flush_word = |word: &mut String, tokens: &mut Vec<String>| {
+    if word.chars().count() >= 2 {
+      tokens.push(std::mem::take(word));
+    } else {
+      word.clear();
+    }
+  };
+  let flush_cjk = |cjk: &mut Vec<char>, tokens: &mut Vec<String>| {
+    for ch in cjk.iter() {
+      tokens.push(ch.to_string());
+    }
+    for pair in cjk.windows(2) {
+      tokens.push(pair.iter().collect());
+    }
+    cjk.clear();
+  };
+  for ch in lower.chars() {
+    if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+      flush_cjk(&mut cjk, &mut tokens);
+      word.push(ch);
+    } else if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+      flush_word(&mut word, &mut tokens);
+      cjk.push(ch);
+    } else {
+      flush_word(&mut word, &mut tokens);
+      flush_cjk(&mut cjk, &mut tokens);
+    }
+  }
+  flush_word(&mut word, &mut tokens);
+  flush_cjk(&mut cjk, &mut tokens);
+  tokens
+}
+
+/// Pick up to `limit` enabled methods for `role_id` ranked by lexical
+/// overlap with `query` (IDF-weighted, name hits weigh 3x). When nothing
+/// matches lexically, the first `limit` methods in stored order are
+/// returned so the role still gets its standing methods.
+pub fn select_methods(
+  query: &str,
+  role_id: &str,
+  methods: &[RoleMethod],
+  limit: usize,
+) -> Vec<RoleMethod> {
+  let docs: Vec<&RoleMethod> = methods
+    .iter()
+    .filter(|m| m.enabled && m.role_id == role_id)
+    .collect();
+  if docs.is_empty() || limit == 0 {
+    return Vec::new();
+  }
+  let query_tokens: HashSet<String> = tokenize(query).into_iter().collect();
+  if query_tokens.is_empty() {
+    return docs.into_iter().take(limit).cloned().collect();
+  }
+  let name_tokens: Vec<HashSet<String>> = docs
+    .iter()
+    .map(|m| tokenize(&m.name).into_iter().collect())
+    .collect();
+  let doc_tokens: Vec<HashSet<String>> = docs
+    .iter()
+    .map(|m| {
+      tokenize(&format!("{} {} {}", m.id, m.name, m.action))
+        .into_iter()
+        .collect()
+    })
+    .collect();
+  let n = docs.len() as f64;
+  let mut df: HashMap<&str, usize> = HashMap::new();
+  for set in &doc_tokens {
+    for tok in set {
+      *df.entry(tok.as_str()).or_insert(0) += 1;
+    }
+  }
+  let mut scored: Vec<(usize, f64)> = docs
+    .iter()
+    .enumerate()
+    .map(|(idx, _)| {
+      let mut score = 0.0f64;
+      for tok in &query_tokens {
+        if doc_tokens[idx].contains(tok) {
+          let idf = ((n + 1.0) / (*df.get(tok.as_str()).unwrap_or(&0) as f64 + 1.0)).ln() + 1.0;
+          let weight = if name_tokens[idx].contains(tok) { 3.0 } else { 1.0 };
+          score += idf * weight;
+        }
+      }
+      (idx, score)
+    })
+    .collect();
+  scored.sort_by(|a, b| {
+    b.1
+      .partial_cmp(&a.1)
+      .unwrap_or(std::cmp::Ordering::Equal)
+      .then(a.0.cmp(&b.0))
+  });
+  if scored.first().is_some_and(|(_, s)| *s <= 0.0) {
+    return docs.into_iter().take(limit).cloned().collect();
+  }
+  scored
+    .into_iter()
+    .take(limit)
+    .map(|(idx, _)| docs[idx].clone())
+    .collect()
+}
+
+/// Render the injection section appended to group-chat system prompts.
+pub fn method_section(query: &str, role_id: &str, methods: &[RoleMethod], limit: usize) -> Option<String> {
+  let picked = select_methods(query, role_id, methods, limit);
+  if picked.is_empty() {
+    return None;
+  }
+  let lines: Vec<String> = picked
+    .iter()
+    .map(|m| format!("- {}：{}", m.name.trim(), m.action.trim()))
+    .collect();
+  Some(format!("[岗位方法]\n{}", lines.join("\n")))
+}
+
+// ---------------------------------------------------------------------------
+// Work-order dedupe
+// ---------------------------------------------------------------------------
+
+pub fn work_order_dedupe_key(
+  source_kind: WorkOrderSourceKind,
+  group_id: Option<&str>,
+  account: Option<&AccountKey>,
+  content: &str,
+) -> String {
+  let source = match source_kind {
+    WorkOrderSourceKind::Group => "group",
+    WorkOrderSourceKind::Direct => "direct",
+  };
+  let scope = match (group_id, account) {
+    (Some(gid), _) if !gid.trim().is_empty() => format!("group:{}", gid.trim()),
+    (_, Some(key)) => format!("account:{}:{}", key.provider_id.as_str(), key.uuid),
+    _ => "none".to_string(),
+  };
+  let material = format!("{source}\n{scope}\n{}", content.trim());
+  let digest = Sha256::digest(material.as_bytes());
+  digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Tool registry runner
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolRunResult {
+  pub ok: bool,
+  pub output: String,
+  pub error: Option<String>,
+}
+
+impl ToolRunResult {
+  fn fail(error: impl Into<String>) -> Self {
+    Self {
+      ok: false,
+      output: String::new(),
+      error: Some(error.into()),
+    }
+  }
+}
+
+const TOOL_OUTPUT_CHAR_LIMIT: usize = 200_000;
+
+fn truncate_output(text: String) -> String {
+  if text.chars().count() <= TOOL_OUTPUT_CHAR_LIMIT {
+    return text;
+  }
+  let kept: String = text.chars().take(TOOL_OUTPUT_CHAR_LIMIT).collect();
+  format!("{kept}\n…[输出已截断]")
+}
+
+pub async fn run_registry_tool(entry: &ToolRegistryEntry, input: &str) -> ToolRunResult {
+  if !entry.enabled {
+    return ToolRunResult::fail(format!("工具「{}」未启用，请先在工具注册表中启用", entry.name));
+  }
+  match entry.kind {
+    ToolKind::Cli => run_cli_tool(entry, input).await,
+    ToolKind::McpStdio | ToolKind::McpHttp => run_mcp_tool(entry, input).await,
+  }
+}
+
+async fn run_cli_tool(entry: &ToolRegistryEntry, input: &str) -> ToolRunResult {
+  let command = entry.command.trim().to_string();
+  if command.is_empty() {
+    return ToolRunResult::fail(format!("工具「{}」未填写命令，无法运行", entry.name));
+  }
+  let args: Vec<String> = entry
+    .args_template
+    .iter()
+    .map(|a| a.replace("{{input}}", input))
+    .collect();
+  let env: Vec<(String, String)> = entry.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+  let workdir = entry
+    .workdir
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(str::to_string);
+  let timeout = Duration::from_secs(entry.timeout_secs.clamp(1, 3600));
+  let joined = tokio::task::spawn_blocking(move || {
+    run_cli_blocking(&command, &args, &env, workdir.as_deref(), timeout)
+  })
+  .await;
+  match joined {
+    Ok(result) => result,
+    Err(err) => ToolRunResult::fail(format!("工具运行任务异常: {err}")),
+  }
+}
+
+fn run_cli_blocking(
+  command: &str,
+  args: &[String],
+  env: &[(String, String)],
+  workdir: Option<&str>,
+  timeout: Duration,
+) -> ToolRunResult {
+  use std::io::Read;
+  use std::process::{Command, Stdio};
+  let mut cmd = Command::new(command);
+  cmd
+    .args(args)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+  for (k, v) in env {
+    cmd.env(k, v);
+  }
+  if let Some(dir) = workdir {
+    cmd.current_dir(dir);
+  }
+  let mut child = match cmd.spawn() {
+    Ok(child) => child,
+    Err(err) => {
+      return ToolRunResult::fail(format!(
+        "启动命令「{command}」失败: {err}（请确认已安装且在 PATH 中，或填写绝对路径）"
+      ));
+    }
+  };
+  // Drain pipes on side threads so a chatty child cannot deadlock on a
+  // full pipe buffer while we poll for exit / timeout.
+  let mut out_pipe = child.stdout.take();
+  let out_thread = std::thread::spawn(move || {
+    let mut buf = Vec::new();
+    if let Some(pipe) = out_pipe.as_mut() {
+      let _ = pipe.read_to_end(&mut buf);
+    }
+    buf
+  });
+  let mut err_pipe = child.stderr.take();
+  let err_thread = std::thread::spawn(move || {
+    let mut buf = Vec::new();
+    if let Some(pipe) = err_pipe.as_mut() {
+      let _ = pipe.read_to_end(&mut buf);
+    }
+    buf
+  });
+  let deadline = std::time::Instant::now() + timeout;
+  let status = loop {
+    match child.try_wait() {
+      Ok(Some(status)) => break Some(status),
+      Ok(None) => {
+        if std::time::Instant::now() >= deadline {
+          let _ = child.kill();
+          let _ = child.wait();
+          break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+      }
+      Err(err) => {
+        return ToolRunResult::fail(format!("等待命令「{command}」结束失败: {err}"));
+      }
+    }
+  };
+  let stdout = String::from_utf8_lossy(&out_thread.join().unwrap_or_default()).into_owned();
+  let stderr = String::from_utf8_lossy(&err_thread.join().unwrap_or_default()).into_owned();
+  let mut output = stdout;
+  if !stderr.trim().is_empty() {
+    if !output.is_empty() && !output.ends_with('\n') {
+      output.push('\n');
+    }
+    output.push_str("[stderr]\n");
+    output.push_str(&stderr);
+  }
+  match status {
+    None => ToolRunResult {
+      ok: false,
+      output: truncate_output(output),
+      error: Some(format!("命令超时（{} 秒），已终止", timeout.as_secs())),
+    },
+    Some(status) if status.success() => ToolRunResult {
+      ok: true,
+      output: truncate_output(output),
+      error: None,
+    },
+    Some(status) => ToolRunResult {
+      ok: false,
+      output: truncate_output(output),
+      error: Some(match status.code() {
+        Some(code) => format!("命令退出码 {code}"),
+        None => "命令被信号终止".to_string(),
+      }),
+    },
+  }
+}
+
+#[cfg(desktop)]
+async fn run_mcp_tool(entry: &ToolRegistryEntry, input: &str) -> ToolRunResult {
+  use crate::mcp_bridge::{list_server_tools, DiscoveredMcpBinding, McpClientPool};
+  use crate::storage::{McpServerConfig, McpTransportKind};
+  let transport = match entry.kind {
+    ToolKind::McpHttp => McpTransportKind::Http,
+    _ => McpTransportKind::Stdio,
+  };
+  if transport == McpTransportKind::Stdio && entry.command.trim().is_empty() {
+    return ToolRunResult::fail(format!(
+      "工具「{}」未填写 MCP 启动命令，无法运行（占位条目需先补命令）",
+      entry.name
+    ));
+  }
+  if transport == McpTransportKind::Http && entry.url.trim().is_empty() {
+    return ToolRunResult::fail(format!("工具「{}」未填写 MCP HTTP 地址，无法运行", entry.name));
+  }
+  let cfg = McpServerConfig {
+    id: entry.id.clone(),
+    name: entry.name.clone(),
+    enabled: true,
+    transport,
+    command: entry.command.trim().to_string(),
+    args: entry.args_template.clone(),
+    url: entry.url.trim().to_string(),
+    bearer_token: entry
+      .env
+      .get("BEARER_TOKEN")
+      .cloned()
+      .unwrap_or_default(),
+  };
+  let timeout = Duration::from_secs(entry.timeout_secs.clamp(1, 3600));
+  let trimmed = input.trim();
+  // Input convention: empty = list tools; JSON {"tool": "...", "arguments": {...}}
+  // = call that tool. Anything else is an explicit error, never a guess.
+  let call: Option<(String, Value)> = if trimmed.is_empty() {
+    None
+  } else {
+    match serde_json::from_str::<Value>(trimmed) {
+      Ok(v) => match v.get("tool").and_then(|t| t.as_str()) {
+        Some(tool) if !tool.trim().is_empty() => Some((
+          tool.trim().to_string(),
+          v.get("arguments").cloned().unwrap_or_else(|| json!({})),
+        )),
+        _ => {
+          return ToolRunResult::fail(
+            "MCP 工具输入格式：留空=列出工具；或 JSON {\"tool\":\"工具名\",\"arguments\":{...}} 调用指定工具",
+          );
+        }
+      },
+      Err(_) => {
+        return ToolRunResult::fail(
+          "MCP 工具输入格式：留空=列出工具；或 JSON {\"tool\":\"工具名\",\"arguments\":{...}} 调用指定工具",
+        );
+      }
+    }
+  };
+  let fut = async {
+    match call {
+      None => list_server_tools(&cfg).await.map(|tools| {
+        if tools.is_empty() {
+          "（该 MCP 服务未暴露工具）".to_string()
+        } else {
+          tools
+            .iter()
+            .map(|t| {
+              if t.description.trim().is_empty() {
+                format!("- {}", t.name)
+              } else {
+                format!("- {}：{}", t.name, t.description.trim())
+              }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+        }
+      }),
+      Some((tool, arguments)) => {
+        let pool = McpClientPool::new();
+        let binding = DiscoveredMcpBinding {
+          server: cfg.clone(),
+          remote_name: tool,
+        };
+        pool.call_tool(&binding, arguments).await
+      }
+    }
+  };
+  match tokio::time::timeout(timeout, fut).await {
+    Ok(Ok(output)) => ToolRunResult {
+      ok: true,
+      output: truncate_output(output),
+      error: None,
+    },
+    Ok(Err(err)) => ToolRunResult::fail(err),
+    Err(_) => ToolRunResult::fail(format!("MCP 工具超时（{} 秒）", timeout.as_secs())),
+  }
+}
+
+#[cfg(not(desktop))]
+async fn run_mcp_tool(entry: &ToolRegistryEntry, _input: &str) -> ToolRunResult {
+  ToolRunResult::fail(format!(
+    "工具「{}」是 MCP 类型，仅桌面端可运行（移动端无 mcp_bridge）",
+    entry.name
+  ))
+}
+
+// ---------------------------------------------------------------------------
+// Local gateway: config/pool selection + upstream forwarding HTTP service
+// ---------------------------------------------------------------------------
+
+struct GatewayShared {
+  config: LocalGatewayConfig,
+  upstreams: Vec<GatewayUpstream>,
+}
+
+pub struct LocalGatewayRuntime {
+  shared: Arc<StdMutex<GatewayShared>>,
+  running: AtomicBool,
+  last_error: StdMutex<Option<String>>,
+  total_requests: AtomicU64,
+  pool_cursor: AtomicUsize,
+  stop: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+  handle: tokio::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+  lifecycle: tokio::sync::Mutex<()>,
+}
+
+impl LocalGatewayRuntime {
+  pub fn new(config: LocalGatewayConfig, upstreams: Vec<GatewayUpstream>) -> Arc<Self> {
+    Arc::new(Self {
+      shared: Arc::new(StdMutex::new(GatewayShared { config, upstreams })),
+      running: AtomicBool::new(false),
+      last_error: StdMutex::new(None),
+      total_requests: AtomicU64::new(0),
+      pool_cursor: AtomicUsize::new(0),
+      stop: StdMutex::new(None),
+      handle: tokio::sync::Mutex::new(None),
+      lifecycle: tokio::sync::Mutex::new(()),
+    })
+  }
+
+  fn shared_snapshot(&self) -> (LocalGatewayConfig, Vec<GatewayUpstream>) {
+    match self.shared.lock() {
+      Ok(guard) => (guard.config.clone(), guard.upstreams.clone()),
+      Err(poisoned) => {
+        let guard = poisoned.into_inner();
+        (guard.config.clone(), guard.upstreams.clone())
+      }
+    }
+  }
+
+  pub fn status(&self) -> LocalGatewayStatus {
+    let (config, _upstreams) = self.shared_snapshot();
+    let port = if config.port >= 1024 {
+      config.port
+    } else {
+      crate::storage::default_local_gateway_port()
+    };
+    LocalGatewayStatus {
+      supported: true,
+      enabled: config.enabled,
+      running: self.running.load(Ordering::SeqCst),
+      port,
+      allow_lan: config.allow_lan,
+      api_key: config.api_key.clone(),
+      base_url: format!("http://127.0.0.1:{port}/v1"),
+      // LAN URL enumeration is not implemented; base_url stays loopback.
+      lan_urls: Vec::new(),
+      active_pools: config.pools.iter().filter(|p| p.enabled).count(),
+      total_requests: self.total_requests.load(Ordering::SeqCst),
+      last_error: self.last_error.lock().ok().and_then(|g| g.clone()),
+    }
+  }
+
+  pub fn stop(&self) {
+    if let Ok(mut guard) = self.stop.lock() {
+      if let Some(tx) = guard.take() {
+        let _ = tx.send(());
+      }
+    }
+    self.running.store(false, Ordering::SeqCst);
+  }
+
+  /// Replace config/upstreams and (re)start the listener when enabled.
+  pub async fn sync(self: &Arc<Self>, config: LocalGatewayConfig, upstreams: Vec<GatewayUpstream>) {
+    let _guard = self.lifecycle.lock().await;
+    self.stop();
+    if let Some(prev) = self.handle.lock().await.take() {
+      let _ = tokio::time::timeout(Duration::from_millis(600), prev).await;
+    }
+    if let Ok(mut guard) = self.shared.lock() {
+      guard.config = config.clone();
+      guard.upstreams = upstreams;
+    }
+    if let Ok(mut err) = self.last_error.lock() {
+      *err = None;
+    }
+    if !config.enabled {
+      return;
+    }
+    let port = if config.port >= 1024 {
+      config.port
+    } else {
+      crate::storage::default_local_gateway_port()
+    };
+    let host = if config.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+    let bind_addr = format!("{host}:{port}");
+    let listener = match TcpListener::bind(&bind_addr).await {
+      Ok(listener) => listener,
+      Err(err) => {
+        if let Ok(mut guard) = self.last_error.lock() {
+          *guard = Some(format!("绑定本地网关端口 {bind_addr} 失败: {err}"));
+        }
+        return;
+      }
+    };
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    if let Ok(mut guard) = self.stop.lock() {
+      *guard = Some(stop_tx);
+    }
+    self.running.store(true, Ordering::SeqCst);
+    let runtime = Arc::clone(self);
+    let handle = tauri::async_runtime::spawn(async move {
+      loop {
+        tokio::select! {
+          _ = &mut stop_rx => break,
+          accepted = listener.accept() => {
+            match accepted {
+              Ok((stream, _)) => {
+                let rt = Arc::clone(&runtime);
+                tauri::async_runtime::spawn(async move {
+                  handle_gateway_http(stream, rt).await;
+                });
+              }
+              Err(err) => {
+                if let Ok(mut guard) = runtime.last_error.lock() {
+                  *guard = Some(format!("网关接收连接失败: {err}"));
+                }
+                break;
+              }
+            }
+          }
+        }
+      }
+      runtime.running.store(false, Ordering::SeqCst);
+    });
+    *self.handle.lock().await = Some(handle);
+  }
+
+  /// Pool account selection only (round-robin rotates, failover takes the
+  /// first). Execution never runs on pool accounts; forwarding uses
+  /// upstreams. Returns the selected account key string.
+  pub fn pick_pool_account(&self, pool: &LocalGatewayPool) -> Option<String> {
+    let keys: Vec<&String> = pool
+      .account_keys
+      .iter()
+      .filter(|k| !k.trim().is_empty())
+      .collect();
+    if keys.is_empty() {
+      return None;
+    }
+    let idx = match pool.strategy {
+      GatewayRoutingStrategy::RoundRobin => {
+        self.pool_cursor.fetch_add(1, Ordering::SeqCst) % keys.len()
+      }
+      GatewayRoutingStrategy::Failover => 0,
+    };
+    Some(keys[idx].clone())
+  }
+
+  /// Test a pool: select an account (selection logic only), then verify the
+  /// execution path by sending a minimal chat completion through an enabled
+  /// upstream. Without an enabled upstream this honestly reports failure.
+  pub async fn test_pool(&self, pool_id: &str) -> LocalGatewayPoolTestResult {
+    let started = std::time::Instant::now();
+    let (config, upstreams) = self.shared_snapshot();
+    let Some(pool) = config.pools.iter().find(|p| p.id == pool_id) else {
+      return LocalGatewayPoolTestResult {
+        ok: false,
+        account_label: None,
+        reply_preview: None,
+        latency_ms: 0,
+        error: Some("账号池不存在（可能已被删除）".to_string()),
+      };
+    };
+    let account_label = self.pick_pool_account(pool);
+    if account_label.is_none() {
+      return LocalGatewayPoolTestResult {
+        ok: false,
+        account_label: None,
+        reply_preview: None,
+        latency_ms: started.elapsed().as_millis() as u64,
+        error: Some("账号池未勾选任何账号，无法选号".to_string()),
+      };
+    }
+    let Some(upstream) = upstreams.iter().find(|u| u.enabled && !u.base_url.trim().is_empty())
+    else {
+      return LocalGatewayPoolTestResult {
+        ok: false,
+        account_label,
+        reply_preview: None,
+        latency_ms: started.elapsed().as_millis() as u64,
+        error: Some(
+          "已选号，但执行转发走上游：当前没有启用的网关上游，请先在网关设置中添加上游（baseUrl + modelMap）"
+            .to_string(),
+        ),
+      };
+    };
+    let upstream_model = upstream
+      .model_map
+      .get(&pool.model_alias)
+      .cloned()
+      .or_else(|| upstream.model_map.values().next().cloned())
+      .unwrap_or_else(|| pool.model_alias.clone());
+    let body = json!({
+      "model": upstream_model,
+      "stream": false,
+      "messages": [{ "role": "user", "content": "你好，请简短回复 OK" }],
+    });
+    match forward_chat_completion(upstream, body).await {
+      Ok((status, text)) => {
+        let preview = extract_reply_preview(&text);
+        LocalGatewayPoolTestResult {
+          ok: (200..300).contains(&status),
+          account_label,
+          reply_preview: preview,
+          latency_ms: started.elapsed().as_millis() as u64,
+          error: if (200..300).contains(&status) {
+            None
+          } else {
+            Some(format!("上游返回 HTTP {status}：{}", preview_text(&text, 200)))
+          },
+        }
+      }
+      Err(err) => LocalGatewayPoolTestResult {
+        ok: false,
+        account_label,
+        reply_preview: None,
+        latency_ms: started.elapsed().as_millis() as u64,
+        error: Some(err),
+      },
+    }
+  }
+}
+
+fn preview_text(text: &str, limit: usize) -> String {
+  text.chars().take(limit).collect()
+}
+
+fn extract_reply_preview(body: &str) -> Option<String> {
+  let value: Value = serde_json::from_str(body).ok()?;
+  let content = value
+    .get("choices")?
+    .as_array()?
+    .first()?
+    .get("message")?
+    .get("content")?
+    .as_str()?;
+  Some(preview_text(content.trim(), 200))
+}
+
+async fn forward_chat_completion(
+  upstream: &GatewayUpstream,
+  body: Value,
+) -> Result<(u16, String), String> {
+  let base = upstream.base_url.trim().trim_end_matches('/');
+  let url = format!("{base}/chat/completions");
+  let client = crate::platform::new_reqwest_client_builder()
+    .connect_timeout(Duration::from_secs(10))
+    .timeout(Duration::from_secs(180))
+    .build()
+    .map_err(|e| format!("初始化上游客户端失败: {e}"))?;
+  let mut req = client.post(&url).json(&body);
+  if !upstream.api_key.trim().is_empty() {
+    req = req.bearer_auth(upstream.api_key.trim());
+  }
+  let resp = req
+    .send()
+    .await
+    .map_err(|e| format!("转发到上游「{}」失败: {e}", upstream.name))?;
+  let status = resp.status().as_u16();
+  let text = resp
+    .text()
+    .await
+    .map_err(|e| format!("读取上游「{}」响应失败: {e}", upstream.name))?;
+  Ok((status, text))
+}
+
+/// Resolve a requested model to (upstream, upstream model). Pool aliases
+/// select an account first (selection only), then forward via upstream.
+fn resolve_gateway_route<'a>(
+  runtime: &LocalGatewayRuntime,
+  config: &'a LocalGatewayConfig,
+  upstreams: &'a [GatewayUpstream],
+  model: &str,
+) -> Result<(&'a GatewayUpstream, String), (u16, String)> {
+  let enabled: Vec<&GatewayUpstream> = upstreams
+    .iter()
+    .filter(|u| u.enabled && !u.base_url.trim().is_empty())
+    .collect();
+  // Direct modelMap hit on any enabled upstream.
+  for &upstream in &enabled {
+    if let Some(mapped) = upstream.model_map.get(model) {
+      return Ok((upstream, mapped.clone()));
+    }
+  }
+  // Pool alias: pick account (selection logic), forward via first upstream.
+  if let Some(pool) = config
+    .pools
+    .iter()
+    .find(|p| p.enabled && p.model_alias == model)
+  {
+    let _selected_account = runtime.pick_pool_account(pool);
+    return match enabled.first() {
+      Some(&upstream) => {
+        let mapped = upstream
+          .model_map
+          .values()
+          .next()
+          .cloned()
+          .unwrap_or_else(|| model.to_string());
+        Ok((upstream, mapped))
+      }
+      None => Err((
+        502,
+        "账号池已选号，但执行转发走上游：当前没有启用的网关上游".to_string(),
+      )),
+    };
+  }
+  // Unmapped model with an upstream that has no modelMap: pass through.
+  if let Some(&upstream) = enabled.iter().find(|u| u.model_map.is_empty()) {
+    return Ok((upstream, model.to_string()));
+  }
+  if enabled.is_empty() {
+    return Err((502, "没有启用的网关上游，无法转发".to_string()));
+  }
+  Err((404, format!("模型「{model}」未在任何启用上游的 modelMap 或账号池别名中配置")))
+}
+
+async fn handle_gateway_http(mut stream: TcpStream, runtime: Arc<LocalGatewayRuntime>) {
+  let (req_line, headers, body) = match read_http_request(&mut stream).await {
+    Ok(parts) => parts,
+    Err(_) => return,
+  };
+  let (config, upstreams) = runtime.shared_snapshot();
+  let mut parts = req_line.split_whitespace();
+  let method = parts.next().unwrap_or("");
+  let raw_path = parts.next().unwrap_or("/");
+  let path = raw_path.split('?').next().unwrap_or("/");
+
+  if !config.api_key.trim().is_empty() {
+    let presented = headers
+      .get("authorization")
+      .map(String::as_str)
+      .unwrap_or("")
+      .strip_prefix("Bearer ")
+      .or_else(|| {
+        headers
+          .get("authorization")
+          .map(String::as_str)
+          .unwrap_or("")
+          .strip_prefix("bearer ")
+      })
+      .map(str::trim)
+      .unwrap_or("");
+    if presented != config.api_key.trim() {
+      let _ = write_http_json(
+        &mut stream,
+        401,
+        &json!({ "error": { "message": "unauthorized", "type": "invalid_request_error" } }),
+      )
+      .await;
+      return;
+    }
+  }
+
+  match (method, path) {
+    ("GET", "/") | ("GET", "/health") | ("GET", "/v1") => {
+      let _ = write_http_json(
+        &mut stream,
+        200,
+        &json!({ "ok": true, "server": "diehao-local-gateway" }),
+      )
+      .await;
+    }
+    ("GET", "/v1/models") => {
+      let mut data: Vec<Value> = Vec::new();
+      for upstream in upstreams.iter().filter(|u| u.enabled) {
+        for alias in upstream.model_map.keys() {
+          data.push(json!({
+            "id": alias,
+            "object": "model",
+            "owned_by": if upstream.name.trim().is_empty() { "upstream" } else { upstream.name.trim() },
+          }));
+        }
+      }
+      for pool in config.pools.iter().filter(|p| p.enabled) {
+        if !pool.model_alias.trim().is_empty()
+          && !data.iter().any(|m| m.get("id").and_then(|v| v.as_str()) == Some(pool.model_alias.as_str()))
+        {
+          data.push(json!({
+            "id": pool.model_alias,
+            "object": "model",
+            "owned_by": "local-pool",
+          }));
+        }
+      }
+      let _ = write_http_json(&mut stream, 200, &json!({ "object": "list", "data": data })).await;
+    }
+    ("POST", "/v1/chat/completions") => {
+      runtime.total_requests.fetch_add(1, Ordering::SeqCst);
+      let mut payload: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+          let _ = write_http_json(
+            &mut stream,
+            400,
+            &json!({ "error": { "message": format!("请求 JSON 无效: {err}"), "type": "invalid_request_error" } }),
+          )
+          .await;
+          return;
+        }
+      };
+      let model = payload
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+      if model.is_empty() {
+        let _ = write_http_json(
+          &mut stream,
+          400,
+          &json!({ "error": { "message": "缺少 model", "type": "invalid_request_error" } }),
+        )
+        .await;
+        return;
+      }
+      let (upstream, upstream_model) =
+        match resolve_gateway_route(&runtime, &config, &upstreams, &model) {
+          Ok(route) => route,
+          Err((status, message)) => {
+            let _ = write_http_json(
+              &mut stream,
+              status,
+              &json!({ "error": { "message": message, "type": "gateway_error" } }),
+            )
+            .await;
+            return;
+          }
+        };
+      if let Some(obj) = payload.as_object_mut() {
+        obj.insert("model".to_string(), json!(upstream_model));
+        // Streaming is not implemented; always ask upstream for one JSON body.
+        obj.insert("stream".to_string(), json!(false));
+      }
+      match forward_chat_completion(upstream, payload).await {
+        Ok((status, text)) => {
+          let _ = write_http_raw(&mut stream, status, &text).await;
+        }
+        Err(err) => {
+          let _ = write_http_json(
+            &mut stream,
+            502,
+            &json!({ "error": { "message": err, "type": "gateway_error" } }),
+          )
+          .await;
+        }
+      }
+    }
+    _ => {
+      let _ = write_http_json(
+        &mut stream,
+        404,
+        &json!({ "error": { "message": "not found（支持 GET /v1/models、POST /v1/chat/completions）", "type": "invalid_request_error" } }),
+      )
+      .await;
+    }
+  }
+}
+
+fn status_text(status: u16) -> String {
+  let reason = match status {
+    200 => "OK",
+    400 => "Bad Request",
+    401 => "Unauthorized",
+    403 => "Forbidden",
+    404 => "Not Found",
+    429 => "Too Many Requests",
+    500 => "Internal Server Error",
+    502 => "Bad Gateway",
+    503 => "Service Unavailable",
+    _ => "Status",
+  };
+  format!("{status} {reason}")
+}
+
+async fn write_http_raw(stream: &mut TcpStream, status: u16, body: &str) -> Result<(), std::io::Error> {
+  let header = format!(
+    "HTTP/1.1 {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    status_text(status),
+    body.len()
+  );
+  stream.write_all(header.as_bytes()).await?;
+  stream.write_all(body.as_bytes()).await?;
+  stream.flush().await
+}
+
+async fn write_http_json(
+  stream: &mut TcpStream,
+  status: u16,
+  value: &Value,
+) -> Result<(), std::io::Error> {
+  write_http_raw(stream, status, &value.to_string()).await
+}
+
+/// Minimal HTTP/1.1 request reader (content-length + chunked), modeled on
+/// mcp_bridge::read_http_request.
+async fn read_http_request(
+  stream: &mut TcpStream,
+) -> Result<(String, HashMap<String, String>, Vec<u8>), String> {
+  let mut buf = Vec::with_capacity(4096);
+  let mut tmp = [0u8; 2048];
+  let header_end = loop {
+    if buf.len() > 262_144 {
+      return Err("HTTP 请求头过大".to_string());
+    }
+    let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp))
+      .await
+      .map_err(|_| "读取 HTTP 请求超时".to_string())?
+      .map_err(|e| e.to_string())?;
+    if n == 0 {
+      return Err("连接已关闭".to_string());
+    }
+    buf.extend_from_slice(&tmp[..n]);
+    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+      break pos;
+    }
+  };
+  let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+  let mut lines = head_str.lines();
+  let req_line = lines.next().unwrap_or("").to_string();
+  let mut headers = HashMap::new();
+  for line in lines {
+    if let Some((k, v)) = line.split_once(':') {
+      headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+    }
+  }
+  let is_chunked = headers
+    .get("transfer-encoding")
+    .map(|v| {
+      v.split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+    })
+    .unwrap_or(false);
+  if is_chunked {
+    let mut raw = buf[header_end + 4..].to_vec();
+    let mut decoded = Vec::new();
+    let mut pos = 0usize;
+    loop {
+      while raw[pos..].windows(2).position(|w| w == b"\r\n").is_none() {
+        if raw.len() > 4 * 1024 * 1024 + 65_536 {
+          return Err("请求体过大".to_string());
+        }
+        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp))
+          .await
+          .map_err(|_| "读取 HTTP 请求体超时".to_string())?
+          .map_err(|e| e.to_string())?;
+        if n == 0 {
+          return Err("分块请求体未完整结束".to_string());
+        }
+        raw.extend_from_slice(&tmp[..n]);
+      }
+      let line_rel = raw[pos..].windows(2).position(|w| w == b"\r\n").unwrap();
+      let size_line = String::from_utf8_lossy(&raw[pos..pos + line_rel]);
+      let size_hex = size_line.split(';').next().unwrap_or("").trim();
+      let chunk_len =
+        usize::from_str_radix(size_hex, 16).map_err(|_| "无效的 chunked 长度".to_string())?;
+      pos += line_rel + 2;
+      if chunk_len == 0 {
+        break;
+      }
+      if decoded.len().saturating_add(chunk_len) > 4 * 1024 * 1024 {
+        return Err("请求体过大".to_string());
+      }
+      while raw.len() < pos + chunk_len + 2 {
+        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp))
+          .await
+          .map_err(|_| "读取 HTTP 请求体超时".to_string())?
+          .map_err(|e| e.to_string())?;
+        if n == 0 {
+          return Err("分块请求体被提前关闭".to_string());
+        }
+        raw.extend_from_slice(&tmp[..n]);
+      }
+      decoded.extend_from_slice(&raw[pos..pos + chunk_len]);
+      pos += chunk_len + 2;
+    }
+    return Ok((req_line, headers, decoded));
+  }
+  let content_len: usize = headers
+    .get("content-length")
+    .and_then(|v| v.parse().ok())
+    .unwrap_or(0);
+  if content_len > 4 * 1024 * 1024 {
+    return Err("请求体过大".to_string());
+  }
+  let mut body = buf[header_end + 4..].to_vec();
+  while body.len() < content_len {
+    let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp))
+      .await
+      .map_err(|_| "读取 HTTP 请求体超时".to_string())?
+      .map_err(|e| e.to_string())?;
+    if n == 0 {
+      break;
+    }
+    body.extend_from_slice(&tmp[..n]);
+  }
+  body.truncate(content_len);
+  Ok((req_line, headers, body))
+}

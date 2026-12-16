@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-delete-team-template"
+description = "Enables the delete_team_template command without any pre-configured scope."
+commands.allow = ["delete_team_template"]
+
+[[permission]]
+identifier = "deny-delete-team-template"
+description = "Denies the delete_team_template command without any pre-configured scope."
+commands.deny = ["delete_team_template"]

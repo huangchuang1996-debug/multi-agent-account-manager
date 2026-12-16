@@ -157,59 +157,23 @@ const APP_COMMANDS: &[&str] = &[
   "test_mcp_server",
   "pick_local_attachment_files",
   "stop_group_relay",
+  "save_team_template",
+  "delete_team_template",
+  "save_role_methods",
+  "create_work_order",
+  "set_work_order_status",
+  "update_group_task_card_status",
+  "save_tool_registry_entry",
+  "delete_tool_registry_entry",
+  "run_registry_tool",
+  "save_gateway_upstream",
+  "delete_gateway_upstream",
+  "get_local_gateway_status",
+  "update_local_gateway_config",
+  "test_local_gateway_pool",
 ];
 
-fn inject_local_build_env() {
-  const KEYS: &[&str] = &["DIEHAO_SERVER_URL", "DIEHAO_PRO_PUBLIC_KEY_B64", "MAAM_RELAY_URL"];
-  for key in KEYS {
-    println!("cargo:rerun-if-env-changed={key}");
-  }
-  println!("cargo:rerun-if-changed=src/extensions_local/pro.env");
-  println!("cargo:rerun-if-changed=../.env.local");
-
-  let mut resolved = std::collections::HashMap::<String, String>::new();
-  for env_path in ["src/extensions_local/pro.env", "../.env.local"] {
-    let Ok(raw) = std::fs::read_to_string(env_path) else {
-      continue;
-    };
-    for line in raw.lines() {
-      let trimmed = line.trim();
-      if trimmed.is_empty() || trimmed.starts_with('#') {
-        continue;
-      }
-      let trimmed = trimmed.strip_prefix("export ").map(str::trim).unwrap_or(trimmed);
-      let Some((k, v)) = trimmed.split_once('=') else {
-        continue;
-      };
-      let k = k.trim();
-      if !KEYS.contains(&k) {
-        continue;
-      }
-      let mut val = v.trim();
-      if (val.starts_with('"') && val.ends_with('"')) || (val.starts_with('\'') && val.ends_with('\'')) {
-        if val.len() >= 2 {
-          val = &val[1..val.len() - 1];
-        }
-      }
-      let val = val.trim();
-      if !val.is_empty() {
-        resolved.insert(k.to_string(), val.to_string());
-      }
-    }
-  }
-
-  for key in KEYS {
-    let from_process = std::env::var(key).ok().map(|s| !s.trim().is_empty()).unwrap_or(false);
-    if !from_process {
-      if let Some(val) = resolved.get(*key) {
-        println!("cargo:rustc-env={key}={val}");
-      }
-    }
-  }
-}
-
 fn main() {
-  inject_local_build_env();
   if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
     let out_dir = std::env::var("OUT_DIR").expect("missing OUT_DIR");
     let target = std::env::var("TARGET").expect("missing TARGET");
@@ -232,31 +196,10 @@ fn main() {
     println!("cargo:rustc-link-lib=resolv");
   }
   println!("cargo:rustc-check-cfg=cfg(has_local_extensions)");
-  println!("cargo:rerun-if-changed=src/extensions_local");
-  println!("cargo:rerun-if-changed=src/extensions_local/mod.rs");
-  println!("cargo:rerun-if-changed=src/extensions_local/commands.txt");
 
-  let mut attributes = tauri_build::Attributes::new()
+  // Hardened build: no private/Pro inlined plugin registration.
+  let attributes = tauri_build::Attributes::new()
     .app_manifest(tauri_build::AppManifest::new().commands(APP_COMMANDS));
-
-  if std::path::Path::new("src/extensions_local/mod.rs").exists() {
-    println!("cargo:rustc-cfg=has_local_extensions");
-    if let Ok(raw) = std::fs::read_to_string("src/extensions_local/commands.txt") {
-      let refs: Vec<&'static str> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(|line| -> &'static str { Box::leak(line.to_string().into_boxed_str()) })
-        .collect();
-      if !refs.is_empty() {
-        let leaked: &'static [&'static str] = Box::leak(refs.into_boxed_slice());
-        attributes = attributes.plugin(
-          "pro",
-          tauri_build::InlinedPlugin::new().commands(leaked),
-        );
-      }
-    }
-  }
 
   tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }

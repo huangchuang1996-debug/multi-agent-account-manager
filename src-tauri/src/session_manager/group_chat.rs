@@ -936,6 +936,7 @@ impl SessionManager {
   #[cfg(desktop)]
   pub fn shutdown_local_services(&self) {
     self.local_mcp.stop();
+    self.local_gateway.stop();
   }
 
   #[cfg(desktop)]
@@ -4099,6 +4100,26 @@ impl SessionManager {
       .map(|mr| mr.work_note.trim())
       .filter(|s| !s.is_empty());
 
+    // PRISM role-method injection: per-turn selection by the user's
+    // message when the member role carries [prism-role:X] and the
+    // setting is on. Appended in both sys_sections assemblies below,
+    // regardless of full-sync state, so selection follows each query.
+    let method_section: Option<String> =
+      if locked.store.settings.role_method_injection_enabled {
+        my_role
+          .and_then(crate::prism_team::parse_prism_role)
+          .and_then(|role_id| {
+            crate::prism_team::method_section(
+              &clean_question,
+              &role_id,
+              &locked.store.role_methods,
+              5,
+            )
+          })
+      } else {
+        None
+      };
+
     if is_webview_parallel {
       let mut sys_sections: Vec<String> = Vec::new();
       if needs_full_sync {
@@ -4153,6 +4174,9 @@ impl SessionManager {
             sys_sections.push(format!("回答要求：\n{}", skill_lines.join("\n")));
           }
         }
+      }
+      if let Some(ref ms) = method_section {
+        sys_sections.push(ms.clone());
       }
       if let Some(ref ns) = note_section {
         sys_sections.push(ns.clone());
@@ -4342,6 +4366,9 @@ impl SessionManager {
       }
     } else if has_shared_ctx || !enabled_skills.is_empty() || my_role.is_some() || my_work_note.is_some() {
       sys_sections.push("（请继续遵循本会话已提供的背景资料与输出规范）".to_string());
+    }
+    if let Some(ms) = method_section {
+      sys_sections.push(ms);
     }
 
     if !is_commander_stage {

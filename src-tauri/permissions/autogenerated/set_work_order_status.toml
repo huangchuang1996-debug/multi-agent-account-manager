@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-work-order-status"
+description = "Enables the set_work_order_status command without any pre-configured scope."
+commands.allow = ["set_work_order_status"]
+
+[[permission]]
+identifier = "deny-set-work-order-status"
+description = "Denies the set_work_order_status command without any pre-configured scope."
+commands.deny = ["set_work_order_status"]

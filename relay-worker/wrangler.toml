@@ -2,9 +2,9 @@ name = "maam-sync-relay"
 main = "src/index.js"
 compatibility_date = "2026-01-01"
 
-routes = [
-  { pattern = "sync.ldjx7.qzz.io", custom_domain = true }
-]
+# Hardened build: no author domain bound. Set your own route/domain here
+# when self-hosting, e.g.:
+# routes = [{ pattern = "relay.example.com", custom_domain = true }]
 
 [[durable_objects.bindings]]
 name = "RELAY_DROPS"

@@ -73,6 +73,7 @@ mod group_chat;
 mod group_execution;
 mod media_cache;
 mod notes_desktop_tools;
+mod prism_team;
 mod webview_lifecycle;
 
 #[cfg(test)]
@@ -152,6 +153,16 @@ pub struct ManagerSnapshot {
   pub remote_control_sync_allowed: bool,
   #[serde(default)]
   pub cloud_account: crate::storage::CloudAccountSnapshot,
+  #[serde(default)]
+  pub team_templates: Vec<crate::storage::TeamTemplate>,
+  #[serde(default)]
+  pub role_methods: Vec<crate::storage::RoleMethod>,
+  #[serde(default)]
+  pub work_orders: Vec<crate::storage::WorkOrder>,
+  #[serde(default)]
+  pub tool_registry: Vec<crate::storage::ToolRegistryEntry>,
+  #[serde(default)]
+  pub gateway_upstreams: Vec<crate::storage::GatewayUpstream>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1026,6 +1037,7 @@ pub struct SessionManager {
   #[cfg_attr(not(has_local_extensions), allow(dead_code))]
   pub(crate) im_channels: Arc<crate::im_channel::ImChannelRuntime>,
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
+  pub(crate) local_gateway: Arc<crate::prism_team::LocalGatewayRuntime>,
   group_stop_versions: std::sync::Mutex<HashMap<String, u64>>,
   pub(crate) inner: Mutex<InnerState>,
 }
@@ -1033,7 +1045,7 @@ pub struct SessionManager {
 impl SessionManager {
   pub fn new(app_data_dir: PathBuf) -> Self {
     let mut loaded = load_or_migrate_store(&app_data_dir.join("accounts.json"));
-    let mut startup_store_dirty = false;
+    let mut startup_store_dirty = crate::prism_team::ensure_prism_defaults(&mut loaded.store);
     let prev_device_id = loaded.store.settings.webdav.sync_device_id.clone();
     let _local_device_id = loaded.store.settings.webdav.ensure_device_id();
     if loaded.store.settings.webdav.sync_device_id != prev_device_id {
@@ -1104,6 +1116,10 @@ impl SessionManager {
     #[cfg(desktop)]
     let im_channels = crate::im_channel::ImChannelRuntime::new();
     let self_hosted_rt = crate::self_hosted_sync::SelfHostedRealtimeRuntime::new();
+    let local_gateway = crate::prism_team::LocalGatewayRuntime::new(
+      loaded.store.settings.local_gateway.clone(),
+      loaded.store.gateway_upstreams.clone(),
+    );
 
     Self {
       current_seq: Arc::new(AtomicU64::new(1)),
@@ -1156,6 +1172,7 @@ impl SessionManager {
       #[cfg(desktop)]
       im_channels,
       self_hosted_rt,
+      local_gateway,
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
       inner: Mutex::new(InnerState {
         storage: loaded.storage,
@@ -2156,6 +2173,11 @@ impl SessionManager {
         .store
         .cloud_account
         .to_snapshot(crate::self_hosted_sync::official_server_url().as_deref()),
+      team_templates: locked.store.team_templates.clone(),
+      role_methods: locked.store.role_methods.clone(),
+      work_orders: locked.store.work_orders.clone(),
+      tool_registry: locked.store.tool_registry.clone(),
+      gateway_upstreams: locked.store.gateway_upstreams.clone(),
       remote_hosts: if crate::extensions::is_remote_control_sync_allowed(
         &locked.store.settings.webdav.url,
       ) {
@@ -2626,6 +2648,18 @@ impl SessionManager {
             .local_mcp
             .sync_with_config(Arc::clone(self), local_mcp_cfg)
             .await;
+        }
+      }
+      {
+        let (gateway_cfg, gateway_upstreams) = {
+          let locked = self.inner.lock().await;
+          (
+            locked.store.settings.local_gateway.clone(),
+            locked.store.gateway_upstreams.clone(),
+          )
+        };
+        if gateway_cfg.enabled {
+          self.local_gateway.sync(gateway_cfg, gateway_upstreams).await;
         }
       }
       {

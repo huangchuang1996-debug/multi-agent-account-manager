@@ -9,15 +9,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
 
-const RAW_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
-  Some(v) => v,
-  None => "",
-};
+// Hardened build: no author server and no Pro adapter-signing key are
+// baked in; remote site-adapter sync stays disabled.
+const RAW_SERVER_URL: &str = "";
 
-const PRO_PUBLIC_KEY_B64: &str = match option_env!("DIEHAO_PRO_PUBLIC_KEY_B64") {
-  Some(v) => v,
-  None => "",
-};
+const ADAPTER_PUBLIC_KEY_B64: &str = "";
 
 const ADAPTER_SIGN_PREFIX: &str = "DHADP1";
 
@@ -412,7 +408,7 @@ pub async fn sync_remote_adapters(app_data_dir: PathBuf) {
   let Some(base_url) = server_base_url() else {
     return;
   };
-  let key_b64 = PRO_PUBLIC_KEY_B64.trim();
+  let key_b64 = ADAPTER_PUBLIC_KEY_B64.trim();
   if key_b64.is_empty() {
     return;
   }
@@ -523,7 +519,7 @@ fn load_effective_adapters_with_key(app_data_dir: &Path, key_b64: &str) -> Vec<S
 }
 
 pub fn load_effective_adapters(app_data_dir: &Path) -> Vec<SiteAdapterConfig> {
-  load_effective_adapters_with_key(app_data_dir, PRO_PUBLIC_KEY_B64)
+  load_effective_adapters_with_key(app_data_dir, ADAPTER_PUBLIC_KEY_B64)
 }
 
 fn host_matches_pattern(host: &str, pattern: &str) -> bool {

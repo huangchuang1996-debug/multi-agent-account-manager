@@ -739,7 +739,7 @@ pub struct AppSettings {
   pub ui_zoom_percent: u16,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub download_directory: Option<PathBuf>,
-  #[serde(default)]
+  #[serde(default = "default_true")]
   pub auto_approve: bool,
   #[serde(default)]
   pub isolate_same_proxy_keep_alive: bool,
@@ -793,6 +793,8 @@ pub struct AppSettings {
   pub translation_secondary_lang: String,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub translation_muse_uuids: Vec<String>,
+  #[serde(default = "default_true")]
+  pub role_method_injection_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -802,7 +804,7 @@ impl Default for AppSettings {
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
       download_directory: None,
-      auto_approve: false,
+      auto_approve: true,
       isolate_same_proxy_keep_alive: false,
       max_warm_desktop_views: default_max_warm_desktop_views(),
       idle_reclaim_mins: default_idle_reclaim_mins(),
@@ -829,6 +831,7 @@ impl Default for AppSettings {
       translation_target_lang: default_translation_target_lang(),
       translation_secondary_lang: default_translation_secondary_lang(),
       translation_muse_uuids: Vec::new(),
+      role_method_injection_enabled: true,
     }
   }
 }
@@ -1038,6 +1041,8 @@ pub enum GroupTaskCardStatus {
   InProgress,
   Blocked,
   Done,
+  Paused,
+  Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1116,6 +1121,164 @@ pub struct GroupRelayTemplate {
   pub created_at_ms: u64,
   #[serde(default)]
   pub updated_at_ms: u64,
+}
+
+
+// ---- PRISM team (Top3+四项): templates / role methods / work orders /
+// tool registry / gateway upstreams. Field names are contract-fixed
+// (camelCase on the wire, shared with the frontend).
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamRoleSlot {
+  pub role_id: String,
+  #[serde(default)]
+  pub name: String,
+  #[serde(default)]
+  pub title: String,
+}
+
+fn default_team_workflow_mode() -> String {
+  "commander".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamTemplate {
+  pub id: String,
+  #[serde(default)]
+  pub name: String,
+  #[serde(default)]
+  pub roles: Vec<TeamRoleSlot>,
+  #[serde(default = "default_team_workflow_mode")]
+  pub workflow_mode: String,
+  #[serde(default)]
+  pub created_at_ms: u64,
+  #[serde(default)]
+  pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleMethod {
+  pub role_id: String,
+  pub id: String,
+  #[serde(default)]
+  pub name: String,
+  #[serde(default)]
+  pub action: String,
+  #[serde(default = "default_true")]
+  pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkOrderStatus {
+  #[default]
+  Pending,
+  InProgress,
+  Paused,
+  Done,
+  Failed,
+}
+
+impl WorkOrderStatus {
+  pub fn is_active(self) -> bool {
+    matches!(self, Self::Pending | Self::InProgress | Self::Paused)
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkOrderSourceKind {
+  #[default]
+  Group,
+  Direct,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkOrder {
+  pub id: String,
+  #[serde(default)]
+  pub dedupe_key: String,
+  #[serde(default)]
+  pub title: String,
+  #[serde(default)]
+  pub content: String,
+  #[serde(default)]
+  pub source_kind: WorkOrderSourceKind,
+  #[serde(default)]
+  pub group_id: Option<String>,
+  #[serde(default)]
+  pub account: Option<AccountKey>,
+  #[serde(default)]
+  pub status: WorkOrderStatus,
+  #[serde(default)]
+  pub workflow_mode: Option<String>,
+  #[serde(default)]
+  pub root_msg_id: Option<String>,
+  #[serde(default)]
+  pub last_error: Option<String>,
+  #[serde(default)]
+  pub created_at_ms: u64,
+  #[serde(default)]
+  pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolKind {
+  McpStdio,
+  McpHttp,
+  #[default]
+  Cli,
+}
+
+fn default_tool_timeout_secs() -> u64 {
+  120
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolRegistryEntry {
+  pub id: String,
+  #[serde(default)]
+  pub name: String,
+  #[serde(default)]
+  pub kind: ToolKind,
+  #[serde(default)]
+  pub command: String,
+  #[serde(default)]
+  pub args_template: Vec<String>,
+  #[serde(default)]
+  pub url: String,
+  #[serde(default)]
+  pub workdir: Option<String>,
+  #[serde(default)]
+  pub env: BTreeMap<String, String>,
+  #[serde(default = "default_tool_timeout_secs")]
+  pub timeout_secs: u64,
+  #[serde(default = "default_true")]
+  pub enabled: bool,
+  #[serde(default)]
+  pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayUpstream {
+  pub id: String,
+  #[serde(default)]
+  pub name: String,
+  #[serde(default)]
+  pub base_url: String,
+  #[serde(default)]
+  pub api_key: String,
+  #[serde(default)]
+  pub model_map: BTreeMap<String, String>,
+  #[serde(default = "default_true")]
+  pub enabled: bool,
 }
 
 fn default_stall_mins() -> u32 {
@@ -1736,6 +1899,16 @@ pub struct AccountsStoreFile {
   pub cloud_account: CloudAccountSession,
   #[serde(default)]
   pub settings: AppSettings,
+  #[serde(default = "crate::prism_team::default_team_templates")]
+  pub team_templates: Vec<TeamTemplate>,
+  #[serde(default = "crate::prism_team::default_role_methods")]
+  pub role_methods: Vec<RoleMethod>,
+  #[serde(default)]
+  pub work_orders: Vec<WorkOrder>,
+  #[serde(default = "crate::prism_team::default_tool_registry")]
+  pub tool_registry: Vec<ToolRegistryEntry>,
+  #[serde(default)]
+  pub gateway_upstreams: Vec<GatewayUpstream>,
 }
 
 impl Default for AccountsStoreFile {
@@ -1754,6 +1927,11 @@ impl Default for AccountsStoreFile {
       notes: Vec::new(),
       cloud_account: CloudAccountSession::default(),
       settings: AppSettings::default(),
+      team_templates: crate::prism_team::default_team_templates(),
+      role_methods: crate::prism_team::default_role_methods(),
+      work_orders: Vec::new(),
+      tool_registry: crate::prism_team::default_tool_registry(),
+      gateway_upstreams: Vec::new(),
     }
   }
 }
@@ -3449,6 +3627,30 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
     notes.truncate(500);
   }
 
+  let team_templates = root
+    .get("teamTemplates")
+    .and_then(|v| serde_json::from_value::<Vec<TeamTemplate>>(v.clone()).ok())
+    .filter(|v| !v.is_empty())
+    .unwrap_or_else(crate::prism_team::default_team_templates);
+  let role_methods = root
+    .get("roleMethods")
+    .and_then(|v| serde_json::from_value::<Vec<RoleMethod>>(v.clone()).ok())
+    .filter(|v| !v.is_empty())
+    .unwrap_or_else(crate::prism_team::default_role_methods);
+  let work_orders = root
+    .get("workOrders")
+    .and_then(|v| serde_json::from_value::<Vec<WorkOrder>>(v.clone()).ok())
+    .unwrap_or_default();
+  let tool_registry = root
+    .get("toolRegistry")
+    .and_then(|v| serde_json::from_value::<Vec<ToolRegistryEntry>>(v.clone()).ok())
+    .filter(|v| !v.is_empty())
+    .unwrap_or_else(crate::prism_team::default_tool_registry);
+  let gateway_upstreams = root
+    .get("gatewayUpstreams")
+    .and_then(|v| serde_json::from_value::<Vec<GatewayUpstream>>(v.clone()).ok())
+    .unwrap_or_default();
+
   Ok((
     AccountsStoreFile {
       version: STORE_VERSION,
@@ -3464,6 +3666,11 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       notes,
       cloud_account: CloudAccountSession::default(),
       settings,
+      team_templates,
+      role_methods,
+      work_orders,
+      tool_registry,
+      gateway_upstreams,
     },
     dirty,
   ))
@@ -3974,7 +4181,7 @@ mod tests {
     assert_eq!(roundtrip.external_agents, store.external_agents);
     assert_eq!(roundtrip.group_chats[0].workflow_mode, GroupWorkflowMode::Review);
     assert_eq!(roundtrip.group_chats[0].thread_bindings, g.thread_bindings);
-    assert!(!roundtrip.settings.auto_approve);
+    assert!(roundtrip.settings.auto_approve);
 
     let with_auto = serde_json::json!({
       "version": 1,

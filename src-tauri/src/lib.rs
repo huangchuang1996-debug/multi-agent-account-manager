@@ -11,6 +11,7 @@ mod im_channel;
 mod mcp_bridge;
 mod note_agent;
 mod platform;
+mod prism_team;
 mod protocol_client;
 mod protocol_cue;
 mod protocol_dot;
@@ -34,10 +35,12 @@ use session_manager::{
 };
 use site_adapters::SiteAdaptersSnapshot;
 use storage::{
-  AccountKey, BrowserBridgeStatus, ComputerUseSettings, ExternalAgentKind,
-  GroupMemberRole, GroupSharedSkill, GroupWorkflowMode, ImChannelConfig, ImChannelRuntimeStatus,
-  ImWechatQrPollResult, ImWechatQrStartResult, LocalMcpStatus, McpServerConfig, McpToolTestResult,
-  SubscriptionNode,
+  AccountKey, BrowserBridgeStatus, ComputerUseSettings, ExternalAgentKind, GatewayUpstream,
+  GroupMemberRole, GroupSharedSkill, GroupTaskCardStatus, GroupWorkflowMode, ImChannelConfig,
+  ImChannelRuntimeStatus, ImWechatQrPollResult, ImWechatQrStartResult, LocalGatewayConfig,
+  LocalGatewayPoolTestResult, LocalGatewayStatus, LocalMcpStatus, McpServerConfig,
+  McpToolTestResult, RoleMethod, SubscriptionNode, TeamTemplate, ToolRegistryEntry,
+  WorkOrderSourceKind, WorkOrderStatus,
 };
 use sync_bundle::{
   CloudSyncConfigQrResult, CloudSyncPushResult, CloudSyncRequestConfig, CloudSyncTestResult,
@@ -1300,6 +1303,7 @@ async fn update_app_settings(
   translation_target_lang: Option<String>,
   translation_secondary_lang: Option<String>,
   translation_muse_uuids: Option<Vec<String>>,
+  role_method_injection_enabled: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改应用设置".to_string());
@@ -1329,6 +1333,7 @@ async fn update_app_settings(
       translation_target_lang,
       translation_secondary_lang,
       translation_muse_uuids,
+      role_method_injection_enabled,
     )
     .await
 }
@@ -3013,6 +3018,194 @@ fn try_forward_cue_callback_from_cli() -> bool {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+// ---- PRISM team commands (Top3+四项, native; gateway/task-card commands
+// replace plugin:pro with the same call shapes the frontend already uses)
+
+fn require_manager_webview(webview: &tauri::Webview) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以执行此操作".to_string());
+  }
+  Ok(())
+}
+
+#[tauri::command]
+async fn save_team_template(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  template: TeamTemplate,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.save_team_template(&app, template).await
+}
+
+#[tauri::command]
+async fn delete_team_template(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.delete_team_template(&app, &id).await
+}
+
+#[tauri::command]
+async fn save_role_methods(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  methods: Vec<RoleMethod>,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.save_role_methods(&app, methods).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn create_work_order(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  title: String,
+  content: String,
+  source_kind: WorkOrderSourceKind,
+  group_id: Option<String>,
+  account: Option<AccountKey>,
+  workflow_mode: Option<String>,
+  root_msg_id: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr
+    .create_work_order(
+      &app,
+      title,
+      content,
+      source_kind,
+      group_id,
+      account,
+      workflow_mode,
+      root_msg_id,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn set_work_order_status(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+  status: WorkOrderStatus,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.set_work_order_status(&app, &id, status).await
+}
+
+#[tauri::command]
+async fn update_group_task_card_status(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  card_id: String,
+  status: GroupTaskCardStatus,
+  owner: Option<AccountKey>,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr
+    .update_group_task_card_status(&app, &group_id, &card_id, status, owner)
+    .await
+}
+
+#[tauri::command]
+async fn save_tool_registry_entry(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  entry: ToolRegistryEntry,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.save_tool_registry_entry(&app, entry).await
+}
+
+#[tauri::command]
+async fn delete_tool_registry_entry(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.delete_tool_registry_entry(&app, &id).await
+}
+
+#[tauri::command]
+async fn run_registry_tool(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+  input: String,
+) -> Result<prism_team::ToolRunResult, String> {
+  require_manager_webview(&webview)?;
+  Ok(mgr.run_registry_tool(&id, &input).await)
+}
+
+#[tauri::command]
+async fn save_gateway_upstream(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  upstream: GatewayUpstream,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.save_gateway_upstream(&app, upstream).await
+}
+
+#[tauri::command]
+async fn delete_gateway_upstream(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.delete_gateway_upstream(&app, &id).await
+}
+
+#[tauri::command]
+async fn get_local_gateway_status(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<LocalGatewayStatus, String> {
+  require_manager_webview(&webview)?;
+  Ok(mgr.get_local_gateway_status().await)
+}
+
+#[tauri::command]
+async fn update_local_gateway_config(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  config: LocalGatewayConfig,
+  regenerate_key: Option<bool>,
+) -> Result<LocalGatewayStatus, String> {
+  require_manager_webview(&webview)?;
+  mgr
+    .update_local_gateway_config(&app, config, regenerate_key.unwrap_or(false))
+    .await
+}
+
+#[tauri::command]
+async fn test_local_gateway_pool(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  pool_id: String,
+) -> Result<LocalGatewayPoolTestResult, String> {
+  require_manager_webview(&webview)?;
+  Ok(mgr.test_local_gateway_pool(&pool_id).await)
+}
+
 pub fn run() {
   #[cfg(desktop)]
   if try_forward_cue_callback_from_cli() {
@@ -3093,8 +3286,8 @@ pub fn run() {
 
         let main_window_builder = tauri::window::WindowBuilder::new(app, "main")
           .title(APP_TITLE)
-          .inner_size(1240.0, 800.0)
-          .min_inner_size(760.0, 520.0);
+          .inner_size(1440.0, 900.0)
+          .min_inner_size(1180.0, 700.0);
         #[cfg(target_os = "macos")]
         let main_window_builder = main_window_builder
           .title_bar_style(tauri::TitleBarStyle::Overlay)
@@ -3402,6 +3595,20 @@ pub fn run() {
       delete_im_channel,
       start_wechat_ilink_qr_login,
       poll_wechat_ilink_qr_login,
+      save_team_template,
+      delete_team_template,
+      save_role_methods,
+      create_work_order,
+      set_work_order_status,
+      update_group_task_card_status,
+      save_tool_registry_entry,
+      delete_tool_registry_entry,
+      run_registry_tool,
+      save_gateway_upstream,
+      delete_gateway_upstream,
+      get_local_gateway_status,
+      update_local_gateway_config,
+      test_local_gateway_pool,
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")

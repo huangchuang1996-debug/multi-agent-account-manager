@@ -338,6 +338,7 @@ export interface AppSettings {
   translationTargetLang?: string;
   translationSecondaryLang?: string;
   translationMuseUuids?: string[];
+  roleMethodInjectionEnabled?: boolean;
 }
 
 export type AppearanceDensity = "comfortable" | "compact";
@@ -474,7 +475,7 @@ export interface GroupMemberRole {
   workNoteUpdatedAtMs?: number;
 }
 
-export type GroupTaskCardStatus = "todo" | "in_progress" | "blocked" | "done";
+export type GroupTaskCardStatus = "todo" | "in_progress" | "blocked" | "done" | "paused" | "failed";
 
 export interface TaskDeliverable {
   id: string;
@@ -815,6 +816,11 @@ export interface ManagerSnapshot {
   remoteHosts?: RemoteHostPresence[];
   remoteControlSyncAllowed?: boolean;
   cloudAccount?: CloudAccountSnapshot;
+  teamTemplates?: TeamTemplate[];
+  roleMethods?: RoleMethod[];
+  workOrders?: WorkOrder[];
+  toolRegistry?: ToolRegistryEntry[];
+  gatewayUpstreams?: GatewayUpstream[];
 }
 
 export interface UpdateCheckResult {
@@ -938,4 +944,77 @@ export interface CommunityQrInfo {
   githubUrl: string;
   updatedAt: string | null;
   source: string;
+}
+
+// ---- Top3+四项（折光团队/工单/工具注册表/网关上游，契约 top3-contract.md） ----
+export interface TeamRoleSlot {
+  roleId: string;
+  name: string;
+  title: string;
+}
+
+export interface TeamTemplate {
+  id: string;
+  name: string;
+  roles: TeamRoleSlot[];
+  workflowMode: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface RoleMethod {
+  roleId: string;
+  id: string;
+  name: string;
+  action: string;
+  enabled: boolean;
+}
+
+export type WorkOrderStatus = "pending" | "in_progress" | "paused" | "done" | "failed";
+
+export interface WorkOrder {
+  id: string;
+  dedupeKey: string;
+  title: string;
+  content: string;
+  sourceKind: "group" | "direct";
+  groupId: string | null;
+  account: AccountKey | null;
+  status: WorkOrderStatus;
+  workflowMode: string | null;
+  rootMsgId: string | null;
+  lastError: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export type ToolKind = "mcp_stdio" | "mcp_http" | "cli";
+
+export interface ToolRegistryEntry {
+  id: string;
+  name: string;
+  kind: ToolKind;
+  command: string;
+  argsTemplate: string[];
+  url: string;
+  workdir: string | null;
+  env: Record<string, string>;
+  timeoutSecs: number;
+  enabled: boolean;
+  note: string;
+}
+
+export interface GatewayUpstream {
+  id: string;
+  name: string;
+  baseUrl: string;
+  apiKey: string;
+  modelMap: Record<string, string>;
+  enabled: boolean;
+}
+
+export interface RunRegistryToolResult {
+  ok: boolean;
+  output: string;
+  error: string | null;
 }

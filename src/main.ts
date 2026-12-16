@@ -18,6 +18,7 @@ function localizeAccountAlias(alias: string | null | undefined): string {
   return clean === "已登录账号" ? t("已登录账号") : (alias ?? "");
 }
 import "./styles.css";
+import "./prism-ui.css";
 import {
   attachLiquidLens,
   animateModalMorphClose,
@@ -37,6 +38,25 @@ import {
   type DesktopExtensionTab,
   type ExtensionUnreadTarget,
 } from "./extensions";
+import {
+  bindPrismEvents,
+  prismReplyState,
+  prismScopeKey,
+  renderGatewayUpstreams,
+  renderPrismDrawerInfo,
+  renderTeamTemplateSection,
+  renderToolRegistryTab,
+  renderWorkOrderBoard,
+  ScopeGuard,
+  type PrismCtx,
+} from "./prism-team";
+import {
+  bindPrismUiEvents,
+  isPrismPage,
+  prismPageTitle,
+  renderPrismPage,
+  renderPrismSidebar,
+} from "./prism-ui";
 import type {
   AccountKey,
   AccountRecord,
@@ -434,7 +454,7 @@ type ModalMode =
     }
   | {
       kind: "brain";
-      tab: "model" | "computer" | "mcp" | "gateway";
+      tab: "model" | "computer" | "mcp" | "gateway" | "tools" | "workorders";
       nameDraft: string;
       baseUrlDraft: string;
       apiKeyDraft: string;
@@ -2911,7 +2931,7 @@ function setChatPlatformFilter(next: string): void {
 
 const mobileCollapsedGroups = new Set<string>(loadStringSetStorage(MOBILE_COLLAPSED_GROUPS_KEY));
 type DesktopTab = "chats" | "contacts" | "pools" | "notes" | (string & {});
-let desktopTab: DesktopTab = "chats";
+let desktopTab: DesktopTab = "prism-home";
 let desktopSearchQuery = "";
 let desktopQuickMenuOpen = false;
 let desktopDrawerOpen = false;
@@ -3253,6 +3273,7 @@ function syncDesktopOverlayActive(): void {
     modal.kind !== "none" ||
     hasActiveExtensionModal() ||
     Boolean(findDesktopExtensionTab(desktopTab)?.hidesNativeWebview) ||
+    isPrismPage(desktopTab) ||
     !isDesktopSplitLeftVisible();
   if (lastSyncedDesktopOverlayActive === shouldHide) return;
   lastSyncedDesktopOverlayActive = shouldHide;
@@ -4129,6 +4150,9 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
   `;
 }
 
+// 旧图标栏保留作回退参考，折光侧栏为定版导航（见 prism-ui.ts）
+void renderDesktopLeftRail;
+
 function renderDesktopSplitRightRail(
   _state: ManagerSnapshot,
   socialExtTab: DesktopExtensionTab,
@@ -4256,17 +4280,15 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
     <header class="glass-topbar" data-wx-drag="1">
       <div class="glass-topbar-left" data-wx-drag="1">
         ${renderAppLogoSvg("glass-topbar-brand-img")}
-        <span class="glass-topbar-title">${tHtml("叠号")}</span>
+        <span class="glass-topbar-title">${escapeHtml(prismPageTitle(desktopTab))}</span>
         <div class="lg-topbar-nav-chips">
-          <button class="lg-topbar-chip ${desktopTab === "contacts" ? "active" : ""}" data-desktop-tab="contacts" type="button">${tHtml("通讯录")}</button>
-          <button class="lg-topbar-chip ${desktopTab === "pools" ? "active" : ""}" data-desktop-tab="pools" type="button">${tHtml("代理池")}</button>
-          <button class="lg-topbar-chip ${desktopTab === "notes" ? "active" : ""}" data-desktop-tab="notes" type="button">${tHtml("笔记本")}</button>
           ${extTabsHtml}
           ${splitModeControlHtml}
         </div>
         ${remoteCount > 0 ? `<span class="wx-stage-route-pill">💻 ${remoteCount}</span>` : ""}
       </div>
       <div class="glass-topbar-right">
+        <button id="topbar-model-btn" class="lg-topbar-chip" title="${tHtml("切换模型来源（Muse 成员 / 自配模型）")}" type="button">${tHtml("模型")} <b>${(() => { const a = state.accounts.find((x) => state.activeAccount && x.providerId === state.activeAccount.providerId && x.uuid === state.activeAccount.uuid); return a ? escapeHtml(a.alias) + (a.quotaPercent != null ? ` · ${Math.round(a.quotaPercent)}%` : "") : tHtml("Muse 成员"); })()}</b></button>
         <button id="glass-cmd-palette-btn" class="glass-cmd-pill" title="${tHtml("打开快速命令与搜索")}" type="button">
           <span>${tHtml("命令")}</span>
           <span class="glass-cmd-kbd">${kbdText}</span>
@@ -5277,6 +5299,8 @@ function renderDesktopDetailDrawer(
                 <option value="in_progress" ${card.status === "in_progress" ? "selected" : ""}>${tHtml("进行中")}</option>
                 <option value="blocked" ${card.status === "blocked" ? "selected" : ""}>${tHtml("卡住")}</option>
                 <option value="done" ${card.status === "done" ? "selected" : ""}>${tHtml("已完成")}</option>
+                <option value="paused" ${card.status === "paused" ? "selected" : ""}>${tHtml("已暂停")}</option>
+                <option value="failed" ${card.status === "failed" ? "selected" : ""}>${tHtml("失败")}</option>
               </select>
             </div>
             <div class="wx-task-card-meta">
@@ -5306,6 +5330,7 @@ function renderDesktopDetailDrawer(
             <div class="wx-drawer-kv"><span>${tHtml("成员数量")}</span><strong>${tHtml("{0} 个", group.members.length)}</strong></div>
             ${hasProExtensions() ? `<div class="wx-drawer-kv"><span>${tHtml("进行中任务")}</span><strong>${tHtml("{0} / {1}", activeCardCount, cards.length)}</strong></div>` : ""}
             <div class="wx-drawer-kv"><span>${tHtml("共享技能")}</span><strong>${tHtml("{0} 启用", group.sharedSkills.filter((s) => s.enabled).length)}</strong></div>
+            ${renderPrismDrawerInfo(state, group)}
           </div>
           ${hasProExtensions() ? `
           <div class="wx-drawer-section-head">
@@ -5331,6 +5356,8 @@ function renderDesktopDetailDrawer(
             <button class="mini-btn ${groupTaskFilter === "in_progress" ? "primary-text" : ""}" data-task-filter="in_progress" type="button">${tHtml("进行中")}</button>
             <button class="mini-btn ${groupTaskFilter === "blocked" ? "primary-text" : ""}" data-task-filter="blocked" type="button">${tHtml("卡住")}</button>
             <button class="mini-btn ${groupTaskFilter === "done" ? "primary-text" : ""}" data-task-filter="done" type="button">${tHtml("已完成")}</button>
+            <button class="mini-btn ${groupTaskFilter === "paused" ? "primary-text" : ""}" data-task-filter="paused" type="button">${tHtml("已暂停")}</button>
+            <button class="mini-btn ${groupTaskFilter === "failed" ? "primary-text" : ""}" data-task-filter="failed" type="button">${tHtml("失败")}</button>
           </div>
           <div class="wx-task-cards-list">${taskCardsHtml || `<div class="modal-hint" style="margin:4px 0;">${tHtml("暂无任务卡（A2A 接力发送时自动建卡）")}</div>`}</div>
           ` : ""}
@@ -6937,21 +6964,6 @@ async function runCheckForUpdates(silent: boolean): Promise<void> {
   }
 }
 
-async function maybeAutoCheckForUpdates(): Promise<void> {
-  if (updateState.checking || updateState.installing) return;
-  const now = Date.now();
-  if (updateState.lastCheckedAt === 0) {
-    if (updateState.lastFailedAt === 0 || now - updateState.lastFailedAt >= 2 * 60 * 1000) {
-      await runCheckForUpdates(true);
-    }
-    return;
-  }
-  const interval = updateState.result?.hasUpdate ? 2 * 60 * 60 * 1000 : 30 * 60 * 1000;
-  if (now - updateState.lastCheckedAt >= interval) {
-    await runCheckForUpdates(true);
-  }
-}
-
 async function runDownloadAndInstall(): Promise<void> {
   const res = updateState.result;
   if (!res?.downloadUrl || updateState.checking || updateState.installing) return;
@@ -7229,6 +7241,8 @@ async function callCommand(
         cmd === "plugin:pro|update_group_automation" ||
         cmd === "plugin:pro|trigger_group_daily_report") &&
         modal.kind === "group-knowledge") ||
+      ((cmd === "save_team_template" || cmd === "delete_team_template" || cmd === "save_tool_registry_entry" || cmd === "delete_tool_registry_entry" || cmd === "save_gateway_upstream" || cmd === "delete_gateway_upstream" || cmd === "set_work_order_status") &&
+        (modal.kind === "brain" || modal.kind === "group")) ||
       ((cmd === "upsert_external_agent" || cmd === "delete_external_agent") &&
         (modal.kind === "external-agents" || modal.kind === "brain")) ||
       (cmd === "update_app_settings" && modal.kind === "settings")
@@ -7244,6 +7258,62 @@ async function callCommand(
     render();
     restoreScrollPosition();
   }
+}
+
+function prismCtx(): PrismCtx {
+  return {
+    invoke: <T,>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args),
+    callCommand: (cmd, args) => callCommand(cmd, args ?? {}),
+    getState: () => snapshot,
+    setState: (next) => {
+      snapshot = next;
+    },
+    rerender: () => rerenderPreservingScroll(),
+    notice: (msg) => showInlineNotice(msg),
+    closeModal: () => setModal({ kind: "none" }),
+    setGroupsView: () => {
+      viewMode = "groups";
+      changeDesktopTab("chats");
+    },
+    isGroupEligible: (state, acc) => isAccountGroupEligible(state, acc),
+    openWorkOrders: () => {
+      void openBrainModal("workorders");
+    },
+    saveMethodInjection: async (enabled) => {
+      const cur = snapshot?.settings;
+      if (!cur) return;
+      await callCommand("update_app_settings", {
+        minimizeToTray: cur.minimizeToTray,
+        globalShortcut: cur.globalShortcut,
+        autoApprove: cur.autoApprove,
+        isolateSameProxyKeepAlive: cur.isolateSameProxyKeepAlive,
+        maxWarmDesktopViews: cur.maxWarmDesktopViews,
+        idleReclaimMins: cur.idleReclaimMins,
+        silentSyncIntervalMins: cur.silentSyncIntervalMins,
+        enableProtocolTransport: cur.enableProtocolTransport,
+        uiZoomPercent: cur.uiZoomPercent,
+        replyNotificationEnabled: cur.replyNotificationEnabled,
+        replySoundEnabled: cur.replySoundEnabled,
+        replySoundPreset: cur.replySoundPreset,
+        replySoundVolume: cur.replySoundVolume,
+        replySoundCustomName: cur.replySoundCustomName ?? null,
+        replySoundCustomDataUrl: cur.replySoundCustomDataUrl ?? null,
+        clearReplySoundCustom: false,
+        notifyOnlyWhenBackground: cur.notifyOnlyWhenBackground,
+        translationEngine: cur.translationEngine,
+        translationTargetLang: cur.translationTargetLang,
+        translationSecondaryLang: cur.translationSecondaryLang,
+        translationMuseUuids: cur.translationMuseUuids,
+        roleMethodInjectionEnabled: enabled,
+      });
+      rerenderPreservingScroll();
+    },
+  };
+}
+
+function prismCreateWorkOrder(args: Record<string, unknown>): void {
+  // 工单为旁路记录：失败不阻断发送本身
+  void invoke("create_work_order", args).catch(() => {});
 }
 
 function currentProvider(state: ManagerSnapshot): ProviderInfo {
@@ -7444,7 +7514,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${info?.updatedAt ? `<div class="modal-hint">${tHtml("更新时间：{0}", escapeHtml(info.updatedAt))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
-            <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/ldjx7/multi-agent-account-manager/discussions")}" type="button">${tHtml("GitHub 讨论区")}</button>
+            <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/huangchuang1996-debug/multi-agent-account-manager")}" type="button">${tHtml("GitHub 讨论区")}</button>
             <button id="community-refresh-btn" class="btn primary" type="button" ${modal.loading ? "disabled" : ""}>${modal.loading ? t("刷新中...") : t("刷新二维码")}</button>
           </div>
         </div>
@@ -7578,7 +7648,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 ? `
               <div class="sync-privacy-note">${tHtml("不收集任何用户数据：每次同步均在本地随机生成一次性 256-bit 密钥进行 AES-256-GCM 端到端加密，密钥仅包含在二维码/同步串中，绝不上传服务端；服务端仅临时暂存纯密文，无法解密，3 分钟或拉取完成后立即销毁。")}</div>
               <div class="sync-inline-row">
-                <input id="sync-relay-url" class="modal-input" maxlength="260" placeholder="${tHtml("官网或自建 Cloudflare Worker 地址（https://...）")}" value="${escapeHtml(modal.relayUrlDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+                <input id="sync-relay-url" class="modal-input" maxlength="260" placeholder="${tHtml("自建 Cloudflare Worker 地址（https://...）")}" value="${escapeHtml(modal.relayUrlDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
                 <button id="sync-lan-start-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.lanShareBusy ? t("上传密文中...") : isRelayActive ? t("重新生成") : t("生成随机加密中转码")}</button>
               </div>
             `
@@ -8952,6 +9022,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="modal-card group-modal-card">
           <div class="modal-title">${editing ? t("编辑「{0}」", escapeHtml(gModal.group!.name)) : t("创建群聊")}</div>
           <input id="modal-group-name-input" class="modal-input" maxlength="32" placeholder="${tHtml("群聊名称（如：产品头脑风暴）")}" aria-label="${tHtml("群聊名称")}" value="${escapeHtml(gModal.nameDraft)}" ${saving ? "disabled" : ""} />
+          ${!editing ? renderTeamTemplateSection(state, saving) : ""}
           <div class="group-picker-head-row">
             <div class="modal-desc">${tHtml("选择参与群聊的网页账号或 API / CLI 成员")}</div>
             <button id="open-external-agents-from-group-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>${tHtml("+ 管理 API/CLI")}</button>
@@ -9298,7 +9369,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const saving = Boolean(bModal.saving);
     const fetchingModels = Boolean(bModal.fetchingModels);
     const isDesktop = !isMobilePlatform(state.platform);
-    const activeTab = isDesktop ? (!hasProExtensions() && bModal.tab === "gateway" ? "model" : bModal.tab) : "model";
+    const activeTab = isDesktop ? bModal.tab : "model";
     const localBrainCandidates = getLocalBrainCandidates(state);
     const configuredBrainKeys = getConfiguredLocalBrainKeys(state);
     const hasSavedBrain =
@@ -9778,6 +9849,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         </div>
         <div class="mcp-list-wrap">${gwPoolsListHtml}</div>
       </div>
+      ${renderGatewayUpstreams(state)}
     `;
 
     return `
@@ -9792,13 +9864,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   <button class="settings-tab-btn${activeTab === "model" ? " active" : ""}" data-brain-tab="model" type="button" role="tab" aria-selected="${activeTab === "model" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("模型配置")}</button>
                   <button class="settings-tab-btn${activeTab === "computer" ? " active" : ""}" data-brain-tab="computer" type="button" role="tab" aria-selected="${activeTab === "computer" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("电脑控制")}</button>
                   <button class="settings-tab-btn${activeTab === "mcp" ? " active" : ""}" data-brain-tab="mcp" type="button" role="tab" aria-selected="${activeTab === "mcp" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("MCP 扩展")}</button>
-                  ${hasProExtensions() ? `<button class="settings-tab-btn${activeTab === "gateway" ? " active" : ""}" data-brain-tab="gateway" type="button" role="tab" aria-selected="${activeTab === "gateway" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("API 网关")}</button>` : ""}
+                  <button class="settings-tab-btn${activeTab === "gateway" ? " active" : ""}" data-brain-tab="gateway" type="button" role="tab" aria-selected="${activeTab === "gateway" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("API 网关")}</button>
+                  <button class="settings-tab-btn${activeTab === "tools" ? " active" : ""}" data-brain-tab="tools" type="button" role="tab" aria-selected="${activeTab === "tools" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("工具注册表")}</button>
+                  <button class="settings-tab-btn${activeTab === "workorders" ? " active" : ""}" data-brain-tab="workorders" type="button" role="tab" aria-selected="${activeTab === "workorders" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("工单进度")}</button>
                 </div>
               `
               : ""
           }
           <div class="settings-tab-body" role="tabpanel">
-            ${activeTab === "computer" ? computerTabHtml : activeTab === "mcp" ? mcpTabHtml : activeTab === "gateway" ? gatewayTabHtml : modelTabHtml}
+            ${activeTab === "computer" ? computerTabHtml : activeTab === "mcp" ? mcpTabHtml : activeTab === "gateway" ? gatewayTabHtml : activeTab === "tools" ? renderToolRegistryTab(state) : activeTab === "workorders" ? renderWorkOrderBoard(state) : modelTabHtml}
           </div>
           ${bModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(bModal.error))}</div>` : ""}
           <div class="modal-footer brain-footer">
@@ -13578,7 +13652,7 @@ async function openGroupKnowledgeModal(
   });
 }
 
-async function openBrainModal(initialTab: "model" | "computer" | "mcp" | "gateway" = "model"): Promise<void> {
+async function openBrainModal(initialTab: "model" | "computer" | "mcp" | "gateway" | "tools" | "workorders" = "model"): Promise<void> {
   const cu = snapshot?.settings.computerUse;
   const lm = snapshot?.settings.localMcp;
   const gw = snapshot?.settings.localGateway;
@@ -13589,7 +13663,7 @@ async function openBrainModal(initialTab: "model" | "computer" | "mcp" | "gatewa
   const defaultBrainId = isDesktop ? BUILTIN_BRAIN_AGENT_ID : MOBILE_BRAIN_AGENT_ID;
   const targetModal: Extract<ModalMode, { kind: "brain" }> = {
     kind: "brain",
-    tab: !isDesktop || (!hasProExtensions() && initialTab === "gateway") ? "model" : initialTab,
+    tab: !isDesktop ? "model" : initialTab,
     nameDraft: brain?.name ?? (isDesktop ? t("内置大脑") : t("本机内置大脑")),
     baseUrlDraft: brain?.baseUrl ?? "",
     apiKeyDraft: brain?.apiKey ?? "",
@@ -13640,9 +13714,7 @@ async function openBrainModal(initialTab: "model" | "computer" | "mcp" | "gatewa
       const [perms, mcpSt, gwSt] = await Promise.all([
         invoke<DesktopPermissionStatus>("check_desktop_control_permissions"),
         invoke<LocalMcpStatus>("get_local_mcp_status"),
-        hasProExtensions()
-          ? invoke<LocalGatewayStatus>("plugin:pro|get_local_gateway_status")
-          : Promise.resolve<LocalGatewayStatus | null>(null),
+invoke<LocalGatewayStatus>("get_local_gateway_status").catch(() => null),
       ]);
       if (modal === targetModal) {
         targetModal.cuPerms = perms;
@@ -15004,7 +15076,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                       <button id="group-new-topic-clean-btn" class="btn" type="button">${tHtml("全清空")}</button>
                       <button id="group-new-topic-cancel-btn" class="btn" type="button">${tHtml("取消")}</button>
                     </div>`
-                  : `${hasProExtensions() ? `<button id="group-open-tasks-drawer-btn" class="wx-toolbar-chip ${desktopDrawerOpen ? "active" : ""}" type="button" title="${tHtml("查看任务卡、交付物与接力进度")}">${tHtml("任务卡")}${activeTaskCardsCount > 0 ? ` (${activeTaskCardsCount})` : ""}</button>` : ""}
+                  : `<button id="prism-open-workorders-btn" class="wx-toolbar-chip" type="button" title="${tHtml("全局工单进度（暂停/继续）")}">${tHtml("工单")}</button>
+                     ${hasProExtensions() ? `<button id="group-open-tasks-drawer-btn" class="wx-toolbar-chip ${desktopDrawerOpen ? "active" : ""}" type="button" title="${tHtml("查看任务卡、交付物与接力进度")}">${tHtml("任务卡")}${activeTaskCardsCount > 0 ? ` (${activeTaskCardsCount})` : ""}</button>` : ""}
                      <button id="group-new-topic-btn" class="wx-toolbar-chip" type="button" title="${tHtml("清空记录并让网页成员新开对话")}">${tHtml("新话题")}</button>
                      ${canPinRound ? `<button id="group-pin-round-btn" class="wx-toolbar-chip" type="button" title="${tHtml("沉淀最近一轮结论至共享上下文")}">${ICON_PIN}<span>${tHtml("沉淀结论")}</span></button>` : ""}`
               }
@@ -15348,7 +15421,9 @@ function render(): void {
         <div class="wx-top-edge-drag" data-wx-drag="1" aria-hidden="true"></div>
         ${renderDesktopTopCapsuleBar(snapshot)}
         <div class="wx-workspace-body">
-          ${renderDesktopLeftRail(snapshot)}
+          ${renderPrismSidebar(snapshot, desktopTab, unreadTotal)}
+          <div id="pr-sidebar-resizer" title="拖拽调整侧栏宽度" aria-hidden="true"></div>
+          ${isPrismPage(desktopTab) ? renderPrismPage(snapshot, desktopTab) : ""}
           <div class="wx-seam-toggle-slot is-left">
             ${
               fullWidthExtStage
@@ -15362,8 +15437,8 @@ function render(): void {
                      </button>`
             }
           </div>
-          ${!fullWidthExtStage && splitLeftVisible ? renderDesktopMiddleColumn(snapshot, provider) : ""}
-          ${splitLeftVisible ? renderDesktopStageArea(snapshot, provider, isGroupsView) : ""}
+          ${!isPrismPage(desktopTab) && !fullWidthExtStage && splitLeftVisible ? renderDesktopMiddleColumn(snapshot, provider) : ""}
+          ${!isPrismPage(desktopTab) && splitLeftVisible ? renderDesktopStageArea(snapshot, provider, isGroupsView) : ""}
           ${
             splitWorkspaceActive && socialExtTab?.renderSplitStage && splitExtCtx
               ? (() => {
@@ -15564,7 +15639,7 @@ function bindGroupLiveStatusEvents(): void {
       const cid = btn.dataset.summaryCardToggleId;
       const nextStatus = btn.dataset.summaryCardNextStatus as GroupTaskCardStatus | undefined;
       if (!cid || !nextStatus) return;
-      await callCommand("plugin:pro|update_group_task_card_status", {
+      await callCommand("update_group_task_card_status", {
         groupId: gid,
         cardId: cid,
         status: nextStatus,
@@ -16029,6 +16104,42 @@ function bindGroupMessageRegionEvents(
 }
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
+  bindPrismEvents(prismCtx());
+  bindPrismUiEvents({
+    openBrain: (tab) => { void openBrainModal(tab); },
+    openGroup: (groupId) => {
+      viewMode = "groups";
+      changeDesktopTab("chats");
+      void callCommand("select_group_chat", { groupId }).then(() => rerenderPreservingScroll());
+      rerenderPreservingScroll();
+    },
+    openChats: () => { changeDesktopTab("chats"); syncDesktopOverlayActive(); rerenderPreservingScroll(); },
+    dispatchToGroup: async (groupId, content) => {
+      await callCommand("select_group_chat", { groupId });
+      const ok = await callCommand("send_group_message", {
+        groupId, content, targetMembers: null, autoChannels: null, replyToId: null,
+      });
+      if (ok) {
+        const sentGroup = snapshot?.groupChats.find((g) => g.id === groupId);
+        const rootMsg = sentGroup ? [...sentGroup.messages].reverse().find((m) => m.role === "user") : undefined;
+        prismCreateWorkOrder({
+          title: (content.split(/\r?\n/)[0] || "派活工单").slice(0, 60),
+          content, sourceKind: "group", groupId, account: null,
+          workflowMode: sentGroup?.workflowMode ?? null, rootMsgId: rootMsg?.id ?? null,
+        });
+        viewMode = "groups";
+        changeDesktopTab("chats");
+        showInlineNotice(t("已派活，工单已生成"));
+      }
+      rerenderPreservingScroll();
+      return ok;
+    },
+    newChat: () => { changeDesktopTab("prism-newchat"); rerenderPreservingScroll(); },
+    search: () => { document.querySelector<HTMLElement>("#glass-cmd-palette-btn")?.click(); },
+    openAccount: () => { document.querySelector<HTMLElement>("#open-account-btn")?.click(); },
+    rerender: () => rerenderPreservingScroll(),
+    notice: (msg) => showInlineNotice(msg),
+  });
   const openAccountModal = async () => {
     if (modal.kind !== "none") return;
     const acct = snapshot?.cloudAccount;
@@ -17233,7 +17344,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const gid = state.activeGroupId;
       const cid = sel.dataset.taskCardStatusId;
       if (!gid || !cid) return;
-      await callCommand("plugin:pro|update_group_task_card_status", {
+      await callCommand("update_group_task_card_status", {
         groupId: gid,
         cardId: cid,
         status: sel.value as GroupTaskCardStatus,
@@ -17462,6 +17573,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     .querySelector("#manage-external-agents-btn")
     ?.addEventListener("click", handleOpenExternalAgents);
   document.querySelector("#rail-brain-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    void openBrainModal("model");
+  });
+  document.querySelector("#topbar-model-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     void openBrainModal("model");
   });
@@ -18329,6 +18444,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const raw = (groupDrafts[gid] ?? "").trim();
     const files = groupAttachedFiles[gid] ?? [];
     if (!raw && files.length === 0) return;
+    // 防串号/防重复：捕获草稿作用域，发送前复核激活群未变
+    const prismGuard = new ScopeGuard();
+    const prismScope = { kind: "group", groupId: gid } as const;
+    prismGuard.capture(prismScope);
+    const prismReplyKey = prismReplyState.tryBegin(prismScopeKey(prismScope), raw);
+    if (!prismReplyKey) return;
     groupSending = true;
     let replyToId: string | null = null;
     let ok = false;
@@ -18376,6 +18497,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       groupReplyToMsgId[gid] = null;
       render();
       restoreScrollPosition();
+      if (snapshot?.activeGroupId && !prismGuard.verify({ kind: "group", groupId: snapshot.activeGroupId })) {
+        showInlineNotice(t("已切换群聊，为防串号已取消发送，草稿已恢复"));
+        return;
+      }
       ok = await callCommand("send_group_message", {
         groupId: gid,
         content: combinedContent,
@@ -18387,8 +18512,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
       if (ok) {
         forceChatScrollBottomKeys.add(`group:${gid}`);
+        const sentGroup = snapshot?.groupChats.find((g) => g.id === gid);
+        const rootMsg = sentGroup ? [...sentGroup.messages].reverse().find((m) => m.role === "user") : undefined;
+        prismCreateWorkOrder({
+          title: (raw.split(/\r?\n/)[0] || t("群发工单")).slice(0, 60),
+          content: combinedContent,
+          sourceKind: "group",
+          groupId: gid,
+          account: null,
+          workflowMode: sentGroup?.workflowMode ?? null,
+          rootMsgId: rootMsg?.id ?? null,
+        });
       }
     } finally {
+      prismReplyState.end(prismReplyKey);
       groupSending = false;
       if (!ok) {
         if (!groupDrafts[gid] && raw) groupDrafts[gid] = raw;
@@ -21666,6 +21803,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         })
         .join("\n\n");
       const text = [baseText, attachBlock].filter(Boolean).join("\n\n");
+      const prismGuard = new ScopeGuard();
+      const prismScope = { kind: "direct", providerId: activeDirectPid, uuid: activeCueUuid } as const;
+      prismGuard.capture(prismScope);
+      const prismReplyKey = prismReplyState.tryBegin(prismScopeKey(prismScope), text);
+      if (!prismReplyKey) return;
       const uploadAttachments = await buildUploadAttachmentsWithPdfText(binFiles);
       const directScrollKey = `direct:${activeDirectPid}:${activeCueUuid}`;
       cueDirectSending = true;
@@ -21673,6 +21815,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       forceChatScrollBottomKeys.add(directScrollKey);
       rerenderPreservingScroll();
       try {
+        const curAcc = snapshot?.activeAccount;
+        if (curAcc && !prismGuard.verify({ kind: "direct", providerId: curAcc.providerId, uuid: curAcc.uuid })) {
+          cueStageError = t("已切换账号，为防串号已取消发送，草稿已保留");
+          return;
+        }
         snapshot = await invoke<ManagerSnapshot>("send_direct_message", {
           providerId: activeDirectPid,
           uuid: activeCueUuid,
@@ -21682,9 +21829,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         forceChatScrollBottomKeys.add(directScrollKey);
         cueDirectDrafts[activeDraftKey] = "";
         directAttachedFiles[activeDraftKey] = [];
+        prismCreateWorkOrder({
+          title: (baseText.split(/\r?\n/)[0] || t("单发工单")).slice(0, 60),
+          content: text,
+          sourceKind: "direct",
+          groupId: null,
+          account: { providerId: activeDirectPid, uuid: activeCueUuid },
+          workflowMode: null,
+          rootMsgId: null,
+        });
       } catch (err) {
         cueStageError = String(err);
       } finally {
+        prismReplyState.end(prismReplyKey);
         cueDirectSending = false;
         rerenderPreservingScroll();
       }
@@ -23650,7 +23807,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLButtonElement>("[data-brain-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "brain" || modal.saving) return;
-      const next = btn.dataset.brainTab as "model" | "computer" | "mcp" | "gateway" | undefined;
+      const next = btn.dataset.brainTab as "model" | "computer" | "mcp" | "gateway" | "tools" | "workorders" | undefined;
       if (next && modal.tab !== next) {
         modal.tab = next;
         modal.error = undefined;
@@ -24240,7 +24397,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         apiKey: cur.gwStatus?.apiKey || existingGw?.apiKey || "",
         pools: poolsOverride ?? existingGw?.pools ?? [],
       };
-      const st = await invoke<LocalGatewayStatus>("plugin:pro|update_local_gateway_config", {
+      const st = await invoke<LocalGatewayStatus>("update_local_gateway_config", {
         config: cfg,
         regenerateKey,
       });
@@ -24452,7 +24609,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       cur.error = undefined;
       rerenderPreservingScroll();
       try {
-        const res = await invoke<LocalGatewayPoolTestResult>("plugin:pro|test_local_gateway_pool", {
+        const res = await invoke<LocalGatewayPoolTestResult>("test_local_gateway_pool", {
           poolId: id,
         });
         if (modal === cur) cur.gwPoolTestResults[id] = res;
@@ -24866,6 +25023,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           translationTargetLang: currentModal.translationTargetLang,
           translationSecondaryLang: currentModal.translationSecondaryLang,
           translationMuseUuids: currentModal.translationMuseUuids,
+          roleMethodInjectionEnabled: snapshot?.settings.roleMethodInjectionEnabled ?? true,
         });
         if (saved && bridgeChanged) {
           try {
@@ -26665,17 +26823,11 @@ async function bootstrap(): Promise<void> {
   window.visualViewport?.addEventListener("resize", handleDesktopLayoutChange);
   requestAnimationFrame(handleDesktopLayoutChange);
   void refreshProxyHealth(snapshot.selectedProviderId);
-  setTimeout(() => {
-    void runCheckForUpdates(true);
-  }, 3000);
-  window.setInterval(() => {
-    void maybeAutoCheckForUpdates();
-  }, 30 * 60 * 1000);
+  // Hardened build: no silent update checks; manual check only.
   window.addEventListener("focus", () => {
     if (clearUnreadForActiveSelection(snapshot)) {
       rerenderPreservingScroll();
     }
-    void maybeAutoCheckForUpdates();
   });
   window.addEventListener("blur", () => {
     hideQuotaHoverPopover();
@@ -26713,15 +26865,11 @@ async function bootstrap(): Promise<void> {
     hideQuotaHoverPopover();
   });
 
-  window.addEventListener("online", () => {
-    void maybeAutoCheckForUpdates();
-  });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       if (clearUnreadForActiveSelection(snapshot)) {
         rerenderPreservingScroll();
       }
-      void maybeAutoCheckForUpdates();
     }
   });
 }

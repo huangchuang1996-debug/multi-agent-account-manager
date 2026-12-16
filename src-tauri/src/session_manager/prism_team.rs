@@ -1,0 +1,441 @@
+// PRISM team Manager methods (Top3+四项): team templates, role methods,
+// work orders, tool registry, gateway upstreams and the native local
+// gateway commands replacing plugin:pro. Pure logic lives in
+// crate::prism_team; this file only owns store mutation + persistence,
+// following the persist_metadata / snapshot_from_locked / emit pattern.
+
+use super::*;
+use crate::prism_team::ToolRunResult;
+use crate::storage::{
+  GatewayUpstream, GroupTaskCardStatus, LocalGatewayConfig, LocalGatewayPoolTestResult,
+  LocalGatewayStatus, RoleMethod, TeamTemplate, ToolRegistryEntry, WorkOrder, WorkOrderSourceKind,
+  WorkOrderStatus,
+};
+
+const MAX_TEAM_TEMPLATES: usize = 100;
+const MAX_ROLE_METHODS: usize = 1000;
+const MAX_WORK_ORDERS: usize = 500;
+const MAX_TOOL_REGISTRY: usize = 200;
+const MAX_GATEWAY_UPSTREAMS: usize = 50;
+
+impl SessionManager {
+  async fn prism_snapshot(&self, app: &AppHandle) -> Result<ManagerSnapshot, String> {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.persist_metadata()?;
+      self.mark_store_dirty();
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  pub async fn save_team_template(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    mut template: TeamTemplate,
+  ) -> Result<ManagerSnapshot, String> {
+    template.id = template.id.trim().to_string();
+    if template.id.is_empty() {
+      template.id = format!("team-{}", Uuid::new_v4().simple());
+    }
+    template.name = template.name.trim().to_string();
+    if template.name.is_empty() {
+      return Err("请填写团队模板名称".to_string());
+    }
+    if template.workflow_mode.trim().is_empty() {
+      template.workflow_mode = "commander".to_string();
+    }
+    template.roles.retain(|r| !r.role_id.trim().is_empty());
+    let now = now_ms();
+    {
+      let mut locked = self.inner.lock().await;
+      let list = &mut locked.store.team_templates;
+      if let Some(pos) = list.iter().position(|t| t.id == template.id) {
+        template.created_at_ms = if list[pos].created_at_ms > 0 {
+          list[pos].created_at_ms
+        } else {
+          now
+        };
+        template.updated_at_ms = now;
+        list[pos] = template;
+      } else {
+        if list.len() >= MAX_TEAM_TEMPLATES {
+          return Err(format!("团队模板最多 {MAX_TEAM_TEMPLATES} 个"));
+        }
+        if template.created_at_ms == 0 {
+          template.created_at_ms = now;
+        }
+        template.updated_at_ms = now;
+        list.push(template);
+      }
+    }
+    self.prism_snapshot(app).await
+  }
+
+  pub async fn delete_team_template(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    id: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    {
+      let mut locked = self.inner.lock().await;
+      locked.store.team_templates.retain(|t| t.id != id);
+    }
+    self.prism_snapshot(app).await
+  }
+
+  /// Whole-table save (locally editable role methods).
+  pub async fn save_role_methods(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    methods: Vec<RoleMethod>,
+  ) -> Result<ManagerSnapshot, String> {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut cleaned: Vec<RoleMethod> = Vec::new();
+    for mut method in methods {
+      method.role_id = method.role_id.trim().to_string();
+      method.id = method.id.trim().to_string();
+      if method.role_id.is_empty() || method.id.is_empty() {
+        continue;
+      }
+      if !seen.insert((method.role_id.clone(), method.id.clone())) {
+        continue;
+      }
+      cleaned.push(method);
+      if cleaned.len() >= MAX_ROLE_METHODS {
+        break;
+      }
+    }
+    {
+      let mut locked = self.inner.lock().await;
+      locked.store.role_methods = cleaned;
+    }
+    self.prism_snapshot(app).await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub async fn create_work_order(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    title: String,
+    content: String,
+    source_kind: WorkOrderSourceKind,
+    group_id: Option<String>,
+    account: Option<AccountKey>,
+    workflow_mode: Option<String>,
+    root_msg_id: Option<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    let dedupe_key = crate::prism_team::work_order_dedupe_key(
+      source_kind,
+      group_id.as_deref(),
+      account.as_ref(),
+      &content,
+    );
+    let now = now_ms();
+    {
+      let mut locked = self.inner.lock().await;
+      // Dedupe: reuse an active order with the same key instead of
+      // creating a duplicate (double-send / retry safe).
+      if let Some(existing) = locked
+        .store
+        .work_orders
+        .iter_mut()
+        .find(|o| o.dedupe_key == dedupe_key && o.status.is_active())
+      {
+        existing.updated_at_ms = now;
+        if existing.root_msg_id.is_none() {
+          existing.root_msg_id = root_msg_id.clone();
+        }
+      } else {
+        let title = {
+          let trimmed = title.trim();
+          if trimmed.is_empty() {
+            content.trim().chars().take(60).collect::<String>()
+          } else {
+            trimmed.chars().take(200).collect::<String>()
+          }
+        };
+        locked.store.work_orders.push(WorkOrder {
+          id: format!("wo-{}", Uuid::new_v4().simple()),
+          dedupe_key,
+          title,
+          content,
+          source_kind,
+          group_id: group_id.filter(|g| !g.trim().is_empty()),
+          account,
+          status: WorkOrderStatus::Pending,
+          workflow_mode: workflow_mode.filter(|w| !w.trim().is_empty()),
+          root_msg_id: root_msg_id.filter(|r| !r.trim().is_empty()),
+          last_error: None,
+          created_at_ms: now,
+          updated_at_ms: now,
+        });
+        // Prune oldest finished orders beyond the cap; active ones stay.
+        while locked.store.work_orders.len() > MAX_WORK_ORDERS {
+          match locked
+            .store
+            .work_orders
+            .iter()
+            .position(|o| !o.status.is_active())
+          {
+            Some(pos) => {
+              locked.store.work_orders.remove(pos);
+            }
+            None => break,
+          }
+        }
+      }
+    }
+    self.prism_snapshot(app).await
+  }
+
+  pub async fn set_work_order_status(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    id: &str,
+    status: WorkOrderStatus,
+  ) -> Result<ManagerSnapshot, String> {
+    {
+      let mut locked = self.inner.lock().await;
+      let Some(order) = locked.store.work_orders.iter_mut().find(|o| o.id == id) else {
+        return Err("工单不存在（可能已被清理）".to_string());
+      };
+      order.status = status;
+      order.updated_at_ms = now_ms();
+      if status != WorkOrderStatus::Failed {
+        order.last_error = None;
+      }
+    }
+    self.prism_snapshot(app).await
+  }
+
+  /// Native replacement for plugin:pro|update_group_task_card_status.
+  /// Frontend call shape: { groupId, cardId, status, owner }.
+  pub async fn update_group_task_card_status(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    card_id: &str,
+    status: GroupTaskCardStatus,
+    owner: Option<AccountKey>,
+  ) -> Result<ManagerSnapshot, String> {
+    {
+      let mut locked = self.inner.lock().await;
+      let Some(group) = locked
+        .store
+        .group_chats
+        .iter_mut()
+        .find(|g| g.id == group_id)
+      else {
+        return Err("群聊不存在".to_string());
+      };
+      let Some(card) = group.task_cards.iter_mut().find(|c| c.id == card_id) else {
+        return Err("任务卡不存在".to_string());
+      };
+      card.status = status;
+      if let Some(owner_key) = owner {
+        card.current_owner = Some(owner_key);
+      }
+      card.updated_at_ms = now_ms();
+    }
+    self.prism_snapshot(app).await
+  }
+
+  pub async fn save_tool_registry_entry(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    mut entry: ToolRegistryEntry,
+  ) -> Result<ManagerSnapshot, String> {
+    entry.id = entry.id.trim().to_string();
+    if entry.id.is_empty() {
+      entry.id = format!("tool-{}", Uuid::new_v4().simple());
+    }
+    entry.name = entry.name.trim().to_string();
+    if entry.name.is_empty() {
+      return Err("请填写工具名称".to_string());
+    }
+    entry.command = entry.command.trim().to_string();
+    entry.url = entry.url.trim().to_string();
+    entry.timeout_secs = entry.timeout_secs.clamp(1, 3600);
+    entry.workdir = entry
+      .workdir
+      .map(|w| w.trim().to_string())
+      .filter(|w| !w.is_empty());
+    {
+      let mut locked = self.inner.lock().await;
+      let list = &mut locked.store.tool_registry;
+      if let Some(pos) = list.iter().position(|t| t.id == entry.id) {
+        list[pos] = entry;
+      } else {
+        if list.len() >= MAX_TOOL_REGISTRY {
+          return Err(format!("工具注册表最多 {MAX_TOOL_REGISTRY} 条"));
+        }
+        list.push(entry);
+      }
+    }
+    self.prism_snapshot(app).await
+  }
+
+  pub async fn delete_tool_registry_entry(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    id: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    {
+      let mut locked = self.inner.lock().await;
+      locked.store.tool_registry.retain(|t| t.id != id);
+    }
+    self.prism_snapshot(app).await
+  }
+
+  pub async fn run_registry_tool(&self, id: &str, input: &str) -> ToolRunResult {
+    let entry = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .tool_registry
+        .iter()
+        .find(|t| t.id == id)
+        .cloned()
+    };
+    match entry {
+      Some(entry) => crate::prism_team::run_registry_tool(&entry, input).await,
+      None => ToolRunResult {
+        ok: false,
+        output: String::new(),
+        error: Some("工具不存在（可能已被删除）".to_string()),
+      },
+    }
+  }
+
+  async fn sync_gateway_runtime(&self) {
+    let (config, upstreams) = {
+      let locked = self.inner.lock().await;
+      (
+        locked.store.settings.local_gateway.clone(),
+        locked.store.gateway_upstreams.clone(),
+      )
+    };
+    self.local_gateway.sync(config, upstreams).await;
+  }
+
+  pub async fn save_gateway_upstream(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    mut upstream: GatewayUpstream,
+  ) -> Result<ManagerSnapshot, String> {
+    upstream.id = upstream.id.trim().to_string();
+    if upstream.id.is_empty() {
+      upstream.id = format!("upstream-{}", Uuid::new_v4().simple());
+    }
+    upstream.name = upstream.name.trim().to_string();
+    if upstream.name.is_empty() {
+      upstream.name = upstream.id.clone();
+    }
+    upstream.base_url = upstream.base_url.trim().trim_end_matches('/').to_string();
+    if !upstream.base_url.is_empty()
+      && !upstream.base_url.starts_with("http://")
+      && !upstream.base_url.starts_with("https://")
+    {
+      return Err("上游 baseUrl 需以 http:// 或 https:// 开头".to_string());
+    }
+    upstream.model_map = upstream
+      .model_map
+      .into_iter()
+      .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+      .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+      .collect();
+    {
+      let mut locked = self.inner.lock().await;
+      let list = &mut locked.store.gateway_upstreams;
+      if let Some(pos) = list.iter().position(|u| u.id == upstream.id) {
+        list[pos] = upstream;
+      } else {
+        if list.len() >= MAX_GATEWAY_UPSTREAMS {
+          return Err(format!("网关上游最多 {MAX_GATEWAY_UPSTREAMS} 个"));
+        }
+        list.push(upstream);
+      }
+    }
+    let snap = self.prism_snapshot(app).await?;
+    self.sync_gateway_runtime().await;
+    Ok(snap)
+  }
+
+  pub async fn delete_gateway_upstream(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    id: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    {
+      let mut locked = self.inner.lock().await;
+      locked.store.gateway_upstreams.retain(|u| u.id != id);
+    }
+    let snap = self.prism_snapshot(app).await?;
+    self.sync_gateway_runtime().await;
+    Ok(snap)
+  }
+
+  // ---- Native local gateway (plugin:pro replacement) ----
+  // Frontend call shapes (src/main.ts):
+  //   get_local_gateway_status {} -> LocalGatewayStatus
+  //   update_local_gateway_config { config, regenerateKey } -> LocalGatewayStatus
+  //   test_local_gateway_pool { poolId } -> LocalGatewayPoolTestResult
+
+  pub async fn get_local_gateway_status(&self) -> LocalGatewayStatus {
+    self.local_gateway.status()
+  }
+
+  pub async fn update_local_gateway_config(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    mut config: LocalGatewayConfig,
+    regenerate_key: bool,
+  ) -> Result<LocalGatewayStatus, String> {
+    if config.port < 1024 {
+      config.port = crate::storage::default_local_gateway_port();
+    }
+    // Dedupe pool ids (first wins) so persistence cannot fail on repeats.
+    let mut seen_pools: HashSet<String> = HashSet::new();
+    config.pools.retain(|pool| {
+      !pool.id.trim().is_empty() && seen_pools.insert(pool.id.clone())
+    });
+    for pool in &mut config.pools {
+      pool.account_keys.retain(|k| !k.trim().is_empty());
+    }
+    if regenerate_key || config.api_key.trim().is_empty() {
+      config.api_key = format!(
+        "sk-{}{}",
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple()
+      );
+    }
+    {
+      let mut locked = self.inner.lock().await;
+      locked.store.settings.local_gateway = config;
+      locked.persist_metadata()?;
+      self.mark_store_dirty();
+    }
+    self.sync_gateway_runtime().await;
+    let snap = self.get_snapshot().await;
+    self.emit_snapshot(app, &snap);
+    Ok(self.local_gateway.status())
+  }
+
+  pub async fn test_local_gateway_pool(&self, pool_id: &str) -> LocalGatewayPoolTestResult {
+    // Make sure the runtime sees the latest stored pools/upstreams even if
+    // the gateway was never enabled this session.
+    let (config, upstreams) = {
+      let locked = self.inner.lock().await;
+      (
+        locked.store.settings.local_gateway.clone(),
+        locked.store.gateway_upstreams.clone(),
+      )
+    };
+    // Selection/test works while the HTTP service is off too: sync()
+    // with enabled=false only refreshes shared state, no listener.
+    self.local_gateway.sync(config, upstreams).await;
+    self.local_gateway.test_pool(pool_id).await
+  }
+}

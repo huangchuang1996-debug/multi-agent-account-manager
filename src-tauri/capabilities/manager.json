@@ -164,6 +164,20 @@
     "allow-delete-mcp-server",
     "allow-test-mcp-server",
     "allow-pick-local-attachment-files",
-    "allow-stop-group-relay"
+    "allow-stop-group-relay",
+    "allow-save-team-template",
+    "allow-delete-team-template",
+    "allow-save-role-methods",
+    "allow-create-work-order",
+    "allow-set-work-order-status",
+    "allow-update-group-task-card-status",
+    "allow-save-tool-registry-entry",
+    "allow-delete-tool-registry-entry",
+    "allow-run-registry-tool",
+    "allow-save-gateway-upstream",
+    "allow-delete-gateway-upstream",
+    "allow-get-local-gateway-status",
+    "allow-update-local-gateway-config",
+    "allow-test-local-gateway-pool"
   ]
 }

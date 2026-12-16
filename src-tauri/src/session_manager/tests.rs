@@ -60,6 +60,11 @@
       notes: Vec::new(),
       cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
+      team_templates: Vec::new(),
+      role_methods: Vec::new(),
+      work_orders: Vec::new(),
+      tool_registry: Vec::new(),
+      gateway_upstreams: Vec::new(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
@@ -156,6 +161,11 @@
       notes: Vec::new(),
       cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
+      team_templates: Vec::new(),
+      role_methods: Vec::new(),
+      work_orders: Vec::new(),
+      tool_registry: Vec::new(),
+      gateway_upstreams: Vec::new(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
@@ -450,6 +460,11 @@
       notes: Vec::new(),
       cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
+      team_templates: Vec::new(),
+      role_methods: Vec::new(),
+      work_orders: Vec::new(),
+      tool_registry: Vec::new(),
+      gateway_upstreams: Vec::new(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
@@ -1151,6 +1166,11 @@
       notes: Vec::new(),
       cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
+      team_templates: Vec::new(),
+      role_methods: Vec::new(),
+      work_orders: Vec::new(),
+      tool_registry: Vec::new(),
+      gateway_upstreams: Vec::new(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
@@ -1294,6 +1314,11 @@
       notes: Vec::new(),
       cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
+      team_templates: Vec::new(),
+      role_methods: Vec::new(),
+      work_orders: Vec::new(),
+      tool_registry: Vec::new(),
+      gateway_upstreams: Vec::new(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
@@ -1506,6 +1531,11 @@
       notes: Vec::new(),
       cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
+      team_templates: Vec::new(),
+      role_methods: Vec::new(),
+      work_orders: Vec::new(),
+      tool_registry: Vec::new(),
+      gateway_upstreams: Vec::new(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
@@ -2184,6 +2214,11 @@
       notes: Vec::new(),
       cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
+      team_templates: Vec::new(),
+      role_methods: Vec::new(),
+      work_orders: Vec::new(),
+      tool_registry: Vec::new(),
+      gateway_upstreams: Vec::new(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
 

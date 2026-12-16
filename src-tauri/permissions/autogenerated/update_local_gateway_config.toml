@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-update-local-gateway-config"
+description = "Enables the update_local_gateway_config command without any pre-configured scope."
+commands.allow = ["update_local_gateway_config"]
+
+[[permission]]
+identifier = "deny-update-local-gateway-config"
+description = "Denies the update_local_gateway_config command without any pre-configured scope."
+commands.deny = ["update_local_gateway_config"]

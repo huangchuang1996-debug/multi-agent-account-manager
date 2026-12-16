@@ -30,10 +30,9 @@ pub const SYNC_BUNDLE_VERSION: u32 = 1;
 pub const PBKDF2_ITERATIONS: u32 = 120_000;
 pub const MAX_SYNC_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_RELAY_BODY_BYTES: usize = 2 * 1024 * 1024;
-pub const OFFICIAL_RELAY_URL: &str = match option_env!("MAAM_RELAY_URL") {
-  Some(v) => v,
-  None => "",
-};
+// Hardened build: no author relay default. Users must fill in their own
+// self-hosted relay-worker address explicitly.
+pub const OFFICIAL_RELAY_URL: &str = "";
 type _HmacCheck = Hmac<Sha256>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

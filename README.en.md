@@ -2,14 +2,14 @@
 
 [简体中文](README.md) | **English**
 
-[![Website](https://img.shields.io/badge/Website-diehao.ldjx7.qzz.io-1556e8?style=flat-square)](https://diehao.ldjx7.qzz.io)
+
 [![X](https://img.shields.io/badge/X-@ldjx__7-000000?style=flat-square&logo=x&logoColor=white)](https://x.com/ldjx_7)
 [![Release](https://img.shields.io/github/v/release/ldjx7/multi-agent-account-manager?style=flat-square&label=Release)](https://github.com/ldjx7/multi-agent-account-manager/releases)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Android%20%7C%20iOS-2ea44f?style=flat-square)](#download--installation)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square)](LICENSE)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-0064e0?style=flat-square)](https://linux.do/)
 
-> **Website**: [https://diehao.ldjx7.qzz.io](https://diehao.ldjx7.qzz.io) | **X**: [@ldjx_7](https://x.com/ldjx_7) | **Telegram**: [Join Group](https://t.me/+MvesIGdQFGxiODk9) | **QQ Group**: **`1134249277`**
+> **Hardened fork**: no closed-source Pro module, no author relay default, high-risk features off by default. Upstream author X: [@ldjx_7](https://x.com/ldjx_7)
 
 [Features](#supported-services--key-features) · [Usage Guide](#core-usage-guide) · [Computer Use & MCP](#10-built-in-brain--localremote-computer-use) · [Screenshots](#screenshots) · [Download](#download--installation) · [Development](#local-development)
 
@@ -83,7 +83,7 @@ A cross-platform (macOS / Windows / Android / iOS) multi-account isolation, mult
 - **Zero-Knowledge Multi-Device Encrypted Sync (All 4 Platforms)**:
   - Select specific accounts to sync/export and toggle **Include account proxy and pool settings** (off by default); syncs accounts, login cookies, groups, **proxy pools**, and **Global Notebook** notes.
   - **LAN QR Direct Sync**: Auto-filters TUN/virtual adapters to detect the physical LAN IP with `AES-256-GCM` encryption (auto-expires after 3 minutes or 3 pulls; iOS/Android native camera QR scan).
-  - **Optional Cloudflare Encrypted Relay (Off by Default)**: Enable cross-network relay via `https://sync.ldjx7.qzz.io` or self-host [`relay-worker/`](relay-worker); one-time 256-bit key stays strictly in the QR/URI `#fragment`.
+  - **Optional Cloudflare Encrypted Relay (Off by Default)**: Enable cross-network relay only via your own self-hosted [`relay-worker/`](relay-worker); no default relay address is baked in; one-time 256-bit key stays strictly in the QR/URI `#fragment`.
   - **Self-Hosted Realtime Sync & WebDAV**: Deploy your own zero-knowledge sync backend via **Docker** (`ghcr.io/ldjx7/diehao-sync-server:latest`, [`sync-server/`](sync-server)) or **Cloudflare Workers** ([`sync-server-cf/`](sync-server-cf), [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ldjx7/multi-agent-account-manager/tree/main/sync-server-cf)) for millisecond WebSocket realtime sync of groups, direct chats, notes, and encrypted media; **WebDAV** auto-sync, 3-second post-change push, foreground recovery pull, and `maam-cloud-cfg://` quick-bind QR codes are also supported.
   - **`.maam` Encrypted Backup Files**: Non-destructive incremental merge export/import.
 - **Keep-Alive Controls, Quota Polling & Cross-Platform Dynamic Proxy Pools (with Embedded Mobile sing-box)**:

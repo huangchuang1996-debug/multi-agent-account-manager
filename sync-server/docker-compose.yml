@@ -1,7 +1,9 @@
 services:
   diehao-sync:
-    image: ghcr.io/ldjx7/diehao-sync-server:latest
-    # build: .
+    # Hardened build: build locally from audited source; do not pull the
+    # author's prebuilt image.
+    build: .
+    image: diehao-sync-server:local
     container_name: diehao-sync-server
     restart: unless-stopped
     ports:

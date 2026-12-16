@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-team-template"
+description = "Enables the save_team_template command without any pre-configured scope."
+commands.allow = ["save_team_template"]
+
+[[permission]]
+identifier = "deny-save-team-template"
+description = "Denies the save_team_template command without any pre-configured scope."
+commands.deny = ["save_team_template"]

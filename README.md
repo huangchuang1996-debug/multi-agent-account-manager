@@ -2,14 +2,14 @@
 
 **简体中文** | [English](README.en.md)
 
-[![Website](https://img.shields.io/badge/Website-diehao.ldjx7.qzz.io-1556e8?style=flat-square)](https://diehao.ldjx7.qzz.io)
+
 [![X](https://img.shields.io/badge/X-@ldjx__7-000000?style=flat-square&logo=x&logoColor=white)](https://x.com/ldjx_7)
 [![Release](https://img.shields.io/github/v/release/ldjx7/multi-agent-account-manager?style=flat-square&label=Release)](https://github.com/ldjx7/multi-agent-account-manager/releases)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Android%20%7C%20iOS-2ea44f?style=flat-square)](#下载与安装)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square)](LICENSE)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-0064e0?style=flat-square)](https://linux.do/)
 
-> **官网**：[https://diehao.ldjx7.qzz.io](https://diehao.ldjx7.qzz.io) ｜ **X**：[@ldjx_7](https://x.com/ldjx_7) ｜ **Telegram**：[加入交流群](https://t.me/+MvesIGdQFGxiODk9) ｜ **QQ 群**：**`1134249277`**
+> **安全加固版**：基于上游社区版 Fork，无闭源 Pro 模块、无作者中转默认值、高危能力默认关。上游作者 X：[@ldjx_7](https://x.com/ldjx_7)
 
 [支持服务](#支持服务与核心特性) · [使用说明](#核心功能使用说明) · [电脑操控与 MCP](#10-内置大脑与本地--远程电脑操控computer-use) · [界面预览](#界面预览) · [下载与安装](#下载与安装) · [本地开发](#本地开发)
 
@@ -91,7 +91,7 @@
 - **多端端到端加密同步（四端互通）**：
   - **支持按账号勾选同步/导出** 与独立 **「包含账号代理与代理池配置」** 开关（默认关闭，跨设备推荐关闭），可一并增量合并 **代理池与全局笔记本**。
   - **局域网直传扫码**：自动过滤代理 TUN / 虚拟网卡并识别真实物理局域网 IP，使用 `AES-256-GCM` 端到端加密，3 分钟或最多 3 次拉取后自动关闭；iOS / Android 支持原生相机扫码一键拉取合并。
-  - **可选 Cloudflare 零知识加密中转通道（默认关闭）**：跨网或开启代理不便局域网直连时可手动开启（默认接入 `https://sync.ldjx7.qzz.io`，也可自建 [`relay-worker/`](relay-worker)）；本地生成一次性 256-bit 密钥且仅含于二维码/同步串中，服务端仅暂存密文、3 分钟或拉取后立即销毁。
+  - **可选 Cloudflare 零知识加密中转通道（默认关闭）**：跨网或开启代理不便局域网直连时可手动开启（无默认中转地址，须自建 [`relay-worker/`](relay-worker) 并填入自己的地址）；本地生成一次性 256-bit 密钥且仅含于二维码/同步串中，服务端仅暂存密文、3 分钟或拉取后立即销毁。
   - **自建实时同步服务 & WebDAV 无感同步**：支持部署自己的 **Docker 同步镜像**（`ghcr.io/ldjx7/diehao-sync-server:latest`，[`sync-server/`](sync-server)）或 **Cloudflare Workers 一键部署**（[`sync-server-cf/`](sync-server-cf)，[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ldjx7/multi-agent-account-manager/tree/main/sync-server-cf)），实现 WebSocket 毫秒级实时收发群聊/单聊/笔记与端到端加密媒体互通；也保留 **WebDAV**（坚果云/Nextcloud/AList/NAS）加密自动同步、3 秒变更自动推送、切回前台自动恢复及 `maam-cloud-cfg://` 配置二维码一键绑定。
   - **`.maam` 加密备份文件**：支持导出与导入账号配置、代理、时区、群聊及隔离容器 Cookie 登录态；落盘采用只增不删的增量合并，保留本地已有数据。
 - **同代理防限流、保活上限与检测频控（桌面端）**：
@@ -121,7 +121,7 @@
 | **关闭主窗口时最小化到系统托盘**（桌面） | 开启 | 关闭主窗口时不退出进程，保留托盘图标与后台协议消息收发；可在托盘菜单彻底退出。 |
 | **自动审批权限请求** | 开启 | 自动允许协议单聊/群聊及保活网页中的安全读写授权，拦截删除、注销、退出登录、支付、改密等高危操作。 |
 | **启用协议直连加速** | 开启 | 覆盖 Hark / Muse / Cue / 小豆（Dot 固定原生协议），异常或受限时自动回退右侧 WebView。 |
-| **允许 AI 读写全局笔记本** | 开启 | 允许单聊、群聊与浏览器伴侣读取、新建或追加笔记；改写或删除整篇前仍需人工确认且支持撤销。 |
+| **允许 AI 读写全局笔记本** | 关闭 | 允许单聊、群聊与浏览器伴侣读取、新建或追加笔记；改写或删除整篇前仍需人工确认且支持撤销。 |
 | **同代理仅保活当前账号**（桌面） | 关闭 | 开启后未配独立代理或共用同一代理的同平台账号仅保持当前活跃窗口，切号自动释放旧窗口防 IP 限流；已配动态轮换代理的账号不受此限制。 |
 | **后台保活窗口上限 / 空闲回收**（桌面） | `10` 个（`2–24`）/ `30 分钟` | 控制同时保留在后台的网页实例数及空闲超时自动释放（切入群聊不再清空，最低保留一半热槽位；设为 `0` 不自动回收）。 |
 | **Muse / Hark 一键轻量切换**（桌面） | 快捷操作 | 一键将全部 Muse / Hark 账号切为轻量模式（不占网页内存）或切回网页端。 |
@@ -252,7 +252,7 @@
    - 发送端在桌面端 **「同步」** 或移动端 **「我的 → 多端加密同步」** 点击 **「开启共享」**，自动过滤 TUN/虚拟网卡并生成二维码（3 分钟或最多 3 次拉取后关闭）。
    - iOS / Android 端在同局域网下点击 **「扫码直接同步」** 即可完成拉取、解密与增量合并；桌面端也可直接粘贴 `maam-sync://...` 同步串拉取。
 3. **官网 / Cloudflare 加密中转通道（默认关闭，按需开启）**：
-   - 跨网络或代理限制局域网直连时，可在发送端勾选 **「启用官网 / Cloudflare 加密中转通道」**（内置默认通道 `https://sync.ldjx7.qzz.io`，也支持自建 `relay-worker/`）。
+   - 跨网络或代理限制局域网直连时，可在发送端勾选 **「启用 Cloudflare 加密中转通道」**（无内置默认通道，须填自建 `relay-worker/` 地址）。
    - 每次同步本地随机生成一次性 256-bit 密钥做 `AES-256-GCM` 端到端加密，密钥仅含于二维码/同步串 `#` 片段中且绝不上传服务端，3 分钟或拉取上限后自动彻底销毁。
 4. **自建实时同步服务 & WebDAV（端到端加密无感同步）**：
    - 切换至 **「云端自动同步」** 标签页选择 **「自建同步服务」**（推荐，支持 WebSocket 毫秒级实时推拉与图片/视频/文件密文传输）或 **「WebDAV」**，输入至少 4 位端到端加密口令即可同步；支持生成 `maam-cloud-cfg://` 配置二维码跨设备一键绑定。
@@ -457,4 +457,4 @@ cd sync-server-cf && npx wrangler deploy
 - [qybaihe/botark](https://github.com/qybaihe/botark)：参考了其原生协议直连工作台思路，用于完善 Muse（Noise + Protobuf）、Hark 原生会话收发及富媒体协议回传能力。
 - [Resinat/Resin](https://github.com/Resinat/Resin)：参考了其代理池网关的粘性路由（Sticky Session）与 `{account}` 会话分流设计，用于构建叠号内置路由器代理池与故障自动转移机制。
 - 本项目已加入并致谢 [LINUX DO](https://linux.do/) 开源社区，基于 [Apache-2.0](LICENSE) 协议开源。
-- **社区版与官方发行版说明**：本开源仓库包含全部核心功能并可完全独立构建（社区版）；官方 Releases 安装包沿用同一应用名称「叠号」，除全部开源功能外可能额外集成闭源 Pro 扩展模块。
+- **安全加固版说明**：本仓库为社区版 Fork，已删除闭源 Pro 注入入口、作者中转默认值与远程社区配置拉取；更新改为手动核对。全部代码可审，构建不注入任何私有模块。
