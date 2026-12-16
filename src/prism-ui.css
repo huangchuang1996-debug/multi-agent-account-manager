@@ -289,16 +289,6 @@
 .pr-entry-icon{width:46px;height:46px;border-radius:13px;background:var(--pr-primary-soft);color:var(--pr-primary);
   display:inline-flex;align-items:center;justify-content:center;flex:none}
 .pr-editor-cols{grid-template-columns:1.9fr 1fr}
-.pr-video-stage{padding:18px}
-.pr-video-placeholder{height:330px;border-radius:var(--pr-radius);display:flex;flex-direction:column;gap:14px;
-  align-items:center;justify-content:center;color:#fff;background:linear-gradient(120deg,#7d94b8,#42557a 60%,#2c3a5c)}
-.pr-play{width:58px;height:58px;border-radius:50%;background:#fff;color:var(--pr-ink);display:inline-flex;align-items:center;justify-content:center;font-size:19px}
-.pr-timeline{margin-top:18px;display:flex;flex-direction:column;gap:10px}
-.pr-track{display:flex;align-items:center;gap:14px;color:var(--pr-muted);font-size:12.5px}
-.pr-track span{width:52px}
-.pr-track i{flex:1;height:34px;border-radius:8px;background:linear-gradient(90deg,#bcd2f2,#7ea6dd)}
-.pr-track i.wave{background:repeating-linear-gradient(90deg,#9fd8c9 0 3px,#dff3ec 3px 7px)}
-.pr-track i.wave.alt{background:repeating-linear-gradient(90deg,#b9b4ff 0 3px,#e7e5ff 3px 7px)}
 .pr-share-card{max-width:640px;margin:0 auto}
 .pr-share-card textarea{width:100%;border:1px solid var(--pr-border);border-radius:var(--pr-radius-sm);
   padding:13px;font:inherit;resize:vertical;color:var(--pr-ink)}

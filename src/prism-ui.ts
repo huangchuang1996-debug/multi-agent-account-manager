@@ -46,7 +46,7 @@ export const prismPage = {
   selectedProjectId: "" as string,
   knowledgeTab: "all" as string,
   knowledgeDetailId: "" as string, // method id or note id
-  creativeView: "entry" as string, // entry|video|note|share
+  creativeView: "entry" as string, // entry|note|share
   selectedNoteId: "" as string,
   calendarOffset: 0,
   taskView: "kanban" as string,
@@ -553,30 +553,9 @@ function renderMarketing(state: ManagerSnapshot): string {
   </div>`;
 }
 
-// ---------------- P11/P4/P5/P10 创作空间 ----------------
+// ---------------- P11/P10 创作空间（剪辑走 MCP/CLI，无内置剪辑页） ----------------
 function renderCreative(state: ManagerSnapshot): string {
   const view = prismPage.creativeView;
-  if (view === "video") {
-    const tools = state.toolRegistry ?? [];
-    return `<div class="pr-page">
-      ${pageHead("剪辑与声音", `<button class="pr-btn ghost" data-prism-creative-view="entry" type="button">返回创作空间</button>
-        <button class="pr-btn primary" data-prism-creative-view="share" type="button">分享到群聊</button>`)}
-      <div class="pr-two-cols pr-editor-cols">
-        <section class="pr-card pr-video-stage"><div class="pr-video-placeholder"><span class="pr-play">▶</span><small>素材预览区 · 导入素材后显示</small></div>
-          <div class="pr-timeline"><div class="pr-track"><span>画面</span><i></i></div>
-          <div class="pr-track"><span>环境声</span><i class="wave"></i></div>
-          <div class="pr-track"><span>配音</span><i class="wave alt"></i></div></div>
-          <p class="pr-muted">内置剪辑引擎尚未接入；当前通过工具注册表调用剪映 MCP / 即梦 / LibTV 完成生成与剪辑。</p>
-        </section>
-        <aside class="pr-card"><h3>声音调整</h3>
-          <p class="pr-muted">选中片段、起始时间与对比试听在剪辑工具中完成。</p>
-          <h3>可用工具</h3>
-          ${tools.length ? tools.map((t) => `<div class="pr-todo-row"><span class="pr-tag">${esc(t.kind)}</span><span class="pr-todo-title">${esc(t.name)}</span><small>${t.enabled ? "已启用" : "未启用"}</small></div>`).join("") : emptyBox("暂无工具模板。")}
-          <button class="pr-btn primary full" data-prism-brain="tools" type="button">打开工具注册表</button>
-        </aside>
-      </div>
-    </div>`;
-  }
   if (view === "share") {
     const groups = sortedGroups(state);
     return `<div class="pr-page">${pageHead("分享到群聊", `<button class="pr-btn ghost" data-prism-creative-view="entry" type="button">取消</button>`)}
@@ -610,19 +589,20 @@ function renderCreative(state: ManagerSnapshot): string {
       </div>
     </div>`;
   }
+  // 剪辑不做内置页：剪映 MCP / 即梦 CLI / LibTV 经工具注册表接入。
   const entries: Array<[string, string, string]> = [
-    ["note", "图文笔记", "编排图片和正文，预览手机效果"],
-    ["video", "脚本与分镜", "安排镜头、动作与台词"],
-    ["video", "剪辑与声音", "剪切片段、对齐节奏、对比原声"],
-    ["note", "视觉设计", "制作海报、首图与系列视觉"],
-    ["video", "动效演示", "设计转场、关键帧和演示片段"],
-    ["note", "自由写作", "记下灵感，独立起草一篇作品"],
+    [`data-prism-creative-view="note"`, "图文笔记", "编排图片和正文，预览手机效果"],
+    [`data-prism-creative-view="note"`, "脚本与分镜", "安排镜头、动作与台词"],
+    [`data-prism-brain="tools"`, "工具 · MCP / CLI", "剪映 MCP、即梦 CLI、LibTV 在注册表测试运行与编辑"],
+    [`data-prism-creative-view="note"`, "视觉设计", "制作海报、首图与系列视觉"],
+    [`data-prism-brain="tools"`, "动效演示", "经 MCP / CLI 工具生成转场与演示片段"],
+    [`data-prism-creative-view="note"`, "自由写作", "记下灵感，独立起草一篇作品"],
   ];
   const notes = state.notes ?? [];
   return `<div class="pr-page">
     ${pageHead("创作空间", `<span class="pr-muted">新建内容默认仅自己可见</span>`)}
     <div class="pr-creative-grid">${entries.map(([v, t, d]) => `
-      <button class="pr-creative-entry" data-prism-creative-view="${v}" type="button">
+      <button class="pr-creative-entry" ${v} type="button">
         <span class="pr-entry-icon">${I.pen}</span><span><b>${t}</b><small>${d}</small></span>${I.chev}</button>`).join("")}</div>
     <div class="pr-section-head"><h2>最近编辑</h2><span class="pr-spacer"></span>
       <button class="pr-link" data-desktop-tab="notes" type="button">全部笔记 ${I.chev}</button></div>
