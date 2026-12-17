@@ -3138,7 +3138,8 @@ function computeDockNavAvailableHeight(selector = ".wx-left-rail.lg-dock-rail"):
   return Math.max(120, window.innerHeight - 300);
 }
 
-let lastSyncedDesktopOverlayActive = false;
+let lastSyncedDesktopOverlayActive: boolean | null = null;
+let desktopOverlaySync: Promise<void> | null = null;
 
 function unreadKeyForExtensionTarget(target: ExtensionUnreadTarget): string {
   return target.kind === "group"
@@ -3257,22 +3258,38 @@ function buildDesktopExtensionContext(state: ManagerSnapshot): DesktopExtensionC
   };
 }
 
-function syncDesktopOverlayActive(): void {
-  if (!snapshot || isMobilePlatform(snapshot.platform)) return;
-  const shouldHide =
-    modal.kind !== "none" ||
+function shouldHideAccountWebview(): boolean {
+  return modal.kind !== "none" ||
     hasActiveExtensionModal() ||
     hasPrismFloatingPanel() ||
     Boolean(findDesktopExtensionTab(desktopTab)?.hidesNativeWebview) ||
     isPrismPage(desktopTab) ||
     !isDesktopSplitLeftVisible();
-  if (lastSyncedDesktopOverlayActive === shouldHide) return;
-  lastSyncedDesktopOverlayActive = shouldHide;
-  void invoke<ManagerSnapshot>("set_modal_active", { active: shouldHide })
-    .then((nextSnap) => {
-      snapshot = nextSnap;
-    })
-    .catch(() => {});
+}
+
+// Serialize native layout changes. A pending close must not reveal the
+// account after the user has already returned to a PRISM page.
+function syncDesktopOverlayActive(): Promise<void> {
+  if (!snapshot || isMobilePlatform(snapshot.platform)) return Promise.resolve();
+  if (desktopOverlaySync) return desktopOverlaySync;
+  if (lastSyncedDesktopOverlayActive === shouldHideAccountWebview()) return Promise.resolve();
+  desktopOverlaySync = (async () => {
+    try {
+      while (lastSyncedDesktopOverlayActive !== shouldHideAccountWebview()) {
+        const active = shouldHideAccountWebview();
+        await invoke<ManagerSnapshot>("set_modal_active", { active });
+        lastSyncedDesktopOverlayActive = active;
+        // Layout replies may predate a login or account switch.
+        if (snapshot) snapshot.modalActive = active;
+      }
+    } catch (err) {
+      lastSyncedDesktopOverlayActive = null;
+      if (snapshot) snapshot.notice = String(err);
+    } finally {
+      desktopOverlaySync = null;
+    }
+  })();
+  return desktopOverlaySync;
 }
 
 function canShowDesktopDrawer(): boolean {
@@ -7126,15 +7143,14 @@ async function setModal(
     modalCardScrollTop = 0;
     modalInnerScrollTops = {};
   }
-  const wasOverlay = wasActive;
-  const nextOverlay = isActive || hasPrismFloatingPanel();
   modal = next;
-  if (wasOverlay !== nextOverlay) {
-    lastSyncedDesktopOverlayActive = nextOverlay;
+  if (snapshot && !isMobilePlatform(snapshot.platform)) {
+    await syncDesktopOverlayActive();
+  } else if (wasActive !== isActive) {
     suppressStateChangedRenderDuringSetModal = true;
     try {
       snapshot = await invoke<ManagerSnapshot>("set_modal_active", {
-        active: nextOverlay,
+        active: isActive,
       });
     } catch (err) {
       if (snapshot) {
@@ -15251,6 +15267,7 @@ function renderInner(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
   syncDraftOwner(snapshot);
+  void syncDesktopOverlayActive();
   document.documentElement.dataset.platform = snapshot.platform;
   // 团队账号权限标注（CSS 兜底隐藏写/管理入口；单人模式为 single，不隐藏任何入口）
   const teamPerm = teamPerms(snapshot);
