@@ -107,7 +107,7 @@ fn strip_secrets(value: &mut Value, include_secrets: bool) {
         if is_password_hash_key(&key) || (!include_secrets && is_secret_key(&key)) {
           match map.get(&key) {
             Some(Value::String(_)) if !is_password_hash_key(&key) => {
-              map.insert(key, Value::String(String::new()));
+              map.insert(key.clone(), Value::String(String::new()));
             }
             _ => {
               map.remove(&key);
