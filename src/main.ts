@@ -70,6 +70,7 @@ import {
   prismPageTitle,
   prismTitleIcon,
   renderProfileSummary,
+  renderExitBadge,
   renderPrismPage,
   renderPrismSidebar,
   teamPerms,
@@ -4887,6 +4888,7 @@ function renderDesktopContactsTab(
                                 <div class="wx-contact-meta">
                                   <div class="wx-contact-name-row">
                                     <span class="wx-contact-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+                                    ${renderExitBadge(state, acc.uuid)}
                                   </div>
                                   <div class="wx-contact-sub ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(subParts.join(" · ") || t("点击打开会话"))}</div>
                                   ${renderSidebarQuotaStrip(acc, sidebarQuota)}

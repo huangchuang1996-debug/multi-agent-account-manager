@@ -660,3 +660,18 @@ img.pr-avatar{object-fit:cover;display:block}
   .pr-roster .pr-member-open{gap:3px;padding-block:11px}
   .pr-roster .pr-group-entry{min-height:74px}
 }
+
+/* Account network snapshots */
+.pr-exit-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px}
+.pr-exit-actions small{margin:0}
+.pr-exit-actions button:disabled{cursor:progress;opacity:.7}
+.pr-exit{display:inline-flex;align-items:center;gap:5px;flex:none;white-space:nowrap;
+  padding:2px 7px;border-radius:999px;vertical-align:middle;font-size:11px;line-height:16px;font-weight:600;
+  color:var(--pr-muted);background:color-mix(in srgb,currentColor 9%,transparent)}
+.pr-exit::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.pr-exit.unique{color:#087754}
+.pr-exit.shared{color:#a45108}
+.pr-exit.failed{color:#bf3244}
+:root[data-theme="dark"] .pr-exit.unique{color:#62dbb6}
+:root[data-theme="dark"] .pr-exit.shared{color:#ffbf72}
+:root[data-theme="dark"] .pr-exit.failed{color:#ff8b99}

@@ -63,6 +63,8 @@ mod webview_scripts;
 use webview_scripts::*;
 
 mod accounts_proxy;
+mod account_exits;
+pub(crate) use account_exits::ExitStatus;
 mod auth_providers;
 mod bridges_im;
 mod cloud_sync;

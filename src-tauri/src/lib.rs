@@ -1198,6 +1198,20 @@ async fn trigger_quota_sync(
 }
 
 #[tauri::command]
+async fn check_account_exits(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<Vec<session_manager::ExitStatus>, String> {
+  mgr.require_team_command("check_account_exits").await?;
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以检测出口".into());
+  }
+  let results = mgr.check_account_exits().await;
+  mgr.require_team_command("check_account_exits").await?;
+  Ok(results)
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn test_account_proxy(
   app: AppHandle,
@@ -3979,6 +3993,7 @@ pub fn run() {
       add_account,
       rename_account,
       test_account_proxy,
+      check_account_exits,
       update_relay_proxy_settings,
       fetch_subscription_nodes,
       save_proxy_pool,

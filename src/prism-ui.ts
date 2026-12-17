@@ -361,17 +361,91 @@ export function prismTitleIcon(tab: string): string {
   return `<span class="pr-page-icon">${icons[tab] ?? I.grid}</span>`;
 }
 
+type ExitRow = { uuid: string; state: "unique" | "shared" | "failed" | "unknown"; group: number; count: number };
+type ExitCheck = { scope: string; pending: boolean; time: number; rows: Map<string, ExitRow> };
+let exitCheck: ExitCheck | undefined;
+
+function canCheckExits(state: ManagerSnapshot) {
+  return state.platform === "macos" && teamGate(state).canAdmin && state.accounts.length > 0;
+}
+
+// Only a local invalidation key. Do not retain URLs, tokens or the full snapshot.
+function exitScope(state: ManagerSnapshot): string {
+  const input = JSON.stringify([prismOwnerKey(state), state.accounts.map(a => [
+    a.uuid, a.providerId, a.alias, a.proxyUrl, a.proxyPoolId, a.proxyPoolNodeId, a.proxyViaRelay, a.proxySessionNonce,
+  ]), state.proxyPools, state.settings.relayProxy]);
+  let hash = 0;
+  for (let i = 0; i < input.length; i++) hash = Math.imul(hash ^ input.charCodeAt(i), 16777619);
+  return prismOwnerKey(state) + "/" + hash;
+}
+
+function currentExitCheck(state: ManagerSnapshot) {
+  if (exitCheck && (!canCheckExits(state) || exitCheck.scope !== exitScope(state))) exitCheck = undefined;
+  return exitCheck;
+}
+
+export async function checkAccountExits(ctx: PrismUiCtx) {
+  const state = ctx.getState();
+  if (!state || !canCheckExits(state) || currentExitCheck(state)?.pending) return;
+  const check: ExitCheck = { scope: exitScope(state), pending: true, time: 0, rows: new Map() };
+  exitCheck = check;
+  ctx.rerender();
+  try {
+    const rows = await ctx.invoke<ExitRow[]>("check_account_exits");
+    const current = ctx.getState();
+    if (!current || currentExitCheck(current) !== check) return;
+    const byId = new Map(rows.map(row => [row.uuid, row]));
+    if (byId.size !== current.accounts.length || current.accounts.some(a => !byId.has(a.uuid))) return;
+    check.rows = byId;
+    check.time = Date.now();
+  } catch {
+    // Do not surface raw transport errors or retain a previous successful scan.
+  } finally {
+    check.pending = false;
+    if (exitCheck === check) ctx.rerender();
+  }
+}
+
+export function renderExitBadge(state: ManagerSnapshot, uuid: string): string {
+  if (!canCheckExits(state)) return "";
+  const check = currentExitCheck(state);
+  if (!check) return "";
+  const row = check.rows.get(uuid);
+  if (!row) return "";
+  const labels = {
+    unique: "独立出口", shared: `共用 #${row.group} · ${row.count} 个`,
+    failed: "连接异常", unknown: "待确认",
+  };
+  const tips = {
+    unique: "本次与其他已测账号出口不同，不代表长期固定",
+    shared: `本次有 ${row.count} 个账号共用出口，第 ${row.group} 组`,
+    failed: "线路未就绪或连接失败，请检查代理和网络后重测",
+    unknown: "有账号未测全、使用动态线路或地址类型不同，暂无法确认独立",
+  };
+  return `<span class="pr-exit ${row.state}" title="${fmtTime(check.time)} · ${tips[row.state]}">${labels[row.state]}</span>`;
+}
+
 export function renderProfileSummary(state: ManagerSnapshot): string {
-  if (state.platform !== "macos" || !teamGate(state).canAdmin || !state.accounts.length) return "";
+  const check = currentExitCheck(state);
+  if (!canCheckExits(state)) return "";
   const profiles = new Set(state.accounts.map(a => a.uuid.trim().toLowerCase()));
   const conflict = profiles.has("") || profiles.size !== state.accounts.length;
   const system = state.accounts.filter(a => !a.proxyPoolId && !a.proxyUrl?.trim()).length;
   const configured = state.accounts.length - system;
+  const measured = new Set(Array.from(check?.rows.values() ?? []).filter(row => row.group > 0).map(row => row.group)).size;
+  const message = check?.pending ? "正在比对线路" : check?.time
+    ? fmtTime(check.time) + (measured ? ` · 测得 ${measured} 个出口` : " · 暂无结果")
+    : check ? "未完成，请重试" : "切换线路后请重测";
   const routes = [system && `${system} 个跟随系统网络`, configured && `${configured} 个已配代理`].filter(Boolean);
   return `<section class="pr-profile-summary${conflict ? " warn" : ""}" aria-label="账号隔离">
     ${conflict ? I.help : I.shield}<div><b>${conflict ? "网页资料标识异常" : `${profiles.size} 份独立网页资料`}</b>
     <small>${routes.join(" · ")}</small>
-    <small>${conflict ? "请检查重复导入的账号" : "网页登录分开保存，公网 IP 可能相同"}</small></div>
+    <small>${conflict ? "请检查重复导入的账号" : "网页登录分开保存，公网 IP 可能相同"}</small>
+    ${conflict ? "" : `<div class="pr-exit-actions">
+      <button class="pr-mini" data-pr-check-exits type="button" ${check?.pending ? "disabled" : ""}
+        title="通过 IPinfo 或 ipify 查询各账号线路，不发送账号资料">${check?.pending ? "检测中…" : check ? "重新检测" : "检测出口"}</button>
+      <small role="status">${message}</small>
+    </div>`}</div>
   </section>`;
 }
 
@@ -1415,7 +1489,7 @@ function renderAgentRegistry(state: ManagerSnapshot): string {
     return `<div class="pr-card pr-agent-card">
       <div class="pr-agent-head"><b>${esc(name)}</b><span class="pr-agent-tag">${esc(agentAccountTag(state, key))}</span>
         ${isDefault ? `<span class="pr-tag">当前默认</span>` : ""}</div>
-      <p class="pr-muted">${esc(sub)}</p>
+      <p class="pr-muted">${esc(sub)} ${renderExitBadge(state, key.uuid)}</p>
       <div class="pr-agent-quota">${quotaBar(quota)}${quotaText ? `<small>${esc(quotaText)}</small>` : ""}</div>
       <p class="pr-muted">${esc(occupancyText(state, key))}</p>
       ${canEdit ? `<div class="pr-head-actions">
@@ -2396,6 +2470,10 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
   bindGlobalPrismListeners(ctx);
   const stateAtBind = ctx.getState();
   if (stateAtBind) {
+    currentExitCheck(stateAtBind);
+    document.querySelectorAll<HTMLButtonElement>("[data-pr-check-exits]").forEach(button => {
+      button.onclick = () => { void checkAccountExits(ctx); };
+    });
     maybeSystemNotify(ctx, stateAtBind);
     void scanAgentMarkers(ctx);
     // 群文件/存储占用懒加载（素材库/系统页出现时）
