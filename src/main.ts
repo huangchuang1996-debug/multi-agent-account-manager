@@ -14392,7 +14392,7 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
         badge = t("候场中");
       } else if (m.status === "sending") {
         cls = "active";
-        badge = t("思考中");
+        badge = t("等待回复");
       } else if (m.status === "streaming") {
         cls = "active";
         badge = t("输入中");
@@ -14552,7 +14552,7 @@ function renderGroupMessagesHtml(
               msg.status === "queued"
                 ? `<span class="group-status-pill queued">${tHtml("候场中")}</span>`
                 : msg.status === "sending"
-                  ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
+                  ? `<span class="group-status-pill sending">${tHtml("连接与发送中…")}</span>`
                   : msg.status === "streaming"
                     ? `<span class="group-status-pill streaming">${waitingDispatch ? tHtml("等待派单") : tHtml("输入中…")}</span>`
                     : msg.status === "waiting_approval"
@@ -14585,9 +14585,9 @@ function renderGroupMessagesHtml(
                 : hasNoteActions
                   ? ""
                   : msg.status === "queued"
-                    ? `<div class="group-msg-pending">${tHtml("正在协调成员次序，稍后接入发言…")}</div>`
+                    ? `<div class="group-msg-pending">${tHtml("已入队，等待该成员空闲。")}</div>`
                     : msg.status === "sending"
-                      ? `<div class="group-msg-pending">${tHtml("已收到问题，正在组织思路…")}</div>`
+                      ? `<div class="group-msg-pending">${tHtml("正在连接或等待首条回复，请勿重复发送。")}</div>`
                       : msg.status === "streaming"
                         ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
                         : "";

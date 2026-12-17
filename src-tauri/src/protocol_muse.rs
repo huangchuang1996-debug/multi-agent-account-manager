@@ -1102,6 +1102,21 @@ pub fn invalidate_account_caches(account_uuid: &str) {
   }
 }
 
+// Concurrent send and approval checks for the same route must not both
+// wake the same cloud computer. No global lock across accounts or network I/O.
+fn route_preparation_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+  type WeakLock = std::sync::Weak<tokio::sync::Mutex<()>>;
+  static PENDING: OnceLock<Mutex<HashMap<String, WeakLock>>> = OnceLock::new();
+  let mut entries = PENDING.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+  entries.retain(|_, lock| lock.strong_count() > 0);
+  if let Some(lock) = entries.get(key).and_then(WeakLock::upgrade) {
+    return lock;
+  }
+  let lock = Arc::new(tokio::sync::Mutex::new(()));
+  entries.insert(key.to_string(), Arc::downgrade(&lock));
+  lock
+}
+
 async fn get_cached_or_fetch_creds(
   client: &reqwest::Client,
   cookie_header: &str,
@@ -1109,6 +1124,7 @@ async fn get_cached_or_fetch_creds(
   force_refresh: bool,
 ) -> ProtocolOutcome<MuseGatewayCreds> {
   let key = muse_creds_cache_key(cookie_header, proxy_url);
+  let _preparing = route_preparation_lock(&key).lock_owned().await;
   let cache = MUSE_CREDS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
   if force_refresh {
     if let Ok(mut guard) = cache.lock() {
@@ -5982,6 +5998,16 @@ where
 
 #[cfg(test)]
 mod tests {
+  #[tokio::test]
+  async fn preparing_one_route_does_not_block_others() {
+    let same = route_preparation_lock("demo-a");
+    let first = same.lock().await;
+    assert!(route_preparation_lock("demo-a").try_lock().is_err());
+    assert!(route_preparation_lock("demo-b").try_lock().is_ok());
+    drop(first);
+    assert!(route_preparation_lock("demo-a").try_lock().is_ok());
+  }
+
   use super::*;
 
   #[test]
