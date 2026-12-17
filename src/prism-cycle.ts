@@ -31,6 +31,9 @@ export function planForm(state:ManagerSnapshot,r:DecisionRecord){
   const d=drafts.get(r.id)??{};
   const gid=r.groupId||d.groupId||"";
   const list=candidates(state,r,gid);
+  if (r.id==="lab-"+gid) {
+    return list.length===2?`<div class="pc-path">${esc(list[0].label)} 执行 → ${esc(list[1].label)} 独立复算 · 立即复盘 · 仅本次</div>`:"<p>请检查两个测试成员的登录状态</p>";
+  }
   const text=r.brief.title+" "+r.brief.proposal;
   // Reuse assignments from completed work, never historic measurements.
   const previous=state.decisions?.filter(o=>o.cycle?.phase==="reviewed" && o.cycle.plan.groupId===gid &&
@@ -59,6 +62,11 @@ export function planForm(state:ManagerSnapshot,r:DecisionRecord){
 export function readPlan(state:ManagerSnapshot,id:string,card:HTMLElement):DecisionPlan{
   const r=state.decisions?.find(v=>v.id===id);
   if(!r) throw new Error("方案已变更，请刷新");
+  if (r.groupId && id==="lab-"+r.groupId) {
+    const pair=candidates(state,r,r.groupId);
+    if(pair.length!==2) throw new Error("请先确认测试群成员和登录状态");
+    return {groupId:r.groupId,executor:pair[0].key,reviewer:pair[1].key,metric:"收藏率",baseline:"2.50%",hours:0,analysisOnly:true};
+  }
   const input=(name:string)=>card.querySelector<HTMLInputElement>(`[data-route="${name}"]`);
   const value=(name:string)=>input(name)?.value.trim()||"";
   const groupId=r.groupId||value("groupId");
@@ -101,13 +109,14 @@ export function tracking(state:ManagerSnapshot,items:DecisionRecord[],admin:bool
       return `<article class="pd-item pc-entry"><div class="pd-info"><span class="pr-tag">${phases[c.phase]}</span>
         ${esc(group?.name||"原项目")} · ${c.automatic?"按规则派单":"人工拍板"} · ${time(c.updatedMs)}${p.analysisOnly?" · 只读分析":""}</div>
         <h3>${esc(r.brief.title)}</h3>
-        <div class="pc-path">${esc(c.executorLabel)} 执行 <span>→</span> ${esc(p.metric)} · 观察 ${p.hours} 小时 <span>→</span> ${esc(c.reviewerLabel)} 复盘 ${c.dueMs&&c.phase==="observing"?" · "+time(c.dueMs)+" 到期":""}</div>
+        <div class="pc-path">${esc(c.executorLabel)} 执行 <span>→</span> ${esc(p.metric)} · ${p.hours?"观察 "+p.hours+" 小时":"即时复盘"} <span>→</span> ${esc(c.reviewerLabel)} 复盘 ${c.dueMs&&c.phase==="observing"?" · "+time(c.dueMs)+" 到期":""}</div>
         ${c.problem?`<p class="pc-warning">${esc(c.problem)}</p>`:""}
         <details><summary>方案与交付凭证</summary><p>${esc(r.brief.proposal)}</p><p>${esc(c.receipt||"等待成员提交凭证")}</p></details>
         ${c.review?`<p class="pc-review">${esc(c.review)}</p>`:""}
         ${next?`<p>下一轮方案 · ${esc(next.brief.title)} · ${!next.history.length?"待拍板":"已记录"}</p>`:""}
         ${admin?`<div class="pd-actions">
-          ${stalled?action(c.receipt?"review":"verify",c.receipt?"只读补查复盘":"只读核对凭证"):""}
+          ${c.phase==="reviewed"?`<button class="pr-link" data-cycle-export="${esc(r.id)}">导出复盘报告</button>`:""}
+          ${stalled&&p.hours>0?action(c.receipt?"review":"verify",c.receipt?"只读补查复盘":"只读核对凭证"):""}
           ${c.phase==="observing"?action("review","现在复盘"):""}
           ${active.includes(r)?action("stop","停止后续调度"):""}
           ${c.grantMs?action("revoke","撤销只读免审"):repeats(all,r)?action("grant","启用同类只读免审"):""}
@@ -123,6 +132,13 @@ export function bindCycles(root:HTMLElement,ctx:PrismUiCtx){
     d[name]=el.type==="checkbox"?(el.checked?"1":"0"):el.value;
     drafts.set(id,d);
     if(name==="groupId"){delete d.executor;delete d.reviewer;ctx.rerender();}
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-cycle-export]").forEach(el=>el.onclick=async()=>{
+    if(el.disabled)return;
+    el.disabled=true;
+    try{ctx.notice(await ctx.invoke<string>("export_decision_report",{id:el.dataset.cycleExport}));}
+    catch(e){ctx.notice(String(e));}
+    finally{el.disabled=false;}
   });
   root.querySelectorAll<HTMLButtonElement>("[data-cycle-action]").forEach(el=>el.onclick=async()=>{
     if(el.disabled)return;

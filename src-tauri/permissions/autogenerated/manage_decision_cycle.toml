@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-manage-decision-cycle"
+description = "Enables the manage_decision_cycle command without any pre-configured scope."
+commands.allow = ["manage_decision_cycle"]
+
+[[permission]]
+identifier = "deny-manage-decision-cycle"
+description = "Denies the manage_decision_cycle command without any pre-configured scope."
+commands.deny = ["manage_decision_cycle"]

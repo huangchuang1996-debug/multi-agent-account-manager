@@ -135,3 +135,24 @@ test("completed attachment smoke checks stay in history while real QA assignment
   assert.equal(p.managedOrder({...probe,schedule:{}}),true);
   assert.ok(!p.prismNotifications(s).some(r=>r.kind==="order-done"));
 });
+
+test("独立验收单独建群，只有采纳后才按岗位发出一次只读计划",async()=>{
+  const s=fixture(),calls=[];
+  const pair=["m05","m03"].map(uuid=>({providerId:"muse",uuid}));
+  s.accounts=pair.map(key=>({...key,alias:key.uuid,authState:"authenticated"}));
+  Object.assign(s.groupChats[0],{members:pair,sharedContext:"[prism-auto-team-protocol v1]\n[prism-decision-lab:v1]"});
+  const card={dataset:{decisionId:"lab-a",revision:"0"},querySelector:()=>null};
+  const btn={dataset:{decide:"adopt"},closest:()=>card},lab={};
+  const root={querySelectorAll:q=>q==="[data-pr-lab]"?[lab]:q.includes("data-decide]")?[btn]:[]};
+  globalThis.document={querySelectorAll:()=>[],querySelector:q=>q===".pd"?root:null,documentElement:{style:{setProperty(){}}}};
+  assert.match(p.renderPrismPage(s,"prism-home"),/独立闭环测试/);
+  p.bindPrismUiEvents({getState:()=>s,setState(){},rerender(){},notice(){},async invoke(cmd,args){calls.push([cmd,args]);return s;}});
+  await lab.onclick();
+  assert.deepEqual(calls,[["create_decision_lab",{}]]);
+  s.decisions=[{id:"lab-a",createdAtMs:1,submittedBy:"主理人",groupId:"a",history:[],
+    brief:{title:"独立验收",area:"运营测试",proposal:"计算",question:"允许吗",evidence:"虚构样本"}}];
+  assert.match(p.renderPrismPage(s,"prism-home"),/m05 执行 → m03 独立复算/);
+  await Promise.all([btn.onclick(),btn.onclick()]);
+  assert.equal(calls.length,2);
+  assert.deepEqual(calls[1][1].plan,{groupId:"a",executor:pair[0],reviewer:pair[1],metric:"收藏率",baseline:"2.50%",hours:0,analysisOnly:true});
+});

@@ -3618,6 +3618,9 @@ impl SessionManager {
         None
       };
       if persist {
+        // Cycle proposals are committed with the validated review, never from raw replies.
+        let proposal = proposal.filter(|_| !locked.store.decisions.iter().filter_map(|r| r.cycle.as_ref())
+          .any(|c| c.plan.group_id == group_id && (c.review_id == msg_id || c.execution_id == msg_id)));
         let captured = decisions::capture(&mut locked, proposal);
         if let Err(error) = locked.persist_message(msg_id) {
           if captured { locked.store.decisions.pop(); }
@@ -4275,6 +4278,11 @@ impl SessionManager {
     let group = locked.store.group_chats.iter().find(|g| g.id == group_id)?;
 
     let fingerprint = Self::compute_group_knowledge_fingerprint(group, member_key);
+    if group.shared_context.lines().any(|s|s=="[prism-decision-lab:v1]") {
+      if let Some(sample) = decision_cycle::lab_prompt(&locked, group_id, msg_id, member_key) {
+        return Some((String::new(), sample.clone(), sample, fingerprint, Vec::new()));
+      }
+    }
     let synced_key = (group_id.to_string(), member_key.clone());
     let context_sync = locked.group_context_synced.get(&synced_key)
       .filter(|(synced_view_id, _)| *synced_view_id == view_instance_id);

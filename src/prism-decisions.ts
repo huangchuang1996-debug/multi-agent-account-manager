@@ -70,6 +70,7 @@ export function renderDecisions(state: ManagerSnapshot, tab: string, groupId?: s
   return `<section class="pd" aria-label="待拍板">
     <div class="pd-head"><h2>${gate.canAdmin?"待我拍板":"待主理人拍板"}</h2><span class="pr-count-badge">${pending.length}</span>
       <span class="pr-spacer"></span>
+      ${home && gate.canAdmin?`<button class="pr-link" data-pr-lab>独立闭环测试</button>`:""}
       ${!home && pending.length ? `<button class="pr-link" data-decision-view="expand">${ui.expanded?"收起":"展开方案"}</button>` : ""}
       ${!home && !pending.length && records.some(r=>r.cycle) ? `<button class="pr-link" data-decision-view="expand">${ui.expanded?"收起":"执行跟踪"}</button>` : ""}
       <button class="pr-link" data-decision-view="history">${ui.history?"返回待拍板":"决策记录（"+closed.length+"）"}</button>
@@ -89,6 +90,15 @@ export function bindDecisions(ctx: PrismUiCtx) {
   bindCycles(root,ctx);
   const scope=ui;
   const refresh = () => { ctx.rerender(); };
+  root.querySelectorAll<HTMLButtonElement>("[data-pr-lab]").forEach(btn=>btn.onclick=async()=>{
+    if(scope!==ui || btn.disabled) return;
+    btn.disabled=true;
+    try {
+      await snapshotInvoke(ctx,"create_decision_lab");
+      ui.history=false;ui.all=true;refresh();
+    }catch(e){ctx.notice(String(e));}
+    finally{btn.disabled=false;}
+  });
   root.querySelectorAll<HTMLInputElement>("[data-brief]").forEach(el=>el.oninput=()=>scope.fields.set(el.dataset.brief!,el.value));
   root.querySelectorAll<HTMLInputElement>("[data-decision-note]").forEach(el=>{
     el.oninput=()=>scope.notes.set(el.closest<HTMLElement>("[data-decision-id]")!.dataset.decisionId!,el.value);

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-resolve-prism-decision"
+description = "Enables the resolve_prism_decision command without any pre-configured scope."
+commands.allow = ["resolve_prism_decision"]
+
+[[permission]]
+identifier = "deny-resolve-prism-decision"
+description = "Denies the resolve_prism_decision command without any pre-configured scope."
+commands.deny = ["resolve_prism_decision"]

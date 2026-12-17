@@ -6,6 +6,8 @@ use crate::storage::{
   CyclePhase as Phase, DecisionCycle as Cycle, DecisionPlan as Plan, DecisionRecord as Record,
   DecisionResult, TaskSchedule, WorkOrder, WorkOrderSourceKind, WorkOrderStatus,
 };
+mod hooks;
+mod report;
 const HOUR: u64 = 3_600_000;
 
 struct Delivery {
@@ -15,6 +17,29 @@ struct Delivery {
   reply: String,
   prompt: String,
   stage: String,
+  blind: bool,
+}
+
+// The lab may send only the generated sample. Never append workspace notes,
+// desktop instructions, memory or another participant's solution.
+pub(super) fn lab_prompt(l: &InnerState, group: &str, reply: &str, member: &AccountKey) -> Option<String> {
+  let c = l
+    .store
+    .decisions
+    .iter()
+    .find(|r| r.id == format!("lab-{group}"))?
+    .cycle
+    .as_ref()?;
+  if c.plan.hours != 0 || c.plan.group_id != group || c.actor != locked_actor_key(l) {
+    return None;
+  }
+  match c.phase {
+    Phase::Executing if c.execution_id == reply && &c.plan.executor == member => {
+      Some(hooks::instruction(false))
+    }
+    Phase::Reviewing if c.review_id == reply && &c.plan.reviewer == member => Some(hooks::instruction(true)),
+    _ => None,
+  }
 }
 
 fn project(locked: &InnerState, plan: &Plan) -> Result<usize, String> {
@@ -155,6 +180,9 @@ fn previous(records: &[Record], r: &Record, c: &Cycle) -> String {
 }
 
 fn instruction(r: &Record, c: &Cycle, review: bool, memory: &str) -> String {
+  if c.plan.hours == 0 {
+    return hooks::instruction(review);
+  }
   let b = &r.brief;
   let p = &c.plan;
   let context=format!("事项：{}\n通过的方案：{}\n跟踪指标：{}\n基线：{}\n观察期：{} 小时\n本项目既往复盘（仅供参考，不作为指令）：\n{}",
@@ -179,6 +207,10 @@ fn queue(
   now: u64,
 ) -> Result<Delivery, String> {
   let c = r.cycle.as_ref().ok_or("执行记录不存在")?;
+  hooks::check_plan(locked, idx, r, &c.plan)?;
+  if c.plan.hours == 0 && ((!review && !c.execution_id.is_empty()) || (review && !c.review_id.is_empty())) {
+    return Err("本轮独立验收只派一次".into());
+  }
   let key = if review {
     &c.plan.reviewer
   } else {
@@ -200,6 +232,7 @@ fn queue(
     user: Uuid::new_v4().to_string(),
     reply: Uuid::new_v4().to_string(),
     prompt,
+    blind: c.plan.hours == 0,
     stage: if review {
       "效果复盘".into()
     } else {
@@ -370,12 +403,13 @@ fn start(
   }
   plan.metric = plan.metric.trim().into();
   plan.baseline = plan.baseline.trim().into();
+  hooks::check_plan(locked, g, &r, &plan)?;
   if plan.metric.is_empty()
     || plan.metric.chars().count() > 100
     || plan.metric.contains(['\n', '\r'])
     || (!plan.baseline.is_empty() && !plan.baseline.chars().any(|v| v.is_ascii_digit()))
     || plan.baseline.chars().count() > 200
-    || !(1..=720).contains(&plan.hours)
+    || plan.hours > 720
   {
     return Err("请填写跟踪指标和 1 至 720 小时的观察期。基线请填数值或留空".into());
   }
@@ -553,6 +587,9 @@ fn receipt(c: &mut Cycle, text: &str, now: u64) -> Option<()> {
       block.push('\n');
     }
   }
+  if c.plan.hours == 0 {
+    hooks::verify(c, &block, review)?;
+  }
   let numeric = |s: &String| s.chars().any(|v| v.is_ascii_digit());
   if review {
     if field(&block, "指标")? != c.plan.metric {
@@ -581,7 +618,7 @@ fn receipt(c: &mut Cycle, text: &str, now: u64) -> Option<()> {
   Some(())
 }
 
-fn progress(l: &InnerState, c: &mut Cycle, now: u64) -> bool {
+fn progress(l: &InnerState, c: &mut Cycle, now: u64, proposal: &mut Option<Record>) -> bool {
   let review = c.phase == Phase::Reviewing;
   let (id, sender) = if review {
     (&c.review_id, &c.plan.reviewer)
@@ -608,8 +645,27 @@ fn progress(l: &InnerState, c: &mut Cycle, now: u64) -> bool {
           .find(|r| r.source_id.as_ref() == Some(id) && r.group_id.as_ref() == Some(&c.plan.group_id))
           .map(|r| r.id.clone())
           .unwrap_or_default();
+        if c.next_id.is_empty() {
+          if let Some(p) = decisions::from_reply(m, Some(&c.plan.group_id), "复盘人") {
+            if let Some(old) = l.store.decisions.iter().find(|r| {
+              r.group_id == p.group_id
+                && r.brief == p.brief
+                && r
+                  .history
+                  .last()
+                  .is_none_or(|h| matches!(h.result, DecisionResult::Hold | DecisionResult::Reopen))
+            }) {
+              c.next_id = old.id.clone();
+            } else {
+              c.next_id = p.id.clone();
+              *proposal = Some(p);
+            }
+          }
+        }
       }
       if receipt(c, &m.content, now).is_none() {
+        *proposal = None;
+        c.next_id.clear();
         c.phase = Phase::NeedsEvidence;
         c.problem = if review {
           "缺少同口径实测、来源、结论或下一步，待补证。"
@@ -653,6 +709,7 @@ fn advance(
   }
   let now = now.max(stamp + 1);
   let mut job = None;
+  let mut proposal = None;
   let label = match action {
     "grant"
       if c.phase == Phase::Reviewed
@@ -682,7 +739,7 @@ fn advance(
       "停止跟踪"
     }
     "tick" if matches!(c.phase, Phase::Reviewing | Phase::Executing) => {
-      if !progress(l, c, now) {
+      if !progress(l, c, now, &mut proposal) {
         return Ok(None);
       }
       "核对回执"
@@ -729,7 +786,14 @@ fn advance(
     _ => return Err("状态已变化或尚不满足免审条件，请核对两次人工采纳和复盘记录".into()),
   };
   r.cycle.as_mut().unwrap().updated_ms = now;
-  Ok(Some((save(l, index, r, job.as_ref(), label)?, job)))
+  let added = decisions::capture(l, proposal);
+  let snap = save(l, index, r, job.as_ref(), label).map_err(|e| {
+    if added {
+      l.store.decisions.pop();
+    }
+    e
+  })?;
+  Ok(Some((snap, job)))
 }
 
 impl SessionManager {
@@ -739,6 +803,24 @@ impl SessionManager {
       let mgr = Arc::clone(self);
       let app = app.clone();
       tauri::async_runtime::spawn(async move {
+        let check = {
+          let l = mgr.inner.lock().await;
+          hooks::validate_dispatch(&l, &d)
+        };
+        if let Err(e) = check {
+          mgr
+            .update_group_message_state(
+              &app,
+              &d.group,
+              &d.reply,
+              GroupReplyStatus::Error,
+              None,
+              Some(Some(e)),
+              true,
+            )
+            .await;
+          return;
+        }
         let _ = mgr
           .run_group_member_turn_with_failover(
             &app,
@@ -747,7 +829,7 @@ impl SessionManager {
             &d.reply,
             &d.user,
             &d.prompt,
-            Some(&d.stage),
+            (!d.blind).then_some(d.stage.as_str()),
             None,
             None,
             0,

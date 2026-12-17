@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-prepare-group-routes"
+description = "Enables the prepare_group_routes command without any pre-configured scope."
+commands.allow = ["prepare_group_routes"]
+
+[[permission]]
+identifier = "deny-prepare-group-routes"
+description = "Denies the prepare_group_routes command without any pre-configured scope."
+commands.deny = ["prepare_group_routes"]

@@ -3444,6 +3444,24 @@ async fn submit_prism_decision(
 }
 
 #[tauri::command]
+async fn export_decision_report(
+  app: AppHandle, mgr: State<'_, Arc<SessionManager>>, webview: tauri::Webview, id: String,
+) -> Result<String, String> {
+  require_manager_webview(&webview)?;
+  mgr.require_team_admin("导出复盘报告").await?;
+  mgr.export_decision_report(&app, &id).await
+}
+
+#[tauri::command]
+async fn create_decision_lab(
+  app: AppHandle, mgr: State<'_, Arc<SessionManager>>, webview: tauri::Webview,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.require_team_admin("建立独立测试群").await?;
+  mgr.create_decision_lab(&app).await
+}
+
+#[tauri::command]
 async fn manage_decision_cycle(
   app: AppHandle, mgr: State<'_, Arc<SessionManager>>, webview: tauri::Webview,
   id: String, action: String, updated_ms: u64,
@@ -4250,6 +4268,8 @@ pub fn run() {
       delete_home_todo,
       reorder_home_todos,
       submit_prism_decision,
+      export_decision_report,
+      create_decision_lab,
       manage_decision_cycle,
       resolve_prism_decision,
       update_work_order,

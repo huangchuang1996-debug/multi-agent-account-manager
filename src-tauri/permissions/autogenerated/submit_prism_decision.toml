@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-submit-prism-decision"
+description = "Enables the submit_prism_decision command without any pre-configured scope."
+commands.allow = ["submit_prism_decision"]
+
+[[permission]]
+identifier = "deny-submit-prism-decision"
+description = "Denies the submit_prism_decision command without any pre-configured scope."
+commands.deny = ["submit_prism_decision"]
