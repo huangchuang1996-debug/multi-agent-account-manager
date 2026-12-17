@@ -313,7 +313,10 @@ impl SessionManager {
     let gid_prog = group_id.to_string();
     let mid_prog = msg_id.to_string();
     let fwd_handle = tauri::async_runtime::spawn(async move {
-      while let Some(partial) = prog_rx.recv().await {
+      while let Some(mut partial) = prog_rx.recv().await {
+        // Progress events are cumulative, not deltas. Skip superseded frames
+        // when a busy UI falls behind, and always drain before the final reply.
+        while let Ok(newer) = prog_rx.try_recv() { partial = newer; }
         let _ = mgr_prog
           .update_group_message_state(
             &app_prog,

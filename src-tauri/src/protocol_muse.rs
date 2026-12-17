@@ -4040,6 +4040,15 @@ fn muse_turn_still_working(payload: &Value, state: &MuseStreamState) -> bool {
     || is_muse_waiting_activity(&state.last_activity_code)
 }
 
+// A message bubble alone is not turn completion. Shorten only a known
+// terminal text response. Tool work, media and uncertain states keep the
+// original grace period and the subsequent approval / queued-event checks.
+fn confirmed_text_end(s: &MuseStreamState) -> bool {
+  s.saw_message_done && s.chat_stream_ended && s.active_subagent_count == 0
+    && !s.reply_text.trim().is_empty() && s.media.is_empty()
+    && matches!(s.last_activity_code.as_str(), "done" | "completed" | "finished" | "idle" | "ready")
+}
+
 pub struct MuseInlineAutoApprove<'a> {
   pub enabled: &'a std::sync::atomic::AtomicBool,
   pub max_rounds: usize,
@@ -4927,7 +4936,12 @@ async fn stream_muse_reply_with_session(
 
     let now = tokio::time::Instant::now();
     if let Some(sd) = state.settle_deadline {
-      if now >= sd {
+      if confirmed_text_end(&state) {
+        let remaining = Duration::from_millis(350)
+          .saturating_sub(state.last_meaningful_event_at.elapsed());
+        state.settle_deadline = Some(sd.min(now + remaining));
+      }
+      if now >= state.settle_deadline.unwrap_or(sd) {
         if let Some(approval) = conn.fetch_pending_approval(&ignored_approval_ids).await {
           if let Some(res) = try_handle_muse_approval(
             conn,
@@ -6317,6 +6331,15 @@ mod tests {
     };
 
     assert!(append_muse_bubble_text(&mut state, Some("m1"), "做好了发给你。", &None));
+    assert!(!confirmed_text_end(&state));
+    state.chat_stream_ended = true;
+    state.last_activity_code = "done".to_string();
+    assert!(!confirmed_text_end(&state));
+    state.active_subagent_count = 0;
+    assert!(confirmed_text_end(&state));
+    state.active_subagent_count = 1;
+    state.chat_stream_ended = false;
+    state.last_activity_code = "waiting_for_subagents".to_string();
     assert!(muse_turn_still_working(&serde_json::json!({}), &state));
     // Re-sending same bubble id must not duplicate
     assert!(!append_muse_bubble_text(&mut state, Some("m1"), "做好了发给你。", &None));

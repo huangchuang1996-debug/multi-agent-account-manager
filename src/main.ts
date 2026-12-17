@@ -49,6 +49,7 @@ import {
   effectiveRoleMethods,
   effectiveTeamPositions,
   parsePrismRoleId,
+  withGroupRoles,
   prismReplyState,
   prismScopeKey,
   renderGatewayUpstreams,
@@ -3915,7 +3916,10 @@ function renderGroupAvatarGrid(
     return `<div class="wx-group-grid-empty ${sizeClass}">${tHtml("群")}</div>`;
   }
   const cells = members
-    .map((m) => {
+    .map((m, i) => {
+      if (i === 3 && group.members.length > 4) {
+        return `<span class="wx-gg-cell default" title="共 ${group.members.length} 人">+${group.members.length - 3}</span>`;
+      }
       const meta = resolveMemberMeta(state, m);
       const avUrl = resolveAccountAvatarUrl(meta.acc);
       if (avUrl) {
@@ -14159,7 +14163,9 @@ function formatComposerHintText(
   const inline = extractComposerAtMentions(draft, members);
   const modeSuffix =
     workflowMode === "commander"
-      ? t(" · 指挥官派活（最多 {0} 轮）", maxRelayHops)
+      ? inline.hasMention || selectedTargets.length || selectedAutoChannels.length
+        ? " · 点名直达，多人并行"
+        : t(" · 指挥官派活（最多 {0} 轮）", maxRelayHops)
       : workflowMode === "review"
         ? t(" · 评审流（初稿 → 评审 → 定稿）")
         : workflowMode === "a2a_relay"
@@ -14167,7 +14173,7 @@ function formatComposerHintText(
           : "";
   if (inline.hasMention) {
     if (inline.isAll) {
-      return t("检测到 @全体成员：将按排队限流向全员转发{0}", modeSuffix);
+      return t("全体成员将收到消息{0}", modeSuffix);
     }
     const inlineCats = new Set(
       inline.targets
@@ -14831,12 +14837,12 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       })
     )
   );
-  const composerMembers = memberEntries.map((m) => ({
+  const composerMembers = withGroupRoles(activeGroup ?? undefined, memberEntries.map((m) => ({
     key: m.key,
     alias: m.alias,
     providerShort: memberProviderTag(m.key.providerId),
     categoryId: resolveMemberCategory(state, m.key).id,
-  }));
+  })));
   const targetHint = formatComposerHintText(
     draftVal,
     selectedTargets,
@@ -18519,11 +18525,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const chosen = (groupTargets[gid] ?? []).filter((t) =>
         group?.members.some((m) => sameAccountKey(m, t))
       );
-      const membersForMention = (group?.members ?? []).map((m) => ({
+      const membersForMention = withGroupRoles(group ?? undefined, (group?.members ?? []).map((m) => ({
         key: m,
         alias: resolveMemberMeta(state, m).alias,
         providerShort: memberProviderTag(m.providerId),
-      }));
+      })));
       const inline = extractComposerAtMentions(combinedContent, membersForMention);
       let chosenAutoChannels: string[] = [];
       if (!inline.isAll) {
@@ -18734,12 +18740,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const targetHintEl = document.querySelector<HTMLElement>("#group-target-hint");
 
     type MentionCandidate = { label: string; sub: string; insert: string; groupLabel?: string };
-    const composerMembers = (activeGroup?.members ?? []).map((m) => ({
+    const composerMembers = withGroupRoles(activeGroup ?? undefined, (activeGroup?.members ?? []).map((m) => ({
       key: m,
       alias: resolveMemberMeta(state, m).alias,
       providerShort: memberProviderTag(m.providerId),
       categoryId: resolveMemberCategory(state, m).id,
-    }));
+    })));
     const activeWorkflowMode: GroupWorkflowMode = activeGroup?.workflowMode ?? "parallel";
     const activeRelayHops = activeGroup?.maxRelayHops ?? 2;
     const composerCategories = activeGroup
@@ -26195,7 +26201,7 @@ async function bootstrap(): Promise<void> {
     deliveryNotice = code ? {uuid, code, until: Date.now() + 16_000} : undefined;
     updateDeliveryLabel();
     if (code) deliveryTimer = window.setTimeout(updateDeliveryLabel, 16_100);
-  });
+  }, { target: "manager" });
   await safeListen<[string, string, string]>("manager-stream-text", ({ payload: [key, id, content] }) => {
     if (!snapshot) return;
     const group = snapshot.groupChats.find((entry) => `group:${entry.id}` === key);

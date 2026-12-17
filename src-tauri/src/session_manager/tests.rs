@@ -2699,3 +2699,24 @@
     poll.record(50_000, true, true);
     assert!(poll.due(52_500, true));
   }
+
+  #[test]
+  fn group_roles_resolve_once_in_order_and_never_fall_through_to_lead() {
+    let make = |name: &str| AccountKey { provider_id: ProviderId::muse(), uuid: name.to_string() };
+    let role = |member: AccountKey, label: &str| GroupMemberRole {
+      member, role: format!("{label} [prism-role:copy]"), cue_agent_uid: None,
+      work_note: String::new(), work_note_updated_at_ms: 0,
+    };
+    let a = make("a");
+    let b = make("b");
+    let members = vec![(a.clone(), "A1".into()), (b.clone(), "B1".into())];
+    let roles = vec![role(a.clone(), "林岚 · 统筹"), role(b.clone(), "沈砚 · 独立主审")];
+    let parse = |text| SessionManager::group_mentions(text, &members, &roles).unwrap();
+    assert_eq!(parse("@沈砚 @统筹 @B1 @林岚"), (false, vec![b.clone(), a.clone()]));
+    assert_eq!(parse("@「独立主审」"), (false, vec![b.clone()]));
+    assert_eq!(parse("请安排协作"), (false, vec![]));
+    assert_eq!(parse("@全体成员"), (true, vec![]));
+    assert!(SessionManager::group_mentions("@沈砚", &members[..1], &roles).is_err());
+    let dup = vec![role(a, "同名 · 统筹"), role(b, "同名 · 设计")];
+    assert!(SessionManager::group_mentions("@同名", &members, &dup).is_err());
+  }

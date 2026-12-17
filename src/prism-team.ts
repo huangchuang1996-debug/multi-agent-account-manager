@@ -87,6 +87,23 @@ export function parsePrismRoleLabel(role: string | null | undefined): PrismRoleL
   return { name: m[1].trim(), title: m[2].trim(), roleId: m[3], temporary: Boolean(m[4]) };
 }
 
+/** Use the same group-scoped role labels as the dispatcher. */
+export function withGroupRoles<T extends { key: AccountKey; alias: string }>(
+  group: GroupChatRecord | undefined, members: T[]
+): T[] {
+  const out = [...members];
+  for (const row of group?.memberRoles ?? []) {
+    const label = parsePrismRoleLabel(row.role);
+    if (!label) continue;
+    const entry = members.find(m => m.key.providerId === row.member.providerId && m.key.uuid === row.member.uuid);
+    if (!entry) continue;
+    for (const alias of [label.name, label.title]) {
+      if (alias && !out.some(m => m.alias.toLowerCase() === alias.toLowerCase())) out.push({...entry, alias});
+    }
+  }
+  return out;
+}
+
 export function parsePrismRoleId(role: string | null | undefined): string | null {
   return parsePrismRoleLabel(role)?.roleId ?? null;
 }
@@ -673,7 +690,7 @@ return { bound, unbound, notes};
 export const PRISM_AUTO_TEAM_PROTOCOL = [
 "[prism-auto-team-protocol v1]",
 "总监（lead）接到复杂任务、现有成员不够用时，可在回复中单独一行写开团标记招募专长智能体进群：",
-"[auto-team:岗位1,岗位2|任务摘要]（岗位可用 film/edit/copy/visual/red/social/product/motion/ops/reviewer 等岗位 id，不可招募 director；一次最多招募 4 位）。",
+"[auto-team:岗位1,岗位2|任务摘要]（岗位可用 film/edit/copy/visual/red/social/product/motion/ops/reviewer 等岗位 id，不可招募 director；一次最多招募 8 位）。",
 "临时招募单独一行写 [recruit:岗位|原因]。标记必须独占一行、前后为空行、且只能由总监（lead）本人的回复触发；正文/代码块/引用/注释中提及标记不会执行，不要转述或举例标记。",
 "系统检测到标记后自动绑号拉人、拆工单并在群里说明加入者与原因；额度不足自动换号或减员并明示缺谁。",
 "[dismiss-team] 单独一行只会提示真实成员确认解散，系统不会自动删群；解散须由真实成员在界面手动操作。",
@@ -844,7 +861,7 @@ function markerPositions(raw: string): string[] {
   return Array.from(new Set(raw
     .split(/[,，、\s]+/)
     .map((x) => AUTO_TEAM_ROLE_TO_POSITION[x.trim().toLowerCase()])
-    .filter((x): x is string => Boolean(x)))).slice(0, 4);
+    .filter((x): x is string => Boolean(x)))).slice(0, 8);
 }
 function markerSummary(raw: string | undefined): string {
   return stripBidiControls(raw ?? "").replace(/\s+/g, " ").trim().slice(0, 120);

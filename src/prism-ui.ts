@@ -560,14 +560,22 @@ function memberPortrait(member: PrismMember, size: string): string {
   return avatar(custom ? member.avatarChar : member.name, size);
 }
 
+function rosterPortraits(names: string[], unit: string): string {
+  const extra = names.length - 4;
+  const label = names.length + " " + unit + " · " + names.join("、");
+  return `<span class="pr-avatars" title="${esc(label)}" aria-label="${esc(label)}">${names.slice(0, 4).map(n => avatar(n, "sm")).join("")}${extra > 0 ? `<span class="pr-avatar sm pr-more-members">+${extra}</span>` : ""}</span>`;
+}
 function templatePortraits(roles: { name: string }[]): string {
-  return `<span class="pr-avatars">${roles.slice(0, 4).map((r) => avatar(r.name, "sm")).join("")}</span>`;
+  return rosterPortraits(roles.map(r => r.name), "个岗位");
 }
 
-function memberAvatars(_state: ManagerSnapshot, g: GroupChatRecord): string {
-  const names = g.memberRoles.map((r) => r.role || "").filter(Boolean).slice(0, 4);
-  const list = names.length ? names : g.members.slice(0, 4).map(() => "成");
-  return `<span class="pr-avatars">${list.map((n) => avatar(n.replace(/\[prism-role:[^\]]+\]/g, "").split("·")[0].trim(), "sm")).join("")}</span>`;
+function memberAvatars(state: ManagerSnapshot, g: GroupChatRecord): string {
+  const names = g.members.map(m => {
+    const role = g.memberRoles.find(r => accountKeyId(r.member) === accountKeyId(m))?.role;
+    return role?.split("[prism-role:")[0].split("·")[0].trim()
+      || state.accounts.find(a => accountKeyId(a) === accountKeyId(m))?.alias || "成员";
+  });
+  return rosterPortraits(names, "位成员");
 }
 function emptyBox(text: string, actionHtml = ""): string {
   return `<div class="pr-empty"><p>${esc(text)}</p>${actionHtml}</div>`;
@@ -2042,13 +2050,13 @@ function renderNewChat(state: ManagerSnapshot): string {
       const portraits = templatePortraits(tpl.roles);
       if (g) return `<div class="pr-group-entry-wrap pr-hover-row">
           <button class="pr-group-entry" data-prism-open-group="${esc(g.id)}" type="button">${channelIcon(tpl.id, true)}
-            <span><b>${esc(g.name)}</b><small>${esc(desc)}</small></span>${memberAvatars(state, g)}${I.chev}</button>
+            <span><b>${esc(g.name)} · ${g.members.length} 人</b><small>${esc(desc)}</small></span>${memberAvatars(state, g)}${I.chev}</button>
           ${perms.canWrite ? hoverMenu(`group:${g.id}`, groupMenuItems(g), "群操作") : ""}
           ${perms.canWrite ? renderGroupEditPanel(state, g) : ""}
         </div>`;
       if (!perms.canWrite) return "";
       return `<button class="pr-group-entry" data-prism-tpl-create="${esc(tpl.id)}" title="一键建群 · ${esc(tpl.name)}" type="button">${channelIcon(tpl.id, true)}
-            <span><b>${esc(tpl.name)}</b><small>${esc(desc)}</small></span>${portraits}${I.chev}</button>`;
+            <span><b>${esc(tpl.name)} · ${tpl.roles.length} 个岗位</b><small>${esc(desc)}</small></span>${portraits}${I.chev}</button>`;
     }).join("")}</div>` : ""}
     ${groups.length ? `<h2 class="pr-h2">其他群聊 <span class="pr-count-badge">${groups.length}</span></h2>
     <div class="pr-two-cols">${groups.map((g) => `
@@ -2807,7 +2815,7 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
       }
       const announce = [
         `【开团】${content}`,
-        `成员：${bound.map((b) => `@${b.member.name}（${b.slot.title}）`).join("、")}`,
+        `成员：${bound.map((b) => `${b.member.name}（${b.slot.title}）`).join("、")}`,
         unbound.length ? `账号不足减员，暂缺：${unbound.map((m) => `${m.name}·${m.title}`).join("、")}。` : "",
         ...notes,
         `交接顺序：${lead.name} 拆解派活 → 各岗位 @ 协作交付 → @ ${lead.name} 汇总 → 主审审结。真实成员发消息即优先接管，可在群设置暂停智能体。`,

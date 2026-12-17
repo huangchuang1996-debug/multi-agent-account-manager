@@ -342,6 +342,46 @@ impl SessionManager {
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]
+  // Role labels are local to a group. Resolve them before deciding whether
+  // the commander is needed, and use the same names for the CLI/API guard.
+  pub(super) fn group_mentions(
+    content: &str,
+    members: &[(AccountKey, String)],
+    roles: &[GroupMemberRole],
+  ) -> Result<(bool, Vec<AccountKey>), String> {
+    if !content.contains('@') || roles.is_empty() {
+      return Ok(Self::parse_at_mentions(content, members));
+    }
+    let mut names = members.to_vec();
+    let mut ambiguous = Vec::new();
+    for role in roles {
+      let raw = role.role.trim();
+      let plain = raw.strip_suffix("（临时）").unwrap_or(raw);
+      let Some((label, id)) = plain.strip_suffix(']').and_then(|s| s.split_once(" [prism-role:")) else { continue };
+      let Some((person, title)) = label.split_once(" · ") else { continue };
+      if id.is_empty() || id.len() > 64 || !id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
+        || label.contains(['[', ']', '\n']) || person.contains('·')
+        || [person, title].iter().any(|v| v.trim().is_empty() || v.chars().count() > 64) {
+        continue;
+      }
+      for name in [person.trim(), title.trim()] {
+        if let Some((key, _)) = names.iter().find(|(_, alias)| alias.eq_ignore_ascii_case(name)) {
+          if key != &role.member { ambiguous.push((role.member.clone(), name.to_string())); }
+        } else {
+          names.push((role.member.clone(), name.to_string()));
+        }
+      }
+    }
+    let (all, hits) = Self::parse_at_mentions(content, &names);
+    if !all && !ambiguous.is_empty() && !Self::parse_at_mentions(content, &ambiguous).1.is_empty() {
+      return Err("点名有重名，请从成员列表选择账号".to_owned());
+    }
+    if hits.iter().any(|k| !members.iter().any(|(m, _)| m == k)) {
+      return Err("点名的岗位当前不可用，请检查成员绑定和登录状态".to_owned());
+    }
+    Ok((all, hits))
+  }
+
   pub(super) fn parse_at_mentions(
     content: &str,
     members: &[(AccountKey, String)],
@@ -1865,7 +1905,9 @@ impl SessionManager {
     auto_channels: Option<Vec<String>>,
     now: u64,
   ) -> Result<Vec<(AccountKey, String, Option<ProviderId>)>, String> {
-    let (mention_all, mentioned_keys) = Self::parse_at_mentions(trimmed_content, eligible_members);
+    let roles = locked.store.group_chats.iter().find(|g| g.id == group_id)
+      .map(|g| g.member_roles.as_slice()).unwrap_or_default();
+    let (mention_all, mentioned_keys) = Self::group_mentions(trimmed_content, eligible_members, roles)?;
     if mention_all {
       return Ok(
         eligible_members
@@ -2094,7 +2136,7 @@ impl SessionManager {
               .as_ref()
               .is_some_and(|chs| chs.iter().any(|c| c.trim().eq_ignore_ascii_case("cli")));
           let (mention_all_pre, mentioned_pre) =
-            Self::parse_at_mentions(&trimmed, &all_eligible_members);
+            Self::group_mentions(&trimmed, &all_eligible_members, &locked.store.group_chats[g_idx].member_roles)?;
           let _ = mention_all_pre;
           if explicit_exec
             || mentioned_pre.iter().any(|k| is_exec_key(&locked, k))
@@ -2137,7 +2179,7 @@ impl SessionManager {
         } else {
           None
         };
-        let (mention_all, mentioned) = Self::parse_at_mentions(&trimmed, &eligible_members);
+        let (mention_all, mentioned) = Self::group_mentions(&trimmed, &eligible_members, &locked.store.group_chats[g_idx].member_roles)?;
         let has_explicit_targets = target_members.as_ref().is_some_and(|v| !v.is_empty())
           || auto_channels.as_ref().is_some_and(|v| !v.is_empty())
           || mention_all
@@ -2395,17 +2437,13 @@ impl SessionManager {
           });
         }
         GroupWorkflowMode::A2aRelay => {
-          for (order_idx, member_key, msg_id, _, _) in dispatch_jobs {
+          for (_, member_key, msg_id, _, _) in dispatch_jobs {
             let mgr = Arc::clone(self);
             let app_handle = app.clone();
             let gid = group_id.clone();
             let uid = user_msg_id.clone();
             let raw_content = effective_raw_content.clone();
             tauri::async_runtime::spawn(async move {
-              if order_idx > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis((order_idx as u64) * 40))
-                  .await;
-              }
               mgr
                 .run_group_a2a_chain(
                   app_handle,
@@ -2422,17 +2460,13 @@ impl SessionManager {
           }
         }
         _ => {
-          for (order_idx, member_key, msg_id, stage_label, auto_ch) in dispatch_jobs {
+          for (_, member_key, msg_id, stage_label, auto_ch) in dispatch_jobs {
             let mgr = Arc::clone(self);
             let app_handle = app.clone();
             let gid = group_id.clone();
             let uid = user_msg_id.clone();
             let raw_content = effective_raw_content.clone();
             tauri::async_runtime::spawn(async move {
-              if order_idx > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis((order_idx as u64) * 40))
-                  .await;
-              }
               let _ = mgr
                 .run_group_member_turn_with_failover(
                   &app_handle,
