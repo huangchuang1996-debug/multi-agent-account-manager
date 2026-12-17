@@ -1261,7 +1261,7 @@ impl SessionManager {
     raw_uuid: &str,
     raw_content: &str,
   ) -> Result<ManagerSnapshot, String> {
-    self.send_direct_message(app, "cue", raw_uuid, raw_content, None).await
+    self.send_direct_message(app, "cue", raw_uuid, raw_content, None, None).await
   }
 
   pub async fn send_direct_message(
@@ -1271,6 +1271,7 @@ impl SessionManager {
     raw_uuid: &str,
     raw_content: &str,
     attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
+    knowledge_context: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     if !provider_id.is_cue()
@@ -1549,7 +1550,21 @@ impl SessionManager {
       } else {
         None
       };
-      if locked.store.settings.ai_note_access_enabled {
+      // Retrieved snippets belong to this turn only. Do not persist them in
+      // messages or forward them to a remote device or fallback account.
+      let director_id = locked.store.settings.computer_use.local_brain_agent_id.as_deref()
+        .filter(|s| !s.is_empty()).unwrap_or_else(|| crate::storage::local_brain_channel_uuid());
+      let local_director = key.provider_id.as_str() == "api" && key.uuid == director_id
+        && remote_target_dev.is_none() && brain_targets.is_empty()
+        && external_agent.as_ref().is_some_and(|e| e.id == key.uuid)
+        && super::team_accounts::locked_actor(&locked).can_administer();
+      if local_director {
+        if let Some(context) = knowledge_context.filter(|v| !v.is_empty()) {
+          let snippets = context.chars().take(3000).collect::<String>();
+          let user = ctx_prompt.take().unwrap_or_else(|| content.clone());
+          ctx_prompt = Some(format!("{snippets}\n\n【当前问题】\n{user}"));
+        }
+      } else if locked.store.settings.ai_note_access_enabled {
         let note_prefix = note_agent::build_note_index_prompt(&locked.store.notes);
         let base_user = ctx_prompt.take().unwrap_or_else(|| {
           if content.is_empty() && !atts.is_empty() {

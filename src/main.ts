@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+import { businessView, DESKTOP_BRAIN, directorAccount, memoryContext } from "./prism-memory";
 import { invoke } from "@tauri-apps/api/core";
 import { chatHasAssignment } from "./prism-plan";
 import { createWarmScheduler } from "./group-warm";
@@ -74,7 +75,6 @@ import {
   prismOwnerKey,
   prismPageTitle,
   prismTitleIcon,
-  renderProfileSummary,
   renderExitBadge,
   renderPrismPage,
   renderPrismSidebar,
@@ -1745,7 +1745,7 @@ const GROUP_SKILL_PRESETS: Array<Omit<GroupSharedSkill, "id" | "enabled">> = [
   },
 ];
 
-const BUILTIN_BRAIN_AGENT_ID = "00000000-0000-4000-8000-000000000b01";
+const BUILTIN_BRAIN_AGENT_ID = DESKTOP_BRAIN;
 const MOBILE_BRAIN_AGENT_ID = "00000000-0000-4000-8000-000000000b02";
 
 const BRAIN_MODEL_PRESETS: Array<{
@@ -4515,6 +4515,9 @@ function renderChatPlatformFilterBar(state: ManagerSnapshot, variant: "desktop" 
 }
 
 function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
+  state = businessView(state);
+  const roster = effectivePrismMembers(state);
+  const director = directorAccount(state);
   const providerMap = new Map(state.providers.map((p) => [p.id, p]));
   const directChatMap = new Map<string, CueDirectChatRecord>();
   for (const dc of state.cueDirectChats ?? []) {
@@ -4601,10 +4604,15 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     if (!prov || !prov.enabled) continue;
     const directChat = directChatMap.get(`${acc.providerId}:${acc.uuid}`);
     const lastDirect = directChat?.messages[directChat.messages.length - 1];
+    const roles = roster.filter(m=>m.account && isSameKey(m.account,acc));
+    const names = roles.filter(m=>!director || m.positionId!=="director").map(m=>m.name);
+    if (director && roles.some(m=>m.positionId==="director")) names.push("日常统筹");
+    const label = names.join("、") || localizeAccountAlias(acc.alias);
     const pageError = findAccountPageError(state, acc);
     const quotaState = resolveQuotaState(acc);
     if (
       q &&
+      !label.toLowerCase().includes(q) &&
       !acc.alias.toLowerCase().includes(q) &&
       !prov.name.toLowerCase().includes(q) &&
       !prov.shortName.toLowerCase().includes(q) &&
@@ -4658,18 +4666,15 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
-              <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
+              <span class="wx-chat-name" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(label)}</span>
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
               <span class="wx-chat-preview ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(preview)}</span>
               <span class="wx-chat-sub-ops">
                 <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${pinned ? t("已置顶") : t("置顶")}</button>
-                <button class="wx-chat-del-btn ${presence.state === "offline" ? "always-show" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("移除该账号")}" type="button">${ICON_TRASH}</button>
               </span>
             </div>
-            ${renderSidebarQuotaStrip(acc, sidebarQuota)}
           </div>
         </div>
       `,
@@ -4678,9 +4683,11 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
 
   for (const ext of getDirectListExternalAgents(state)) {
     if (effectiveFilter !== "all" && effectiveFilter !== "external") continue;
+    const extLabel = director?.uuid === ext.id ? "林岚 · 总控" : ext.name;
     const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
     if (
       q &&
+      !extLabel.toLowerCase().includes(q) &&
       !ext.name.toLowerCase().includes(q) &&
       !(ext.model || "").toLowerCase().includes(q) &&
       !(ext.command || "").toLowerCase().includes(q)
@@ -4721,8 +4728,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
-              <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
+              <span class="wx-chat-name">${escapeHtml(extLabel)}</span>
               ${renderExternalAgentLocationBadges(state, ext)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
@@ -4975,7 +4981,7 @@ function renderDesktopContactsTab(
     </div>
   `;
 
-  const matchedGroups = state.groupChats.filter(
+  const matchedGroups = businessView(state).groupChats.filter(
     (g) => !q || g.name.toLowerCase().includes(q)
   );
   const groupsCollapsed = !q && desktopCollapsedGroups.has("groups:all");
@@ -5038,7 +5044,7 @@ function renderDesktopContactsTab(
       <button class="wx-tool-chip" data-desktop-quick-action="custom-provider" title="${tHtml("添加自定义隔离网页站点")}" type="button">${ICON_PLUS}<span>${tHtml("自定义站点")}</span></button>
     </div>
     <div class="wx-contacts-scroll-body">
-      ${renderProfileSummary(state)}
+
       ${sectionsHtml}
       ${extSectionHtml}
       ${groupsSectionHtml}
@@ -12982,7 +12988,7 @@ function renderExternalDirectStageCard(
   return renderDirectChatShell(state, {
     providerId: pid,
     uuid: ext.id,
-    displayName: ext.name,
+    displayName: !isMobilePlatform(state.platform) && directorAccount(state)?.uuid===ext.id ? "林岚 · 总控" : ext.name,
     avatarHtml,
     badgeHtml,
     subHtml: `<span>${escapeHtml(subLabel)}</span>`,
@@ -15493,7 +15499,7 @@ function renderInner(): void {
         <div class="wx-top-edge-drag" data-wx-drag="1" aria-hidden="true"></div>
         ${renderDesktopTopCapsuleBar(snapshot)}
         <div class="wx-workspace-body">
-          ${renderPrismSidebar(snapshot, desktopTab, unreadTotal)}
+          ${renderPrismSidebar(snapshot, desktopTab, unreadTotal, viewMode === "groups")}
           <div id="pr-sidebar-resizer" title="拖拽调整侧栏宽度" aria-hidden="true"></div>
           ${isPrismPage(desktopTab) ? renderPrismPage(snapshot, desktopTab) : ""}
           <div class="wx-seam-toggle-slot is-left">
@@ -21965,6 +21971,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           providerId: activeDirectPid,
           uuid: activeCueUuid,
           content: text,
+          knowledgeContext: snapshot && !isMobilePlatform(snapshot.platform) && activeDirectPid === "api" &&
+            directorAccount(snapshot)?.uuid === activeCueUuid ? memoryContext(snapshot, baseText) : undefined,
           attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
         });
         forceChatScrollBottomKeys.add(directScrollKey);

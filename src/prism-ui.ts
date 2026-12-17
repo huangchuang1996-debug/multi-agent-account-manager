@@ -1,3 +1,4 @@
+import { businessView, categories, directorAccount, recall } from "./prism-memory";
 import { bindDecisions, renderDecisions, resetDecisions, openPendingDecisions, waiting } from "./prism-decisions";
 import { dayIndex, weekOf, managedOrder, planFilters, planRows, readSchedule, renderPlan, statusName } from "./prism-plan";
 import { autoResizeComposerTextarea } from "./composer-size";
@@ -39,7 +40,6 @@ import {
   effectiveHomeTodos,
   effectivePrismMembers,
   effectiveProjectCardPrefs,
-  effectiveRoleMethods,
   effectiveTeamPositions,
   effectiveTeamTemplates,
   groupAutoTeamPaused,
@@ -118,6 +118,9 @@ export const prismPage = {
   opsTab: "overview" as string, // overview|accounts|schedule|receipt|inbox|review|topics
   projectTab: "overview" as string, // overview|assets|tasks|versions|members
   selectedProjectId: "" as string,
+  labOpen: false,
+  knowledgeProject: "",
+  knowledgeLimit: 20,
   knowledgeTab: "all" as string,
   knowledgeDetailId: "" as string, // method id or note id
   creativeView: "entry" as string, // entry|note|share
@@ -312,6 +315,10 @@ function syncHomeDraftScope(state: ManagerSnapshot): void {
   if (prismPage.homeDraftOwner === owner) return;
   prismPage.homeDraftOwner = owner;
   resetDecisions();
+  prismPage.labOpen = false;
+  prismPage.knowledgeQuery = prismPage.knowledgeDetailId = prismPage.knowledgeRole = prismPage.knowledgeProject = "";
+  prismPage.knowledgeLimit = 20;
+  prismPage.knowledgeTab = "all";
   prismPage.plan = planFilters();
   prismPage.editingTodoId = prismPage.editingWorkOrderId = "";
   prismPage.todoFormOpen = false;
@@ -768,7 +775,8 @@ function renderOwnerArea(state: ManagerSnapshot, activeTab: string): string {
 }
 
 // ---------------- 左导航（全页共用，照稿） ----------------
-export function renderPrismSidebar(state: ManagerSnapshot, activeTab: string, unreadTotal: number): string {
+export function renderPrismSidebar(state: ManagerSnapshot, activeTab: string, unreadTotal: number, inGroup = !!state.activeGroupId): string {
+  state = businessView(state);
   const perms = teamPerms(state);
   const todo = openOrders(state).length;
   const templates = effectiveTeamTemplates(state);
@@ -778,16 +786,16 @@ export function renderPrismSidebar(state: ManagerSnapshot, activeTab: string, un
       ${badge > 0 ? `<span class="pr-nav-badge">${badge > 99 ? "99+" : badge}</span>` : ""}
     </button>`;
   const lead = leadMember(state);
-  const leadRoute = directMemberRoutes(state).get(lead.id);
+  const leadRoute = perms.canAdmin ? directorAccount(state) : directMemberRoutes(state).get(lead.id)?.account;
+  const onDirector = activeTab === "chats" && !inGroup && leadRoute && state.activeAccount &&
+    accountKeyId(state.activeAccount) === accountKeyId(leadRoute);
   const channels = templates
     .map((tpl) => {
       const g = groupForTemplate(state, tpl);
-      const active = Boolean(g && activeTab === "chats" && state.activeGroupId === g.id);
+      const active = Boolean(g && inGroup && activeTab === "chats" && state.activeGroupId === g.id);
       if (g) {
-        const commanderKey = g.commander ?? g.members[0];
-        const tag = commanderKey ? `<span class="pr-agent-tag">${esc(agentAccountTag(state, commanderKey))}</span>` : "";
         return `<div class="pr-channel-wrap">
-          <button class="pr-nav-item pr-channel ${active ? "active" : ""}" data-prism-open-group="${esc(g.id)}" type="button">${channelIcon(tpl.id)}<span class="pr-nav-label">${esc(g.name)}</span>${tag}</button>
+          <button class="pr-nav-item pr-channel ${active ? "active" : ""}" data-prism-open-group="${esc(g.id)}" type="button">${channelIcon(tpl.id)}<span class="pr-nav-label">${esc(g.name)}</span></button>
           ${perms.canWrite ? hoverMenu(`group:${g.id}`, groupMenuItems(g), "群操作") : ""}
         </div>${perms.canWrite ? renderGroupEditPanel(state, g) : ""}`;
       }
@@ -819,8 +827,9 @@ export function renderPrismSidebar(state: ManagerSnapshot, activeTab: string, un
       ${navItem("prism-creative", I.pen, "创作空间")}
       <div class="pr-nav-section pr-nav-section-row"><button class="pr-link" data-desktop-tab="prism-newchat" type="button">团队对话</button>
         ${perms.canWrite ? `<button class="pr-icon-btn" data-desktop-tab="prism-newchat" title="发起对话" type="button">${I.compose}</button>` : ""}</div>
-      <button class="pr-nav-item ${activeTab === "chats" ? "active" : ""}" data-prism-open-member="${esc(lead.id)}" data-route="${leadRoute ? esc(accountKeyId(leadRoute.account)) : ""}" title="${leadRoute ? esc(agentAccountTag(state, leadRoute.account)) + (leadRoute.shared ? " · 共用账号会话" : "") : "选择成员账号"}" type="button">
-        ${memberPortrait(lead, "sm")}<span class="pr-nav-label">${esc(lead.name)} · ${esc(lead.title === "部门总监" ? "总监" : lead.title)}</span>
+      <button class="pr-nav-item ${onDirector ? "active" : ""}" data-prism-open-member="${esc(lead.id)}"
+        data-route="${leadRoute ? esc(accountKeyId(leadRoute)) : ""}" title="${perms.canAdmin ? "本机配置的内置大脑" : "联系总监"}" type="button">
+        ${memberPortrait(lead, "sm")}<span class="pr-nav-label">${esc(lead.name)} · 总控</span>
         ${unreadTotal > 0 ? `<span class="pr-nav-badge">${unreadTotal > 99 ? "99+" : unreadTotal}</span>` : ""}
       </button>
       ${channels}
@@ -847,7 +856,9 @@ function homeOwner(state: ManagerSnapshot) {
 // Keep the selected person even when multiple members share a job title.
 function homeRoster(state: ManagerSnapshot, positions: string[]) {
   const owner = homeOwner(state);
-  const lead = owner.positionId === "director" ? owner : leadMember(state);
+  const assigned = owner.positionId === "director" ? owner : leadMember(state);
+  const local = directorAccount(state);
+  const lead = local ? { ...assigned, account: local } : assigned;
   const roles = [...new Set(["director", owner.positionId, ...positions])].map(pos => {
     const fixed = pos === "director" || pos === owner.positionId;
     const member = pos === "director" ? lead : pos === owner.positionId ? owner : memberOrSynthetic(state, pos);
@@ -1199,7 +1210,7 @@ function renderTasks(state: ManagerSnapshot): string {
     </div>`;
   const approvalQueue = orders.filter((o) => o.workflowMode !== "decision" && o.status === "in_progress");
   const todoQueue = allOrders.filter(o=>needsAttention(o,perms,Date.now()));
-  const tabs = renderDecisions(state,"prism-tasks")+subTabs([["all", "全部任务"], ["approval", `待审队列（${approvalQueue.length}）`], ["todo", `待跟进工单（${todoQueue.length}）`],
+  const tabs = (perms.canAdmin ? '<button class="pr-link" data-pr-lab-view>验收档案</button>' : "") + renderDecisions(state,"prism-tasks")+subTabs([["all", "全部任务"], ["approval", `待审队列（${approvalQueue.length}）`], ["todo", `待跟进工单（${todoQueue.length}）`],
     ...(chatHistory.length ? [["history",`历史对话（${chatHistory.length}）`] as [string,string]] : [])], prismPage.taskTab, "prism-task-tab");
   if (prismPage.taskTab === "history" && chatHistory.length) {
     return `<div class="pr-page">${pageHead("任务中心","")}${tabs}
@@ -1434,68 +1445,47 @@ function renderCalendar(state: ManagerSnapshot): string {
 // ---------------- P15/P16 知识库 ----------------
 function renderKnowledge(state: ManagerSnapshot): string {
   const perms = teamPerms(state);
-  const methods = effectiveRoleMethods(state);
-  const notes = state.notes ?? [];
-  const detailId = prismPage.knowledgeDetailId;
-  if (detailId) {
-    const m = methods.find((x) => x.id === detailId);
-    const n = notes.find((x) => x.id === detailId);
-    const role = m ? effectivePrismMembers(state).find((x) => memberRoleId(x) === m.roleId) : undefined;
+  const { knowledgeQuery: query, knowledgeTab: tab, knowledgeProject: project, knowledgeLimit: limit } = prismPage;
+  const roster = effectivePrismMembers(state);
+  const origin = (r:ReturnType<typeof recall>[number]) => {
+    const m = r.role && roster.find(x=>memberRoleId(x)===r.role);
+    return m ? m.name + " · " + m.title : r.origin;
+  };
+  const item = recall(state).find(r=>r.id===prismPage.knowledgeDetailId);
+  if (item) {
+    const related = recall(state,item.title,item.group ? "all" : item.kind,item.group).filter(x=>x.id!==item.id).slice(0,4);
     return `<div class="pr-page">
-      ${pageHead(m?.name ?? n?.title ?? "资料详情", `<button class="pr-btn ghost" data-prism-knowledge-back="1" type="button">返回知识库</button>
-        ${perms.canWrite ? `<button class="pr-btn primary" data-desktop-tab="prism-home" type="button">用于创作</button>` : ""}`)}
-      <div class="pr-two-cols">
-        <section class="pr-card">
-          ${m ? `<p class="pr-muted">${esc(role ? `${role.name} · ${role.title}` : m.roleId)} 整理 · 岗位方法</p><p class="pr-body-text">${esc(m.action)}</p>` : ""}
-          ${n ? `<p class="pr-muted">${fmtDate(n.updatedAtMs)} 更新 · 笔记</p><p class="pr-body-text">${esc(n.content)}</p>` : ""}
-          ${!m && !n ? emptyBox("资料不存在或已删除。") : ""}
-        </section>
-        <aside class="pr-card"><h3>可复用的经验</h3>
-          <p class="pr-muted">发送时按成员岗位自动注入匹配方法（默认开），无需手动复制。</p>
-          ${perms.canAdmin ? renderMethodInjectionRow(state) : ""}
-          <h3>关联资料</h3>
-          ${methods.filter((x) => x.id !== detailId).slice(0, 3).map((x) => `<button class="pr-link-row" data-prism-knowledge-detail="${esc(x.id)}" type="button">${esc(x.name)} ${I.chev}</button>`).join("")}
-        </aside>
-      </div>
+      ${pageHead(categories[item.kind], '<button class="pr-btn ghost" data-prism-knowledge-back>返回知识库</button>')}
+      <article class="pr-card pr-memory-detail">
+        <h2>${esc(item.title)}</h2>
+        <p class="pr-muted">${esc(origin(item))} ${item.at?fmtDateTime(item.at):""}
+          ${item.group ? `<button class="pr-link" data-prism-open-group="${esc(item.group)}">打开来源项目</button>` : ""}</p>
+        <div class="pr-body-text">${esc(item.body)}</div>
+      </article>
+      ${related.length ? `<h2 class="pr-h2">相关资料</h2>${related.map(r=>`<button class="pr-btn ghost" data-prism-knowledge-detail="${esc(r.id)}">${esc(r.title)}</button>`).join(" ")}` : ""}
     </div>`;
   }
-  const byRole = effectivePrismMembers(state).map((r) => ({ role: { roleId: memberRoleId(r), name: r.name, title: r.title }, list: methods.filter((m) => m.roleId === memberRoleId(r)) })).filter((x) => x.list.length);
-  const query = prismPage.knowledgeQuery.trim().toLowerCase();
-  const tab = prismPage.knowledgeTab;
-  const roleFilter = prismPage.knowledgeRole;
-  const matchQ = (text: string) => !query || text.toLowerCase().includes(query);
-  const shownNotes = (tab === "all" || tab === "notes")
-    ? notes.filter((n) => matchQ(`${n.title} ${n.content} ${(n.tags ?? []).join(" ")}`))
-    : [];
-  const shownMethods = (tab === "all" || tab === "methods" || tab === "skills")
-    ? methods.filter((m) => (!roleFilter || m.roleId === roleFilter) && matchQ(`${m.name} ${m.action}`))
-    : [];
-  const roleName = roleFilter ? byRole.find((x) => x.role.roleId === roleFilter)?.role : undefined;
+  const rows = recall(state,query,tab,project,prismPage.knowledgeRole);
   return `<div class="pr-page">
-    ${pageHead("知识库", perms.canWrite ? `<button class="pr-btn primary" data-desktop-tab="notes" type="button">＋ 添加资料</button>` : "")}
-    <div class="pr-search-big">${I.search}<input id="pr-knowledge-search" type="text" placeholder="搜索资料、作品、方法和复盘记录" value="${esc(prismPage.knowledgeQuery)}" /></div>
-    ${subTabs([["all", "全部"], ["methods", "运营方法"], ["notes", "学习记录"], ["skills", "技能库"]], tab, "prism-knowledge-tab")}
-    <h2 class="pr-h2">常用资料集</h2>
-    <div class="pr-project-grid">${byRole.slice(0, 3).map(({ role, list }) => `
-      <button class="pr-dataset-card ${roleFilter === role.roleId ? "active" : ""}" data-prism-knowledge-role="${esc(role.roleId)}" type="button">
-        <span class="pr-project-cover small"></span><span><b>${esc(role.name)} · ${esc(role.title)}</b><small>${list.length} 项岗位方法${roleFilter === role.roleId ? " · 已筛选，再点取消" : ""}</small></span>${I.chev}
-      </button>`).join("")}</div>
-    ${perms.canAdmin ? renderMethodInjectionRow(state) : ""}
-    <h2 class="pr-h2">${query || roleFilter ? `搜索结果（笔记 ${shownNotes.length} · 方法 ${shownMethods.length}${roleName ? ` · ${esc(roleName.name)}` : ""}）` : "最近更新"}</h2>
-    ${shownNotes.length || shownMethods.length ? `<div class="pr-table">
-      <div class="pr-table-head"><span>资料名称</span><span>分类</span><span>整理人</span><span>更新时间</span></div>
-      ${shownNotes.slice(0, query ? 20 : 4).map((n) => `<button class="pr-table-row" data-prism-knowledge-detail="${esc(n.id)}" type="button">
-        <span>${esc(n.title || "未命名笔记")}</span><span>学习记录</span><span>主理人</span><span>${relTime(n.updatedAtMs)}</span></button>`).join("")}
-      ${shownMethods.slice(0, query || roleFilter ? 30 : 8).map((m) => {
-        const role = effectivePrismMembers(state).find((r) => memberRoleId(r) === m.roleId);
-        return `<button class="pr-table-row" data-prism-knowledge-detail="${esc(m.id)}" type="button">
-          <span>${esc(m.name)}</span><span>岗位方法</span><span>${esc(role?.name ?? m.roleId)}</span><span>随包</span></button>`;
-      }).join("")}
-    </div>` : emptyBox(query ? `没有找到与「${prismPage.knowledgeQuery.trim()}」相关的资料。` : "暂无资料。")}
+    ${pageHead("知识库", perms.canAdmin ? '<button class="pr-btn primary" data-desktop-tab="notes">＋ 添加笔记</button>' : "")}
+    <div class="pr-memory-tools">
+      <div class="pr-search-big">${I.search}<input id="pr-knowledge-search" type="search" placeholder="检索项目、复盘结论、笔记或方法" value="${esc(query)}" /></div>
+      <select class="pr-input" data-knowledge-project aria-label="按项目检索"><option value="">全部可见资料</option>
+      ${state.groupChats.map(g=>`<option value="${esc(g.id)}" ${g.id===project?"selected":""}>${esc(g.name)}</option>`).join("")}</select>
+    </div>
+    ${subTabs([["all","全部"], ["review","项目复盘"], ["decision","决策记忆"], ["orders","已完成工单"], ...(!project ? [["methods","岗位方法"], ...(perms.canAdmin ? [["notes","学习笔记"]] : [])] as [string,string][] : [])],tab,"prism-knowledge-tab")}
+    <div class="pr-memory-summary"><b>${query ? "检索结果" : "最近更新"} · ${rows.length}</b>
+      <span>本机索引 · 随来源更新</span></div>
+    ${rows.slice(0,limit).map(r=>`<button class="pr-memory-row" data-prism-knowledge-detail="${esc(r.id)}">
+      <span class="pr-agent-tag">${categories[r.kind]}</span>
+      <span><b>${esc(r.title)}</b><small>${esc(r.excerpt.slice(0,150))}</small></span>
+      <span>${esc(origin(r))}</span><small>${r.at?relTime(r.at):"内置"}</small>
+    </button>`).join("") || emptyBox(query ? "没有匹配的资料，请尝试其他关键词。" : "暂无资料。")}
+    ${rows.length>limit?'<button class="pr-btn ghost" data-knowledge-more>查看更多</button>':""}
+    ${perms.canAdmin ? `<details class="pr-track"><summary>知识库设置</summary>${renderMethodInjectionRow(state)}</details>` : ""}
   </div>`;
 }
 
-// ---------------- 团队成员管理（运营中心子页，仅管理员/单人模式可见） ----------------
 function fmtDateTime(ms: number): string {
   if (!ms) return "—";
   const d = new Date(ms);
@@ -2062,8 +2052,10 @@ function renderNewChat(state: ManagerSnapshot): string {
     ${perms.canWrite ? renderMemberEditForm(state) : ""}
     ${query && !members.length && !templates.length && !groups.length ? emptyBox(`没有找到与「${prismPage.newChatQuery.trim()}」相关的成员、岗位或群聊。`) : ""}
     <div class="pr-member-grid">${members.map((m) => {
-      const route = routes.get(m.id);
-      const label = route
+      const director = perms.canAdmin && m.id === leadMember(state).id;
+      const brain = directorAccount(state);
+      const route = director ? (brain ? {account:brain,shared:false} : undefined) : routes.get(m.id);
+      const label = director ? (brain ? "本机总控" : "配置内置大脑") : route
         ? `${route.shared ? "共用" : m.account ? "绑定" : "自动"} · ${agentAccountTag(state, route.account)}`
         : perms.canAdmin ? "选择账号" : "请联系管理员";
       const account = route && state.accounts.find((a) => accountKeyId(a) === accountKeyId(route.account));
@@ -2113,6 +2105,18 @@ function renderNewChat(state: ManagerSnapshot): string {
 
 export function renderPrismPage(state: ManagerSnapshot, tab: string): string {
   syncHomeDraftScope(state);
+  if (tab !== "prism-tasks" && prismPage.labOpen) {
+    prismPage.labOpen = false;
+    resetDecisions();
+  }
+  if (tab === "prism-tasks" && teamPerms(state).canAdmin && prismPage.labOpen) {
+    const lab = businessView(state,true);
+    return `<div class="pr-page">${pageHead("验收档案", '<button class="pr-btn ghost" data-pr-lab-view>返回业务任务</button>')}
+      ${lab.groupChats.map(g=>`<button class="pr-btn ghost" data-prism-open-group="${esc(g.id)}">${esc(g.name)}</button>`).join(" ")}
+      ${renderDecisions(lab,"prism-home",undefined,true)}
+    </div>`;
+  }
+  state = businessView(state);
   switch (tab) {
     case "prism-projects": return renderProjects(state);
     case "prism-tasks": return renderTasks(state);
@@ -2199,6 +2203,7 @@ export interface PrismNotification {
   tsMs: number;
 }
 export function prismNotifications(state: ManagerSnapshot): PrismNotification[] {
+  state = businessView(state);
   const out: PrismNotification[] = [];
   const now = Date.now();
   if (teamPerms(state).canAdmin) {
@@ -2679,6 +2684,11 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
   // 崩溃恢复草稿：按成员作用域隔离，切换成员不串号
   if (stateAtBind) syncHomeDraftScope(stateAtBind);
   bindDecisions(ctx);
+  document.querySelectorAll<HTMLButtonElement>("[data-pr-lab-view]").forEach(el=>el.onclick=()=>{
+    resetDecisions();
+    prismPage.labOpen = !prismPage.labOpen;
+    ctx.rerender();
+  });
   document.querySelector("[data-jump-decisions]")?.addEventListener("click",()=>{
     openPendingDecisions();
     ctx.rerender();
@@ -3006,7 +3016,13 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
       }
     });
   };
-  bindSearchInput("#pr-knowledge-search", (v) => { prismPage.knowledgeQuery = v; });
+  document.querySelectorAll<HTMLSelectElement>("[data-knowledge-project]").forEach(el=>el.onchange=()=>{
+    prismPage.knowledgeProject=el.value; prismPage.knowledgeLimit=20; prismPage.knowledgeRole=""; prismPage.knowledgeTab="all"; ctx.rerender();
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-knowledge-more]").forEach(el=>el.onclick=()=>{
+    prismPage.knowledgeLimit+=20;ctx.rerender();
+  });
+  bindSearchInput("#pr-knowledge-search", (v) => { prismPage.knowledgeQuery = v; prismPage.knowledgeLimit = 20; });
   bindSearchInput("#pr-newchat-search", (v) => { prismPage.newChatQuery = v; });
   document.querySelectorAll<HTMLButtonElement>("[data-prism-knowledge-role]").forEach((el) => {
     el.addEventListener("click", () => {
@@ -3021,6 +3037,12 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
       const state = ctx.getState();
       const member = state ? effectivePrismMembers(state).find((m) => m.id === el.dataset.prismOpenMember) : undefined;
       if (!state || !member || !teamPerms(state).canDispatch) return;
+      if (teamPerms(state).canAdmin && member.id === leadMember(state).id) {
+        const brain = directorAccount(state);
+        if (!brain) return ctx.openBrain("model");
+        if (accountKeyId(brain) !== el.dataset.route) return ctx.rerender();
+        return ctx.openDirect(brain, member.name);
+      }
       const route = directMemberRoutes(state).get(member.id);
       if (!route) {
         if (!teamPerms(state).canAdmin) return ctx.notice("请联系管理员为成员指定账号。");

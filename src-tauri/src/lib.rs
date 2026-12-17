@@ -563,6 +563,7 @@ async fn send_direct_message(
   provider_id: String,
   uuid: String,
   content: String,
+  knowledge_context: Option<String>,
   attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
 ) -> Result<ManagerSnapshot, String> {
   mgr.require_team_command("send_direct_message").await?;
@@ -570,7 +571,7 @@ async fn send_direct_message(
     return Err("仅账号管理页可以发送单聊消息".to_string());
   }
   mgr
-    .send_direct_message(&app, &provider_id, &uuid, &content, attachments)
+    .send_direct_message(&app, &provider_id, &uuid, &content, attachments, knowledge_context)
     .await
 }
 

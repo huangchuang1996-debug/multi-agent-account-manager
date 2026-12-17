@@ -26,7 +26,7 @@ export const waiting = (r: DecisionRecord) => !last(r) || ["hold","reopen"].incl
 const stamp = (t:number) => new Date(t).toLocaleString("zh-CN",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"});
 const author = (s:string) => s==="local-operator" ? "主理人" : s;
 
-export function renderDecisions(state: ManagerSnapshot, tab: string, groupId?: string) {
+export function renderDecisions(state: ManagerSnapshot, tab: string, groupId?: string, lab=false) {
   const gate=teamGate(state);
   if (!scopes[tab] || (gate.teamMode && !state.teamSession)) return "";
   const records=(state.decisions ?? []).filter(r=>!groupId || r.groupId===groupId);
@@ -67,20 +67,23 @@ export function renderDecisions(state: ManagerSnapshot, tab: string, groupId?: s
       </div>`:""}
     </article>`;
   }).join("");
+  const active = records.filter(r=>r.cycle && !["reviewed","stopped"].includes(r.cycle.phase));
+  const track = home && !ui.history && !lab
+    ? (active.length ? `<details class="pr-track"><summary>执行跟踪 · ${active.length} 项</summary>${tracking(state,active,gate.canAdmin,false)}</details>` : "")
+    : (home || ui.expanded || ui.history) && records.some(r=>r.cycle) ? tracking(state,records,gate.canAdmin,ui.cycles) : "";
   return `<section class="pd" aria-label="待拍板">
-    <div class="pd-head"><h2>${gate.canAdmin?"待我拍板":"待主理人拍板"}</h2><span class="pr-count-badge">${pending.length}</span>
+    <div class="pd-head">${pending.length && !ui.history ? `<h2>${gate.canAdmin?"待我拍板":"待主理人拍板"}</h2><span class="pr-count-badge">${pending.length}</span>` : ""}
       <span class="pr-spacer"></span>
-      ${home && gate.canAdmin?`<button class="pr-link" data-pr-lab>独立闭环测试</button>`:""}
+      ${lab && gate.canAdmin?`<button class="pr-link" data-pr-lab>独立闭环测试</button>`:""}
       ${!home && pending.length ? `<button class="pr-link" data-decision-view="expand">${ui.expanded?"收起":"展开方案"}</button>` : ""}
       ${!home && !pending.length && records.some(r=>r.cycle) ? `<button class="pr-link" data-decision-view="expand">${ui.expanded?"收起":"执行跟踪"}</button>` : ""}
       <button class="pr-link" data-decision-view="history">${ui.history?"返回待拍板":"决策记录（"+closed.length+"）"}</button>
-      ${gate.canWrite?`<button class="pr-btn ghost" data-decision-view="new" data-area="${scopes[tab]}">＋ 提报方案</button>`:""}
+      ${!lab && gate.canWrite?`<button class="pr-btn ghost" data-decision-view="new" data-area="${scopes[tab]}">＋ 提报方案</button>`:""}
     </div>
     ${form}
-    ${!home && !ui.expanded && !ui.history ? "" : cards ? `<p class="pr-muted">采纳后将方案和意见发到所选项目群，指定成员执行。取得凭证后开始计时，到期自动复盘。</p>${cards}` :
-    `<p class="pr-muted">${ui.history?"还没有已处理的方案。":"暂无需要拍板的方案。完成分析并提出具体调整后，在这里确认。"}</p>`}
+    ${!home && !ui.expanded && !ui.history ? "" : cards || (ui.history ? '<p class="pr-muted">还没有已处理的方案。</p>' : "")}
     ${cards && selected.length>3 ? `<button class="pr-link" data-decision-view="more">${ui.all?"收起":"查看全部 "+selected.length+" 项"}</button>` : ""}
-    ${home || ui.expanded || ui.history ? tracking(state,records,gate.canAdmin,ui.cycles) : ""}
+    ${track}
   </section>`;
 }
 
@@ -131,6 +134,7 @@ export function bindDecisions(ctx: PrismUiCtx) {
         await snapshotInvoke(ctx,"resolve_prism_decision",{id,revision:Number(card.dataset.revision),result:btn.dataset.decide,note,plan});
         if (scope!==ui) return;
         ui.notes.delete(id);
+        ui.history=false; ui.cycles=false; ui.all=false;
         ctx.notice(plan?"已建立跟踪工单，等待执行回执":"已记录决定，未派单");
       } else {
         const values = new Map(ui.fields);
