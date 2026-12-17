@@ -54,7 +54,7 @@ async fn first_only_lock_login_devices_snapshot_events_ws_and_blobs() {
     .post(format!("{base}/v1/auth/register"))
     .json(&json!({
       "username": "Alice",
-      "password": "secret123",
+      "password": "secret1234",
       "deviceName": "MacBook",
       "platform": "macos"
     }))
@@ -70,7 +70,7 @@ async fn first_only_lock_login_devices_snapshot_events_ws_and_blobs() {
     .post(format!("{base}/v1/auth/register"))
     .json(&json!({
       "username": "bob",
-      "password": "secret123"
+      "password": "secret1234"
     }))
     .send()
     .await
@@ -81,7 +81,7 @@ async fn first_only_lock_login_devices_snapshot_events_ws_and_blobs() {
     .post(format!("{base}/v1/auth/login"))
     .json(&json!({
       "username": "alice",
-      "password": "secret123",
+      "password": "secret1234",
       "deviceName": "iPhone",
       "platform": "ios"
     }))
@@ -229,7 +229,7 @@ async fn login_dedups_same_device_id_and_stale_offline_same_platform() {
     .post(format!("{base}/v1/auth/register"))
     .json(&json!({
       "username": "alice",
-      "password": "secret123",
+      "password": "secret1234",
       "deviceId": "dev-mac-fixed-1",
       "deviceName": "Diehao macOS",
       "platform": "macos"
@@ -247,7 +247,7 @@ async fn login_dedups_same_device_id_and_stale_offline_same_platform() {
     .post(format!("{base}/v1/auth/login"))
     .json(&json!({
       "username": "alice",
-      "password": "secret123",
+      "password": "secret1234",
       "deviceId": "dev-mac-fixed-1",
       "deviceName": "Diehao macOS",
       "platform": "macos"
@@ -266,7 +266,7 @@ async fn login_dedups_same_device_id_and_stale_offline_same_platform() {
     .post(format!("{base}/v1/auth/login"))
     .json(&json!({
       "username": "alice",
-      "password": "secret123",
+      "password": "secret1234",
       "deviceName": "Diehao Android",
       "platform": "android"
     }))
@@ -280,7 +280,7 @@ async fn login_dedups_same_device_id_and_stale_offline_same_platform() {
     .post(format!("{base}/v1/auth/login"))
     .json(&json!({
       "username": "alice",
-      "password": "secret123",
+      "password": "secret1234",
       "deviceName": "Diehao Android",
       "platform": "android"
     }))
@@ -332,7 +332,7 @@ async fn idempotent_event_retry_and_admin_cleanup() {
   let http = reqwest::Client::new();
   let reg: Value = http
     .post(format!("{base}/v1/auth/register"))
-    .json(&json!({ "username": "admin", "password": "secret123" }))
+    .json(&json!({ "username": "admin", "password": "secret1234" }))
     .send()
     .await
     .unwrap()
