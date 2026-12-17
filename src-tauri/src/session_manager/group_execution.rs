@@ -14,6 +14,7 @@ impl SessionManager {
     fallback_stage_instruction: Option<&str>,
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
+    side_title: Option<&str>,
   ) -> Option<Option<String>> {
     let base_key = base_account_key(member_key);
     enum SetupAbort {
@@ -443,6 +444,19 @@ impl SessionManager {
           approval,
         },
       }
+    } else if let Some(title) = side_title {
+      self
+        .send_muse_side_chat_with_tracking(
+          &base_key,
+          title,
+          proxy_url.as_ref(),
+          &cookie_header,
+          &prompt,
+          &user_uploads,
+          Some(prog_tx.clone()),
+          Some(&checkpoint),
+        )
+        .await
     } else {
       self
         .send_muse_protocol_with_tracking(
@@ -683,6 +697,7 @@ impl SessionManager {
           || member_key.provider_id.is_cue()
           || member_key.provider_id.is_xiaodou()
           || member_key.provider_id.is_dot()
+          || side_title.is_some()
           || (member_key.provider_id.is_muse() && !reason.contains("CVM"))
         {
           self
@@ -1005,6 +1020,16 @@ impl SessionManager {
           || member_key.provider_id.is_xiaodou()
           || member_key.provider_id.is_dot()
         {
+          // PRISM work must never fall back into an unrelated personal chat.
+          // Key by immutable group id, so renames cannot split or merge threads.
+          let side_title = if member_key.provider_id.is_muse() {
+            let locked = self.inner.lock().await;
+            locked.store.group_chats.iter().find(|g| g.id == group_id)
+              .filter(|g| g.shared_context.lines().any(|line| line.trim() == "[prism-auto-team-protocol v1]"))
+              .map(|_| format!("折光团队 · {group_id}"))
+          } else {
+            None
+          };
           proto_done = self
             .try_protocol_member_turn(
               app,
@@ -1017,10 +1042,13 @@ impl SessionManager {
               fallback_stage_instruction,
               attachment,
               hop_depth,
+              side_title.as_deref(),
             )
             .await;
-          if proto_done.is_none() && (member_key.provider_id.is_cue() || member_key.provider_id.is_xiaodou()) {
-            let msg = if member_key.provider_id.is_cue() {
+          if proto_done.is_none() && (side_title.is_some() || member_key.provider_id.is_cue() || member_key.provider_id.is_xiaodou()) {
+            let msg = if side_title.is_some() {
+              "团队旁聊未能启动，未转发到 Muse 主聊天。请检查连接。"
+            } else if member_key.provider_id.is_cue() {
               "Cue 原生协议调用未能启动，请检查账号凭据后重试"
             } else {
               "小豆原生协议调用未能启动，请检查账号 Cookie 后重试"
