@@ -786,6 +786,7 @@ fn advance(
     _ => return Err("状态已变化或尚不满足免审条件，请核对两次人工采纳和复盘记录".into()),
   };
   r.cycle.as_mut().unwrap().updated_ms = now;
+  let due_now = r.cycle.as_ref().is_some_and(|c| c.phase == Phase::Observing && c.due_ms <= now);
   let added = decisions::capture(l, proposal);
   let snap = save(l, index, r, job.as_ref(), label).map_err(|e| {
     if added {
@@ -793,8 +794,15 @@ fn advance(
     }
     e
   })?;
+  if due_now {
+    DECISION_READY.notify_one();
+  }
   Ok(Some((snap, job)))
 }
+
+// A receipt can arrive before the scheduler has finished scanning. Notify
+// retains a permit. Each pass rechecks actor, revision and observation time.
+static DECISION_READY: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 impl SessionManager {
   fn dispatch_decision(self: &Arc<Self>, app: &AppHandle, snapshot: &ManagerSnapshot, job: Option<Delivery>) {
@@ -819,6 +827,7 @@ impl SessionManager {
               true,
             )
             .await;
+          DECISION_READY.notify_one();
           return;
         }
         let _ = mgr
@@ -836,6 +845,7 @@ impl SessionManager {
             None,
           )
           .await;
+        DECISION_READY.notify_one();
       });
     }
   }
@@ -879,7 +889,10 @@ impl SessionManager {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
       loop {
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        tokio::select! {
+          _ = DECISION_READY.notified() => {},
+          _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {},
+        }
         let Some(mgr) = weak.upgrade() else { break };
         let mut pending = vec![];
         let mut auto = vec![];
