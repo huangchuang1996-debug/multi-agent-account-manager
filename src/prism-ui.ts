@@ -327,8 +327,53 @@ const I = {
   compose: icon('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>', 15),
   plus: icon('<path d="M12 5v14M5 12h14"/>', 15),
   arrowUp: icon('<path d="M12 19V5M5 12l7-7 7 7"/>', 17),
+  people: icon('<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20v-1.5c0-3 2.5-5 6.5-5s6.5 2 6.5 5V20m.5-15.5a3.5 3.5 0 0 1 0 7m2 3q3.5 1 3.5 5"/>'),
+  chat: icon('<path d="M21 11a9 8.5 0 0 1-9 8.5c-1.6 0-2.5-.2-3.7-.7L3 21l1.5-5A9 8.5 0 1 1 21 11Z"/><path d="M8 10h8m-8 4h5"/>'),
+  newChat: icon('<path d="M21 11a9 8.5 0 0 1-9 8.5c-1.6 0-2.5-.2-3.7-.7L3 21l1.5-5A9 8.5 0 1 1 21 11Z"/><path d="M9 11h6m-3-3v6"/>', 20),
+  brain: icon('<path d="m12 2 2.6 7.4L22 12l-7.4 2.6L12 22l-2.6-7.4L2 12l7.4-2.6Z"/><path d="M19 2v4m-2-2h4"/>'),
+  help: icon('<circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 5 2.2c-1 .8-2 1-2 2.3M12 17h.01"/>'),
+  shield: icon('<path d="M12 2 4 5v6q0 7 8 11 8-4 8-11V5Z"/><path d="m8.5 11.5 2.5 2.4 4.5-4.8"/>'),
+  network: icon('<rect x="9" y="3" width="6" height="6" rx="1.5"/><path d="M12 9v4m-7 3v-3h14v3"/><rect x="2" y="16" width="6" height="5" rx="1.5"/><rect x="16" y="16" width="6" height="5" rx="1.5"/>'),
   chev: icon('<path d="m9 6 6 6-6 6"/>', 14),
 };
+
+// Use the template identity, not its position in search results.
+const channelMarks = new Map([
+  ["director-office", '<circle cx="12" cy="12" r="9"/><path d="m16.3 7.7-2.5 6.1-6.1 2.5 2.5-6.1Z" fill="currentColor" fill-opacity=".25"/><path d="M12 3v1m0 16v1M3 12h1m16 0h1"/>'],
+  ["content-growth", '<path d="M3 19h18M5 19v-4m6 4v-7m6 7v-5M3 11l6-5 4 3 7-6m-5 0h5v5"/>'],
+  ["film", '<path d="M3 10h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10l-.8-3.3a1.4 1.4 0 0 1 1.1-1.6L18 2.2a1.4 1.4 0 0 1 1.6 1.1l.7 3.2L3 10Zm3.4-5.4L10 8.5m2.8-5.2 3.6 3.9"/><path d="m10.5 13 3.5 2-3.5 2Z" fill="currentColor" stroke-width="1.1"/>'],
+  ["product-demo", '<rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M12 17v4m-4 0h8"/><path d="m10 8 4.5 2.5L10 13Z" fill="currentColor" stroke-width="1.2"/>'],
+]);
+
+function channelIcon(templateId = "", large = false): string {
+  const kind = templateId.replace(/^prism-(?:tpl|team)-/, "");
+  const paths = channelMarks.get(kind);
+  return `<span class="pr-channel-icon ${paths ? kind : "custom"}${large ? " big" : ""}" aria-hidden="true">${paths ? icon(paths, large ? 23 : 17) : I.chat}</span>`;
+}
+
+export function prismTitleIcon(tab: string): string {
+  const icons: Record<string, string> = {
+    "prism-home": I.grid, "prism-projects": I.folder, "prism-tasks": I.check,
+    "prism-calendar": I.cal, "prism-knowledge": I.book, "prism-ops": I.chart,
+    "prism-marketing": I.mega, "prism-creative": I.pen, "prism-newchat": I.newChat,
+    chats: I.chat, contacts: I.people, pools: I.network, notes: I.book,
+  };
+  return `<span class="pr-page-icon">${icons[tab] ?? I.grid}</span>`;
+}
+
+export function renderProfileSummary(state: ManagerSnapshot): string {
+  if (state.platform !== "macos" || !teamGate(state).canAdmin || !state.accounts.length) return "";
+  const profiles = new Set(state.accounts.map(a => a.uuid.trim().toLowerCase()));
+  const conflict = profiles.has("") || profiles.size !== state.accounts.length;
+  const system = state.accounts.filter(a => !a.proxyPoolId && !a.proxyUrl?.trim()).length;
+  const configured = state.accounts.length - system;
+  const routes = [system && `${system} 个跟随系统网络`, configured && `${configured} 个已配代理`].filter(Boolean);
+  return `<section class="pr-profile-summary${conflict ? " warn" : ""}" aria-label="账号隔离">
+    ${conflict ? I.help : I.shield}<div><b>${conflict ? "网页资料标识异常" : `${profiles.size} 份独立网页资料`}</b>
+    <small>${routes.join(" · ")}</small>
+    <small>${conflict ? "请检查重复导入的账号" : "网页登录分开保存，公网 IP 可能相同"}</small></div>
+  </section>`;
+}
 
 function fmtDate(ms: number): string {
   if (!ms) return "";
@@ -582,12 +627,12 @@ export function renderPrismSidebar(state: ManagerSnapshot, activeTab: string, un
         const commanderKey = g.commander ?? g.members[0];
         const tag = commanderKey ? `<span class="pr-agent-tag">${esc(agentAccountTag(state, commanderKey))}</span>` : "";
         return `<div class="pr-channel-wrap">
-          <button class="pr-nav-item pr-channel ${active ? "active" : ""}" data-prism-open-group="${esc(g.id)}" type="button"><span class="pr-hash">#</span><span class="pr-nav-label">${esc(g.name)}</span>${tag}</button>
+          <button class="pr-nav-item pr-channel ${active ? "active" : ""}" data-prism-open-group="${esc(g.id)}" type="button">${channelIcon(tpl.id)}<span class="pr-nav-label">${esc(g.name)}</span>${tag}</button>
           ${perms.canWrite ? hoverMenu(`group:${g.id}`, groupMenuItems(g), "群操作") : ""}
         </div>${perms.canWrite ? renderGroupEditPanel(state, g) : ""}`;
       }
       if (!perms.canWrite) return "";
-      return `<button class="pr-nav-item pr-channel" data-prism-tpl-create="${esc(tpl.id)}" title="一键建群：${esc(tpl.name)}" type="button"><span class="pr-hash">#</span><span class="pr-nav-label">${esc(tpl.name)}</span><span class="pr-nav-hint">建群</span></button>`;
+      return `<button class="pr-nav-item pr-channel" data-prism-tpl-create="${esc(tpl.id)}" title="一键建群：${esc(tpl.name)}" type="button">${channelIcon(tpl.id)}<span class="pr-nav-label">${esc(tpl.name)}</span><span class="pr-nav-hint">建群</span></button>`;
     })
     .join("");
   return `
@@ -620,9 +665,9 @@ export function renderPrismSidebar(state: ManagerSnapshot, activeTab: string, un
       </button>
       ${channels}
       <div class="pr-nav-spacer"></div>
-      ${perms.canAdmin ? `<button class="pr-nav-item" data-prism-brain="model" type="button"><span class="pr-nav-icon">${I.grid}</span><span class="pr-nav-label">内置大脑</span></button>` : ""}
-      ${perms.canAdmin ? navItem("contacts", I.sliders, "成员与账号") : ""}
-      <button class="pr-nav-item" data-pr-shortcuts="1" type="button"><span class="pr-nav-icon">${I.book}</span><span class="pr-nav-label">快捷键帮助</span><span class="pr-kbd">?</span></button>
+      ${perms.canAdmin ? `<button class="pr-nav-item" data-prism-brain="model" type="button"><span class="pr-nav-icon">${I.brain}</span><span class="pr-nav-label">内置大脑</span></button>` : ""}
+      ${perms.canAdmin ? navItem("contacts", I.people, "成员与账号") : ""}
+      <button class="pr-nav-item" data-pr-shortcuts="1" type="button"><span class="pr-nav-icon">${I.help}</span><span class="pr-nav-label">快捷键帮助</span><span class="pr-kbd">?</span></button>
       <button class="pr-nav-item" id="settings-btn" type="button"><span class="pr-nav-icon">${I.sliders}</span><span class="pr-nav-label">设置</span></button>
     </nav>
     ${renderOwnerArea(state, activeTab)}
@@ -1385,7 +1430,7 @@ function renderAgentRegistry(state: ManagerSnapshot): string {
     .map((a) => accountCard(
       { providerId: a.providerId, uuid: a.uuid },
       a.alias,
-      `${a.providerId} · ${a.authState === "authenticated" ? "已登录" : a.authState === "logged_out" ? "未登录" : "状态未知"}（隔离登录，登录一次持久化）`,
+      `${a.authState === "authenticated" ? "已登录" : a.authState === "logged_out" ? "未登录" : "状态未知"} · ${a.proxyPoolId ? "代理池" : a.proxyUrl ? "已配代理" : "系统网络"}`,
       prismQuota(a),
       prismQuota(a).extra ? "" : a.quotaText ?? ""
     )).join("");
@@ -1436,6 +1481,7 @@ function renderAgentRegistry(state: ManagerSnapshot): string {
     </section>` : "";
   return `
   ${prismPage.agentNotice ? `<p class="pr-form-notice" role="alert">${esc(prismPage.agentNotice)}</p>` : ""}
+  ${renderProfileSummary(state)}
   <p class="pr-muted">智能切号优先选择同类型中剩余额度最多的账号。开团优先保留可用的手动绑定。</p>
   ${canEdit ? `<div class="pr-head-actions">
     <button class="pr-btn primary" data-desktop-tab="contacts" type="button">＋ 新增 Muse / Dot 登录</button>
@@ -1660,7 +1706,7 @@ function renderCreative(state: ManagerSnapshot): string {
     const groups = sortedGroups(state);
     return `<div class="pr-page">${pageHead("分享到群聊", `<button class="pr-btn ghost" data-prism-creative-view="entry" type="button">取消</button>`)}
       <section class="pr-card pr-share-card"><h3>接收群聊</h3>
-        <label class="pr-select full"><span class="pr-hash">#</span>
+        <label class="pr-select full">${channelIcon()}
           <select id="pr-share-group">${groups.length ? groups.map((g) => `<option value="${esc(g.id)}">${esc(g.name)} · ${g.members.length} 位成员</option>`).join("") : `<option value="">暂无群聊，先一键建群</option>`}</select></label>
         <h3>分享内容</h3>
         <textarea id="pr-share-input" rows="4" placeholder="写一句分享说明，发送到所选群聊…"></textarea>
@@ -1803,19 +1849,19 @@ function renderNewChat(state: ManagerSnapshot): string {
         ?? tpl.roles.map((r) => r.title).join("、");
       const portraits = templatePortraits(tpl.roles);
       if (g) return `<div class="pr-group-entry-wrap pr-hover-row">
-          <button class="pr-group-entry" data-prism-open-group="${esc(g.id)}" type="button"><span class="pr-hash big">#</span>
+          <button class="pr-group-entry" data-prism-open-group="${esc(g.id)}" type="button">${channelIcon(tpl.id, true)}
             <span><b>${esc(g.name)}</b><small>${esc(desc)}</small></span>${memberAvatars(state, g)}${I.chev}</button>
           ${perms.canWrite ? hoverMenu(`group:${g.id}`, groupMenuItems(g), "群操作") : ""}
           ${perms.canWrite ? renderGroupEditPanel(state, g) : ""}
         </div>`;
       if (!perms.canWrite) return "";
-      return `<button class="pr-group-entry" data-prism-tpl-create="${esc(tpl.id)}" title="一键建群 · ${esc(tpl.name)}" type="button"><span class="pr-hash big">#</span>
+      return `<button class="pr-group-entry" data-prism-tpl-create="${esc(tpl.id)}" title="一键建群 · ${esc(tpl.name)}" type="button">${channelIcon(tpl.id, true)}
             <span><b>${esc(tpl.name)}</b><small>${esc(desc)}</small></span>${portraits}${I.chev}</button>`;
     }).join("")}</div>` : ""}
     ${groups.length ? `<h2 class="pr-h2">其他群聊 <span class="pr-count-badge">${groups.length}</span></h2>
     <div class="pr-two-cols">${groups.map((g) => `
       <div class="pr-group-entry-wrap pr-hover-row">
-        <button class="pr-group-entry" data-prism-open-group="${esc(g.id)}" type="button"><span class="pr-hash big">#</span>
+        <button class="pr-group-entry" data-prism-open-group="${esc(g.id)}" type="button">${channelIcon("", true)}
           <span><b>${esc(g.name)}</b><small>${g.members.length} 位成员 · ${relTime(groupLastMs(g))}${groupAutoTeamPaused(g) ? " · 智能体已暂停" : ""}</small></span>
           ${memberAvatars(state, g)}${I.chev}</button>
         ${perms.canWrite ? hoverMenu(`group:${g.id}`, groupMenuItems(g), "群操作") : ""}

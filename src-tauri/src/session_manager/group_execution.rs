@@ -734,7 +734,9 @@ impl SessionManager {
             }
         }) {
           if let Some(spec) = resolve_provider(&acc.provider_id) {
-            let proxy = Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten();
+            let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) else {
+              continue;
+            };
             picked.push((
               acc.provider_id.clone(),
               acc.uuid.clone(),
@@ -2097,24 +2099,28 @@ impl SessionManager {
               })
               .unwrap_or_default();
             let base_key = base_account_key(member_key);
-            let proxy_url = {
+            let route = {
               let locked = self.inner.lock().await;
               Self::find_group_member_account_locked(&locked, member_key)
-                .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
+                .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok())
             };
-            let cookie_header = self
-              .read_protocol_cookie_header_for_key(app, &base_key)
-              .await
-              .unwrap_or_default();
-            let (clean_text, cached_media) = self
-              .process_reply_text_and_media(
+            // Preserve the reply but skip authenticated media downloads if
+            // the account has disappeared or its configured route failed.
+            let (clean_text, cached_media) = if let Some(proxy_url) = route {
+              let cookie_header = self
+                .read_protocol_cookie_header_for_key(app, &base_key)
+                .await
+                .unwrap_or_default();
+              self.process_reply_text_and_media(
                 final_text,
                 collected_media,
                 &base_key.provider_id,
                 proxy_url.as_ref(),
                 &cookie_header,
-              )
-              .await;
+              ).await
+            } else {
+              (final_text, Vec::new())
+            };
             if !cached_media.is_empty() {
               self
                 .update_group_message_media(app, group_id, msg_id, cached_media)

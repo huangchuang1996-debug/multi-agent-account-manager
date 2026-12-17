@@ -28,6 +28,34 @@
     }
   }
 
+  #[test]
+  fn account_routes_do_not_share_a_web_profile_across_providers() {
+    let uuid = Uuid::new_v4().to_string();
+    let mut store = AccountsStoreFile::default();
+    store.accounts.push(make_test_account(ProviderId::muse(), &uuid, "a"));
+    store.accounts.push(make_test_account(ProviderId::dot(), &uuid.to_uppercase(), "b"));
+    for account in &store.accounts {
+      assert!(SessionManager::resolve_account_effective_proxy(&store, account).is_err());
+    }
+    store.accounts[1].uuid = Uuid::new_v4().to_string();
+    for account in &store.accounts {
+      assert!(matches!(SessionManager::resolve_account_effective_proxy(&store, account), Ok(None)));
+    }
+  }
+
+  #[test]
+  fn failed_account_route_is_not_an_unproxied_brain_target() {
+    let uuid = Uuid::new_v4().to_string();
+    let mut store = AccountsStoreFile::default();
+    let mut account = make_test_account(ProviderId::muse(), &uuid, "a");
+    account.auth_state = AuthState::Authenticated;
+    store.accounts.push(account);
+    store.settings.computer_use.local_brain_agent_keys = vec![format!("muse:{uuid}")];
+    assert_eq!(SessionManager::resolve_local_brain_targets(&store).len(), 1);
+    store.accounts[0].proxy_pool_id = Some(Uuid::new_v4().to_string());
+    assert!(SessionManager::resolve_local_brain_targets(&store).is_empty());
+  }
+
   #[tokio::test]
   async fn reorder_accounts_updates_only_target_provider_and_validates() {
     let temp_dir = std::env::temp_dir().join(format!("maam-reorder-test-{}", Uuid::new_v4()));

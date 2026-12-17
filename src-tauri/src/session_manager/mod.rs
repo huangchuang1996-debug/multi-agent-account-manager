@@ -2630,6 +2630,11 @@ impl SessionManager {
     store: &AccountsStoreFile,
     account: &AccountRecord,
   ) -> Result<Option<Url>, String> {
+    // WKWebsiteDataStore is keyed by UUID alone, even across providers.
+    // Refuse ambiguous imported profiles without rewriting either login.
+    if store.accounts.iter().filter(|a| a.uuid.eq_ignore_ascii_case(&account.uuid)).nth(1).is_some() {
+      return Err("网页资料标识重复，已停止加载以免串号。请检查账号导入记录。".to_string());
+    }
     if let Some(pool_id) = account.proxy_pool_id.as_deref() {
       if let Some((_, candidates, active_idx, pinned, dynamic_rotating)) =
         Self::resolve_account_pool_route_candidates(

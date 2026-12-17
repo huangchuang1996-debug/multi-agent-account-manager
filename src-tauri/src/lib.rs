@@ -3836,8 +3836,8 @@ pub fn run() {
         #[cfg(target_os = "macos")]
         platform::position_macos_traffic_lights(
           &main_window,
+          20.0 * initial_zoom,
           28.0 * initial_zoom,
-          39.0 * initial_zoom,
         );
 
         let manager_builder =
@@ -3868,7 +3868,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             if let Some(win) = app_for_resize.get_window("main") {
               let z = mgr_for_resize.ui_zoom_factor();
-              platform::position_macos_traffic_lights(&win, 28.0 * z, 39.0 * z);
+              platform::position_macos_traffic_lights(&win, 20.0 * z, 28.0 * z);
             }
             let app_inner = app_for_resize.clone();
             let mgr_inner = Arc::clone(&mgr_for_resize);
@@ -3881,7 +3881,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             if let Some(win) = app_for_resize.get_window("main") {
               let z = mgr_for_resize.ui_zoom_factor();
-              platform::position_macos_traffic_lights(&win, 28.0 * z, 39.0 * z);
+              platform::position_macos_traffic_lights(&win, 20.0 * z, 28.0 * z);
             }
             if *focused {
               let app_inner = app_for_resize.clone();

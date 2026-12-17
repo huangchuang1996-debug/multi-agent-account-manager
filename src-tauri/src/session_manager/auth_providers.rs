@@ -534,14 +534,19 @@ impl SessionManager {
       })
       .unwrap_or_else(|| "google".to_string());
 
-    let proxy_url = {
+    let route = {
       let locked = self.inner.lock().await;
-      locked
-        .store
-        .accounts
-        .iter()
+      locked.store.accounts.iter()
         .find(|a| a.provider_id.is_hark() && a.uuid == uuid)
-        .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
+        .ok_or_else(|| "账号已移除，已停止登录".to_string())
+        .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc))
+    };
+    let proxy_url = match route {
+      Ok(proxy) => proxy,
+      Err(err) => {
+        self.finish_hark_oauth_error(app, uuid, err).await;
+        return;
+      }
     };
 
     let mgr_cb = Arc::clone(self);
@@ -2183,6 +2188,9 @@ impl SessionManager {
       let mut builder = tauri::WebviewWindowBuilder::new(
         app,
         &label,
+        #[cfg(target_os = "macos")]
+        tauri::WebviewUrl::External("about:blank".parse().expect("valid blank url")),
+        #[cfg(not(target_os = "macos"))]
         tauri::WebviewUrl::External(sso_url),
       )
       .title("小豆 · 手机号验证码登录")
@@ -2203,8 +2211,8 @@ impl SessionManager {
 
       #[cfg(target_os = "macos")]
       {
-        let _ = &profile_dir;
         builder = builder
+          .visible(false)
           .data_store_identifier(*parsed_uuid.as_bytes())
           .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
       }
@@ -2228,13 +2236,22 @@ impl SessionManager {
       let popup = builder
         .build()
         .map_err(|err| format!("打开小豆官方认证窗口失败: {err}"))?;
+      // Verify the account's store before the first request, including SSO.
+      #[cfg(target_os = "macos")]
+      {
+        let ready = async {
+          let wv = app.get_webview(&label).ok_or_else(|| "找不到认证窗口".to_string())?;
+          platform::verify_desktop_profile_binding(&wv, parsed_uuid, &profile_dir).await?;
+          platform::configure_desktop_proxy(&wv, proxy_url.clone()).await?;
+          wv.navigate(sso_url).map_err(|_| "无法加载认证页".to_string())
+        }.await;
+        if let Err(err) = ready {
+          let _ = popup.close();
+          return Err(err);
+        }
+      }
       let _ = popup.show();
       let _ = popup.set_focus();
-
-      #[cfg(target_os = "macos")]
-      if let Some(wv) = app.get_webview(&label) {
-        let _ = platform::configure_desktop_proxy(&wv, proxy_url.clone()).await;
-      }
 
       #[cfg(not(target_os = "macos"))]
       let _ = &proxy_url;

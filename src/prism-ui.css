@@ -61,9 +61,32 @@
 .pr-nav-section{font-size:12px;color:var(--pr-muted);padding:14px 11px 5px}
 .pr-nav-section-row{display:flex;align-items:center;justify-content:space-between}
 .pr-nav-spacer{flex:1;min-height:12px}
-.pr-hash{font-weight:600;color:var(--pr-muted);width:17px;text-align:center;flex:none}
-.pr-hash.big{width:38px;height:38px;border-radius:10px;background:var(--pr-primary-soft);color:var(--pr-primary);
-  display:inline-flex;align-items:center;justify-content:center;font-size:17px}
+/* Group artwork remains tied to each template through filtering and reordering. */
+.pr-channel-icon{--accent:var(--pr-muted);display:inline-flex;align-items:center;justify-content:center;
+  flex:none;color:var(--accent);width:17px;height:17px}
+.pr-channel-icon.director-office{--accent:#5356eb}
+.pr-channel-icon.content-growth{--accent:#038777}
+.pr-channel-icon.film{--accent:#824adf}
+.pr-channel-icon.product-demo{--accent:#cd6216}
+.pr-channel-icon.big{width:42px;height:42px;border-radius:13px;
+  background:linear-gradient(150deg,color-mix(in srgb,var(--accent) 14%,var(--pr-card)),color-mix(in srgb,var(--accent) 6%,var(--pr-card)));
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 8%,transparent)}
+.pr-channel-icon.big svg{width:23px;height:23px;stroke-width:1.65}
+:root[data-theme="dark"] .pr-channel-icon{color:color-mix(in srgb,var(--accent) 54%,white)}
+.pr-page-icon,.pr-crumb,.pr-crumb-sep{display:inline-flex;align-items:center;flex:none}
+.pr-page-icon{height:26px;width:26px;color:var(--pr-primary);justify-content:center}
+.pr-page-icon svg{width:20px;height:20px}
+.pr-crumb{color:var(--pr-muted);font-size:13px}
+.pr-crumb-sep{color:var(--pr-muted);font:18px/1 system-ui;padding-inline:2px}
+.wx-desktop .glass-topbar-title{color:var(--pr-ink);font-size:14px;font-weight:650}
+.wx-desktop .glass-topbar-left{gap:9px}
+.pr-profile-summary{margin:10px 12px 14px;padding:12px 14px;display:flex;align-items:flex-start;gap:9px;
+  color:var(--pr-ink);background:var(--pr-soft);border:1px solid var(--pr-border);border-radius:12px;font-size:13px;text-align:left}
+.pr-profile-summary svg{flex:none;color:var(--pr-primary);margin-top:1px}
+.pr-profile-summary.warn svg{color:#d78317}
+.pr-profile-summary small{display:block;color:var(--pr-ink-2);margin-top:4px;line-height:1.5;font-size:12px}
+.pr-page .pr-profile-summary{margin-inline:0}
+@media (max-width:1120px){.pr-crumb,.pr-crumb-sep{display:none}}
 .pr-icon-btn{border:none;background:transparent;color:var(--pr-muted);cursor:pointer;display:inline-flex;padding:5px;border-radius:8px}
 .pr-icon-btn:hover{background:#e9ebf5;color:var(--pr-primary)}
 .pr-owner{display:flex;align-items:center;gap:10px;width:100%;padding:12px 8px 2px;border:none;border-top:1px solid var(--pr-border);
@@ -611,13 +634,12 @@ img.pr-avatar{object-fit:cover;display:block}
   box-shadow:none;transition:border-color .16s,box-shadow .16s;color:var(--pr-ink);font-size:14px}
 .pr-roster .pr-group-entry>span:nth-child(2){min-width:0;gap:7px;align-items:flex-start}
 .pr-roster .pr-group-entry small{font-size:12px;line-height:1.45}
-.pr-roster .pr-group-entry svg{color:var(--pr-muted);flex:none;width:15px}
+.pr-roster .pr-group-entry>svg{color:var(--pr-muted);flex:none;width:15px}
 .pr-roster .pr-avatars{flex:none}
 .pr-roster .pr-avatars .pr-avatar{width:30px;height:30px;margin-left:-8px;border-color:var(--pr-card)}
-.pr-roster .pr-hash.big{font-size:22px;font-weight:500;background:#edf0ff;color:#515fff}
-.pr-roster .pr-two-cols>:nth-child(4n+2) .pr-hash{background:#e5f7f1;color:#008e77}
-.pr-roster .pr-two-cols>:nth-child(4n+3) .pr-hash{background:#f3ecff;color:#8452f5}
-.pr-roster .pr-two-cols>:nth-child(4n+4) .pr-hash{background:#fff2e3;color:#cc6507}
+.pr-roster .pr-group-entry b{font-size:14.5px;line-height:1.45;font-weight:650}
+.pr-roster .pr-group-entry:focus-visible,.pr-roster .pr-member-open:focus-visible{outline:2px solid var(--pr-primary);outline-offset:2px}
+.pr-roster .pr-group-entry:hover>svg{color:var(--pr-primary)}
 .pr-roster .pr-group-entry-wrap .pr-menu-wrap{position:absolute;right:8px;top:50%;transform:translateY(-50%)}
 .pr-roster .pr-group-entry-wrap:is(:hover,:focus-within) .pr-group-entry>svg{opacity:0}
 @container (max-width:860px){

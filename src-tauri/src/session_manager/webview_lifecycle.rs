@@ -147,7 +147,7 @@ impl SessionManager {
     }
     #[cfg(target_os = "macos")]
     if let Some(win) = app.get_window("main") {
-      platform::position_macos_traffic_lights(&win, 28.0 * factor, 39.0 * factor);
+      platform::position_macos_traffic_lights(&win, 20.0 * factor, 28.0 * factor);
     }
     #[cfg(target_os = "ios")]
     {
@@ -4015,7 +4015,7 @@ impl SessionManager {
     let Ok(proxy) = platform::parse_account_proxy(&proxy_raw) else {
       return;
     };
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = proxy;
     let Some(window) = app.get_window("main") else {
       return;
@@ -4065,6 +4065,10 @@ impl SessionManager {
         .await
         .is_err()
       {
+        return;
+      }
+      #[cfg(target_os = "macos")]
+      if platform::configure_desktop_proxy(&temp_wv, proxy).await.is_err() {
         return;
       }
       if temp_wv.navigate(meta_url).is_err() {

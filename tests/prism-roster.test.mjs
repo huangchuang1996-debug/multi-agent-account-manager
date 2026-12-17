@@ -173,3 +173,37 @@ test("exhausted plan with remaining top-ups stays eligible after ordinary quota,
   assert.equal(p.bindAccountsForMembers(state, members).bound.length, 4);
   assert.equal(p.prismNotifications(state).length, 2);
 });
+
+test("group symbols stay attached to template IDs in a filtered or reordered roster", () => {
+  const state = fixture();
+  state.teamTemplates = [...p.PRISM_DEFAULT_TEAM_TEMPLATES].reverse().map(t => ({
+    ...t, id: t.id.replace("prism-tpl-", "prism-team-"),
+  }));
+  const html = p.renderPrismPage(state, "prism-newchat");
+  assert.doesNotMatch(html, /pr-hash/);
+  for (const id of ["director-office", "content-growth", "film", "product-demo"]) {
+    assert.ok(html.includes('class="pr-channel-icon ' + id + ' big"'));
+  }
+  try {
+    p.prismPage.newChatQuery = "影像制作";
+    const filtered = p.renderPrismPage(state, "prism-newchat");
+    assert.match(filtered, /pr-channel-icon film big/);
+    assert.doesNotMatch(filtered, /pr-channel-icon director-office/);
+  } finally {
+    p.prismPage.newChatQuery = "";
+  }
+});
+
+test("profile summary counts distinct stores without disclosing network addresses", () => {
+  const state = fixture();
+  state.accounts[0].proxyUrl = "https://example.invalid";
+  state.accounts[1].proxyPoolId = "fixture-pool";
+  const html = p.renderProfileSummary(state);
+  assert.match(html, /6 份独立网页资料/);
+  assert.match(html, /4 个跟随系统网络/);
+  assert.match(html, /2 个已配代理/);
+  assert.doesNotMatch(html, /example.invalid|fixture-pool/);
+  state.accounts[1].uuid = state.accounts[0].uuid;
+  assert.match(p.renderProfileSummary(state), /资料标识异常/);
+  for (const role of ["member", "readonly", null]) assert.equal(p.renderProfileSummary(fixture(role)), "");
+});

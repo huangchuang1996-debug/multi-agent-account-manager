@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="tile" x1="0" x2=".65" y2="1">
+      <stop stop-color="#fff"/><stop offset=".6" stop-color="#f3f6ff"/><stop offset="1" stop-color="#dbe4ff"/>
+    </linearGradient>
+    <linearGradient id="blue" x1="0" x2=".7" y2="1">
+      <stop stop-color="#93dfff"/><stop offset=".45" stop-color="#657aff"/><stop offset="1" stop-color="#2638d8"/>
+    </linearGradient>
+    <linearGradient id="violet" x1="0" x2="1" y2=".8">
+      <stop stop-color="#382ac6"/><stop offset=".52" stop-color="#5f42fa"/><stop offset="1" stop-color="#998bff"/>
+    </linearGradient>
+    <linearGradient id="aqua" x2="1" y2="0"><stop stop-color="#3660fc"/><stop offset="1" stop-color="#63e6ff"/></linearGradient>
+  </defs>
+  <rect x="102" y="110" width="820" height="820" rx="188" fill="#bcc6ee"/>
+  <rect x="102" y="102" width="820" height="820" rx="188" fill="url(#tile)" stroke="#e7ecfc" stroke-width="3"/>
+  <path fill="url(#blue)" d="M208 714 479 252Q512 196 545 252L635 406 516 568 219 751Q192 740 208 714Z"/>
+  <path fill="url(#violet)" d="m635 406 181 308Q837 754 792 754H623L512 568Z"/>
+  <path fill="url(#aqua)" d="m219 751 293-183 111 186H241Q226 754 219 751Z"/>
+  <path fill="#ffffff" opacity=".18" d="m512 568 123-162-86 223Z"/>
+</svg>

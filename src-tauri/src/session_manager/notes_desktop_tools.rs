@@ -3599,27 +3599,25 @@ impl SessionManager {
       let secondary_lang = settings.translation_secondary_lang.clone();
       let selected_ids = settings.translation_muse_uuids.clone();
 
-      let make_protocol_candidate = |a: &crate::storage::AccountRecord| -> TranslateCandidate {
+      let make_protocol_candidate = |a: &crate::storage::AccountRecord| -> Option<TranslateCandidate> {
         let key = AccountKey {
           provider_id: a.provider_id.clone(),
           uuid: a.uuid.clone(),
         };
-        let proxy = Self::resolve_account_effective_proxy(&locked.store, a)
-          .ok()
-          .flatten();
+        let proxy = Self::resolve_account_effective_proxy(&locked.store, a).ok()?;
         let alias = if a.alias.trim().is_empty() {
           a.uuid.clone()
         } else {
           a.alias.clone()
         };
         let provider_label = provider_short_label(&a.provider_id);
-        TranslateCandidate::ProtocolAccount {
+        Some(TranslateCandidate::ProtocolAccount {
           key,
           alias,
           provider_label,
           proxy,
           timezone: a.timezone.clone(),
-        }
+        })
       };
 
       let selected_lower: std::collections::HashSet<String> = selected_ids
@@ -3637,7 +3635,7 @@ impl SessionManager {
           if !selected_lower.contains(&uuid_low) && !selected_lower.contains(&full_id) {
             continue;
           }
-          candidates.push(make_protocol_candidate(a));
+          candidates.extend(make_protocol_candidate(a));
         }
         for ext in &locked.store.external_agents {
           if cfg!(not(desktop)) && ext.kind == ExternalAgentKind::LocalCli {
@@ -3657,7 +3655,7 @@ impl SessionManager {
           .collect();
         proto_accs.sort_by_key(|a| if a.provider_id.is_muse() { 0u8 } else { 1u8 });
         for a in proto_accs {
-          candidates.push(make_protocol_candidate(a));
+          candidates.extend(make_protocol_candidate(a));
         }
         for ext in &locked.store.external_agents {
           if ext.kind == ExternalAgentKind::OpenaiApi {
@@ -3696,7 +3694,7 @@ impl SessionManager {
             }) {
               let dedup = format!("{}:{}", a.provider_id.as_str(), a.uuid);
               if seen_brain_keys.insert(dedup) {
-                brain_candidates.push(make_protocol_candidate(a));
+                brain_candidates.extend(make_protocol_candidate(a));
               }
             }
           }
