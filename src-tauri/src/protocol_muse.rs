@@ -1,5 +1,5 @@
 use crate::protocol_client::{
-  build_fresh_protocol_http_client, build_protocol_http_client, classify_media_kind,
+  build_transport_client, build_protocol_http_client, classify_media_kind,
   evict_protocol_http_client, fetch_media_as_data_url, format_reqwest_error,
   DirectUploadAttachment, ProtocolOutcome, ProtocolReply, SubmissionCheckpoint,
 };
@@ -717,7 +717,7 @@ pub async fn fetch_account_status(
 }
 
 async fn post_muse_json_with_retry(
-  client: &reqwest::Client,
+  client: &mut reqwest::Client,
   proxy_url: Option<&url::Url>,
   url: &str,
   cookie_header: &str,
@@ -727,7 +727,7 @@ async fn post_muse_json_with_retry(
   match client
     .post(url)
     .headers(muse_headers(cookie_header))
-    .timeout(Duration::from_secs(timeout_secs))
+    .timeout(Duration::from_secs(timeout_secs.min(7)))
     .json(body)
     .send()
     .await
@@ -736,18 +736,19 @@ async fn post_muse_json_with_retry(
     Err(first_err) => {
       evict_protocol_http_client(proxy_url);
       tokio::time::sleep(Duration::from_millis(250)).await;
-      let retry_client = match build_fresh_protocol_http_client(proxy_url, timeout_secs) {
+      let retry_client = match build_transport_client(proxy_url, 15, true) {
         Ok(c) => c,
-        Err(_) => return Err(format_reqwest_error(&first_err)),
+        Err(_) => return Err(format_reqwest_error(&first_err.without_url())),
       };
-      retry_client
+      *client = retry_client;
+      client
         .post(url)
         .headers(muse_headers(cookie_header))
-        .timeout(Duration::from_secs(timeout_secs))
+        .timeout(Duration::from_secs(timeout_secs.min(8)))
         .json(body)
         .send()
         .await
-        .map_err(|retry_err| format_reqwest_error(&retry_err))
+        .map_err(|retry_err| format_reqwest_error(&retry_err.without_url()))
     }
   }
 }
@@ -757,11 +758,11 @@ pub async fn fetch_gateway_creds(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> ProtocolOutcome<MuseGatewayCreds> {
+  let mut client = client.clone();
   let mut leased: Option<(String, String, String)> = None;
   let mut fatal_status: Option<String> = None;
   let mut last_lease_err: Option<String> = None;
   let deadline = tokio::time::Instant::now() + Duration::from_secs(50);
-  let mut consecutive_net_errs = 0usize;
 
   'wake_loop: for round in 0..14usize {
     let rem_secs = deadline
@@ -790,7 +791,7 @@ pub async fn fetch_gateway_creds(
       let lease_url = format!("{MUSE_ORIGIN}/api/hatch/lease-vm");
       let lease_body = serde_json::json!({ "vmType": vm_type });
       let resp = match post_muse_json_with_retry(
-        client,
+        &mut client,
         proxy_url,
         &lease_url,
         cookie_header,
@@ -799,17 +800,12 @@ pub async fn fetch_gateway_creds(
       )
       .await
       {
-        Ok(r) => {
-          consecutive_net_errs = 0;
-          r
-        }
+        Ok(r) => r,
         Err(e) => {
-          consecutive_net_errs += 1;
+          // A second VM type uses the same HTTP endpoint. Retrying both
+          // types after two transport failures just repeats the outage.
           last_lease_err = Some(e);
-          if consecutive_net_errs >= 3 {
-            break 'wake_loop;
-          }
-          continue;
+          break 'wake_loop;
         }
       };
       if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
@@ -858,7 +854,7 @@ pub async fn fetch_gateway_creds(
   let Some((vm_id, vm_name, gateway_url)) = leased else {
     let msg = fatal_status
       .map(|s| format!("Muse VM 状态异常 ({s})，回退 WebView"))
-      .or_else(|| last_lease_err.map(|e| format!("Muse lease-vm 失败: {e}")))
+      .or_else(|| last_lease_err.map(|e| format!("云电脑连接失败，消息尚未发出。请检查网络后重试。{e}")))
       .unwrap_or_else(|| "Muse VM 暂未分配，回退 WebView".to_string());
     return ProtocolOutcome::FallbackWebView(msg);
   };
@@ -866,7 +862,7 @@ pub async fn fetch_gateway_creds(
   let token_url = format!("{MUSE_ORIGIN}/api/hatch/token");
   let token_body = serde_json::json!({ "vmAddress": gateway_url, "vmName": vm_name });
   let tok_resp = match post_muse_json_with_retry(
-    client,
+    &mut client,
     proxy_url,
     &token_url,
     cookie_header,
@@ -6011,6 +6007,30 @@ where
 #[cfg(test)]
 mod tests {
   #[tokio::test]
+  async fn bootstrap_recovers_on_same_route_without_replaying_a_message() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = url::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let fake_proxy = tokio::spawn(async move {
+      for attempt in 0..2 {
+        let (mut io, _) = listener.accept().await.unwrap();
+        let mut bytes = [0; 4096];
+        let n = io.read(&mut bytes).await.unwrap();
+        assert!(bytes[..n].starts_with(b"POST http://example.invalid/prepare "));
+        if attempt == 1 {
+          io.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
+        }
+      }
+    });
+    let mut client = build_transport_client(Some(&proxy), 3, false).unwrap();
+    let response = post_muse_json_with_retry(
+      &mut client, Some(&proxy), "http://example.invalid/prepare", "", &serde_json::json!({}), 3,
+    ).await.unwrap();
+    assert_eq!(response.status().as_u16(), 204);
+    fake_proxy.await.unwrap();
+  }
+
+  #[tokio::test]
   async fn preparing_one_route_does_not_block_others() {
     let same = route_preparation_lock("demo-a");
     let first = same.lock().await;
@@ -6055,6 +6075,19 @@ mod tests {
     tokio::time::timeout(Duration::from_secs(12), tls.connect(host, stream))
       .await.unwrap().unwrap();
     println!("Verified public TLS handshake, system proxy selected = {}", route.is_some());
+  }
+
+  #[cfg(desktop)]
+  #[tokio::test]
+  #[ignore = "requires public HTTPS access, sends no account data"]
+  async fn muse_public_transport_comparison() {
+    for compatibility in [false, true] {
+      let client = build_transport_client(None, 9, compatibility).unwrap();
+      let t = Instant::now();
+      let result = client.get(MUSE_ORIGIN).send().await;
+      println!("http1_only={compatibility} elapsed_ms={} status={:?}", t.elapsed().as_millis(),
+        result.map(|resp| resp.status().as_u16()).map_err(|err| (err.is_connect(), err.is_timeout())));
+    }
   }
 
   #[test]

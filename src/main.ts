@@ -18500,8 +18500,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const submitGroupMessage = async () => {
     const gid = state.activeGroupId;
     if (!gid || groupSending) return;
-    const raw = (groupDrafts[gid] ?? "").trim();
-    const files = groupAttachedFiles[gid] ?? [];
+    // Dictation/accessibility edits can update the live field without a
+    // corresponding input event. Only trust the currently bound composer.
+    if (groupInputEl?.isConnected && snapshot?.activeGroupId === gid) {
+      groupDrafts[gid] = groupInputEl.value;
+    }
+    const draft = groupDrafts[gid] ?? "";
+    const raw = draft.trim();
+    const files = [...(groupAttachedFiles[gid] ?? [])];
+    const selection = () => JSON.stringify([groupTargets[gid], groupAutoChannels[gid],
+      groupSelectedTemplateIds[gid], groupReplyToMsgId[gid]]);
+    const before = selection();
     if (!raw && files.length === 0) return;
     // 防串号/防重复：捕获草稿作用域，发送前复核激活群未变
     const prismGuard = new ScopeGuard();
@@ -18512,6 +18521,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     groupSending = true;
     let replyToId: string | null = null;
     let ok = false;
+    let cleared = false;
     try {
       const textFiles = files.filter((f) => !f.isBinary && f.textContent != null);
       const binFiles = files.filter((f) => f.isBinary && (f.dataBase64 != null || Boolean(f.localPath)));
@@ -18523,6 +18533,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         .join("\n\n");
       const combinedContent = [raw, attachBlock].filter(Boolean).join("\n\n");
       const uploadAttachments = await buildUploadAttachmentsWithPdfText(binFiles);
+      const currentFiles = groupAttachedFiles[gid] ?? [];
+      if (!stillOwnsDraft() || snapshot?.activeGroupId !== gid ||
+          (groupDrafts[gid] ?? "") !== draft || currentFiles.length !== files.length ||
+          currentFiles.some((f, index) => f !== files[index]) || selection() !== before) {
+        showInlineNotice(t("草稿或收件人已变更，请确认后重新发送"));
+        return;
+      }
       const group = state.groupChats.find((g) => g.id === gid);
       const chosen = (groupTargets[gid] ?? []).filter((t) =>
         group?.members.some((m) => sameAccountKey(m, t))
@@ -18551,6 +18568,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       replyToId = groupReplyToMsgId[gid] ?? null;
       forceChatScrollBottomKeys.add(`group:${gid}`);
+      cleared = true;
       groupDrafts[gid] = "";
       groupAttachedFiles[gid] = [];
       groupReplyToMsgId[gid] = null;
@@ -18586,7 +18604,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     } finally {
       prismReplyState.end(prismReplyKey);
       groupSending = false;
-      if (!ok && stillOwnsDraft()) {
+      if (cleared && !ok && stillOwnsDraft()) {
         if (!groupDrafts[gid] && raw) groupDrafts[gid] = raw;
         if ((groupAttachedFiles[gid] ?? []).length === 0 && files.length > 0) {
           groupAttachedFiles[gid] = files;
@@ -19149,7 +19167,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
-  document.querySelector("#group-send-btn")?.addEventListener("click", () => {
+  const groupSendButton = document.querySelector("#group-send-btn");
+  // Keep focus until click. A blur can schedule a full render between
+  // mouse-down and mouse-up, replacing the button before click arrives.
+  groupSendButton?.addEventListener("mousedown", (ev) => {
+    if (document.activeElement === groupInputEl && (ev as MouseEvent).button === 0) ev.preventDefault();
+  });
+  groupSendButton?.addEventListener("click", () => {
     void submitGroupMessage();
   });
 

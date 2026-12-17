@@ -50,11 +50,24 @@ pub fn build_fresh_protocol_http_client(
   proxy_url: Option<&url::Url>,
   timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
+  build_transport_client(proxy_url, timeout_secs, false)
+}
+
+// A fresh HTTP/1.1 connection for a failed cloud bootstrap. Keep the
+// account route, system proxy selection and certificate checks intact.
+pub(crate) fn build_transport_client(
+  proxy_url: Option<&url::Url>,
+  timeout_secs: u64,
+  compatibility: bool,
+) -> Result<reqwest::Client, String> {
   let is_dynamic = proxy_url.is_some_and(crate::proxy_bridge::is_dynamic_rotating_proxy);
   let mut builder = crate::platform::new_reqwest_client_builder()
     .user_agent(CHROME_UA)
     .connect_timeout(Duration::from_secs(10))
     .timeout(Duration::from_secs(timeout_secs));
+  if compatibility {
+    builder = builder.http1_only().connect_timeout(Duration::from_secs(5));
+  }
   if is_dynamic {
     builder = builder.pool_max_idle_per_host(0);
   } else {
