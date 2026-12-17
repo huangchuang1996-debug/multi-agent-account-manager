@@ -537,6 +537,70 @@ export function accountKeyId(k: AccountKey): string {
 return `${k.providerId}:${k.uuid}`;
 }
 
+// The snapshot reports remaining plan capacity, while the detail fields
+// report usage. A weekly/monthly cap is a limit, never a top-up.
+export function prismQuota(a: AccountRecord) {
+  const d = a.quotaDetail;
+  const isCap = /月|周|monthly|weekly/i.test(d?.extraLabel ?? "");
+  const left = (used: number) => Math.max(0, Math.min(100, 100 - used));
+  const plan = /用尽|DEPLETED/i.test(d?.planValue || a.quotaText || "") ? 0
+    : d?.planUsedPercent != null ? left(d.planUsedPercent) : a.quotaPercent ?? null;
+  const other = /用尽|DEPLETED|剩余\s*0(\s|个|口|$)/i.test(d?.extraValue ?? "") ? 0
+    : d?.extraUsedPercent != null ? left(d.extraUsedPercent) : null;
+  const extra = !isCap && plan === 0 && (other != null ? other > 0 : Boolean(d?.extraValue));
+  const remaining = extra ? other : isCap && other != null ? Math.min(plan ?? 100, other) : plan;
+  const low = remaining != null && remaining <= 15;
+  const label = remaining == null ? (extra ? "使用额外额度" : "额度未知")
+    : `${extra ? "额外" : ""}剩余 ${Math.round(remaining)}%`;
+  return { remaining, extra, low, label };
+}
+
+export function availablePrismAccount(state: ManagerSnapshot, a: AccountRecord): boolean {
+  return a.authState === "authenticated" && prismQuota(a).remaining !== 0 &&
+    (a.cookieExpiresAtMs == null || a.cookieExpiresAtMs > Date.now()) &&
+    (!state.providers || state.providers.some((p) => p.id === a.providerId && p.enabled)) &&
+    !state.accountErrors?.some((e) => accountKeyId(e) === accountKeyId(a) && e.message.trim());
+}
+
+export function byRemainingQuota(a: AccountRecord, b: AccountRecord): number {
+  const x = prismQuota(a);
+  const y = prismQuota(b);
+  return Number(x.extra) - Number(y.extra) || (y.remaining ?? 50) - (x.remaining ?? 50);
+}
+
+// Direct chat opens the provider's conversation. Never implicitly run a CLI or
+// charge an API, change a saved binding, or persist derived account assignments.
+export function directMemberRoutes(state: ManagerSnapshot) {
+  const routes = new Map<string, { account: AccountKey; shared: boolean }>();
+  const gate = teamGate(state);
+  if (!gate.canDispatch) return routes;
+  const members = effectivePrismMembers(state);
+  const pool = gate.canAdmin ? state.accounts.filter((a) =>
+    (a.providerId === "dot" || a.providerId === "muse") && availablePrismAccount(state, a)
+  ).sort((a, b) => Number(prismQuota(a).extra) - Number(prismQuota(b).extra)
+    || Number(b.providerId === "dot") - Number(a.providerId === "dot")
+    || a.createdAtMs - b.createdAtMs || a.uuid.localeCompare(b.uuid)) : [];
+  const used = new Map<string, number>();
+  const assign = (member: PrismMember, key: AccountKey) => {
+    const id = accountKeyId(key);
+    used.set(id, (used.get(id) ?? 0) + 1);
+    routes.set(member.id, { account: { providerId: key.providerId, uuid: key.uuid }, shared: false });
+  };
+  for (const member of members) {
+    if (member.account) assign(member, member.account);
+  }
+  for (const member of members) {
+    if (member.account || !pool.length) continue;
+    const count = (a: AccountRecord) => used.get(accountKeyId(a)) ?? 0;
+    const next = pool.reduce((a, b) => count(a) <= count(b) ? a : b);
+    assign(member, next);
+  }
+  for (const route of routes.values()) {
+    route.shared = (used.get(accountKeyId(route.account)) ?? 0) > 1;
+  }
+  return routes;
+}
+
 export function bindAccountsForMembers(
 state: ManagerSnapshot,
 members: PrismMember[],
@@ -548,11 +612,16 @@ allowExternalAgents?: boolean;
 } = {}
 ): BindResult {
 const eligible = state.accounts
-.filter((a) => (opts.isEligible? opts.isEligible(state, a): a.authState === "authenticated"))
-.sort((a, b) => (a.quotaPercent?? 50) - (b.quotaPercent?? 50));
+.filter((a) => availablePrismAccount(state, a) && (!opts.isEligible || opts.isEligible(state, a)))
+.sort(byRemainingQuota);
+const admin = teamGate(state).canAdmin;
+const explicitlyBound = new Set(members.flatMap((m) => m.account ? [accountKeyId(m.account)] : []));
 const ext: AccountKey[] = opts.allowExternalAgents === false
 ? []
-: (state.externalAgents?? []).map((e) => ({
+: (state.externalAgents ?? []).filter((e) =>
+  (e.kind === "openai_api" && !e.enableComputerUse) ||
+  (admin && explicitlyBound.has(`${e.kind === "openai_api" ? "api" : "cli"}:${e.id}`))
+).map((e) => ({
 providerId: e.kind === "openai_api"? "api": "cli",
 uuid: e.id,
 }));
@@ -1781,7 +1850,7 @@ export function renderGatewayUpstreams(state: ManagerSnapshot): string {
 // ---------------- 一键建群 ----------------
 async function createGroupFromTemplate(ctx: PrismCtx, tpl: TeamTemplate): Promise<void> {
   const state = ctx.getState();
-  if (!state || prismUi.busy) return;
+  if (!state || prismUi.busy || !teamGate(state).canWrite) return;
   prismUi.busy = true;
   prismUi.templateNotice = "";
   ctx.rerender();
@@ -1804,7 +1873,6 @@ async function createGroupFromTemplate(ctx: PrismCtx, tpl: TeamTemplate): Promis
     const suffix = unbound.length ? `（缺${unbound.map((r) => r.name).join("、")}）` : "";
     const name = `${tpl.name}${suffix}`.slice(0, 32);
     const beforeIds = new Set(state.groupChats.map((g) => g.id));
-    ctx.setGroupsView();
     const ok = await ctx.callCommand("create_group_chat", {
       name,
       members: bound.map((b) => b.member),
@@ -1829,7 +1897,8 @@ async function createGroupFromTemplate(ctx: PrismCtx, tpl: TeamTemplate): Promis
       await ctx.closeModal();
       return;
     }
-    await ctx.callCommand("update_group_knowledge", {
+    ctx.setGroupsView();
+    const rolesSaved = await ctx.callCommand("update_group_knowledge", {
       groupId: group.id,
       sharedContext: `${withAutoTeamProtocol(group.sharedContext ?? "")}\n${prismTemplateMark(tpl.id)}`,
       sharedSkills: group.sharedSkills ?? [],
@@ -1841,22 +1910,31 @@ async function createGroupFromTemplate(ctx: PrismCtx, tpl: TeamTemplate): Promis
         workNoteUpdatedAtMs: 0,
       })),
     });
-    const commander = bound.find((b) => b.slot.roleId === "lead")?.member ?? bound[0].member;
-    await ctx.callCommand("update_group_workflow", {
+    if (!rolesSaved) {
+      prismUi.templateNotice = "群已创建，成员岗位保存失败。请在群设置里补全岗位。";
+      return;
+    }
+    const commander = bound.find((b) => b.slot.roleId === "lead") ?? bound[0];
+    const workflowSaved = await ctx.callCommand("update_group_workflow", {
       groupId: group.id,
       workflowMode: tpl.workflowMode || "commander",
       maxRelayHops: 2,
-      commander,
+      commander: commander.member,
     });
+    if (!workflowSaved) {
+      prismUi.templateNotice = "群和岗位已保存，指挥官设置失败。请在群设置里确认。";
+      return;
+    }
     await ctx.closeModal();
     ctx.notice(
       unbound.length
         ? `已建群「${name}」，${unbound.map((r) => `${r.name}·${r.title}`).join("、")} 暂无账号绑定（留空位）`
-        : `已建群「${name}」，${bound.length} 个角色已绑账号，指挥官为${leadMember(state).name}绑定账号${bindResult.notes.length ? `。${bindResult.notes.join("")}` : ""}`
+        : `已建群「${name}」，${bound.length} 个角色已绑账号，指挥官为${commander.slot.name}${bindResult.notes.length ? `。${bindResult.notes.join("")}` : ""}`
     );
   } finally {
     prismUi.busy = false;
     ctx.rerender();
+    if (prismUi.templateNotice) ctx.notice(prismUi.templateNotice);
   }
 }
 

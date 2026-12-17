@@ -178,17 +178,20 @@ pub async fn fetch_openai_models(base_url: &str, api_key: &str) -> Result<Vec<St
     .await
     .map_err(|e| format!("拉取模型列表失败: {e}"))?;
   let status = resp.status();
+  if !status.is_success() {
+    let hint = match status.as_u16() {
+      401 => "请检查 API Key 是否有效",
+      403 => "请检查项目的模型访问权限",
+      404 => "请核对 Base URL",
+      429 => "请求受限，请检查额度或稍后重试",
+      _ => "请检查模型服务和网络连接",
+    };
+    return Err(format!("拉取模型列表返回 HTTP {}，{hint}", status.as_u16()));
+  }
   let raw = resp
     .text()
     .await
     .map_err(|e| format!("读取模型列表响应失败: {e}"))?;
-  if !status.is_success() {
-    return Err(format!(
-      "拉取模型列表返回 HTTP {}: {}",
-      status.as_u16(),
-      raw.chars().take(180).collect::<String>().trim()
-    ));
-  }
   let parsed: Value =
     serde_json::from_str(&raw).map_err(|e| format!("解析模型列表 JSON 失败: {e}"))?;
   let mut models: Vec<String> = parsed

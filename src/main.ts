@@ -41,6 +41,8 @@ import {
 import {
   PRISM_ROLE_TO_POSITION,
   agentAccountTag,
+  byRemainingQuota,
+  prismQuota,
   bindPrismEvents,
   effectivePrismMembers,
   effectiveRoleMethods,
@@ -1967,11 +1969,7 @@ function findBestAvailableAccount(
     return true;
   });
   if (candidates.length === 0) return null;
-  candidates.sort((a, b) => {
-    const ra = typeof a.quotaPercent === "number" ? Math.max(0, 100 - a.quotaPercent) : 50;
-    const rb = typeof b.quotaPercent === "number" ? Math.max(0, 100 - b.quotaPercent) : 50;
-    return rb - ra;
-  });
+  candidates.sort(byRemainingQuota);
   return candidates[0];
 }
 
@@ -4310,12 +4308,12 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
       <div class="glass-topbar-right">
         <button id="topbar-model-btn" class="lg-topbar-chip" title="${tHtml("切换模型来源（Muse 成员 / 自配模型）")}" type="button">${tHtml("模型")} <b>${(() => {
           const a = state.accounts.find((x) => state.activeAccount && x.providerId === state.activeAccount.providerId && x.uuid === state.activeAccount.uuid);
-          if (a) return `${escapeHtml(agentAccountTag(state, { providerId: a.providerId, uuid: a.uuid }))} · ${escapeHtml(a.alias)}${a.quotaPercent != null ? ` · 已用 ${Math.round(a.quotaPercent)}%` : ""}`;
+          if (a) return `${escapeHtml(a.alias || agentAccountTag(state, a))}${a.quotaPercent != null ? ` · ${prismQuota(a).label}` : ""}`;
           const ext = (state.externalAgents ?? []).find((e) => state.activeAccount && e.id === state.activeAccount.uuid);
           if (ext) return `${escapeHtml(agentAccountTag(state, { providerId: ext.kind === "openai_api" ? "api" : "cli", uuid: ext.id }))} · ${escapeHtml(ext.name)}`;
           return tHtml("Muse 成员");
         })()}</b></button>
-        <button id="pr-notify-btn" class="glass-icon-pill" title="${tHtml("通知中心")}" type="button">🔔${(() => { const n = prismNotificationCount(state); return n > 0 ? `<span class="pr-notify-badge">${n > 99 ? "99+" : n}</span>` : ""; })()}</button>
+        <button id="pr-notify-btn" class="glass-icon-pill" title="${tHtml("通知中心")}" aria-label="通知中心" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 10a7 7 0 0 1 14 0c0 5 2 5 2 7H3c0-2 2-2 2-7m5 11h4"/></svg>${(() => { const n = prismNotificationCount(state); return n > 0 ? `<span class="pr-notify-badge">${n > 99 ? "99+" : n}</span>` : ""; })()}</button>
         <button id="glass-cmd-palette-btn" class="glass-cmd-pill" title="${tHtml("打开快速命令与搜索")}" type="button">
           <span>${tHtml("命令")}</span>
           <span class="glass-cmd-kbd">${kbdText}</span>
@@ -7296,6 +7294,7 @@ function prismCtx(): PrismCtx {
     setGroupsView: () => {
       viewMode = "groups";
       changeDesktopTab("chats");
+      syncDesktopOverlayActive();
     },
     isGroupEligible: (state, acc) => isAccountGroupEligible(state, acc),
     openWorkOrders: () => {
@@ -9495,6 +9494,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <button id="brain-fetch-models-btn" class="mini-btn" type="button" ${saving || fetchingModels ? "disabled" : ""}>${fetchingModels ? t("拉取中...") : t("拉取模型")}</button>
         </div>
         ${modelOptionsHtml}
+        ${bModal.fetchedModels.length ? `<p id="brain-model-status" class="modal-hint" role="status">${bModal.fetchedModels.includes(bModal.modelDraft.trim())
+          ? tHtml("已连接模型列表，已找到所选模型。")
+          : tHtml("已连接模型列表，未找到所填模型，请确认模型名称和项目权限。")}</p>` : ""}
       </div>
       <label class="modal-check-row ext-cap-check">
         <input id="brain-vision-checkbox" class="setting-checkbox" type="checkbox" ${bModal.supportsVisionDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
@@ -23916,6 +23918,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     .forEach((input) => {
       input.addEventListener("input", () => {
         if (modal.kind !== "brain") return;
+        if (input.id === "brain-url-input" || input.id === "brain-key-input") {
+          modal.fetchedModels = [];
+          document.querySelector("#brain-model-select")?.remove();
+        }
+        if (input.id !== "brain-name-input") document.querySelector("#brain-model-status")?.remove();
         if (input.id === "brain-name-input") modal.nameDraft = input.value;
         else if (input.id === "brain-url-input") modal.baseUrlDraft = input.value;
         else if (input.id === "brain-key-input") modal.apiKeyDraft = input.value;
@@ -23932,13 +23939,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (cur.kind !== "brain" || cur.saving || cur.fetchingModels) return;
     cur.fetchingModels = true;
     cur.error = undefined;
+    cur.fetchedModels = [];
+    const baseUrl = cur.baseUrlDraft.trim();
+    const apiKey = cur.apiKeyDraft.trim();
     rerenderPreservingScroll();
     try {
-      const models = await invoke<string[]>("fetch_openai_models", {
-        baseUrl: cur.baseUrlDraft.trim(),
-        apiKey: cur.apiKeyDraft.trim(),
-      });
-      if (modal === cur) {
+      const models = await invoke<string[]>("fetch_openai_models", { baseUrl, apiKey });
+      if (modal === cur && cur.baseUrlDraft.trim() === baseUrl && cur.apiKeyDraft.trim() === apiKey) {
         cur.fetchedModels = models;
         if (!cur.modelDraft.trim() && models.length > 0) {
           cur.modelDraft = models[0];
@@ -23959,6 +23966,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.modelDraft = picked;
       const inp = document.querySelector<HTMLInputElement>("#brain-model-input");
       if (inp) inp.value = picked;
+      rerenderPreservingScroll();
     }
   });
 
@@ -23972,6 +23980,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const channelId = getLocalBrainChannelId(state);
     cueStageError = "";
     viewMode = "provider";
+    if (!isMobilePlatform(state.platform)) changeDesktopTab("chats");
     await setModal({ kind: "none" });
     const ok = await callCommand("switch_account", { providerId: "api", uuid: channelId }, null);
     if (ok && isMobilePlatform(state.platform)) {
@@ -23988,6 +23997,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const cur = modal;
     if (cur.kind !== "brain" || cur.saving) return;
     const hasModelInput = Boolean(cur.baseUrlDraft.trim() || cur.modelDraft.trim());
+    if (/^https:\/\/api\.openai\.com(?:\/|$)/i.test(cur.baseUrlDraft.trim()) && !cur.apiKeyDraft.trim()) {
+      cur.tab = "model";
+      cur.error = t("请在 API Key 栏填写 OpenAI 项目密钥。");
+      rerenderPreservingScroll();
+      return;
+    }
     if (hasModelInput && (!cur.baseUrlDraft.trim() || !cur.modelDraft.trim())) {
       cur.tab = "model";
       cur.error = t("请填写完整的 Base URL 和模型名称");

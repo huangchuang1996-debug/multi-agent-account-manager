@@ -1,13 +1,13 @@
 /* 折光 PRISM 设计令牌与横屏桌面 UI（照 22 页设计稿；浅色定版，暗色令牌预留） */
 :root{
   --pr-primary:#4f5df5; --pr-primary-hover:#3f4ce0; --pr-primary-soft:#e8ebff;
-  --pr-ink:#171a26; --pr-ink-2:#4a5064; --pr-muted:#8a90a3;
-  --pr-bg:#ffffff; --pr-sidebar-bg:#f2f3f8; --pr-card:#ffffff; --pr-soft:#f6f7fb;
-  --pr-border:#e6e8f0; --pr-border-strong:#d8dbe8;
-  --pr-radius:14px; --pr-radius-sm:10px; --pr-radius-lg:18px;
+  --pr-ink:#171a26; --pr-ink-2:#4a5064; --pr-muted:#717d96;
+  --pr-bg:#ffffff; --pr-sidebar-bg:#f7f8fc; --pr-card:#ffffff; --pr-soft:#f6f7fb;
+  --pr-border:#e2e7f2; --pr-border-strong:#d8dbe8;
+  --pr-radius:12px; --pr-radius-sm:10px; --pr-radius-lg:18px;
   --pr-shadow:0 8px 28px rgba(35,42,90,.08); --pr-shadow-sm:0 2px 10px rgba(35,42,90,.06);
   --pr-font:14px; --pr-font-sm:12.5px; --pr-font-lg:17px; --pr-font-xl:30px;
-  --pr-space:16px; --pr-sidebar-w:232px;
+  --pr-space:16px; --pr-sidebar-w:clamp(200px,16.1vw,238px);
   --pr-flow:linear-gradient(100deg,#7aa7ff,#6a5cff 45%,#b18cff 70%,#7aa7ff);
   --pr-ease:cubic-bezier(.22,.8,.28,1); --pr-dur:220ms;
 }
@@ -19,7 +19,7 @@
 
 /* 桌面外壳：去掉液态玻璃浮岛，改为稿件的贴边横屏三栏 */
 .desktop-shell.wx-desktop{background:var(--pr-bg);padding:0;gap:0;color:var(--pr-ink);
-  font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;min-width:1180px}
+  font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;min-width:960px}
 .desktop-shell.wx-desktop .lg-blobs{display:none}
 .wx-desktop .glass-topbar{border-radius:0;background:var(--pr-bg);border:none;border-bottom:1px solid var(--pr-border);
   box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none;height:54px;flex-basis:54px}
@@ -36,19 +36,19 @@
 /* 左导航 */
 .pr-sidebar{width:var(--pr-sidebar-w);flex:0 0 var(--pr-sidebar-w);background:var(--pr-sidebar-bg);
   border-right:1px solid var(--pr-border);display:flex;flex-direction:column;padding:18px 14px 14px;
-  overflow-y:auto;overflow-x:hidden;position:relative;z-index:3}
+  overflow-y:auto;overflow-x:hidden;position:relative;z-index:3;scrollbar-width:thin}
 #pr-sidebar-resizer{width:5px;flex:0 0 5px;cursor:col-resize;margin-left:-3px;z-index:5}
 #pr-sidebar-resizer:hover{background:var(--pr-primary-soft)}
 .pr-brand{display:flex;align-items:center;gap:8px;padding:2px 8px 16px}
 .pr-brand-name{font-size:21px;font-weight:800;letter-spacing:.02em}
 .pr-brand-en{font-size:12px;font-weight:700;color:var(--pr-ink-2);letter-spacing:.08em}
-.pr-logo{display:inline-flex;filter:drop-shadow(0 3px 8px rgba(90,90,255,.35))}
+.pr-logo{display:block;flex:none}
 .pr-search{display:flex;align-items:center;gap:8px;width:100%;padding:8px 12px;border:1px solid var(--pr-border);
   border-radius:var(--pr-radius-sm);background:var(--pr-card);color:var(--pr-muted);font-size:13px;cursor:pointer;text-align:left}
 .pr-search span:nth-child(2){flex:1}
 .pr-kbd{font-size:11px;color:var(--pr-muted)}
 .pr-nav{display:flex;flex-direction:column;gap:2px;margin-top:16px;flex:1}
-.pr-nav-item{display:flex;align-items:center;gap:11px;width:100%;padding:9px 11px;border:none;background:transparent;
+.pr-nav-item{display:flex;align-items:center;gap:11px;width:100%;padding:7px 11px;border:none;background:transparent;
   border-radius:var(--pr-radius-sm);color:var(--pr-ink-2);font-size:var(--pr-font);cursor:pointer;text-align:left;
   transition:background var(--pr-dur) var(--pr-ease),color var(--pr-dur) var(--pr-ease)}
 .pr-nav-item:hover{background:#e9ebf5;color:var(--pr-ink)}
@@ -58,9 +58,9 @@
 .pr-nav-badge{background:#e3e6f2;color:var(--pr-ink-2);border-radius:999px;font-size:11px;padding:1px 7px;font-weight:700}
 .pr-nav-item.active .pr-nav-badge{background:#fff;color:var(--pr-primary)}
 .pr-nav-hint{font-size:11px;color:var(--pr-muted)}
-.pr-nav-section{font-size:12px;color:var(--pr-muted);padding:18px 11px 7px}
+.pr-nav-section{font-size:12px;color:var(--pr-muted);padding:14px 11px 5px}
 .pr-nav-section-row{display:flex;align-items:center;justify-content:space-between}
-.pr-nav-spacer{flex:1;min-height:24px}
+.pr-nav-spacer{flex:1;min-height:12px}
 .pr-hash{font-weight:600;color:var(--pr-muted);width:17px;text-align:center;flex:none}
 .pr-hash.big{width:38px;height:38px;border-radius:10px;background:var(--pr-primary-soft);color:var(--pr-primary);
   display:inline-flex;align-items:center;justify-content:center;font-size:17px}
@@ -85,7 +85,7 @@
 @keyframes pr-page-in{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
 .pr-page h1{font-size:26px;font-weight:800;margin:0}
 .pr-page h2{font-size:var(--pr-font-lg);font-weight:750;margin:0}
-.pr-h2{margin:26px 0 14px}
+.pr-page .pr-h2{display:flex;align-items:center;gap:12px;margin:32px 0 20px}
 .pr-page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:20px}
 .pr-head-actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .pr-muted{color:var(--pr-muted);font-size:var(--pr-font-sm);line-height:1.6}
@@ -123,7 +123,7 @@
 .pr-subtab.active{color:var(--pr-primary);font-weight:700}
 .pr-subtab.active::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:var(--pr-primary);border-radius:2px}
 .pr-section-head{display:flex;align-items:center;gap:10px;margin:30px 0 16px}
-.pr-two-cols{display:grid;grid-template-columns:1.6fr 1fr;gap:22px;align-items:start}
+.pr-two-cols{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:22px;align-items:start}
 .pr-home-cols{display:grid;grid-template-columns:1fr 1fr;gap:44px}
 .pr-card-list{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
 .pr-select{display:inline-flex;align-items:center;gap:7px;color:var(--pr-ink-2);font-size:13.5px}
@@ -139,18 +139,14 @@
 
 /* 工作台首页 */
 .pr-home{overflow:hidden;overflow-y:auto}
-.pr-wave{position:absolute;top:6px;right:0;width:min(62%,900px);height:220px;pointer-events:none;opacity:.85}
-.pr-wave svg{width:100%;height:100%}
-.pr-wave path{stroke-dasharray:6 4;animation:pr-flow-dash 9s linear infinite}
-@keyframes pr-flow-dash{to{stroke-dashoffset:-200}}
-.pr-home::before{content:"";position:absolute;inset:0;pointer-events:none;opacity:.35;
-  background-image:radial-gradient(rgba(106,92,255,.16) 1px,transparent 1.4px);background-size:34px 34px;
-  animation:pr-dots 26s linear infinite}
-@keyframes pr-dots{from{background-position:0 0}to{background-position:340px 170px}}
+.pr-wave{position:absolute;top:0;right:0;width:min(68%,1000px);height:144px;
+  pointer-events:none;background:url("/prism/wave.png") center right/100% 100% no-repeat;
+  mask-image:linear-gradient(black 85%,transparent)}
+:root[data-theme="dark"] .pr-wave{filter:invert(1) hue-rotate(180deg);mix-blend-mode:screen;opacity:.74}
 .pr-greet{font-size:var(--pr-font-xl);position:relative}
 .pr-greet-sub{color:var(--pr-muted);margin:10px 0 30px;position:relative}
-.pr-composer{position:relative;background:var(--pr-card);border:1.5px solid #b9c4ff;border-radius:var(--pr-radius-lg);
-  box-shadow:0 14px 40px rgba(79,93,245,.13);padding:20px 22px 14px;max-width:980px}
+.pr-composer{position:relative;background:var(--pr-card);border:1px solid #91afff;border-radius:var(--pr-radius-lg);
+  box-shadow:0 6px 20px rgba(53,69,130,.12);padding:20px 22px 14px;max-width:none}
 .pr-composer:focus-within{border-color:transparent;background:
   linear-gradient(var(--pr-card),var(--pr-card)) padding-box,var(--pr-flow) border-box;
   background-size:100% 100%,220% 100%;animation:pr-border-flow 3.2s linear infinite}
@@ -177,6 +173,10 @@
 .pr-project-card:hover{transform:translateY(-3px);box-shadow:var(--pr-shadow)}
 .pr-project-cover{display:block;height:118px;background:
   linear-gradient(115deg,rgba(122,167,255,.85),rgba(106,92,255,.75) 55%,rgba(177,140,255,.8))}
+.pr-home img.pr-project-cover{display:block;object-fit:cover;width:100%;height:clamp(80px,7.2vw,132px)}
+.pr-home .pr-project-body{padding:12px 16px}
+.pr-home .pr-project-meta>span:last-child{display:inline-flex;align-items:center;gap:2px}
+.pr-home .pr-project-meta svg{width:14px}
 .pr-project-cover.small{height:64px;width:96px;border-radius:10px;flex:none}
 .pr-project-body{display:block;padding:15px 17px}
 .pr-project-body b{font-size:15px;color:var(--pr-ink)}
@@ -308,20 +308,16 @@
 @media (max-width:1440px){.pr-page{padding:28px 32px 42px}.pr-member-grid{grid-template-columns:repeat(5,1fr)}}
 @media (max-width:1280px){
   .pr-project-grid,.pr-card-list,.pr-creative-grid{grid-template-columns:repeat(3,1fr)}
-  .pr-two-cols{grid-template-columns:1.4fr 1fr}
+  .pr-two-cols{grid-template-columns:minmax(0,1.4fr) minmax(0,1fr)}
   .pr-cal-cell{min-height:88px}
 }
 
 /* 动效克制：减动效/低功耗关闭流光与数字流 */
 @media (prefers-reduced-motion:reduce){
-  .pr-wave path,.pr-home::before,.pr-composer:focus-within,.pr-quota-bar i,.pr-dot.in_progress{animation:none!important}
+  .pr-composer:focus-within,.pr-quota-bar i,.pr-dot.in_progress{animation:none!important}
   .pr-page,.pr-activity-row{animation:none!important}
   *{transition-duration:.01ms!important}
 }
-:root[data-reduce-motion="true"] .pr-wave path,
-:root[data-reduce-motion="true"] .pr-home::before,
-:root[data-perf-mode="true"] .pr-wave path,
-:root[data-perf-mode="true"] .pr-home::before,
 :root[data-perf-mode="true"] .pr-quota-bar i{animation:none!important}
 
 /* 团队账号：角色徽标 / 左栏菜单 / 登录卡 / 成员管理 */
@@ -564,3 +560,81 @@
 :root[data-team-perm="unauth"] [data-pr-member-add],
 :root[data-team-perm="readonly"] [data-pr-activity-clear],
 :root[data-team-perm="unauth"] [data-pr-activity-clear]{display:none!important}
+
+/* PRISM 横屏稿 P1 / P14。工具保留在标题栏，内容区使用统一边距。 */
+.wx-desktop .glass-topbar{height:56px;flex-basis:56px;padding-right:20px}
+.wx-desktop .glass-topbar-right{gap:10px}
+.wx-desktop .glass-topbar :is(.glass-icon-pill,.glass-cmd-pill,.glass-account-pill,.glass-seg-pill){
+  background:transparent;border-color:transparent;box-shadow:none;color:var(--pr-ink-2)}
+.wx-desktop .glass-topbar :is(.glass-icon-pill,.glass-cmd-pill,.glass-account-pill):hover{background:var(--pr-soft)}
+.wx-desktop .glass-topbar .glass-seg-btn.active{background:var(--pr-primary-soft);color:var(--pr-primary);box-shadow:none}
+.wx-desktop #topbar-model-btn{font-size:12px;max-width:26vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  border-radius:9px;background:var(--pr-soft);border-color:transparent;box-shadow:none}
+.pr-nav-section-row .pr-link{font-size:inherit;color:inherit;padding:0}
+.pr-nav-section-row .pr-link:hover{color:var(--pr-primary)}
+.pr-sidebar .pr-nav-item{min-height:33px;font-size:13.5px;border-radius:8px}
+.pr-sidebar .pr-avatar.sm{width:21px;height:21px}
+.pr-sidebar .pr-owner{margin-top:10px}
+.pr-sidebar .pr-owner-meta{min-width:0}
+.pr-page{padding:clamp(26px,3.8vh,42px) clamp(32px,3.9vw,76px) 42px}
+.pr-page h1{font-size:clamp(24px,2vw,30px);letter-spacing:-.02em;line-height:1.35}
+.pr-page h2{font-weight:650;line-height:1.45}
+.pr-page .pr-card{box-shadow:none}
+.pr-home .pr-empty{padding:22px 16px;border:1px solid var(--pr-border);background:var(--pr-soft)}
+.pr-home .pr-composer textarea{font-size:15px;line-height:1.55}
+.pr-home .pr-send-btn{width:34px;height:34px;box-shadow:none}
+.pr-home .pr-chip{display:inline-flex;align-items:center;gap:8px;padding:7px 14px;font-size:13px}
+.pr-home .pr-chip::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--pr-primary)}
+.pr-home .pr-chip:nth-child(2)::before{background:#ed954a}
+.pr-home .pr-chip:nth-child(3)::before{background:#9465ed}
+.pr-home .pr-chip:nth-child(4)::before{background:#1cb79d}
+.pr-roster{container-type:inline-size}
+.pr-roster .pr-page-head{align-items:center}
+.pr-roster .pr-count-badge{background:none;color:var(--pr-muted);font-weight:500;font-size:13px;padding:0 5px}
+.pr-roster .pr-section-head{margin:clamp(18px,3vh,36px) 0 18px}
+.pr-roster .pr-member-grid{grid-template-columns:repeat(5,minmax(0,1fr));gap:13px}
+.pr-roster .pr-member-card{padding:0;min-width:0;transition:border-color .16s,box-shadow .16s}
+.pr-roster .pr-member-open{width:100%;height:100%;min-width:0;gap:4px;padding:14px 8px 12px;
+  border-radius:inherit;line-height:1.45;align-items:center}
+.pr-roster .pr-member-open :is(b,small),.pr-roster .pr-group-entry :is(b,small){
+  max-width:100%;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.pr-roster .pr-member-open b{font-size:15px;font-weight:650}
+.pr-roster .pr-member-open small{font-size:12px}
+.pr-roster .pr-member-open .pr-route{color:var(--pr-primary);font-size:11px}
+:root[data-theme="dark"] .pr-roster .pr-route{color:#a4b2ff}
+.pr-roster .pr-avatar.lg{width:58px;height:58px;margin-bottom:5px}
+img.pr-avatar{object-fit:cover;display:block}
+.pr-roster .pr-member-card:hover,.pr-roster .pr-group-entry:hover{
+  border-color:#a6b6ff;box-shadow:0 5px 15px rgba(48,66,153,.075);transform:none}
+.pr-roster .pr-two-cols{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 18px;align-items:stretch}
+.pr-roster .pr-group-entry{min-width:0;width:100%;min-height:80px;padding:14px 16px;gap:15px;
+  box-shadow:none;transition:border-color .16s,box-shadow .16s;color:var(--pr-ink);font-size:14px}
+.pr-roster .pr-group-entry>span:nth-child(2){min-width:0;gap:7px;align-items:flex-start}
+.pr-roster .pr-group-entry small{font-size:12px;line-height:1.45}
+.pr-roster .pr-group-entry svg{color:var(--pr-muted);flex:none;width:15px}
+.pr-roster .pr-avatars{flex:none}
+.pr-roster .pr-avatars .pr-avatar{width:30px;height:30px;margin-left:-8px;border-color:var(--pr-card)}
+.pr-roster .pr-hash.big{font-size:22px;font-weight:500;background:#edf0ff;color:#515fff}
+.pr-roster .pr-two-cols>:nth-child(4n+2) .pr-hash{background:#e5f7f1;color:#008e77}
+.pr-roster .pr-two-cols>:nth-child(4n+3) .pr-hash{background:#f3ecff;color:#8452f5}
+.pr-roster .pr-two-cols>:nth-child(4n+4) .pr-hash{background:#fff2e3;color:#cc6507}
+.pr-roster .pr-group-entry-wrap .pr-menu-wrap{position:absolute;right:8px;top:50%;transform:translateY(-50%)}
+.pr-roster .pr-group-entry-wrap:is(:hover,:focus-within) .pr-group-entry>svg{opacity:0}
+@container (max-width:860px){
+  .pr-roster .pr-group-entry{gap:10px;padding:12px}
+  .pr-roster .pr-avatars .pr-avatar{width:24px;height:24px}
+}
+@container (max-width:735px){
+  .pr-roster .pr-member-grid{grid-template-columns:repeat(auto-fit,minmax(125px,1fr))}
+  .pr-roster .pr-two-cols{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-height:900px){
+  .pr-sidebar{padding:14px 12px 10px}
+  .pr-sidebar .pr-brand{padding-bottom:10px}
+  .pr-sidebar .pr-nav{margin-top:9px;gap:1px}
+  .pr-sidebar .pr-nav-item{min-height:30px;padding-block:5px}
+  .pr-sidebar .pr-nav-section{padding-block:10px 4px}
+  .pr-roster .pr-avatar.lg{width:50px;height:50px}
+  .pr-roster .pr-member-open{gap:3px;padding-block:11px}
+  .pr-roster .pr-group-entry{min-height:74px}
+}

@@ -18,6 +18,11 @@ import {
   AGENT_GROUP_LABEL,
   accountKeyId,
   accountOccupancy,
+  availablePrismAccount,
+  byRemainingQuota,
+  prismQuota,
+  directMemberRoutes,
+  PRISM_ROLES,
   agentAccountTag,
   agentGroupOf,
   analyzeRequirement,
@@ -355,9 +360,20 @@ function openOrders(state: ManagerSnapshot): WorkOrder[] {
   return (state.workOrders ?? []).filter((o) => o.status !== "done");
 }
 function avatar(name: string, cls = ""): string {
+  const index = PRISM_ROLES.findIndex((role) => role.name === name.trim());
+  if (index >= 0) return `<img class="pr-avatar ${cls}" alt="" draggable="false" src="/prism/portrait-${index + 1}.png" />`;
   const ch = Array.from(name.trim())[0] ?? "主";
   return `<span class="pr-avatar ${cls}" aria-hidden="true">${esc(ch)}</span>`;
 }
+function memberPortrait(member: PrismMember, size: string): string {
+  const custom = member.avatarChar && !member.name.startsWith(member.avatarChar);
+  return avatar(custom ? member.avatarChar : member.name, size);
+}
+
+function templatePortraits(roles: { name: string }[]): string {
+  return `<span class="pr-avatars">${roles.slice(0, 4).map((r) => avatar(r.name, "sm")).join("")}</span>`;
+}
+
 function memberAvatars(_state: ManagerSnapshot, g: GroupChatRecord): string {
   const names = g.memberRoles.map((r) => r.role || "").filter(Boolean).slice(0, 4);
   const list = names.length ? names : g.members.slice(0, 4).map(() => "成");
@@ -400,7 +416,7 @@ function accountOptionsGrouped(state: ManagerSnapshot, selected: AccountKey | nu
   for (const a of state.accounts) {
     const key = { providerId: a.providerId, uuid: a.uuid };
     const occ = accountOccupancy(state, key);
-    const quota = a.quotaPercent != null ? ` · 已用 ${Math.round(a.quotaPercent)}%` : "";
+    const quota = a.quotaPercent != null ? ` · ${prismQuota(a).label}` : "";
     const occText = occ.count ? ` · 占用 ${occ.count}` : "";
     push(key, `${a.alias}（${agentAccountTag(state, key)}${quota}${occText}${a.authState !== "authenticated" ? " · 未登录" : ""}）`);
   }
@@ -514,7 +530,7 @@ function renderOwnerArea(state: ManagerSnapshot, activeTab: string): string {
     const userName = state.cloudAccount?.username?.trim() || "主理人";
     return `
     <button class="pr-owner" data-prism-open-account="1" type="button">
-      ${avatar(userName)}<span class="pr-owner-meta"><b>${esc(userName)}</b><small>折光工作室</small></span>
+      ${avatar(userName)}<span class="pr-owner-meta"><b>${esc(userName)}</b><small>本机 · 全部管理权限</small></span>
       <span class="pr-owner-chev">⌃⌄</span>
     </button>`;
   }
@@ -557,6 +573,7 @@ export function renderPrismSidebar(state: ManagerSnapshot, activeTab: string, un
       ${badge > 0 ? `<span class="pr-nav-badge">${badge > 99 ? "99+" : badge}</span>` : ""}
     </button>`;
   const lead = leadMember(state);
+  const leadRoute = directMemberRoutes(state).get(lead.id);
   const channels = templates
     .map((tpl) => {
       const g = groupForTemplate(state, tpl);
@@ -576,10 +593,15 @@ export function renderPrismSidebar(state: ManagerSnapshot, activeTab: string, un
   return `
   <aside class="pr-sidebar wx-left-rail" data-wx-drag="1">
     <div class="pr-brand">
-      <span class="pr-logo" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24"><defs><linearGradient id="prlg" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#3b6fe0"/><stop offset=".55" stop-color="#6a5cff"/><stop offset="1" stop-color="#a06bff"/></linearGradient></defs><path d="M12 2 22 21H15.5L12 13.5 8.5 21H2z" fill="url(#prlg)"/></svg></span>
+      <svg class="pr-logo" width="31" height="28" viewBox="0 0 34 30" aria-hidden="true">
+        <defs><linearGradient id="prlg" x2=".8" y2="1"><stop stop-color="#a389ff"/><stop offset="1" stop-color="#354aff"/></linearGradient>
+          <linearGradient id="prlm"><stop stop-color="#4164ff"/><stop offset="1" stop-color="#7bdcff"/></linearGradient></defs>
+        <path fill="url(#prlg)" d="M1 28 15.5 2Q17 -1 18.5 2L23 10 12 28Z"/>
+        <path fill="#664aff" d="m23 10 10 18H22l-5-9Z"/><path fill="url(#prlm)" d="m1 28 16-9 5 9Z"/>
+      </svg>
       <span class="pr-brand-name">折光</span><span class="pr-brand-en">PRISM</span>
     </div>
-    <button class="pr-search" data-prism-search="1" type="button">${I.search}<span>搜索</span><span class="pr-kbd">Ctrl K</span></button>
+    <button class="pr-search" data-prism-search="1" type="button">${I.search}<span>搜索</span><span class="pr-kbd">${state.platform === "macos" ? "⌘ K" : "Ctrl K"}</span></button>
     <nav class="pr-nav" aria-label="折光主导航">
       ${navItem("prism-home", I.grid, "工作台")}
       ${navItem("prism-projects", I.folder, "项目空间")}
@@ -590,15 +612,15 @@ export function renderPrismSidebar(state: ManagerSnapshot, activeTab: string, un
       ${navItem("prism-ops", I.chart, "运营中心")}
       ${navItem("prism-marketing", I.mega, "营销策划")}
       ${navItem("prism-creative", I.pen, "创作空间")}
-      <div class="pr-nav-section pr-nav-section-row"><span>团队对话</span>
+      <div class="pr-nav-section pr-nav-section-row"><button class="pr-link" data-desktop-tab="prism-newchat" type="button">团队对话</button>
         ${perms.canWrite ? `<button class="pr-icon-btn" data-desktop-tab="prism-newchat" title="发起对话" type="button">${I.compose}</button>` : ""}</div>
-      <button class="pr-nav-item ${activeTab === "chats" ? "active" : ""}" data-prism-open-member="${esc(lead.id)}" type="button">
-        ${avatar(lead.avatarChar || lead.name, "sm")}<span class="pr-nav-label">${esc(lead.name)} · ${esc(lead.title)}</span>
-        ${lead.account ? `<span class="pr-agent-tag">${esc(agentAccountTag(state, lead.account))}</span>` : ""}
+      <button class="pr-nav-item ${activeTab === "chats" ? "active" : ""}" data-prism-open-member="${esc(lead.id)}" data-route="${leadRoute ? esc(accountKeyId(leadRoute.account)) : ""}" title="${leadRoute ? esc(agentAccountTag(state, leadRoute.account)) + (leadRoute.shared ? " · 共用账号会话" : "") : "选择成员账号"}" type="button">
+        ${memberPortrait(lead, "sm")}<span class="pr-nav-label">${esc(lead.name)} · ${esc(lead.title === "部门总监" ? "总监" : lead.title)}</span>
         ${unreadTotal > 0 ? `<span class="pr-nav-badge">${unreadTotal > 99 ? "99+" : unreadTotal}</span>` : ""}
       </button>
       ${channels}
       <div class="pr-nav-spacer"></div>
+      ${perms.canAdmin ? `<button class="pr-nav-item" data-prism-brain="model" type="button"><span class="pr-nav-icon">${I.grid}</span><span class="pr-nav-label">内置大脑</span></button>` : ""}
       ${perms.canAdmin ? navItem("contacts", I.sliders, "成员与账号") : ""}
       <button class="pr-nav-item" data-pr-shortcuts="1" type="button"><span class="pr-nav-icon">${I.book}</span><span class="pr-nav-label">快捷键帮助</span><span class="pr-kbd">?</span></button>
       <button class="pr-nav-item" id="settings-btn" type="button"><span class="pr-nav-icon">${I.sliders}</span><span class="pr-nav-label">设置</span></button>
@@ -620,13 +642,13 @@ function homeTeamPreviewHtml(state: ManagerSnapshot): string {
   const chips = analysis.positionIds.map((pos) => {
     const m = memberOrSynthetic(state, pos);
     const excluded = prismPage.homeTeamExcluded.includes(pos);
-    return `<button class="pr-member-chip ${excluded ? "excluded" : ""}" data-pr-team-chip="${esc(pos)}" title="${excluded ? "点击加回" : "点击移除"}" type="button">${avatar(m.avatarChar || m.name, "sm")}${esc(m.name)} · ${esc(m.title)}${excluded ? " ＋" : " ×"}</button>`;
+    return `<button class="pr-member-chip ${excluded ? "excluded" : ""}" data-pr-team-chip="${esc(pos)}" title="${excluded ? "点击加回" : "点击移除"}" type="button">${memberPortrait(m, "sm")}${esc(m.name)} · ${esc(m.title)}${excluded ? " ＋" : " ×"}</button>`;
   }).join("");
   const name = prismPage.homeTeamNameEdited ? prismPage.homeTeamName : analysis.groupName;
   return `<div class="pr-team-preview">
     <span class="pr-team-preview-label">将开团（${positions.length} 人）</span>${chips}
     <input class="pr-input pr-team-name-input" id="pr-home-team-name" maxlength="32" value="${esc(name)}" title="群名可改" />
-    <span class="pr-muted">点发送直接开团，不阻断；chip 可增删换人。</span>
+    <span class="pr-muted">点击岗位可调整成员。</span>
   </div>`;
 }
 
@@ -650,6 +672,7 @@ function renderHome(state: ManagerSnapshot): string {
     return groupLastMs(b) - groupLastMs(a);
   });
   const recent = orderedGroups.filter((g) => !cardPrefs.hiddenGroupIds.includes(g.id)).slice(0, 3);
+  const starters = !groups.length && perms.canWrite ? effectiveTeamTemplates(state).slice(0, 3) : [];
   const hiddenCount = cardPrefs.hiddenGroupIds.filter((id) => groups.some((g) => g.id === id)).length;
   const actPrefs = effectiveActivityPrefs(state);
   const activityAll = groups
@@ -720,9 +743,7 @@ function renderHome(state: ManagerSnapshot): string {
 
   return `
   <div class="pr-page pr-home">
-    <div class="pr-wave" aria-hidden="true"><svg viewBox="0 0 900 220" preserveAspectRatio="none">
-      ${[0, 1, 2, 3, 4, 5].map((i) => `<path d="M0 ${150 - i * 14} C 220 ${60 + i * 16}, 420 ${210 - i * 22}, 640 ${110 - i * 8} S 840 ${40 + i * 18}, 900 ${90 + i * 10}" fill="none" stroke="url(#prwg)" stroke-width="1.4" opacity="${0.75 - i * 0.1}"/>`).join("")}
-      <defs><linearGradient id="prwg" x1="0" x2="1"><stop offset="0" stop-color="#8fb7ff"/><stop offset=".55" stop-color="#6a5cff"/><stop offset="1" stop-color="#c4a6ff"/></linearGradient></defs></svg></div>
+    <div class="pr-wave" aria-hidden="true"></div>
     <h1 class="pr-greet">${greet}，${esc(perms.session?.displayName || "主理人")}</h1>
     <p class="pr-greet-sub">${now.getMonth() + 1} 月 ${now.getDate()} 日，${week} · 今天有 ${todoCount} 件待办</p>
     ${perms.teamMode && !perms.session ? `<div class="pr-login-banner">
@@ -736,18 +757,17 @@ function renderHome(state: ManagerSnapshot): string {
         <button class="pr-btn primary" data-pr-onboarding-done="1" type="button">知道了</button>
       </div></div>` : ""}
     ${perms.canWrite ? `<div class="pr-composer">
-      <textarea id="pr-home-input" rows="3" placeholder="想做点什么？告诉${esc(lead.name)}，自动组队开团…">${esc(prismPage.homeDraft)}</textarea>
+      <textarea id="pr-home-input" rows="2" placeholder="想做点什么？告诉${esc(lead.name)}，自动组队开团…">${esc(prismPage.homeDraft)}</textarea>
       <div id="pr-home-preview">${homeTeamPreviewHtml(state)}</div>
-      ${prismPage.homeAsk ? `<div class="pr-ask-bubble">${avatar(lead.avatarChar || lead.name, "sm")}<span>${esc(prismPage.homeAsk)}</span></div>` : ""}
+      ${prismPage.homeAsk ? `<div class="pr-ask-bubble">${memberPortrait(lead, "sm")}<span>${esc(prismPage.homeAsk)}</span></div>` : ""}
       <div class="pr-composer-bar">
         <button class="pr-round-btn" data-desktop-tab="prism-newchat" title="发起对话" type="button">${I.plus}</button>
         <span class="pr-vdiv"></span>
-        <label class="pr-select">${avatar(lead.avatarChar || lead.name, "sm")}
+        <label class="pr-select">${memberPortrait(lead, "sm")}
           <select id="pr-home-role" title="负责人">${members.map((m) => `<option value="${esc(m.id)}" ${m.id === lead.id ? "selected" : ""}>${esc(m.name)} · ${esc(m.title)}</option>`).join("")}</select></label>
-        <span class="pr-muted">发送即自动开团并拆工单</span>
+        <span class="pr-muted">自动组队并拆分工单</span>
         <span class="pr-spacer"></span>
-        <button class="pr-btn primary" id="pr-home-send" type="button" ${prismPage.homeBusy ? "disabled" : ""}>${prismPage.homeBusy ? "开团中…" : "直接开团"}</button>
-        <button class="pr-send-btn" id="pr-home-send-icon" title="直接开团" type="button" ${prismPage.homeBusy ? "disabled" : ""}>${I.arrowUp}</button>
+        <button class="pr-send-btn" id="pr-home-send" title="直接开团" aria-label="直接开团" type="button" ${prismPage.homeBusy ? "disabled" : ""}>${prismPage.homeBusy ? "…" : I.arrowUp}</button>
       </div>
     </div>
     <div class="pr-chips">${chips.map((c) => `<button class="pr-chip" data-prism-chip="${esc(c)}" type="button">${esc(c)}</button>`).join("")}</div>` : ""}
@@ -775,16 +795,16 @@ function renderHome(state: ManagerSnapshot): string {
       <p class="pr-muted">工单已拆 ${lastTeam.orderTitles.length} 条进任务中心：${esc(lastTeam.orderTitles.join("；"))}</p>
     </div>` : ""}
 
-    <div class="pr-section-head"><h2>最近项目</h2>
+    <div class="pr-section-head"><h2>${starters.length ? "从模板开始" : "最近项目"}</h2>
       ${perms.canWrite ? `<button class="pr-icon-btn" data-desktop-tab="prism-newchat" title="新建项目群" type="button">${I.plus}</button>` : ""}
       ${hiddenCount && perms.canWrite ? `<button class="pr-link" data-pr-project-restore="1" type="button">恢复已移除项目（${hiddenCount}）</button>` : ""}
       <span class="pr-spacer"></span>
-      <button class="pr-link" data-desktop-tab="prism-projects" type="button">查看全部 ${I.chev}</button></div>
-    ${recent.length ? `<div class="pr-project-grid">${recent.map((g) => {
+      <button class="pr-link" data-desktop-tab="${starters.length ? "prism-newchat" : "prism-projects"}" type="button">查看全部 ${I.chev}</button></div>
+    ${recent.length ? `<div class="pr-project-grid">${recent.map((g, index) => {
       const displayName = cardPrefs.customNames[g.id] || g.name;
       return `<div class="pr-project-card pr-hover-row">
         <button class="pr-project-open" data-prism-open-group="${esc(g.id)}" type="button">
-          <span class="pr-project-cover"></span>
+          <img class="pr-project-cover" src="/prism/cover-${index + 1}.jpg" alt="" />
           <span class="pr-project-body"><b>${esc(displayName)}</b>
           <span class="pr-project-meta">${memberAvatars(state, g)}<small>${relTime(groupLastMs(g))}</small></span></span>
         </button>
@@ -800,7 +820,14 @@ function renderHome(state: ManagerSnapshot): string {
           </div></div>` : ""}
       </div>`;
     }).join("")}</div>`
-      : emptyBox("还没有项目群。在上方写一句需求直接开团，或用团队模板一键建群。", perms.canWrite ? `<button class="pr-btn primary" data-desktop-tab="prism-newchat" type="button">发起对话 · 一键拉群</button>` : "")}
+      : starters.length ? `<div class="pr-project-grid">${starters.map((tpl, index) => `
+        <button class="pr-project-card" type="button" data-prism-tpl-create="${esc(tpl.id)}" title="用「${esc(tpl.name)}」模板建群">
+          <img class="pr-project-cover" src="/prism/cover-${index + 1}.jpg" alt="" />
+          <span class="pr-project-body"><b>${esc(tpl.name)}</b>
+            <span class="pr-project-meta">${templatePortraits(tpl.roles)}<span>一键建群 ${I.chev}</span></span>
+          </span>
+        </button>`).join("")}</div>`
+      : emptyBox(groups.length ? "最近项目已隐藏，可从上方恢复。" : "暂无项目群。")}
 
     <div class="pr-home-cols">
       <section>
@@ -902,14 +929,14 @@ function renderTasks(state: ManagerSnapshot): string {
         </div></div>` : ""}
     </div>`;
   const approvalQueue = orders.filter((o) => o.status === "in_progress");
-  const myPositions = perms.positions;
+  const myPositions = perms.canAdmin ? [] : perms.positions;
   const todoQueue = orders.filter((o) => o.status !== "done"
     && (myPositions.length === 0 || myPositions.includes(workOrderPositionId(state, o))));
   if (prismPage.taskTab === "todo") {
     return `<div class="pr-page">
     ${pageHead("任务中心", perms.canWrite ? `<button class="pr-btn primary" data-desktop-tab="prism-home" type="button">＋ 新建任务</button>` : "")}
     ${subTabs([["all", "全部任务"], ["approval", `待审队列（${approvalQueue.length}）`], ["todo", `我的待办（${todoQueue.length}）`]], prismPage.taskTab, "prism-task-tab")}
-    <p class="pr-muted">${myPositions.length ? `按你的岗位（${esc(myPositions.map((id) => teamPositionName(state, id)).join("、"))}）筛选未完成工单。` : "你未绑定岗位，显示全部未完成工单。"}</p>
+    <p class="pr-muted">${myPositions.length ? `按你的岗位（${esc(myPositions.map((id) => teamPositionName(state, id)).join("、"))}）筛选未完成工单。` : perms.canAdmin ? "显示全部未完成工单。" : "显示授权项目中的未完成工单。"}</p>
     ${todoQueue.length ? `<div class="pr-task-list">${todoQueue.slice(0, prismPage.taskRenderLimit).map(card).join("")}</div>`
       : emptyBox("暂无我的待办工单。")}
   </div>`;
@@ -1016,7 +1043,7 @@ function renderProjects(state: ManagerSnapshot): string {
     body = `<div class="pr-member-grid">${selected.memberRoles.map((r) => {
       const acc = state.accounts.find((a) => a.providerId === r.member.providerId && a.uuid === r.member.uuid);
       return `<div class="pr-card pr-member-card">${avatar((r.role || "成").split("·")[0])}<b>${esc((r.role || "成员").replace(/\[prism-role:[^\]]+\]/g, "").trim())}</b>
-        <small>${esc(acc?.alias ?? "未绑账号")}${acc?.quotaPercent != null ? ` · 额度 ${Math.round(acc.quotaPercent)}%` : ""}</small></div>`;
+        <small>${esc(acc?.alias ?? "未绑账号")}${acc?.quotaPercent != null ? ` · ${prismQuota(acc).label}` : ""}</small></div>`;
     }).join("") || emptyBox("暂无成员角色。")}</div>
     ${perms.canAdmin ? `<button class="pr-btn ghost" data-desktop-tab="contacts" type="button">成员与账号管理</button>` : ""}`;
   }
@@ -1319,11 +1346,11 @@ function renderTeamMembers(state: ManagerSnapshot): string {
 
 
 // ---------------- 智能体账号注册表（Muse/Dot/Codex/自定义/MCP 多账号） ----------------
-function quotaBar(percent: number | null): string {
-  if (percent == null) return `<small>额度未知</small>`;
-  const used = Math.max(0, Math.min(100, percent));
-  const cls = used >= 85 ? "danger" : used >= 65 ? "warn" : "";
-  return `<span class="pr-quota-bar ${cls}"><i style="width:${used}%"></i></span><small>已用 ${Math.round(used)}%</small>`;
+function quotaBar(quota: ReturnType<typeof prismQuota>): string {
+  const { remaining, low, label } = quota;
+  if (remaining == null) return `<small>${esc(label)}</small>`;
+  const cls = low ? "danger" : remaining <= 35 ? "warn" : "";
+  return `<span class="pr-quota-bar ${cls}"><i style="width:${remaining}%"></i></span><small>${esc(label)}</small>`;
 }
 function occupancyText(state: ManagerSnapshot, key: AccountKey): string {
   const occ = accountOccupancy(state, key);
@@ -1338,7 +1365,7 @@ function renderAgentRegistry(state: ManagerSnapshot): string {
   const groupCard = (g: AgentGroupId, cardsHtml: string, addHtml: string) => `
     <div class="pr-section-head"><h2>${esc(AGENT_GROUP_LABEL[g])}</h2>${addHtml}</div>
     ${cardsHtml || emptyBox(`暂无 ${AGENT_GROUP_LABEL[g]} 账号。`)}`;
-  const accountCard = (key: AccountKey, name: string, sub: string, quota: number | null, quotaText: string) => {
+  const accountCard = (key: AccountKey, name: string, sub: string, quota: ReturnType<typeof prismQuota>, quotaText: string) => {
     const isDefault = state.activeAccount && accountKeyId(state.activeAccount) === accountKeyId(key);
     return `<div class="pr-card pr-agent-card">
       <div class="pr-agent-head"><b>${esc(name)}</b><span class="pr-agent-tag">${esc(agentAccountTag(state, key))}</span>
@@ -1359,8 +1386,8 @@ function renderAgentRegistry(state: ManagerSnapshot): string {
       { providerId: a.providerId, uuid: a.uuid },
       a.alias,
       `${a.providerId} · ${a.authState === "authenticated" ? "已登录" : a.authState === "logged_out" ? "未登录" : "状态未知"}（隔离登录，登录一次持久化）`,
-      a.quotaPercent,
-      a.quotaText ?? ""
+      prismQuota(a),
+      prismQuota(a).extra ? "" : a.quotaText ?? ""
     )).join("");
   const extCard = (e: ManagerSnapshot["externalAgents"][number]) => {
     const key = { providerId: e.kind === "openai_api" ? "api" : "cli", uuid: e.id };
@@ -1409,7 +1436,7 @@ function renderAgentRegistry(state: ManagerSnapshot): string {
     </section>` : "";
   return `
   ${prismPage.agentNotice ? `<p class="pr-form-notice" role="alert">${esc(prismPage.agentNotice)}</p>` : ""}
-  <p class="pr-muted">智能切号：同类型账号按剩余额度排序，开团绑号自动选余量多的；绑定账号已用 ≥90% 自动换同类型并在开团说明注明。手动切号用各卡片「切换默认」或下方按类型智能切号（现有逻辑，无自动开关）。</p>
+  <p class="pr-muted">智能切号优先选择同类型中剩余额度最多的账号。开团优先保留可用的手动绑定。</p>
   ${canEdit ? `<div class="pr-head-actions">
     <button class="pr-btn primary" data-desktop-tab="contacts" type="button">＋ 新增 Muse / Dot 登录</button>
     <button class="pr-btn ghost" data-pr-agent-add="dot" type="button">添加 Dot 账号（模板）</button>
@@ -1439,16 +1466,16 @@ function renderQuotaCost(state: ManagerSnapshot): string {
     const orderCount = orders.filter((o) => o.account && accountKeyId(o.account) === accountKeyId(key)).length;
     const msgCount = state.groupChats.reduce(
       (n, g) => n + g.messages.filter((m) => m.sender && accountKeyId(m.sender) === accountKeyId(key)).length, 0);
-    const warn = a.quotaPercent != null && a.quotaPercent >= 85;
+    const warn = prismQuota(a).low;
     return `<div class="pr-todo-row">
       <span class="pr-todo-title"><b>${esc(a.alias)}</b> <span class="pr-agent-tag">${esc(agentAccountTag(state, key))}</span>
         ${warn ? `<span class="pr-tag pr-tag-danger">额度预警</span>` : ""}</span>
-      ${quotaBar(a.quotaPercent)}
+      ${quotaBar(prismQuota(a))}
       <small>${esc(a.quotaText ?? "")} · 工单 ${orderCount} · 群消息 ${msgCount}（估算）</small>
     </div>`;
   }).join("");
   return `
-    <p class="pr-muted">用量为按账号工单数/群消息数的本地估算，非平台账单；额度已用 ≥85% 预警，≥90% 开团自动换同类型账号。</p>
+    <p class="pr-muted">用量根据本机工单和群消息估算。剩余额度低于或等于 15% 时预警。</p>
     ${rows || emptyBox("暂无账号。")}
     <div class="pr-section-head"><h2>切号记录</h2><span class="pr-count-badge">${audit.length}</span></div>
     ${audit.length ? audit.slice(0, 20).map((a) => `<div class="pr-todo-row"><small>${fmtDateTime(a.tsMs)}</small><span class="pr-todo-title">${esc(a.action)} ${esc(a.detail)}</span><small>${esc(a.username)}</small></div>`).join("")
@@ -1524,7 +1551,7 @@ function renderOps(state: ManagerSnapshot): string {
       <div class="pr-two-cols">
         <section class="pr-card"><h3>账号额度</h3>
           ${accounts.length ? accounts.slice(0, 6).map((a) => `<div class="pr-todo-row"><span class="pr-todo-title">${esc(a.alias)}</span>
-            ${a.quotaPercent != null ? `<span class="pr-quota-bar"><i style="width:${Math.max(0, Math.min(100, a.quotaPercent))}%"></i></span><small>${Math.round(a.quotaPercent)}%</small>` : `<small>${esc(a.quotaText ?? "额度未知")}</small>`}</div>`).join("")
+            ${quotaBar(prismQuota(a))}</div>`).join("")
             : emptyBox("暂无绑定账号。", perms.canAdmin ? `<button class="pr-btn primary" data-desktop-tab="contacts" type="button">去添加账号</button>` : "")}
           ${perms.canAdmin ? `<button class="pr-btn ghost" data-desktop-tab="pools" type="button">代理池</button>
           <button class="pr-btn ghost" data-desktop-tab="contacts" type="button">智能切号与账号管理</button>` : ""}
@@ -1540,7 +1567,7 @@ function renderOps(state: ManagerSnapshot): string {
     body = `<h2 class="pr-h2">我的账号 <span class="pr-count-badge">${accounts.length}</span></h2>
       ${accounts.length ? `<div class="pr-project-grid">${accounts.map((a) => `
         <div class="pr-card"><b>${esc(a.alias)}</b><p class="pr-muted">${esc(a.providerId)} · ${esc(a.authState)}</p>
-        <div class="pr-stat-inline"><span>额度</span><b>${a.quotaPercent != null ? `${Math.round(a.quotaPercent)}%` : "—"}</b></div>
+        <div class="pr-stat-inline"><span>额度</span><b>${esc(prismQuota(a).label)}</b></div>
         <small>${esc(a.quotaText ?? "平台指标未接入，不显示示例数据")}</small></div>`).join("")}</div>`
         : emptyBox("暂无账号。平台运营指标尚未接入，接入后按原周期展示。", perms.canAdmin ? `<button class="pr-btn primary" data-desktop-tab="contacts" type="button">管理账号</button>` : "")}
       <p class="pr-muted">小红书/抖音/视频号等平台账号数据未接入本应用，不编造粉丝与播放指标。</p>`;
@@ -1707,7 +1734,7 @@ function renderMemberEditForm(state: ManagerSnapshot): string {
         <input class="pr-input" data-member-avatar="1" maxlength="2" placeholder="首字" value="${esc(editing?.avatarChar ?? "")}" /></label>
       <label class="pr-field"><span>绑定账号（开团优先用，额度不足自动换同类型）</span>
         <select class="pr-input" data-member-account="1">
-          <option value="">不绑定（开团按额度自动绑）</option>
+          <option value="">自动选择（单聊按账号，开团按余量）</option>
           ${accountOptionsGrouped(state, editing?.account ?? null)}
         </select></label>
       <label class="pr-check-row"><input type="checkbox" data-member-method="1" ${editing?.methodEnabled === false ? "" : "checked"} />
@@ -1722,35 +1749,59 @@ function renderMemberEditForm(state: ManagerSnapshot): string {
   </section>`;
 }
 
+const templateSummary = new Map([
+  ["prism-tpl-director-office", "方向判断、独立复核与资源联动"],
+  ["prism-tpl-content-growth", "选题、文案、渠道与受众反馈"],
+  ["prism-tpl-film", "分镜、摄影、剪辑与声音"],
+  ["prism-tpl-product-demo", "产品体验、交互与动效演示"],
+]);
+
 function renderNewChat(state: ManagerSnapshot): string {
   const perms = teamPerms(state);
   const query = prismPage.newChatQuery.trim().toLowerCase();
   const matchQ = (text: string) => !query || text.toLowerCase().includes(query);
-  const templates = effectiveTeamTemplates(state).filter((t) => matchQ(`${t.name} ${t.roles.map((r) => `${r.name} ${r.title}`).join(" ")}`));
+  const routes = directMemberRoutes(state);
+  const allTemplates = effectiveTeamTemplates(state);
+  const templateGroups = new Map(allTemplates.map((t) => [t.id, groupForTemplate(state, t)]));
+  const linked = new Set([...templateGroups.values()].map((g) => g?.id));
+  const templates = allTemplates.filter((t) => perms.canWrite || templateGroups.get(t.id)).filter((t) => matchQ(`${t.name} ${templateGroups.get(t.id)?.name ?? ""} ${t.roles.map((r) => `${r.name} ${r.title}`).join(" ")}`));
   const members = effectivePrismMembers(state).filter((m) => matchQ(`${m.name} ${m.title} ${teamPositionName(state, m.positionId)}`));
-  const groups = sortedGroups(state).filter((g) => matchQ(g.name));
-  return `<div class="pr-page">
+  const groups = sortedGroups(state).filter((g) => !linked.has(g.id) && matchQ(g.name));
+  return `<div class="pr-page pr-roster">
     ${pageHead("发起对话", `<div class="pr-search-inline">${I.search}<input id="pr-newchat-search" type="text" placeholder="搜索成员、岗位或群聊" value="${esc(prismPage.newChatQuery)}" /></div>`)}
     <div class="pr-section-head"><h2>选择成员</h2><span class="pr-count-badge">${members.length}</span>
       <span class="pr-spacer"></span>
       ${perms.canWrite ? `<button class="pr-btn ghost" data-pr-member-add="1" type="button">＋ 新增成员</button>` : ""}</div>
     ${perms.canWrite ? renderMemberEditForm(state) : ""}
     ${query && !members.length && !templates.length && !groups.length ? emptyBox(`没有找到与「${prismPage.newChatQuery.trim()}」相关的成员、岗位或群聊。`) : ""}
-    <div class="pr-member-grid">${members.map((m) => `
+    <div class="pr-member-grid">${members.map((m) => {
+      const route = routes.get(m.id);
+      const label = route
+        ? `${route.shared ? "共用" : m.account ? "绑定" : "自动"} · ${agentAccountTag(state, route.account)}`
+        : perms.canAdmin ? "选择账号" : "请联系管理员";
+      const account = route && state.accounts.find((a) => accountKeyId(a) === accountKeyId(route.account));
+      const extra = account && prismQuota(account).extra;
+      return `
       <div class="pr-card pr-member-card pr-hover-row">
-        <button class="pr-member-open" data-prism-open-member="${esc(m.id)}" type="button">
-          ${avatar(m.avatarChar || m.name, "lg")}<b>${esc(m.name)}</b><small>${esc(m.title)}</small>
-          <small>${m.account ? `<span class="pr-agent-tag">${esc(agentAccountTag(state, m.account))}</span>` : "未绑账号"}${m.methodEnabled ? "" : " · 方法关"}</small>
+        <button class="pr-member-open" data-prism-open-member="${esc(m.id)}"
+          data-route="${route ? esc(accountKeyId(route.account)) : ""}" type="button"
+          title="${esc(label)}${route?.shared ? " · 打开同一账号的会话记录" : ""}" ${perms.canDispatch ? "" : "disabled"}>
+          ${memberPortrait(m, "lg")}<b>${esc(m.name)}</b><small>${esc(m.title)}</small>
+          <small class="pr-route">${esc(label)}${extra ? " · 额外" : ""}${m.methodEnabled ? "" : " · 方法关"}</small>
         </button>
         ${perms.canWrite ? `<span class="pr-row-ops pr-member-ops">
           <button class="pr-hover-btn" data-pr-member-edit="${esc(m.id)}" title="编辑成员" type="button">✎</button>
           <button class="pr-hover-btn danger" data-pr-member-delete="${esc(m.id)}" title="删除成员" type="button">×</button>
         </span>` : ""}
-      </div>`).join("")}</div>
-    <h2 class="pr-h2">进入群聊 <span class="pr-count-badge">${templates.length}</span></h2>
+      </div>`;
+    }).join("")}</div>
+    ${templates.length ? `<h2 class="pr-h2">进入群聊 <span class="pr-count-badge">${templates.length}</span></h2>
     <div class="pr-two-cols">${templates.map((tpl) => {
-      const g = groupForTemplate(state, tpl);
-      const desc = tpl.roles.map((r) => `${r.name}·${r.title}`).join("、");
+      const g = templateGroups.get(tpl.id);
+      // Rust 的默认模板用 prism-team-，旧前端使用 prism-tpl-。只兼容展示，不改群标记。
+      const desc = templateSummary.get(tpl.id.replace(/^prism-team-/, "prism-tpl-"))
+        ?? tpl.roles.map((r) => r.title).join("、");
+      const portraits = templatePortraits(tpl.roles);
       if (g) return `<div class="pr-group-entry-wrap pr-hover-row">
           <button class="pr-group-entry" data-prism-open-group="${esc(g.id)}" type="button"><span class="pr-hash big">#</span>
             <span><b>${esc(g.name)}</b><small>${esc(desc)}</small></span>${memberAvatars(state, g)}${I.chev}</button>
@@ -1758,10 +1809,10 @@ function renderNewChat(state: ManagerSnapshot): string {
           ${perms.canWrite ? renderGroupEditPanel(state, g) : ""}
         </div>`;
       if (!perms.canWrite) return "";
-      return `<button class="pr-group-entry" data-prism-tpl-create="${esc(tpl.id)}" type="button"><span class="pr-hash big">#</span>
-            <span><b>${esc(tpl.name)}</b><small>${esc(desc)} · 一键建群</small></span>${I.chev}</button>`;
-    }).join("")}</div>
-    ${groups.length ? `<h2 class="pr-h2">全部群聊 <span class="pr-count-badge">${groups.length}</span></h2>
+      return `<button class="pr-group-entry" data-prism-tpl-create="${esc(tpl.id)}" title="一键建群 · ${esc(tpl.name)}" type="button"><span class="pr-hash big">#</span>
+            <span><b>${esc(tpl.name)}</b><small>${esc(desc)}</small></span>${portraits}${I.chev}</button>`;
+    }).join("")}</div>` : ""}
+    ${groups.length ? `<h2 class="pr-h2">其他群聊 <span class="pr-count-badge">${groups.length}</span></h2>
     <div class="pr-two-cols">${groups.map((g) => `
       <div class="pr-group-entry-wrap pr-hover-row">
         <button class="pr-group-entry" data-prism-open-group="${esc(g.id)}" type="button"><span class="pr-hash big">#</span>
@@ -1870,8 +1921,8 @@ export function prismNotifications(state: ManagerSnapshot): PrismNotification[] 
     }
   }
   for (const a of state.accounts) {
-    if (a.quotaPercent != null && a.quotaPercent >= 85) {
-      out.push({ id: `quota:${a.providerId}:${a.uuid}`, kind: "quota", title: "额度不足", body: `${a.alias} 已用 ${Math.round(a.quotaPercent)}%`, tsMs: now });
+    if (prismQuota(a).low) {
+      out.push({ id: `quota:${a.providerId}:${a.uuid}`, kind: "quota", title: "额度不足", body: `${a.alias} ${prismQuota(a).label}`, tsMs: now });
     }
   }
   for (const g of state.groupChats) {
@@ -2557,7 +2608,6 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
     }
   };
   document.querySelector("#pr-home-send")?.addEventListener("click", () => void sendHomeTeam());
-  document.querySelector("#pr-home-send-icon")?.addEventListener("click", () => void sendHomeTeam());
   document.querySelector("#pr-share-send")?.addEventListener("click", async () => {
     const groupId = document.querySelector<HTMLSelectElement>("#pr-share-group")?.value ?? "";
     const content = document.querySelector<HTMLTextAreaElement>("#pr-share-input")?.value.trim() ?? "";
@@ -2612,12 +2662,22 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
     el.addEventListener("click", () => {
       const state = ctx.getState();
       const member = state ? effectivePrismMembers(state).find((m) => m.id === el.dataset.prismOpenMember) : undefined;
-      if (!member) return;
-      if (!member.account) {
-        ctx.notice(`「${member.name}」尚未绑定账号，先在成员编辑里绑定账号，或在工作台开团自动绑号。`);
+      if (!state || !member || !teamPerms(state).canDispatch) return;
+      const route = directMemberRoutes(state).get(member.id);
+      if (!route) {
+        if (!teamPerms(state).canAdmin) return ctx.notice("请联系管理员为成员指定账号。");
+        prismPage.editingMemberId = member.id;
+        prismPage.memberNotice = "请选择已登录账号，或到「成员与账号」登录 Dot / Muse。";
+        ctx.newChat();
+        document.querySelector("[data-pr-member-form]")?.scrollIntoView({ block: "nearest" });
         return;
       }
-      ctx.openDirect(member.account, member.name);
+      if (accountKeyId(route.account) !== el.dataset.route) {
+        ctx.rerender();
+        ctx.notice("可用账号已变化，请核对成员卡后重新打开。");
+        return;
+      }
+      ctx.openDirect(route.account, member.name);
     });
   });
   document.querySelectorAll<HTMLButtonElement>("[data-prism-knowledge-detail]").forEach((el) => {
@@ -3557,9 +3617,9 @@ const state = ctx.getState();
 const pid = el.dataset.prAgentSmartSwitch;
 if (!state ||!pid) return;
 const best = state.accounts
-.filter((a) => a.providerId === pid && a.authState === "authenticated")
-.sort((a, b) => (a.quotaPercent?? 50) - (b.quotaPercent?? 50))[0];
-if (!best) { ctx.notice("该类型暂无已登录账号"); return;}
+.filter((a) => a.providerId === pid && availablePrismAccount(state, a))
+.sort(byRemainingQuota)[0];
+if (!best) { ctx.notice("该类型暂无可用账号"); return;}
 try {
 await snapshotInvoke(ctx, "switch_account", { providerId: best.providerId, uuid: best.uuid});
 ctx.notice(`已智能切到余量最多的「${best.alias}」`);
