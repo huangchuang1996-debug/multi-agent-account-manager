@@ -3376,6 +3376,7 @@ async fn create_work_order(
   workflow_mode: Option<String>,
   root_msg_id: Option<String>,
   position: Option<String>,
+  schedule: Option<crate::storage::TaskSchedule>,
 ) -> Result<ManagerSnapshot, String> {
   mgr.require_team_command("create_work_order").await?;
   require_manager_webview(&webview)?;
@@ -3390,6 +3391,7 @@ async fn create_work_order(
       workflow_mode,
       root_msg_id,
       position,
+      schedule,
     )
     .await
 }
@@ -3429,6 +3431,26 @@ async fn delete_prism_member(
   mgr.require_team_command("delete_prism_member").await?;
   require_manager_webview(&webview)?;
   mgr.delete_prism_member(&app, &id).await
+}
+
+#[tauri::command]
+async fn submit_prism_decision(
+  app: AppHandle, mgr: State<'_, Arc<SessionManager>>, webview: tauri::Webview,
+  group_id: Option<String>, brief: crate::storage::DecisionBrief,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.require_team_command("submit_prism_decision").await?;
+  mgr.submit_prism_decision(&app, group_id, brief).await
+}
+
+#[tauri::command]
+async fn resolve_prism_decision(
+  app: AppHandle, mgr: State<'_, Arc<SessionManager>>, webview: tauri::Webview,
+  id: String, revision: usize, result: crate::storage::DecisionResult, note: String,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.require_team_command("resolve_prism_decision").await?;
+  mgr.resolve_prism_decision(&app, id, revision, result, note).await
 }
 
 #[tauri::command]
@@ -3477,11 +3499,12 @@ async fn update_work_order(
   content: Option<String>,
   position: Option<String>,
   status: Option<WorkOrderStatus>,
+  schedule: Option<crate::storage::TaskSchedule>,
 ) -> Result<ManagerSnapshot, String> {
   mgr.require_team_command("update_work_order").await?;
   require_manager_webview(&webview)?;
   mgr
-    .update_work_order(&app, &id, title, content, position, status)
+    .update_work_order(&app, &id, title, content, position, status, schedule)
     .await
 }
 
@@ -4215,6 +4238,8 @@ pub fn run() {
       save_home_todo,
       delete_home_todo,
       reorder_home_todos,
+      submit_prism_decision,
+      resolve_prism_decision,
       update_work_order,
       delete_work_order,
       save_activity_prefs,

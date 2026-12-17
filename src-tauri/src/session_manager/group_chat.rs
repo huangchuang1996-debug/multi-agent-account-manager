@@ -3611,13 +3611,16 @@ impl SessionManager {
       } else {
         None
       };
+      let proposal = if persist { decisions::from_reply(m, Some(group_id), "群成员") } else { None };
       let group_sync_msg = if persist && status == GroupReplyStatus::Done {
         Some(Self::sanitize_sync_message_for_event(m))
       } else {
         None
       };
       if persist {
+        let captured = decisions::capture(&mut locked, proposal);
         if let Err(error) = locked.persist_message(msg_id) {
+          if captured { locked.store.decisions.pop(); }
           let message = &mut locked.store.group_chats[group_index].messages[message_index];
           message.status = GroupReplyStatus::Error;
           message.error = Some(error.clone());
@@ -4576,6 +4579,14 @@ impl SessionManager {
             language_sections.push(guide.to_string());
           }
         }
+      }
+    }
+    if prism_group && !is_plan && !prism_dispatch::quick_question(&clean_question)
+      && !group.messages.iter().find(|m| m.id == msg_id)
+        .and_then(|m| m.task.as_ref()).is_some_and(|t| t.kind == GroupTaskKind::CommanderWorker)
+    {
+      if let Some(rule) = prism_dispatch::handbook("decision") {
+        language_sections.push(rule.to_owned());
       }
     }
     if !self.ui_english.load(Ordering::Relaxed) && prism_group

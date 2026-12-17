@@ -159,8 +159,10 @@ impl SessionManager {
     workflow_mode: Option<String>,
     root_msg_id: Option<String>,
     position: Option<String>,
+    schedule: Option<crate::storage::TaskSchedule>,
   ) -> Result<ManagerSnapshot, String> {
     self.require_team_write("创建工单").await?;
+    if let Some(plan) = &schedule { plan.validate()?; }
     if let Some(gid) = group_id.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
       self.require_team_project_access("创建工单", gid, true).await?;
     }
@@ -206,6 +208,9 @@ impl SessionManager {
         .iter_mut()
         .find(|o| o.dedupe_key == dedupe_key && o.status.is_active())
       {
+        if schedule.is_some() {
+          return Err("项目中已有相同内容的未完成任务，请编辑原任务或修改标题".into());
+        }
         existing.updated_at_ms = now;
         if existing.root_msg_id.is_none() {
           existing.root_msg_id = root_msg_id.clone();
@@ -223,6 +228,7 @@ impl SessionManager {
           }
         };
         locked.store.work_orders.push(WorkOrder {
+          schedule,
           id: format!("wo-{}", Uuid::new_v4().simple()),
           dedupe_key,
           title,
@@ -621,6 +627,9 @@ impl SessionManager {
     mut todo: HomeTodo,
   ) -> Result<ManagerSnapshot, String> {
     self.require_team_write("保存待办").await?;
+    crate::storage::TaskSchedule {
+      start_at_ms: todo.start_at_ms, due_at_ms: todo.due_at_ms, priority: todo.priority,
+    }.validate()?;
     todo.id = todo.id.trim().to_string();
     if todo.id.is_empty() {
       todo.id = format!("home-todo-{}", Uuid::new_v4().simple());
@@ -728,8 +737,10 @@ impl SessionManager {
     content: Option<String>,
     position: Option<String>,
     status: Option<WorkOrderStatus>,
+    schedule: Option<crate::storage::TaskSchedule>,
   ) -> Result<ManagerSnapshot, String> {
     self.require_team_write("编辑工单").await?;
+    if let Some(plan) = &schedule { plan.validate()?; }
     {
       let (actor, positions, username) = self.team_actor_context().await;
       let (order_group_id, order_position, order_created_by) = {
@@ -822,6 +833,7 @@ impl SessionManager {
       let Some(order) = locked.store.work_orders.iter_mut().find(|o| o.id == id) else {
         return Err("工单不存在（可能已被清理）".to_string());
       };
+      if let Some(plan) = schedule { order.schedule = Some(plan); }
       if let Some(title) = title {
         let trimmed = title.trim();
         if !trimmed.is_empty() {

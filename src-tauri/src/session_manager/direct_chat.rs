@@ -1145,6 +1145,7 @@ impl SessionManager {
       } else {
         None
       };
+      let proposal = if persist { decisions::from_reply(msg, None, &display_alias) } else { None };
       let msg_id_copy = msg.id.clone();
       let stream_text = text_only.then(|| msg.content.clone());
       let thread_url_copy = owner_thread_url.clone();
@@ -1191,7 +1192,9 @@ impl SessionManager {
         None
       };
       if persist {
+        let captured = decisions::capture(&mut locked, proposal);
         if let Err(error) = locked.persist_message(msg_id) {
+          if captured { locked.store.decisions.pop(); }
           let target = format!("{}:{account_uuid}", provider_id.as_str());
           if let Some(message) = Self::find_message_mut_locked(&mut locked.store, "direct", &target, msg_id) {
             message.status = GroupReplyStatus::Error;

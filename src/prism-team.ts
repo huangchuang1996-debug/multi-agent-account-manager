@@ -403,6 +403,8 @@ return raw
 .map((t, i) => ({
 id: t.id,
 title: t.title,
+startAtMs: Number(t.startAtMs) || 0,
+priority: t.priority ?? null,
 dueAtMs: Number(t.dueAtMs) || 0,
 positionId: typeof t.positionId === "string"? t.positionId: "",
 done: t.done === true,
@@ -969,7 +971,7 @@ memberRoles,
 
 export async function createWorkOrderFor(
 ctx: SnapshotCtx,
-args: { title: string; content: string; groupId: string | null; position: string; workflowMode?: string | null}
+args: { title: string; content: string; groupId: string | null; position: string; workflowMode?: string | null; schedule?: WorkOrder["schedule"]}
 ): Promise<void> {
 await snapshotInvoke(ctx, "create_work_order", {
 title: args.title.slice(0, 60),
@@ -980,6 +982,7 @@ account: null,
 workflowMode: args.workflowMode?? "commander",
 rootMsgId: null,
 position: args.position,
+schedule: args.schedule,
 });
 }
 

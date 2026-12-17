@@ -76,6 +76,7 @@ pub(crate) use direct_chat::ResolvedBrainTarget;
 mod enterprise;
 pub use enterprise::{GroupFileEntry, StorageUsage};
 mod group_chat;
+mod decisions;
 mod prism_dispatch;
 mod group_execution;
 mod media_cache;
@@ -185,6 +186,7 @@ pub struct ManagerSnapshot {
   #[serde(default)]
   pub prism_members: Vec<crate::storage::PrismMember>,
   #[serde(default)]
+  pub decisions: Vec<crate::storage::DecisionRecord>,
   pub home_todos: Vec<crate::storage::HomeTodo>,
   #[serde(default)]
   pub calendar_events: Vec<crate::storage::CalendarEvent>,
@@ -2519,6 +2521,9 @@ impl SessionManager {
       team_audit,
       team_positions: crate::team_accounts::team_positions(),
       prism_members: if anonymous { Vec::new() } else { locked.store.prism_members.clone() },
+      decisions: locked.store.decisions.iter().filter(|r| {
+        project_filter.is_none_or(|ids| r.group_id.as_ref().is_some_and(|id| ids.contains(id)))
+      }).cloned().collect(),
       home_todos: if anonymous {
         Vec::new()
       } else if restricted {

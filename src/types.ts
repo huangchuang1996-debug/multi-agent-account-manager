@@ -824,6 +824,7 @@ export interface ManagerSnapshot {
   teamTemplates?: TeamTemplate[];
   roleMethods?: RoleMethod[];
   workOrders?: WorkOrder[];
+  decisions?: DecisionRecord[];
   toolRegistry?: ToolRegistryEntry[];
   gatewayUpstreams?: GatewayUpstream[];
   teamUsers?: TeamUser[];
@@ -853,6 +854,8 @@ export interface PrismMember {
 
 /** 工作台手动待办（与未完成工单合并显示，手动在前按 sortOrder）。 */
 export interface HomeTodo {
+  startAtMs?: number;
+  priority?: number | null;
   id: string;
   title: string;
   dueAtMs: number;
@@ -1076,7 +1079,25 @@ export interface RoleMethod {
 
 export type WorkOrderStatus = "pending" | "in_progress" | "paused" | "done" | "failed";
 
+export type DecisionResult = "adopt" | "revise" | "reject" | "hold" | "reopen";
+export interface DecisionRecord {
+  id: string;
+  submittedBy: string;
+  createdAtMs: number;
+  groupId: string | null;
+  sourceId: string | null;
+  brief: { title:string; area:string; evidence:string; proposal:string; impact:string; question:string };
+  history: { result: DecisionResult; by:string; atMs:number; note:string }[];
+}
+
+export interface TaskSchedule {
+  startAtMs: number;
+  dueAtMs: number;
+  priority: number | null;
+}
+
 export interface WorkOrder {
+  schedule?: TaskSchedule;
   id: string;
   dedupeKey: string;
   title: string;

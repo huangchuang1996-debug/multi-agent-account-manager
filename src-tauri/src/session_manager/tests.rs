@@ -97,6 +97,7 @@
       team_audit: Vec::new(),
       prism_members: Vec::new(),
       prism_members_seeded: false,
+      decisions: Vec::new(),
       home_todos: Vec::new(),
       calendar_events: Vec::new(),
       activity_prefs: Default::default(),
@@ -206,6 +207,7 @@
       team_audit: Vec::new(),
       prism_members: Vec::new(),
       prism_members_seeded: false,
+      decisions: Vec::new(),
       home_todos: Vec::new(),
       calendar_events: Vec::new(),
       activity_prefs: Default::default(),
@@ -513,6 +515,7 @@
       team_audit: Vec::new(),
       prism_members: Vec::new(),
       prism_members_seeded: false,
+      decisions: Vec::new(),
       home_todos: Vec::new(),
       calendar_events: Vec::new(),
       activity_prefs: Default::default(),
@@ -1227,6 +1230,7 @@
       team_audit: Vec::new(),
       prism_members: Vec::new(),
       prism_members_seeded: false,
+      decisions: Vec::new(),
       home_todos: Vec::new(),
       calendar_events: Vec::new(),
       activity_prefs: Default::default(),
@@ -1383,6 +1387,7 @@
       team_audit: Vec::new(),
       prism_members: Vec::new(),
       prism_members_seeded: false,
+      decisions: Vec::new(),
       home_todos: Vec::new(),
       calendar_events: Vec::new(),
       activity_prefs: Default::default(),
@@ -1608,6 +1613,7 @@
       team_audit: Vec::new(),
       prism_members: Vec::new(),
       prism_members_seeded: false,
+      decisions: Vec::new(),
       home_todos: Vec::new(),
       calendar_events: Vec::new(),
       activity_prefs: Default::default(),
@@ -2301,6 +2307,7 @@
       team_audit: Vec::new(),
       prism_members: Vec::new(),
       prism_members_seeded: false,
+      decisions: Vec::new(),
       home_todos: Vec::new(),
       calendar_events: Vec::new(),
       activity_prefs: Default::default(),
@@ -2680,6 +2687,13 @@
         })).unwrap());
       }
       locked.active_group_id = Some("second".into());
+      for gid in ["first","second",""] {
+        locked.store.decisions.push(crate::storage::DecisionRecord {
+          id:format!("d-{gid}"), submitted_by:"test".into(), created_at_ms:1,
+          group_id:(!gid.is_empty()).then(||gid.to_string()), source_id:None,
+          brief:Default::default(), history:vec![],
+        });
+      }
       for role in ["admin", "member", "readonly"] {
         locked.store.team_users.push(serde_json::from_value(serde_json::json!({
           "id": role, "username": role, "role": role, "projectIds": ["first"],
@@ -2693,6 +2707,8 @@
       let snap = mgr.get_snapshot().await;
       assert_eq!(serde_json::to_string(&snap).unwrap().contains(&marker), admin);
       assert_eq!(snap.active_group_id.is_some(), admin);
+      assert_eq!(snap.decisions.len(), if admin { 3 } else { usize::from(role.is_some()) });
+      if role.is_some() && !admin { assert_eq!(snap.decisions[0].id, "d-first"); }
       assert_eq!(snap.group_chats.len(), if admin { 2 } else { usize::from(role.is_some()) });
       if role.is_some() && !admin {
         assert_eq!(snap.group_chats[0].id, "first");
@@ -2701,9 +2717,10 @@
       assert_eq!(mgr.require_team_project_access("read", "second", false).await.is_ok(), admin);
       assert_eq!(mgr.require_team_project_access("write", "first", true).await.is_ok(), write);
       assert_eq!(mgr.require_team_project_access("write", "second", true).await.is_ok(), admin);
-      for cmd in ["send_group_message", "create_work_order", "pick_local_attachment_files", "run_registry_tool"] {
+      for cmd in ["send_group_message", "create_work_order", "submit_prism_decision", "pick_local_attachment_files", "run_registry_tool"] {
         assert_eq!(mgr.require_team_command(cmd).await.is_ok(), write, "{role:?}: {cmd}");
       }
+      assert_eq!(mgr.require_team_command("resolve_prism_decision").await.is_ok(), admin);
       assert_eq!(mgr.require_team_command("team_save_user").await.is_ok(), admin);
       assert_eq!(mgr.team_export_audit().await.is_ok(), admin);
     }

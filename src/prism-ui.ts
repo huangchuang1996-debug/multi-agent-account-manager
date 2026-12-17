@@ -1,3 +1,5 @@
+import { bindDecisions, renderDecisions, resetDecisions, openPendingDecisions, waiting } from "./prism-decisions";
+import { dayIndex, weekOf, managedOrder, planFilters, planRows, readSchedule, renderPlan, statusName } from "./prism-plan";
 import { autoResizeComposerTextarea } from "./composer-size";
 // 折光 PRISM 桌面横屏 UI（按用户 22 页设计稿还原，横屏三栏，不做竖屏改版）。
 // 只做前端页面与导航：数据全部来自 ManagerSnapshot 真实数据，无数据处空状态，不编造业务指标。
@@ -123,6 +125,7 @@ export const prismPage = {
   calendarOffset: 0,
   taskView: "kanban" as string,
   taskTab: "all" as string,
+  plan: planFilters(),
   taskPositionFilter: "all" as string,
   marketingTab: "plan" as string,
   homeDraft: "",
@@ -308,6 +311,10 @@ function syncHomeDraftScope(state: ManagerSnapshot): void {
   const owner = prismOwnerKey(state);
   if (prismPage.homeDraftOwner === owner) return;
   prismPage.homeDraftOwner = owner;
+  resetDecisions();
+  prismPage.plan = planFilters();
+  prismPage.editingTodoId = prismPage.editingWorkOrderId = "";
+  prismPage.todoFormOpen = false;
   uploads = {};
   shareText = shareGroup = "";
   shareBusy = false;
@@ -547,7 +554,7 @@ function sortedGroups(state: ManagerSnapshot): GroupChatRecord[] {
   return [...state.groupChats].sort((a, b) => groupLastMs(b) - groupLastMs(a));
 }
 function openOrders(state: ManagerSnapshot): WorkOrder[] {
-  return (state.workOrders ?? []).filter((o) => o.status !== "done");
+  return (state.workOrders ?? []).filter((o) => o.status !== "done" && managedOrder(o));
 }
 function avatar(name: string, cls = ""): string {
   const index = PRISM_ROLES.findIndex((role) => role.name === name.trim());
@@ -873,6 +880,22 @@ function homeTeamPreviewHtml(state: ManagerSnapshot): string {
   </div>`;
 }
 
+function planFields(task?: WorkOrder["schedule"] | HomeTodo) {
+  return `<div class="pr-form-grid pp-fields">
+    <label class="pr-field"><span>计划开始</span><input type="datetime-local" class="pr-input" data-plan-start value="${esc(toLocalInputValue(task?.startAtMs || 0))}"></label>
+    <label class="pr-field"><span>计划截止</span><input type="datetime-local" class="pr-input" data-plan-due value="${esc(toLocalInputValue(task?.dueAtMs || 0))}"></label>
+    <label class="pr-field"><span>优先级</span><select class="pr-input" data-plan-priority><option value="">未设置</option>
+      ${["紧急","重要","一般"].map((label,i)=>`<option value="${i}" ${task?.priority===i?"selected":""}>P${i} · ${label}</option>`).join("")}
+    </select></label></div>`;
+}
+
+function needsAttention(o: WorkOrder, perms: TeamPerms, now: number) {
+  if (o.status === "done") return false;
+  const assigned = !!o.position && perms.positions.includes(o.position);
+  return assigned || o.status === "failed" || o.status === "paused" ||
+    (o.status === "in_progress" && perms.canApprove) || (!!o.schedule?.dueAtMs && o.schedule.dueAtMs < now);
+}
+
 function renderHome(state: ManagerSnapshot): string {
   syncHomeDraftScope(state);
   const perms = teamPerms(state);
@@ -882,8 +905,11 @@ function renderHome(state: ManagerSnapshot): string {
   const greet = hour < 6 ? "夜深了" : hour < 12 ? "上午好" : hour < 18 ? "下午好" : "晚上好";
   const week = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"][now.getDay()];
   const manualTodos = effectiveHomeTodos(state).filter((t) => !t.done);
-  const orders = openOrders(state).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-  const todoCount = manualTodos.length + orders.length;
+  const rows = planRows(state, now.getTime());
+  const orders = openOrders(state).filter(o=>needsAttention(o,perms,now.getTime())).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  const editOrder = state.workOrders?.find(o => o.id === prismPage.editingWorkOrderId);
+  const pendingDecisions = perms.canAdmin ? (state.decisions ?? []).filter(waiting) : [];
+  const todoCount = manualTodos.length + orders.length + pendingDecisions.length;
   const groups = sortedGroups(state);
   const cardPrefs = effectiveProjectCardPrefs(state);
   const orderedGroups = [...groups].sort((a, b) => {
@@ -896,15 +922,10 @@ function renderHome(state: ManagerSnapshot): string {
   const starters = !groups.length && perms.canWrite ? effectiveTeamTemplates(state).slice(0, 3) : [];
   const hiddenCount = cardPrefs.hiddenGroupIds.filter((id) => groups.some((g) => g.id === id)).length;
   const actPrefs = effectiveActivityPrefs(state);
-  const activityAll = groups
-    .flatMap((g) => g.messages.slice(-5).map((m) => ({ g, m, id: `${g.id}:${m.id}` })))
-    .filter((x) => !actPrefs.hiddenIds.includes(x.id) && x.m.createdAtMs > actPrefs.clearedBeforeMs)
-    .sort((a, b) => {
-      const pa = actPrefs.pinnedIds.includes(a.id) ? 0 : 1;
-      const pb = actPrefs.pinnedIds.includes(b.id) ? 0 : 1;
-      return pa - pb || b.m.createdAtMs - a.m.createdAtMs;
-    })
-    .slice(0, 6);
+  const activityAll = rows.filter(r=>!r.manual && r.updated>actPrefs.clearedBeforeMs && !actPrefs.hiddenIds.includes("task:"+r.id))
+    .map(r=>({r, id:"task:"+r.id}))
+    .sort((a,b)=>Number(actPrefs.pinnedIds.includes(b.id))-Number(actPrefs.pinnedIds.includes(a.id)) || b.r.updated-a.r.updated)
+    .slice(0,6);
   const chips = ["运营复盘", "营销策划", "内容创作", "原作拆解"];
   const members = effectivePrismMembers(state);
   const showOnboarding = (() => {
@@ -933,32 +954,35 @@ function renderHome(state: ManagerSnapshot): string {
     <div class="pr-todo-row pr-hover-row">
       <button class="pr-checkbox-btn" data-pr-home-wo-done="${esc(o.id)}" title="完成工单" type="button" ${perms.canWrite ? "" : "disabled"}></button>
       <span class="pr-todo-title">${esc(o.title || o.content.slice(0, 40))}</span>
-      <span class="pr-tag">工单</span>
+      <span class="pr-tag">${o.schedule?.dueAtMs && o.schedule.dueAtMs < now.getTime() ? "已逾期" : statusName[o.status]}</span>
       ${(() => { const pid = workOrderPositionId(state, o); return pid ? `<span class="pr-position-tag">${esc(teamPositionName(state, pid))}</span>` : ""; })()}
-      <small>${fmtDate(o.updatedAtMs)} ${fmtTime(o.updatedAtMs)}</small>
+      <small>${o.schedule?.dueAtMs ? fmtDate(o.schedule.dueAtMs)+" 截止" : ""}</small>
       ${perms.canWrite ? `<span class="pr-row-ops">
         <button class="pr-hover-btn" data-pr-wo-edit="${esc(o.id)}" title="编辑工单" type="button">✎</button>
         <button class="pr-hover-btn danger" data-pr-wo-delete="${esc(o.id)}" title="删除工单" type="button">×</button>
       </span>` : ""}
-    </div>${prismPage.editingWorkOrderId === o.id ? renderWorkOrderEditForm(state, o) : ""}`;
+    </div>`;
   const editingTodo = prismPage.editingTodoId
     ? effectiveHomeTodos(state).find((t) => t.id === prismPage.editingTodoId)
     : undefined;
   const todoForm = perms.canWrite && prismPage.todoFormOpen ? `
     <div class="pr-edit-panel" data-pr-todo-form="1">
-      <label class="pr-field"><span>待办标题</span>
+      <label class="pr-field"><span>任务名称</span>
         <input class="pr-input" data-todo-title="1" maxlength="80" placeholder="如：确认周五活动物料" value="${esc(editingTodo?.title ?? "")}" /></label>
       <div class="pr-form-grid">
-        <label class="pr-field"><span>到期时间</span>
-          <input class="pr-input" data-todo-due="1" type="datetime-local" value="${esc(toLocalInputValue(editingTodo?.dueAtMs ?? 0))}" /></label>
+        <label class="pr-field"><span>项目归属</span>
+          <select class="pr-input" data-plan-project ${editingTodo ? "disabled" : ""}><option value="">${perms.teamMode ? "工作台待办" : "个人待办"}</option>
+          ${groups.map(g=>`<option value="${esc(g.id)}" ${!editingTodo && prismPage.plan.project==="g:"+g.id?"selected":""}>${esc(cardPrefs.customNames[g.id] || g.name)}</option>`).join("")}</select></label>
         <label class="pr-field"><span>岗位</span>
           <select class="pr-input" data-todo-position="1"><option value="">不指定</option>
             ${effectiveTeamPositions(state).map((pos) => `<option value="${esc(pos.id)}" ${editingTodo?.positionId === pos.id ? "selected" : ""}>${esc(pos.name)}</option>`).join("")}
           </select></label>
       </div>
+      ${planFields(editingTodo)}
       <div class="pr-head-actions">
+        <span class="pr-muted">${perms.teamMode ? "工作台待办按岗位共享，项目任务按项目授权可见。" : ""}仅保存任务，不发送群消息</span>
         <button class="pr-btn ghost" data-pr-todo-form-cancel="1" type="button">取消</button>
-        <button class="pr-btn primary" data-pr-todo-save="1" type="button">${editingTodo ? "保存待办" : "新增待办"}</button>
+        <button class="pr-btn primary" data-pr-todo-save="1" type="button">${editingTodo ? "保存修改" : "创建任务"}</button>
       </div>
     </div>` : "";
 
@@ -966,7 +990,7 @@ function renderHome(state: ManagerSnapshot): string {
   <div class="pr-page pr-home">
     <div class="pr-wave" aria-hidden="true"></div>
     <h1 class="pr-greet">${greet}，${esc(perms.session?.displayName || "主理人")}</h1>
-    <p class="pr-greet-sub">${now.getMonth() + 1} 月 ${now.getDate()} 日，${week} · 今天有 ${todoCount} 件待办</p>
+    <p class="pr-greet-sub">${now.getMonth() + 1} 月 ${now.getDate()} 日，${week} · ${todoCount} 件待办</p>
     ${perms.teamMode && !perms.session ? `<div class="pr-login-banner">
       <div><h2>团队模式 · 请先登录</h2><p class="pr-muted">登录后按管理员分配的角色与授权项目使用工作台；未登录仅可浏览。</p></div>
       ${renderTeamLoginForm(state)}
@@ -1017,6 +1041,7 @@ function renderHome(state: ManagerSnapshot): string {
       <p class="pr-muted">工单已拆 ${lastTeam.orderTitles.length} 条进任务中心：${esc(lastTeam.orderTitles.join("；"))}</p>
     </div>` : ""}
 
+    ${renderDecisions(state,"prism-home")}
     <div class="pr-section-head"><h2>${starters.length ? "从模板开始" : "最近项目"}</h2>
       ${perms.canWrite ? `<button class="pr-icon-btn" data-desktop-tab="prism-newchat" title="新建项目群" type="button">${I.plus}</button>` : ""}
       ${hiddenCount && perms.canWrite ? `<button class="pr-link" data-pr-project-restore="1" type="button">恢复已移除项目（${hiddenCount}）</button>` : ""}
@@ -1051,35 +1076,36 @@ function renderHome(state: ManagerSnapshot): string {
         </button>`).join("")}</div>`
       : emptyBox(groups.length ? "最近项目已隐藏，可从上方恢复。" : "暂无项目群。")}
 
+    ${perms.teamMode && !perms.session ? "" : renderPlan(state, rows, prismPage.plan, now.getTime(), perms.canWrite)}
+    ${todoForm}
+    ${perms.canWrite && editOrder ? renderWorkOrderEditForm(state,editOrder) : ""}
     <div class="pr-home-cols">
       <section>
         <div class="pr-section-head"><h2>我的待办</h2><span class="pr-count-badge">${todoCount}</span>
-          ${perms.canWrite ? `<button class="pr-icon-btn" data-pr-todo-add="1" title="新增待办" type="button">${I.plus}</button>` : ""}
-          <span class="pr-spacer"></span><button class="pr-link" data-desktop-tab="prism-tasks" type="button">查看全部 ${I.chev}</button></div>
-        ${todoForm}
+          <span class="pr-spacer"></span><button class="pr-link" data-desktop-tab="prism-tasks" type="button">任务中心 ${I.chev}</button></div>
+        ${pendingDecisions.length ? `<button class="pd-remind" data-jump-decisions>${pendingDecisions.length} 项方案等你拍板 <span>查看建议 ›</span></button>` : ""}
         ${manualTodos.map(todoRow).join("")}
-        ${orders.slice(0, 5).map(orderRow).join("")}
-        ${orders.length ? `<p class="pr-muted">手动待办在前可上下移排序；工单随后，不参与排序。</p>` : ""}
-        ${!manualTodos.length && !orders.length ? emptyBox("暂无待办。新增手动待办，或开团派活后工单会自动出现。") : ""}
+        ${orders.map(orderRow).join("")}
+        ${!todoCount ? emptyBox("暂无需要你处理的任务") : ""}
       </section>
       <section>
         <div class="pr-section-head"><h2>团队动态</h2><span class="pr-spacer"></span>
           ${perms.canWrite && activityAll.length ? `<button class="pr-link" data-pr-activity-clear="1" type="button">清空</button>` : ""}
-          <button class="pr-link" data-prism-open-director="1" type="button">查看全部 ${I.chev}</button></div>
-        ${activityAll.length ? activityAll.map(({ g, m, id }) => {
+          <button class="pr-link" data-desktop-tab="prism-tasks" type="button">全部任务 ${I.chev}</button></div>
+        ${activityAll.length ? activityAll.map(({ r, id }) => {
           const pinned = actPrefs.pinnedIds.includes(id);
           return `<div class="pr-activity-row pr-hover-row">
-            <button class="pr-activity-open" data-prism-open-group="${esc(g.id)}" type="button">
-              ${avatar(m.senderName || "主", "sm")}
-              <span class="pr-activity-text">${pinned ? `<span class="pr-tag">置顶</span> ` : ""}<b>${esc(m.senderName || "主理人")}</b> ${esc(m.content.slice(0, 42))}</span>
-              <small>${relTime(m.createdAtMs)}</small></button>
+            <button class="pr-activity-open" ${r.project.startsWith("g:") ? `data-prism-open-group="${esc(r.project.slice(2))}"` : 'data-desktop-tab="prism-tasks"'} type="button">
+              <span class="pr-tag">${statusName[r.status]}</span>
+              <span class="pr-activity-text">${pinned ? "置顶 · " : ""}<b>${esc(r.projectName)}</b> · ${esc(r.owner)} · ${esc(r.title)}</span>
+              <small>${relTime(r.updated)}</small></button>
             ${perms.canWrite ? hoverMenu(`activity:${id}`, [
               menuItem("pr-activity-pin", id, pinned ? "取消置顶" : "置顶"),
               menuItem("pr-activity-hide", id, "删除此条", true),
             ].join(""), "动态操作") : ""}
           </div>`;
         }).join("")
-          : emptyBox("暂无团队动态。")}
+          : emptyBox("暂无项目任务更新")}
       </section>
     </div>
   </div>`;
@@ -1094,7 +1120,7 @@ function renderWorkOrderEditForm(state: ManagerSnapshot, o: WorkOrder): string {
     <div class="pr-form-grid">
       <label class="pr-field"><span>岗位</span>
         <select class="pr-input" data-wo-position="1"><option value="">不指定</option>
-          ${effectiveTeamPositions(state).map((pos) => `<option value="${esc(pos.id)}" ${workOrderPositionId(state, o) === pos.id ? "selected" : ""}>${esc(pos.name)}</option>`).join("")}
+          ${effectiveTeamPositions(state).map((pos) => `<option value="${esc(pos.id)}" ${o.position === pos.id ? "selected" : ""}>${esc(pos.name)}</option>`).join("")}
         </select></label>
       <label class="pr-field"><span>状态</span>
         <select class="pr-input" data-wo-status="1">
@@ -1102,6 +1128,7 @@ function renderWorkOrderEditForm(state: ManagerSnapshot, o: WorkOrder): string {
             .map(([v, label]) => `<option value="${v}" ${o.status === v ? "selected" : ""}>${label}</option>`).join("")}
         </select></label>
     </div>
+    ${planFields(o.schedule)}
     <div class="pr-head-actions">
       <button class="pr-btn ghost" data-pr-wo-edit-cancel="1" type="button">取消</button>
       <button class="pr-btn primary" data-pr-wo-save="${esc(o.id)}" type="button">保存工单</button>
@@ -1128,7 +1155,10 @@ const auditActions = new Map(Object.entries({
 // ---------------- P12 任务中心（看板） ----------------
 function renderTasks(state: ManagerSnapshot): string {
   const perms = teamPerms(state);
-  const allOrders = [...(state.workOrders ?? [])].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  if (prismPage.taskTab === "history" && !state.workOrders?.some(o=>!managedOrder(o))) prismPage.taskTab = "all";
+  const history = [...(state.workOrders ?? [])].sort((a,b)=>b.updatedAtMs-a.updatedAtMs);
+  const allOrders = history.filter(managedOrder);
+  const chatHistory = history.filter(o=>!managedOrder(o));
   const posFilter = prismPage.taskPositionFilter;
   const orders = posFilter === "all"
     ? allOrders
@@ -1168,22 +1198,28 @@ function renderTasks(state: ManagerSnapshot): string {
         </div></div>` : ""}
     </div>`;
   const approvalQueue = orders.filter((o) => o.status === "in_progress");
-  const myPositions = perms.canAdmin ? [] : perms.positions;
-  const todoQueue = orders.filter((o) => o.status !== "done"
-    && (myPositions.length === 0 || myPositions.includes(workOrderPositionId(state, o))));
+  const todoQueue = allOrders.filter(o=>needsAttention(o,perms,Date.now()));
+  const tabs = renderDecisions(state,"prism-tasks")+subTabs([["all", "全部任务"], ["approval", `待审队列（${approvalQueue.length}）`], ["todo", `待跟进工单（${todoQueue.length}）`],
+    ...(chatHistory.length ? [["history",`历史对话（${chatHistory.length}）`] as [string,string]] : [])], prismPage.taskTab, "prism-task-tab");
+  if (prismPage.taskTab === "history" && chatHistory.length) {
+    return `<div class="pr-page">${pageHead("任务中心","")}${tabs}
+      <p class="pr-muted">这些记录来自先前的聊天，未纳入项目统计。编辑并保存可转为正式任务。</p>
+      <div class="pr-task-list">${chatHistory.slice(0,prismPage.taskRenderLimit).map(card).join("")}</div>
+      ${chatHistory.length>prismPage.taskRenderLimit ? '<button class="pr-btn ghost" data-pr-task-more>显示更多</button>' : ""}</div>`;
+  }
   if (prismPage.taskTab === "todo") {
     return `<div class="pr-page">
-    ${pageHead("任务中心", perms.canWrite ? `<button class="pr-btn primary" data-desktop-tab="prism-home" type="button">＋ 新建任务</button>` : "")}
-    ${subTabs([["all", "全部任务"], ["approval", `待审队列（${approvalQueue.length}）`], ["todo", `我的待办（${todoQueue.length}）`]], prismPage.taskTab, "prism-task-tab")}
-    <p class="pr-muted">${myPositions.length ? `按你的岗位（${esc(myPositions.map((id) => teamPositionName(state, id)).join("、"))}）筛选未完成工单。` : perms.canAdmin ? "显示全部未完成工单。" : "显示授权项目中的未完成工单。"}</p>
+    ${pageHead("任务中心", perms.canWrite ? `<button class="pr-btn primary" data-desktop-tab="prism-home" data-plan-new type="button">＋ 新建任务</button>` : "")}
+    ${tabs}
+    <p class="pr-muted">显示本人岗位、待审、逾期和异常任务。个人待办可在工作台查看。</p>
     ${todoQueue.length ? `<div class="pr-task-list">${todoQueue.slice(0, prismPage.taskRenderLimit).map(card).join("")}</div>`
       : emptyBox("暂无我的待办工单。")}
   </div>`;
   }
   if (prismPage.taskTab === "approval") {
     return `<div class="pr-page">
-    ${pageHead("任务中心", perms.canWrite ? `<button class="pr-btn primary" data-desktop-tab="prism-home" type="button">＋ 新建任务</button>` : "")}
-    ${subTabs([["all", "全部任务"], ["approval", `待审队列（${approvalQueue.length}）`], ["todo", "我的待办"]], prismPage.taskTab, "prism-task-tab")}
+    ${pageHead("任务中心", perms.canWrite ? `<button class="pr-btn primary" data-desktop-tab="prism-home" data-plan-new type="button">＋ 新建任务</button>` : "")}
+    ${tabs}
     <p class="pr-muted">${perms.canApprove ? "进行中工单待总监/主审审结：通过即审结完成，退回必填理由并暂停，理由写入工单留痕。" : "进行中工单列表；审结/退回需总监或主审岗位。"}</p>
     ${approvalQueue.length ? `<div class="pr-task-list">${approvalQueue.slice(0, prismPage.taskRenderLimit).map(card).join("")}</div>
       ${approvalQueue.length > prismPage.taskRenderLimit ? `<button class="pr-btn ghost" data-pr-task-more="1" type="button">显示更多（已显示 ${prismPage.taskRenderLimit}/${approvalQueue.length}，分批渲染）</button>` : ""}`
@@ -1191,8 +1227,8 @@ function renderTasks(state: ManagerSnapshot): string {
   </div>`;
   }
   return `<div class="pr-page">
-    ${pageHead("任务中心", perms.canWrite ? `<button class="pr-btn primary" data-desktop-tab="prism-home" type="button">＋ 新建任务</button>` : "")}
-    ${subTabs([["all", "全部任务"], ["approval", `待审队列（${approvalQueue.length}）`], ["todo", "我的待办"]], prismPage.taskTab, "prism-task-tab")}
+    ${pageHead("任务中心", perms.canWrite ? `<button class="pr-btn primary" data-desktop-tab="prism-home" data-plan-new type="button">＋ 新建任务</button>` : "")}
+    ${tabs}
     <div class="pr-position-filter">
       <button class="pr-mini ${posFilter === "all" ? "primary" : ""}" data-prism-task-position="all" type="button">全部岗位</button>
       ${effectiveTeamPositions(state).map((pos) => `<button class="pr-mini ${posFilter === pos.id ? "primary" : ""}" data-prism-task-position="${esc(pos.id)}" type="button">${esc(pos.name)}</button>`).join("")}
@@ -1203,7 +1239,7 @@ function renderTasks(state: ManagerSnapshot): string {
       ${list.slice(0, prismPage.taskRenderLimit).map(card).join("") || `<div class="pr-kanban-empty">暂无</div>`}
       ${list.length > prismPage.taskRenderLimit ? `<button class="pr-btn ghost full" data-pr-task-more="1" type="button">显示更多（${prismPage.taskRenderLimit}/${list.length}）</button>` : ""}</section>`).join("")}</div>
       ${failed.length ? `<h2 class="pr-h2">失败（不自动重试）</h2><div class="pr-task-list">${failed.map(card).join("")}</div>` : ""}`
-      : emptyBox("暂无工单。在工作台开团派活，或在群聊/单聊发消息后自动建单。", perms.canWrite ? `<button class="pr-btn primary" data-desktop-tab="prism-home" type="button">去开团</button>` : "")}
+      : emptyBox("暂无工单。可在工作台新建项目任务或开团派活。", perms.canWrite ? `<button class="pr-btn primary" data-desktop-tab="prism-home" type="button">去开团</button>` : "")}
   </div>`;
 }
 
@@ -1216,7 +1252,7 @@ function renderProjects(state: ManagerSnapshot): string {
     return `<div class="pr-page">${pageHead("项目空间")}
       ${emptyBox("还没有项目。项目即团队群聊，先用模板一键建群。", perms.canWrite ? `<button class="pr-btn primary" data-desktop-tab="prism-newchat" type="button">发起对话 · 一键拉群</button>` : "")}</div>`;
   }
-  const orders = (state.workOrders ?? []).filter((o) => o.groupId === selected.id);
+  const orders = (state.workOrders ?? []).filter((o) => managedOrder(o) && o.groupId === selected.id);
   const tab = prismPage.projectTab;
   let body = "";
   if (tab === "overview") {
@@ -1291,6 +1327,7 @@ function renderProjects(state: ManagerSnapshot): string {
     ${pageHead("项目空间", `<label class="pr-select">${I.folder}<select id="pr-project-select">
       ${groups.map((g) => `<option value="${esc(g.id)}" ${g.id === selected.id ? "selected" : ""}>${esc(g.name)}</option>`).join("")}</select></label>
       ${perms.canWrite ? `<button class="pr-btn ghost" data-desktop-tab="prism-newchat" type="button">邀请成员</button>` : ""}`)}
+    ${renderDecisions(state,"prism-projects",selected.id)}
     <div class="pr-project-title"><h2>${esc(selected.name)}</h2>${memberAvatars(state, selected)}</div>
     ${subTabs([["overview", "项目概览"], ["assets", "素材库"], ["tasks", "项目任务"], ["versions", "版本与交付"], ["members", "成员"]], tab, "prism-project-tab")}
     ${body}
@@ -1344,6 +1381,7 @@ function renderCalendar(state: ManagerSnapshot): string {
   return `<div class="pr-page">
     ${pageHead("运营日历", `<button class="pr-btn ghost" data-desktop-tab="prism-projects" type="button">全部项目</button>
       ${perms.canWrite ? `<button class="pr-btn primary" data-pr-cal-add="1" type="button">＋ 新建日程</button>` : ""}`)}
+    ${renderDecisions(state,"prism-calendar")}
     ${perms.canWrite && prismPage.calendarFormOpen ? (() => {
       const editing = calEvents.find((e) => e.id === prismPage.editingCalendarId);
       return `<div class="pr-edit-panel" data-pr-cal-form="1">
@@ -1700,7 +1738,7 @@ function renderAgentRegistry(state: ManagerSnapshot): string {
 
 // ---------------- 额度成本页 ----------------
 function renderQuotaCost(state: ManagerSnapshot): string {
-  const orders = state.workOrders ?? [];
+  const orders = (state.workOrders ?? []).filter(managedOrder);
   const audit = normTeamAudit(state).filter((a) => /switch|切号|账号/i.test(`${a.action} ${a.detail}`));
   const rows = state.accounts.map((a) => {
     const key = { providerId: a.providerId, uuid: a.uuid };
@@ -1764,11 +1802,12 @@ function renderSystemPage(state: ManagerSnapshot): string {
 function renderOps(state: ManagerSnapshot): string {
   const perms = teamPerms(state);
   const tab = prismPage.opsTab === "team" && !perms.canAdmin ? "overview" : prismPage.opsTab;
-  const orders = state.workOrders ?? [];
+  const orders = (state.workOrders ?? []).filter(managedOrder);
   const accounts = state.accounts;
   const head = `${pageHead("运营中心", `${perms.canAdmin ? `<button class="pr-btn ghost" data-desktop-tab="contacts" type="button">成员与账号</button>` : ""}
     <button class="pr-btn ghost" data-prism-brain="tools" type="button">已接入工具</button>
     ${perms.canAdmin ? `<button class="pr-btn primary" data-prism-brain="gateway" type="button">网关与自配模型</button>` : ""}`)}
+    ${renderDecisions(state,"prism-ops")}
     ${subTabs([["overview", "运营概览"], ["agents", "智能体账号"], ["quota", "额度成本"], ["accounts", "账号总览"], ["schedule", "分发排期"], ["receipt", "发布回执"], ["inbox", "互动收件箱"], ["review", "作品复盘"], ["topics", "选题与对标"], ["system", "系统"],
       ...(perms.canAdmin ? [["team", "团队成员"] as [string, string]] : [])], tab, "prism-ops-tab")}`;
   let body = "";
@@ -1845,7 +1884,7 @@ function renderMarketing(state: ManagerSnapshot): string {
   const perms = teamPerms(state);
   const tpl = effectiveTeamTemplates(state).find((t) => t.name === "内容与增长");
   const g = tpl ? groupForTemplate(state, tpl) : undefined;
-  const orders = (state.workOrders ?? []).filter((o) => !g || o.groupId === g.id).slice(0, 5);
+  const orders = (state.workOrders ?? []).filter((o) => managedOrder(o) && (!g || o.groupId === g.id)).slice(0, 5);
   const tab = prismPage.marketingTab;
   const channelRows = [["小红书", "图文笔记与收藏", memberForPosition(state, "xhs")?.name ?? "阿禾"], ["抖音", "短视频与主页访问", memberForPosition(state, "film")?.name ?? "江屿"], ["老客社群", "试吃/活动邀约", memberForPosition(state, "growth")?.name ?? "陆遥"]]
     .map(([c, d, who]) => `
@@ -1884,6 +1923,7 @@ function renderMarketing(state: ManagerSnapshot): string {
   return `<div class="pr-page">
     ${pageHead("营销策划", `${g ? `<button class="pr-btn ghost" data-prism-open-group="${esc(g.id)}" type="button">编辑方案（群聊）</button>` : tpl && perms.canWrite ? `<button class="pr-btn ghost" data-prism-tpl-create="${esc(tpl.id)}" type="button">一键建内容与增长群</button>` : ""}
       ${perms.canWrite ? `<button class="pr-btn primary" data-desktop-tab="prism-creative" type="button">创作笔记</button>` : ""}`)}
+    ${renderDecisions(state,"prism-marketing")}
     ${subTabs([["plan", "方案概览"], ["audience", "受众洞察"], ["channels", "渠道计划"], ["assets", "内容资产"], ["review", "效果复盘"]], tab, "prism-marketing-tab")}
     ${body}
   </div>`;
@@ -1945,6 +1985,7 @@ function renderCreative(state: ManagerSnapshot): string {
   const shownEntries = entries; // 工具入口全员可见，条目按岗位过滤、编辑限管理员
   return `<div class="pr-page">
     ${pageHead("创作空间", `<span class="pr-muted">新建内容默认仅自己可见</span>`)}
+    ${renderDecisions(state,"prism-creative")}
     <div class="pr-creative-grid">${shownEntries.map(([v, t, d]) => `
       <button class="pr-creative-entry" ${v} type="button">
         <span class="pr-entry-icon">${I.pen}</span><span><b>${t}</b><small>${d}</small></span>${I.chev}</button>`).join("")}</div>
@@ -2151,7 +2192,7 @@ function downloadTextFile(filename: string, text: string): void {
 // ---------------- 通知中心（工单完成/待审/额度不足/新消息/到期提醒） ----------------
 export interface PrismNotification {
   id: string;
-  kind: "order-done" | "order-approval" | "quota" | "message" | "todo-due" | "calendar";
+  kind: "decision" | "order-done" | "order-approval" | "quota" | "message" | "todo-due" | "calendar";
   title: string;
   body: string;
   groupId?: string;
@@ -2160,6 +2201,12 @@ export interface PrismNotification {
 export function prismNotifications(state: ManagerSnapshot): PrismNotification[] {
   const out: PrismNotification[] = [];
   const now = Date.now();
+  if (teamPerms(state).canAdmin) {
+    for (const r of state.decisions ?? []) {
+      if (waiting(r)) out.push({ id:`decision:${r.id}:${r.history.length}`, kind:"decision", title:"方案待拍板",
+        body:r.brief.title, tsMs:r.history.at(-1)?.atMs ?? r.createdAtMs });
+    }
+  }
   for (const o of state.workOrders ?? []) {
     if (o.status === "done") {
       out.push({ id: `done:${o.id}:${o.updatedAtMs}`, kind: "order-done", title: "工单完成", body: o.title || o.content.slice(0, 40), groupId: o.groupId ?? undefined, tsMs: o.updatedAtMs });
@@ -2189,7 +2236,7 @@ export function prismNotifications(state: ManagerSnapshot): PrismNotification[] 
       out.push({ id: `cal:${ev.id}:${ev.startAtMs}`, kind: "calendar", title: "日程提醒", body: `${ev.title} · ${fmtTime(ev.startAtMs)}`, tsMs: ev.startAtMs });
     }
   }
-  return out.sort((a, b) => b.tsMs - a.tsMs).slice(0, 30);
+  return out.sort((a,b) => Number(b.kind==="decision") - Number(a.kind==="decision") || b.tsMs-a.tsMs).slice(0,30);
 }
 export function prismNotificationCount(state: ManagerSnapshot): number {
   if (!notifyPrefs().inApp) return 0;
@@ -2219,7 +2266,7 @@ function maybeSystemNotify(ctx: PrismUiCtx, state: ManagerSnapshot): void {
   // 首次运行只登记不发送，避免历史事件刷屏
   if (systemNotifyPrimed && prefs.system) {
     for (const n of fresh.slice(0, 3)) {
-      void ctx.invoke("send_system_notification", { title: `折光 · ${n.title}`, body: n.body }).catch(() => {});
+      void ctx.invoke("send_system_notification", { title: `折光 · ${n.title}`, body: n.kind==="decision" ? "请在工作台查看调优方案" : n.body }).catch(() => {});
     }
   }
   systemNotifyPrimed = true;
@@ -2585,7 +2632,10 @@ function showNotificationPanel(ctx: PrismUiCtx): void {
       closeFloatingPanel(ctx);
       const gid = btn.dataset.prNotifyGo;
       const kind = btn.dataset.prNotifyKind;
-      if (gid) ctx.openGroup(gid);
+      if (kind === "decision") {
+        openPendingDecisions();
+        ctx.openOpsTeam();
+      } else if (gid) ctx.openGroup(gid);
       else if (kind === "quota") { prismPage.opsTab = "quota"; ctx.openOpsTeam(); }
       else if (kind === "order-approval" || kind === "order-done") ctx.openBrain("workorders");
       else ctx.rerender();
@@ -2623,6 +2673,11 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
   }
   // 崩溃恢复草稿：按成员作用域隔离，切换成员不串号
   if (stateAtBind) syncHomeDraftScope(stateAtBind);
+  bindDecisions(ctx);
+  document.querySelector("[data-jump-decisions]")?.addEventListener("click",()=>{
+    openPendingDecisions();
+    ctx.rerender();
+  });
   bindUploadControls(ctx);
   // 侧栏宽度记忆 + 拖拽调宽（横屏内流式，不折叠成竖排）
   try {
@@ -3500,9 +3555,40 @@ document.querySelector("[data-pr-team-dissolve]")?.addEventListener("click", asy
   ctx.rerender();
 });
 
+document.querySelector("[data-plan-new]")?.addEventListener("click",()=>{
+  prismPage.editingWorkOrderId = prismPage.editingTodoId = "";
+  prismPage.todoFormOpen = true;
+  requestAnimationFrame(()=>document.querySelector("[data-pr-todo-form]")?.scrollIntoView({block:"nearest"}));
+},true);
+const plan = prismPage.plan;
+const refreshPlan = () => { plan.limit = 16; ctx.rerender(); };
+document.querySelectorAll<HTMLSelectElement>("[data-plan-filter]").forEach(el=>el.onchange = () => {
+  const key = el.dataset.planFilter;
+  if (key==="owner" || key==="priority" || key==="status" || key==="project") plan[key] = el.value;
+  plan.metric = "";
+  refreshPlan();
+});
+document.querySelectorAll<HTMLButtonElement>(".pp button").forEach(el=>{
+  const d = el.dataset;
+  el.addEventListener("click",()=>{
+    if (d.planReset !== undefined) prismPage.plan = planFilters();
+    else if (d.planMetric !== undefined) plan.metric = plan.metric===d.planMetric ? "" : d.planMetric;
+    else if (d.planStep !== undefined) plan.offset = Number(d.planStep) ? plan.offset+Number(d.planStep)*plan.days : 0;
+    else if (d.planDays) plan.days = Number(d.planDays);
+    else if (d.planJump) plan.offset = weekOf(Number(d.planJump))-weekOf(dayIndex(Date.now()));
+    else if (d.planMore !== undefined) { plan.limit+=16; ctx.rerender(); return; }
+    else return;
+    refreshPlan();
+  });
+});
+const showEditor = () => requestAnimationFrame(()=>{
+  document.querySelector<HTMLElement>(".pr-home [data-pr-todo-form],.pr-home [data-pr-wo-form]")?.scrollIntoView({block:"nearest"});
+});
 // ---- 待办编辑 ----
 document.querySelector("[data-pr-todo-add]")?.addEventListener("click", () => {
 prismPage.todoFormOpen = true;
+prismPage.editingWorkOrderId = "";
+showEditor();
 prismPage.editingTodoId = "";
 ctx.rerender();
 });
@@ -3510,6 +3596,8 @@ document.querySelectorAll<HTMLElement>("[data-pr-todo-edit]").forEach((el) => {
 el.addEventListener("click", () => {
 prismPage.editingTodoId = el.dataset.prTodoEdit?? "";
 prismPage.todoFormOpen = true;
+prismPage.editingWorkOrderId = "";
+showEditor();
 ctx.rerender();
 });
 });
@@ -3528,11 +3616,13 @@ const title = get("[data-todo-title]").trim();
 if (!title) { ctx.notice("请填待办标题"); return;}
 const editing = effectiveHomeTodos(state).find((t) => t.id === prismPage.editingTodoId);
 const now = Date.now();
-const dueRaw = get("[data-todo-due]");
+let plan;
+try { plan = readSchedule(get); } catch (err) { fail("设置排期",err); return; }
+const groupId = get("[data-plan-project]");
 const todo: HomeTodo = {
 id: editing?.id?? `todo-${now.toString(36)}`,
 title,
-dueAtMs: dueRaw? new Date(dueRaw).getTime(): 0,
+...plan,
 positionId: get("[data-todo-position]"),
 done: editing?.done?? false,
 sortOrder: editing?.sortOrder?? effectiveHomeTodos(state).length,
@@ -3540,11 +3630,18 @@ createdAtMs: editing?.createdAtMs || now,
 updatedAtMs: now,
 };
 try {
-await snapshotInvoke(ctx, "save_home_todo", { todo});
+if (groupId && !editing) {
+  if (!state.groupChats.some(g=>g.id===groupId)) throw new Error("请重新选择有权访问的项目");
+  await createWorkOrderFor(ctx,{title,content:title,groupId,position:todo.positionId,schedule:plan});
+} else {
+  await snapshotInvoke(ctx, "save_home_todo", { todo});
+}
+prismPage.plan = planFilters();
+if (plan.startAtMs || plan.dueAtMs) prismPage.plan.offset = weekOf(dayIndex(plan.startAtMs || plan.dueAtMs))-weekOf(dayIndex(Date.now()));
 prismPage.todoFormOpen = false;
 prismPage.editingTodoId = "";
-ctx.notice("待办已保存");
-} catch (err) { fail("保存待办", err);}
+ctx.notice("任务已保存");
+} catch (err) { fail("保存任务", err); return; }
 ctx.rerender();
 });
 document.querySelectorAll<HTMLElement>("[data-pr-todo-toggle]").forEach((el) => {
@@ -3598,6 +3695,8 @@ ctx.rerender();
 document.querySelectorAll<HTMLElement>("[data-pr-wo-edit]").forEach((el) => {
 el.addEventListener("click", () => {
 prismPage.editingWorkOrderId = el.dataset.prWoEdit?? "";
+prismPage.todoFormOpen = false;
+showEditor();
 ctx.rerender();
 });
 });
@@ -3619,12 +3718,13 @@ await snapshotInvoke(ctx, "update_work_order", {
 id,
 title: get("[data-wo-title]").trim() || null,
 content: get("[data-wo-content]"),
-position: get("[data-wo-position]"),
-status: get("[data-wo-status]") || null,
+position: (ctx.getState()?.workOrders?.find(o=>o.id===id)?.position || "") === get("[data-wo-position]") ? null : get("[data-wo-position]"),
+status: (ctx.getState()?.workOrders?.find(o=>o.id===id)?.status === get("[data-wo-status]")) ? null : get("[data-wo-status]") || null,
+schedule: readSchedule(get),
 });
 prismPage.editingWorkOrderId = "";
 ctx.notice("工单已保存");
-} catch (err) { fail("保存工单", err);}
+} catch (err) { fail("保存工单", err); return; }
 ctx.rerender();
 });
 });
@@ -3642,6 +3742,7 @@ content: order.content,
 groupId: order.groupId,
 position: order.position?? "",
 workflowMode: order.workflowMode,
+schedule: order.schedule,
 });
 ctx.rerender();
 });

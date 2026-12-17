@@ -10,7 +10,7 @@ const TABLES: &[&str] = &[
   "state", "accounts", "groups", "group_members", "conversations", "topics", "proxy_pools",
   "proxy_nodes", "external_agents", "custom_providers", "prompt_templates", "notes",
   "team_templates", "role_methods", "work_orders", "tool_registry", "gateway_upstreams",
-  "team_users", "team_audit", "prism_members", "home_todos", "calendar_events",
+  "team_users", "team_audit", "prism_members", "home_todos", "calendar_events", "prism_decisions",
 ];
 const GROUP_WINDOW: usize = 120;
 const DIRECT_WINDOW: usize = 80;
@@ -216,6 +216,7 @@ impl Writer<'_> {
     self.collection("team_users", "", &store.team_users, |u| u.id.clone())?;
     self.collection("team_audit", "", &store.team_audit, |e| e.id.clone())?;
     self.collection("prism_members", "", &store.prism_members, |m| m.id.clone())?;
+    self.collection("prism_decisions", "", &store.decisions, |r| r.id.clone())?;
     self.collection("home_todos", "", &store.home_todos, |t| t.id.clone())?;
     self.collection("calendar_events", "", &store.calendar_events, |e| e.id.clone())?;
     for (position, pool) in store.proxy_pools.iter().enumerate() {
@@ -408,6 +409,7 @@ impl Reader<'_> {
       team_audit: reader.collection("team_audit", "")?,
       prism_members: reader.collection("prism_members", "")?,
       prism_members_seeded,
+      decisions: reader.collection("prism_decisions", "")?,
       home_todos: reader.collection("home_todos", "")?,
       calendar_events: reader.collection("calendar_events", "")?,
       activity_prefs,
@@ -871,6 +873,28 @@ mod tests {
       relay_templates: Vec::new(),
       automation: Default::default(),
     }
+  }
+
+  #[test]
+  fn decisions_survive_upgrade_and_restart_without_rewriting_chat() {
+    let dir = TempDir::new("decisions");
+    let legacy = dir.0.join("accounts.json");
+    let (mut db, mut empty, _) = AccountStorage::open(&legacy);
+    db.save(&mut empty, MessageWrites::All).unwrap();
+    drop(db);
+    Connection::open(dir.0.join("accounts.db")).unwrap().execute_batch("DROP TABLE prism_decisions").unwrap();
+    let (mut db,mut store,_) = AccountStorage::open(&legacy);
+    assert!(store.decisions.is_empty());
+    store.decisions.push(DecisionRecord {
+      id:"proposal".into(), group_id:None, source_id:None, submitted_by:"local".into(), created_at_ms:1,
+      brief:DecisionBrief { title:"测试".into(), ..Default::default() },
+      history:vec![DecisionEntry {result: DecisionResult::Adopt, by:"local".into(), note:String::new(), at_ms:2}],
+    });
+    db.save(&mut store, MessageWrites::Unchanged).unwrap();
+    drop(db);
+    let (_,again,_) = AccountStorage::open(&legacy);
+    assert_eq!(store.decisions,again.decisions);
+    assert!(again.work_orders.is_empty() && again.group_chats.is_empty());
   }
 
   #[test]

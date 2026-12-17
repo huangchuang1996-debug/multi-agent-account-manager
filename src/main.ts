@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
 import { invoke } from "@tauri-apps/api/core";
+import { chatHasAssignment } from "./prism-plan";
 import { createWarmScheduler } from "./group-warm";
 import { createTimingView, type TimingEvent } from "./group-timing";
 import { listen } from "@tauri-apps/api/event";
@@ -16239,7 +16240,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const rootMsg = sentGroup ? [...sentGroup.messages].reverse().find((m) => m.role === "user") : undefined;
         prismCreateWorkOrder({
           title: (content.split(/\r?\n/)[0] || "派活工单").slice(0, 60),
-          content, sourceKind: "group", groupId, account: null,
+          content, sourceKind: "group", groupId, account: null, schedule: {},
           workflowMode: sentGroup?.workflowMode ?? null, rootMsgId: rootMsg?.id ?? null,
         });
         viewMode = "groups";
@@ -18598,7 +18599,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         forceChatScrollBottomKeys.add(`group:${gid}`);
         const sentGroup = snapshot?.groupChats.find((g) => g.id === gid);
         const rootMsg = sentGroup ? [...sentGroup.messages].reverse().find((m) => m.role === "user") : undefined;
-        prismCreateWorkOrder({
+        if (chatHasAssignment(raw)) prismCreateWorkOrder({
           title: (raw.split(/\r?\n/)[0] || t("群发工单")).slice(0, 60),
           content: combinedContent,
           sourceKind: "group",
@@ -21969,7 +21970,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         forceChatScrollBottomKeys.add(directScrollKey);
         cueDirectDrafts[activeDraftKey] = "";
         directAttachedFiles[activeDraftKey] = [];
-        prismCreateWorkOrder({
+        if (chatHasAssignment(baseText)) prismCreateWorkOrder({
           title: (baseText.split(/\r?\n/)[0] || t("单发工单")).slice(0, 60),
           content: text,
           sourceKind: "direct",

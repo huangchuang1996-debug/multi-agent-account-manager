@@ -27,7 +27,7 @@ use crate::team_accounts::{
   TeamUserInput, MAX_TEAM_USERS,
 };
 
-fn session_user(locked: &InnerState) -> Option<&TeamUser> {
+pub(super) fn session_user(locked: &InnerState) -> Option<&TeamUser> {
   let id = locked.current_team_user_id.as_deref()?;
   locked
     .store
@@ -57,7 +57,7 @@ pub(crate) fn locked_actor_key(locked: &InnerState) -> String {
   }
 }
 
-fn actor_username(locked: &InnerState) -> String {
+pub(super) fn actor_username(locked: &InnerState) -> String {
   match session_user(locked) {
     Some(user) => user.username.clone(),
     None if locked.store.settings.team_mode_enabled => "anonymous".to_string(),
@@ -280,6 +280,7 @@ impl SessionManager {
       | "set_work_order_status"
       | "update_work_order"
       | "delete_work_order"
+      | "submit_prism_decision"
       | "save_home_todo"
       | "delete_home_todo"
       | "reorder_home_todos"

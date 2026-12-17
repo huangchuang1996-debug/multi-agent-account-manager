@@ -1215,9 +1215,64 @@ pub enum WorkOrderSourceKind {
   Direct,
 }
 
+/// Optional planned dates in Unix milliseconds. Zero denotes an unset date.
+/// A missing schedule on a legacy record must not acquire invented dates.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TaskSchedule {
+  pub start_at_ms: u64,
+  pub due_at_ms: u64,
+  pub priority: Option<u8>,
+}
+
+impl TaskSchedule {
+  pub fn validate(&self) -> Result<(), String> {
+    if self.start_at_ms > 253402300799999 || self.due_at_ms > 253402300799999 {
+      return Err("日期超出可用范围".into());
+    }
+    if self.due_at_ms != 0 && self.start_at_ms > self.due_at_ms {
+      return Err("截止时间不能早于开始时间".into());
+    }
+    if self.priority.is_some_and(|p| p > 2) {
+      return Err("优先级只支持 P0、P1 和 P2".into());
+    }
+    Ok(())
+  }
+}
+
+#[cfg(test)]
+mod project_schedule_tests {
+  use super::*;
+  #[test]
+  fn legacy_orders_have_no_bar_and_scheduling_survives_roundtrip() {
+    let mut order: WorkOrder = serde_json::from_str(r#"{"id":"legacy"}"#).unwrap();
+    assert!(order.schedule.is_none());
+    order.schedule = Some(TaskSchedule { start_at_ms: 100, due_at_ms: 200, priority: Some(0) });
+    let json = serde_json::to_value(&order).unwrap();
+    assert_eq!(json["schedule"]["startAtMs"], 100);
+    assert_eq!(serde_json::from_value::<WorkOrder>(json).unwrap(), order);
+    let todo: HomeTodo = serde_json::from_str(r#"{"id":"old","dueAtMs":200}"#).unwrap();
+    assert_eq!((todo.start_at_ms, todo.due_at_ms, todo.priority), (0,200,None));
+  }
+
+  #[test]
+  fn schedule_checks_ranges_but_permits_milestones() {
+    let mut plan = TaskSchedule { start_at_ms: 100, due_at_ms: 99, priority: None };
+    assert!(plan.validate().is_err());
+    for due in [0,100,101] {
+      plan.due_at_ms = due;
+      assert!(plan.validate().is_ok());
+    }
+    plan.priority = Some(3);
+    assert!(plan.validate().is_err());
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkOrder {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub schedule: Option<TaskSchedule>,
   pub id: String,
   #[serde(default)]
   pub dedupe_key: String,
@@ -1413,6 +1468,10 @@ pub struct PrismMember {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HomeTodo {
+  #[serde(default)]
+  pub start_at_ms: u64,
+  #[serde(default)]
+  pub priority: Option<u8>,
   #[serde(default)]
   pub id: String,
   #[serde(default)]
@@ -2094,9 +2153,47 @@ impl CloudAccountSession {
   }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DecisionBrief {
+  pub area: String,
+  pub title: String,
+  pub evidence: String,
+  pub proposal: String,
+  pub impact: String,
+  pub question: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionResult { Adopt, Hold, Revise, Reject, Reopen }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionEntry {
+  pub result: DecisionResult,
+  pub by: String,
+  pub note: String,
+  pub at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionRecord {
+  pub id: String,
+  pub group_id: Option<String>,
+  pub source_id: Option<String>,
+  pub submitted_by: String,
+  pub created_at_ms: u64,
+  pub brief: DecisionBrief,
+  pub history: Vec<DecisionEntry>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountsStoreFile {
+  #[serde(default)]
+  pub decisions: Vec<DecisionRecord>,
   pub version: u32,
   pub accounts: Vec<AccountRecord>,
   pub last_committed: Option<AccountKey>,
@@ -2174,6 +2271,7 @@ impl Default for AccountsStoreFile {
       team_audit: Vec::new(),
       prism_members: Vec::new(),
       prism_members_seeded: false,
+      decisions: Vec::new(),
       home_todos: Vec::new(),
       calendar_events: Vec::new(),
       activity_prefs: ActivityPrefs::default(),
@@ -4035,6 +4133,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       team_audit,
       prism_members,
       prism_members_seeded,
+      decisions: root.get("decisions").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
       home_todos,
       calendar_events,
       activity_prefs,
