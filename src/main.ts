@@ -62,6 +62,7 @@ import {
 import {
   bindPrismUiEvents,
   isPrismPage,
+  hasPrismFloatingPanel,
   prismNotificationCount,
   prismOwnerKey,
   prismPageTitle,
@@ -3207,7 +3208,7 @@ function buildDesktopExtensionContext(state: ManagerSnapshot): DesktopExtensionC
     searchQuery: desktopSearchQuery,
     splitLeftVisible: isDesktopSplitLeftVisible(),
     splitRightVisible: isDesktopSplitRightVisible(),
-    hasOverlayModal: modal.kind !== "none" || hasActiveExtensionModal(),
+    hasOverlayModal: modal.kind !== "none" || hasActiveExtensionModal() || hasPrismFloatingPanel(),
     ensureSplitRightVisible() {
       if (isDesktopSplitWorkspaceActive() && desktopSplitViewMode === "left") {
         desktopSplitViewMode = "both";
@@ -3261,6 +3262,7 @@ function syncDesktopOverlayActive(): void {
   const shouldHide =
     modal.kind !== "none" ||
     hasActiveExtensionModal() ||
+    hasPrismFloatingPanel() ||
     Boolean(findDesktopExtensionTab(desktopTab)?.hidesNativeWebview) ||
     isPrismPage(desktopTab) ||
     !isDesktopSplitLeftVisible();
@@ -7125,7 +7127,7 @@ async function setModal(
     modalInnerScrollTops = {};
   }
   const wasOverlay = wasActive;
-  const nextOverlay = isActive;
+  const nextOverlay = isActive || hasPrismFloatingPanel();
   modal = next;
   if (wasOverlay !== nextOverlay) {
     lastSyncedDesktopOverlayActive = nextOverlay;
@@ -8759,9 +8761,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 ? tHtml("固定节点后该账号优先走所选节点；若全部池节点挂掉则拦截直连。点击「测速查IP」可实时验证命中节点与出口 IP。")
                 : tHtml(
                     "仅作用于内嵌页面与协议直连（外部浏览器与更新检查不走此代理）；支持 Resin 粘性模板 {0}、{1}、{2}。",
-                    "<code>{account}</code>",
-                    "<code>{provider}</code>",
-                    "<code>{short_uuid}</code>"
+                    "{account}",
+                    "{provider}",
+                    "{short_uuid}"
                   )
             }</div>
           ` : ""}
@@ -10334,11 +10336,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               </div>
               <div class="modal-hint">${tHtml(
                 "支持端口区间与 Resin 粘性会话模板：用户名可用 {0}（自动派生为 {1}）、{2}、{3}、{4}。故障时自动切换池内节点，全部不可用时拦截保护不走直连。",
-                "<code>{account}</code>",
-                `<code>${tHtml("平台.账号ID")}</code>`,
-                "<code>{provider}</code>",
-                "<code>{short_uuid}</code>",
-                "<code>{alias}</code>"
+                "{account}",
+                t("平台.账号ID"),
+                "{provider}",
+                "{short_uuid}",
+                "{alias}"
               )}</div>
             </div>
           </div>
@@ -16145,6 +16147,7 @@ function bindGroupMessageRegionEvents(
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   bindPrismEvents(prismCtx());
   bindPrismUiEvents({
+    syncOverlay: syncDesktopOverlayActive,
     invoke: <T,>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args),
     getState: () => snapshot,
     setState: (next) => { snapshot = next; },

@@ -83,6 +83,7 @@ export function isPrismPage(tab: string): boolean {
 }
 
 export interface PrismUiCtx {
+  syncOverlay(): void;
   invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
   getState(): ManagerSnapshot | null;
   setState(s: ManagerSnapshot): void;
@@ -2175,10 +2176,34 @@ async function scanAgentMarkersOnce(ctx: PrismUiCtx): Promise<void> {
   }
 }
 
+const floatingPanelSelector = ".pr-notify-panel, .pr-shortcuts-panel";
+
+export function hasPrismFloatingPanel(): boolean {
+  return document.querySelector(floatingPanelSelector) !== null;
+}
+
+function closeFloatingPanel(ctx: PrismUiCtx): void {
+  const panel = document.querySelector(floatingPanelSelector);
+  if (!panel) return;
+  panel.remove();
+  ctx.syncOverlay();
+}
+
 let globalListenersBound = false;
 function bindGlobalPrismListeners(ctx: PrismUiCtx): void {
   if (globalListenersBound) return;
   globalListenersBound = true;
+  window.addEventListener("pointerdown", (ev) => {
+    if (ev.target instanceof Element && !ev.target.closest(
+      floatingPanelSelector + ", #pr-notify-btn, [data-pr-shortcuts]"
+    )) closeFloatingPanel(ctx);
+  }, true);
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape" || !hasPrismFloatingPanel()) return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    closeFloatingPanel(ctx);
+  }, true);
   window.addEventListener("offline", () => showUndoToast("网络已断开：本地操作保留，恢复后同步状态以顶栏同步指示为准。"));
   window.addEventListener("online", () => showUndoToast("网络已恢复。"));
   window.addEventListener("keydown", (ev) => {
@@ -2186,7 +2211,7 @@ function bindGlobalPrismListeners(ctx: PrismUiCtx): void {
     if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
     if (ev.key === "?" && !ev.metaKey && !ev.ctrlKey) {
       ev.preventDefault();
-      showShortcutsPanel();
+      showShortcutsPanel(ctx);
     }
   });
   // 窗口尺寸记录（Tauri 侧无窗口记忆时的前端记录，仅作参考不强制恢复）
@@ -2198,8 +2223,8 @@ function bindGlobalPrismListeners(ctx: PrismUiCtx): void {
   void ctx;
 }
 
-function showShortcutsPanel(): void {
-  document.querySelector(".pr-shortcuts-panel")?.remove();
+function showShortcutsPanel(ctx: PrismUiCtx): void {
+  document.querySelector(floatingPanelSelector)?.remove();
   const el = document.createElement("div");
   el.className = "pr-shortcuts-panel";
   el.setAttribute("role", "dialog");
@@ -2217,13 +2242,15 @@ function showShortcutsPanel(): void {
     ].map(([k, d]) => `<div class="pr-shortcut-row"><kbd>${esc(k)}</kbd><span>${esc(d)}</span></div>`).join("")}
     <p class="pr-muted">仅列真实已实现快捷键；派活/开团在工作台大输入框，发送即开团。</p>`;
   document.body.appendChild(el);
-  el.querySelector("[data-pr-shortcuts-close]")?.addEventListener("click", () => el.remove());
+  ctx.syncOverlay();
+  el.querySelector("[data-pr-shortcuts-close]")?.addEventListener("click", () => closeFloatingPanel(ctx));
 }
 
 function showNotificationPanel(ctx: PrismUiCtx): void {
-  document.querySelector(".pr-notify-panel")?.remove();
+  if (document.querySelector(".pr-notify-panel")) return closeFloatingPanel(ctx);
   const state = ctx.getState();
   if (!state) return;
+  document.querySelector(floatingPanelSelector)?.remove();
   const prefs = notifyPrefs();
   const items = prismNotifications(state);
   const el = document.createElement("div");
@@ -2240,10 +2267,11 @@ function showNotificationPanel(ctx: PrismUiCtx): void {
         <small>${relTime(n.tsMs)}</small></button>`).join("")
       : `<p class="pr-muted">暂无通知。</p>`}`;
   document.body.appendChild(el);
+  ctx.syncOverlay();
   try {
     localStorage.setItem(notifySeenKey(state), JSON.stringify(items.map((n) => n.id)));
   } catch { /* ignore */ }
-  el.querySelector("[data-pr-notify-close]")?.addEventListener("click", () => el.remove());
+  el.querySelector("[data-pr-notify-close]")?.addEventListener("click", () => closeFloatingPanel(ctx));
   const savePrefs = () => {
     const next = {
       inApp: el.querySelector<HTMLInputElement>("[data-pr-notify-inapp]")?.checked ?? true,
@@ -2256,7 +2284,7 @@ function showNotificationPanel(ctx: PrismUiCtx): void {
   el.querySelector("[data-pr-notify-system]")?.addEventListener("change", savePrefs);
   el.querySelectorAll<HTMLElement>("[data-pr-notify-go]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      el.remove();
+      closeFloatingPanel(ctx);
       const gid = btn.dataset.prNotifyGo;
       const kind = btn.dataset.prNotifyKind;
       if (gid) ctx.openGroup(gid);
@@ -2862,7 +2890,7 @@ ctx.rerender();
 });
 });
 document.querySelectorAll<HTMLElement>("[data-pr-shortcuts]").forEach((el) => {
-el.addEventListener("click", () => showShortcutsPanel());
+el.addEventListener("click", () => showShortcutsPanel(ctx));
 });
 document.querySelector("#pr-notify-btn")?.addEventListener("click", () => showNotificationPanel(ctx));
 document.querySelector("[data-pr-onboarding-agents]")?.addEventListener("click", () => {
