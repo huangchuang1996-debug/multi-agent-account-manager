@@ -5384,7 +5384,7 @@ function renderDesktopDetailDrawer(
             <button class="mini-btn ${groupTaskFilter === "paused" ? "primary-text" : ""}" data-task-filter="paused" type="button">${tHtml("已暂停")}</button>
             <button class="mini-btn ${groupTaskFilter === "failed" ? "primary-text" : ""}" data-task-filter="failed" type="button">${tHtml("失败")}</button>
           </div>
-          <div class="wx-task-cards-list">${taskCardsHtml || `<div class="modal-hint" style="margin:4px 0;">${tHtml("暂无任务卡（A2A 接力发送时自动建卡）")}</div>`}</div>
+          <div class="wx-task-cards-list">${taskCardsHtml || `<div class="modal-hint" style="margin:4px 0;">${tHtml("暂无任务卡（智能体接力发送时自动建卡）")}</div>`}</div>
           ` : ""}
           <div class="wx-drawer-section-title">${tHtml("群成员 ({0})", group.members.length)}</div>
           <div class="wx-drawer-member-grid">
@@ -8096,7 +8096,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <span class="setting-label">${tHtml("界面语言")}</span>
         <select id="modal-language-select" class="modal-input setting-select">
           <option value="zh-CN" lang="zh-CN" ${getLanguage() === "zh-CN" ? "selected" : ""}>简体中文</option>
-          <option value="en" lang="en" ${getLanguage() === "en" ? "selected" : ""}>English</option>
+          <option value="en" lang="en" ${getLanguage() === "en" ? "selected" : ""}>${tHtml("英语")}</option>
         </select>
       </label>
       <div class="appearance-section">
@@ -8130,7 +8130,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <span class="setting-label">${tHtml("接收消息默认译为")}</span>
           <select id="modal-translation-lang" class="modal-input setting-select" ${saving ? "disabled" : ""}>
             <option value="zh-CN" ${modal.translationTargetLang === "zh-CN" ? "selected" : ""}>简体中文 (zh-CN)</option>
-            <option value="en" ${modal.translationTargetLang === "en" ? "selected" : ""}>English (en)</option>
+            <option value="en" ${modal.translationTargetLang === "en" ? "selected" : ""}>${tHtml("英语")} (en)</option>
             <option value="ja" ${modal.translationTargetLang === "ja" ? "selected" : ""}>日本語 (ja)</option>
             <option value="ko" ${modal.translationTargetLang === "ko" ? "selected" : ""}>한국어 (ko)</option>
             <option value="es" ${modal.translationTargetLang === "es" ? "selected" : ""}>Español (es)</option>
@@ -8139,7 +8139,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <label class="setting-row" for="modal-translation-secondary-lang">
           <span class="setting-label">${tHtml("已是默认语言时互译为（含输入框）")}</span>
           <select id="modal-translation-secondary-lang" class="modal-input setting-select" ${saving ? "disabled" : ""}>
-            <option value="en" ${modal.translationSecondaryLang === "en" ? "selected" : ""}>English (en)</option>
+            <option value="en" ${modal.translationSecondaryLang === "en" ? "selected" : ""}>${tHtml("英语")} (en)</option>
             <option value="zh-CN" ${modal.translationSecondaryLang === "zh-CN" ? "selected" : ""}>简体中文 (zh-CN)</option>
             <option value="ja" ${modal.translationSecondaryLang === "ja" ? "selected" : ""}>日本語 (ja)</option>
             <option value="ko" ${modal.translationSecondaryLang === "ko" ? "selected" : ""}>한국어 (ko)</option>
@@ -10437,7 +10437,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card group-knowledge-modal-card">
-          <div class="modal-title">${tHtml("Prompt 快捷指令模板")}</div>
+          <div class="modal-title">${tHtml("快捷指令模板")}</div>
           <div class="modal-desc">${tHtml("在直聊或群聊输入框键入")} <code>/</code> ${tHtml("即可按指令缩写过滤并一键插入模板内容。")}</div>
           <div class="tpl-list">
             ${
@@ -12116,7 +12116,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
           <button id="open-prompt-templates-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_TEMPLATE}</span>
             <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("Prompt 快捷指令模板")}</span>
+              <span class="me-cell-label">${tHtml("快捷指令模板")}</span>
               <span class="me-cell-sub">${tHtml("在对话输入 / 快速调用常用提示词")}</span>
             </span>
             <span class="me-cell-val">${(state.promptTemplates ?? []).length}</span>
@@ -12167,7 +12167,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-icon">${ICON_GROUP}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("发起多账号群聊")}</span>
-              <span class="me-cell-sub">${tHtml("多模型并行 / 评审 / A2A 接力")}</span>
+              <span class="me-cell-sub">${tHtml("多模型并行 / 评审 / 智能体接力")}</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
@@ -12900,7 +12900,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
         <div id="direct-slash-menu" class="group-mention-menu slash-menu" hidden></div>
         <div class="group-input-row">
           <button id="direct-attach-btn" aria-label="添加本机文件" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>
-          <button id="direct-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("管理 / 插入 Prompt 模板（输入 / 也可呼出）")}">${ICON_TEMPLATE}</button>
+          <button id="direct-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("管理 / 插入提示词模板（输入 / 也可呼出）")}">${ICON_TEMPLATE}</button>
           <button id="direct-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>
           <div class="composer-input-box">
             ${attachTrayHtml}
@@ -14214,7 +14214,7 @@ function formatComposerHintText(
     return t("评审流模式：按成员顺序串行执行（初稿 → 交叉评审 → 综合定稿）；按顺序点选上方成员或在正文按顺序 @ 可自定义先后顺序");
   }
   if (workflowMode === "a2a_relay") {
-    return t("A2A 接力模式：成员回复正文包含 @成员 将自动触发下一跳（上限 {0} 跳）", maxRelayHops);
+    return t("智能体接力模式：成员回复正文包含 @成员 将自动触发下一跳（上限 {0} 跳）", maxRelayHops);
   }
   return t("向全体成员发送（输入 @ 可点名，Enter 发送，Shift+Enter 换行）");
 }
@@ -14437,7 +14437,7 @@ function renderGroupMessagesHtml(
     ? `
       <div class="group-empty-chat">
         <div class="group-empty-title">${tHtml("群聊已就绪")}</div>
-        <div class="group-empty-desc">${tHtml("可在下方切换「并行」「评审流」或「A2A 接力」协作模式；输入 @ 可模糊点名，网页成员将自动绑定独立专属会话。")}</div>
+        <div class="group-empty-desc">${tHtml("可在下方切换「并行」「评审流」或「智能体接力」协作模式；输入 @ 可模糊点名，网页成员将自动绑定独立专属会话。")}</div>
       </div>
     `
     : page.visible === 0
@@ -14710,7 +14710,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         <div class="stage-card">
           <div class="stage-logo-tile group-stage-icon">${ICON_GROUP}</div>
           <div class="placeholder-title">${tHtml("创建你的跨服务 AI 群聊")}</div>
-          <div class="placeholder-desc">${tHtml("支持 Muse / Hark / Cue 网页账号与 OpenAI API / 本地 CLI 混编入群，内置并行、评审流、A2A 接力与独立会话绑定。")}</div>
+          <div class="placeholder-desc">${tHtml("支持 Muse / Hark / Cue 网页账号与 OpenAI API / 本地 CLI 混编入群，内置并行、评审流、智能体接力与独立会话绑定。")}</div>
           <div class="stage-card-actions">
             <button id="stage-create-group-btn" class="btn primary" type="button">${tHtml("+ 创建群聊")}</button>
           </div>
@@ -15209,7 +15209,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           <input id="group-file-input" type="file" multiple hidden />
           <div class="group-input-row">
             <button id="group-attach-btn" aria-label="添加本机文件" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>+</button>
-            <button id="group-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("Prompt 快捷指令模板（输入 / 呼出）")}">${ICON_TEMPLATE}</button>
+            <button id="group-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("快捷指令模板（输入 / 呼出）")}">${ICON_TEMPLATE}</button>
             <button id="group-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>
             <div class="composer-input-box">
               ${

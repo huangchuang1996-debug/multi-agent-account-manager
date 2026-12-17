@@ -1100,6 +1100,23 @@ function renderWorkOrderEditForm(state: ManagerSnapshot, o: WorkOrder): string {
     </div></div>`;
 }
 
+const orderStatusLabels: Record<WorkOrder["status"], string> = {
+  pending: "待处理", in_progress: "进行中", paused: "已暂停", done: "已完成", failed: "失败",
+};
+
+const auditActions = new Map(Object.entries({
+  login: "登录", logout: "退出登录", login_failed: "登录失败", denied: "操作被拒绝",
+  user_created: "创建成员", user_deleted: "删除成员", user_updated: "修改成员",
+  user_disabled: "停用成员", user_enabled: "启用成员", password_reset: "重置密码",
+  positions_changed: "调整岗位", user_sync_pending: "成员待同步", user_synced_to_server: "成员已同步",
+  create_group_chat: "创建群聊", update_group_chat: "修改群聊", delete_group_chat: "删除群聊",
+  send_group_message: "发送群消息", update_app_settings: "修改应用设置",
+  run_registry_tool: "运行工具", update_local_gateway_config: "修改本机网关设置",
+  export_full_backup: "导出完整备份", import_backup: "导入备份",
+  team_mode_enabled: "开启团队模式", team_mode_disabled: "关闭团队模式",
+  team_mode_recovery_disabled: "恢复时关闭团队模式", security_defaults_migration: "更新默认安全设置",
+}));
+
 // ---------------- P12 任务中心（看板） ----------------
 function renderTasks(state: ManagerSnapshot): string {
   const perms = teamPerms(state);
@@ -1243,7 +1260,7 @@ function renderProjects(state: ManagerSnapshot): string {
       ${notes.length ? `<div class="pr-card-list">${notes.map((n) => `<div class="pr-card"><b>${esc(n.title || "未命名笔记")}</b><p>${esc(n.content.slice(0, 120))}</p><small>${fmtDate(n.updatedAtMs)}${n.tags?.length ? ` · ${esc(n.tags.join(" / "))}` : ""}</small></div>`).join("")}</div>`
         : emptyBox("素材库暂无笔记。", `<button class="pr-btn primary" data-desktop-tab="notes" type="button">打开笔记本</button>`)}`;
   } else if (tab === "tasks") {
-    body = orders.length ? `<div class="pr-task-list">${orders.map((o) => `<div class="pr-task-card"><span class="pr-tag">${esc(o.status)}</span><b>${esc(o.title || o.content.slice(0, 40))}</b><p>${esc(o.content.slice(0, 100))}</p><small>${fmtDate(o.updatedAtMs)} ${fmtTime(o.updatedAtMs)}</small></div>`).join("")}</div>`
+    body = orders.length ? `<div class="pr-task-list">${orders.map((o) => `<div class="pr-task-card"><span class="pr-tag">${esc(orderStatusLabels[o.status] ?? "状态待确认")}</span><b>${esc(o.title || o.content.slice(0, 40))}</b><p>${esc(o.content.slice(0, 100))}</p><small>${fmtDate(o.updatedAtMs)} ${fmtTime(o.updatedAtMs)}</small></div>`).join("")}</div>`
       : emptyBox("该项目暂无工单。");
   } else if (tab === "versions") {
     const done = orders.filter((o) => o.status === "done");
@@ -1554,7 +1571,7 @@ function renderTeamMembers(state: ManagerSnapshot): string {
       <div class="pr-table-head pr-audit-head"><span>时间</span><span>账号</span><span>操作</span><span>详情</span></div>
       ${audit.slice(0, 50).map((a) => `<div class="pr-table-row pr-audit-row">
         <span>${fmtDateTime(a.tsMs)}</span><span>${esc(a.username || "—")}</span>
-        <span>${esc(a.action || "—")}</span><span>${esc(a.detail)}</span></div>`).join("")}
+        <span>${esc(auditActions.get(a.action) ?? (a.action || "—"))}</span><span>${esc(a.detail)}</span></div>`).join("")}
     </div>${audit.length > 50 ? `<p class="pr-muted">仅显示最近 50 条，导出 JSON 含全部记录。</p>` : ""}`
     : emptyBox("暂无审计记录。登录、成员变更等操作会记录在这里。")}`;
 }
@@ -1626,20 +1643,20 @@ function renderAgentRegistry(state: ManagerSnapshot): string {
   const preset = prismPage.agentFormPreset;
   const form = canEdit && prismPage.agentFormOpen ? `
     <section class="pr-card pr-team-form" data-pr-agent-form="1">
-      <h3>${preset === "dot" ? "添加 Dot 账号" : preset === "codex_cli" ? "添加 Codex 账号" : "添加自定义 API / CLI 智能体"}</h3>
+      <h3>${preset === "dot" ? "添加 Dot 账号" : preset === "codex_cli" ? "添加 Codex 账号" : "添加接口或命令行智能体"}</h3>
       <p class="pr-muted">模板不带密钥，连接信息由你填写；凭据只存本机 externalAgents 存储。同步导出为口令加密密文（非明文），但 externalAgents 是否被打包前端不可见，以后端为准，请勿把备份口令外泄。</p>
       <div class="pr-form-grid">
         <label class="pr-field"><span>名称</span><input class="pr-input" data-agent-name="1" maxlength="40"
           value="${preset === "dot" ? "Dot" : preset === "codex_cli" ? "Codex-CLI" : ""}" placeholder="如 Dot-号1" /></label>
         <label class="pr-field"><span>类型</span><select class="pr-input" data-agent-kind="1">
           <option value="openai_api" ${preset === "codex_cli" ? "" : "selected"}>OpenAI 兼容 API</option>
-          <option value="local_cli" ${preset === "codex_cli" ? "selected" : ""}>本地 CLI</option></select></label>
+          <option value="local_cli" ${preset === "codex_cli" ? "selected" : ""}>本地命令行</option></select></label>
         <label class="pr-field"><span>Base URL（API）</span><input class="pr-input" data-agent-base="1" placeholder="https://…/v1" /></label>
         <label class="pr-field"><span>API Key（API）</span><input class="pr-input" data-agent-key="1" type="password" autocomplete="off" placeholder="只存本机" /></label>
         <label class="pr-field"><span>模型（API）</span><input class="pr-input" data-agent-model="1" placeholder="模型名" /></label>
-        <label class="pr-field"><span>命令（CLI）</span><input class="pr-input" data-agent-command="1"
+        <label class="pr-field"><span>命令行程序</span><input class="pr-input" data-agent-command="1"
           value="${preset === "codex_cli" ? "codex" : ""}" placeholder="如 codex / dot" /></label>
-        <label class="pr-field"><span>参数（CLI，空格分隔）</span><input class="pr-input" data-agent-args="1"
+        <label class="pr-field"><span>命令行参数（空格分隔）</span><input class="pr-input" data-agent-args="1"
           value="${preset === "codex_cli" ? "exec {prompt}" : ""}" placeholder="exec {prompt}" /></label>
       </div>
       ${prismPage.agentTestResult ? `<p class="pr-muted">${esc(prismPage.agentTestResult)}</p>` : ""}
@@ -1657,7 +1674,7 @@ function renderAgentRegistry(state: ManagerSnapshot): string {
     <button class="pr-btn primary" data-desktop-tab="contacts" type="button">＋ 新增 Muse / Dot 登录</button>
     <button class="pr-btn ghost" data-pr-agent-add="dot" type="button">添加 Dot 账号（模板）</button>
     <button class="pr-btn ghost" data-pr-agent-add="codex_cli" type="button">添加 Codex 账号（模板）</button>
-    <button class="pr-btn ghost" data-pr-agent-add="custom" type="button">添加自定义 API/CLI</button>
+    <button class="pr-btn ghost" data-pr-agent-add="custom" type="button">添加自定义接口或命令</button>
     ${["muse", "dot"].map((pid) => state.accounts.some((a) => a.providerId === pid)
       ? `<button class="pr-btn ghost" data-pr-agent-smart-switch="${pid}" type="button">${pid === "muse" ? "Muse" : "Dot"} 智能切号</button>` : "").join("")}
   </div>` : ""}
@@ -1667,7 +1684,7 @@ function renderAgentRegistry(state: ManagerSnapshot): string {
   ${groupCard("codex", `<div class="pr-project-grid">${extByGroup("codex")}</div>`, "")}
   ${groupCard("custom", `<div class="pr-project-grid">${byGroup("custom")}${extByGroup("custom")}</div>`, "")}
   ${groupCard("mcp", mcpTools.length ? `<div class="pr-card-list">${mcpTools.map((t) => `
-      <div class="pr-card"><b>${esc(t.name)}</b><span class="pr-agent-tag">${esc(t.kind)}</span>
+      <div class="pr-card"><b>${esc(t.name)}</b><span class="pr-agent-tag">${esc(t.kind === "mcp_stdio" ? "本地工具" : t.kind === "mcp_http" ? "网络工具" : "命令行工具")}</span>
       <p class="pr-muted">${esc(t.command || t.url || "未填命令/地址")}${t.enabled ? "" : " · 已停用"}</p>
       <button class="pr-mini" data-prism-brain="tools" type="button">在工具注册表管理</button></div>`).join("")}</div>` : "", "")}
   `;
@@ -1694,7 +1711,7 @@ function renderQuotaCost(state: ManagerSnapshot): string {
     <p class="pr-muted">用量根据本机工单和群消息估算。剩余额度低于或等于 15% 时预警。</p>
     ${rows || emptyBox("暂无账号。")}
     <div class="pr-section-head"><h2>切号记录</h2><span class="pr-count-badge">${audit.length}</span></div>
-    ${audit.length ? audit.slice(0, 20).map((a) => `<div class="pr-todo-row"><small>${fmtDateTime(a.tsMs)}</small><span class="pr-todo-title">${esc(a.action)} ${esc(a.detail)}</span><small>${esc(a.username)}</small></div>`).join("")
+    ${audit.length ? audit.slice(0, 20).map((a) => `<div class="pr-todo-row"><small>${fmtDateTime(a.tsMs)}</small><span class="pr-todo-title">${esc(auditActions.get(a.action) ?? a.action)} ${esc(a.detail)}</span><small>${esc(a.username)}</small></div>`).join("")
       : emptyBox("审计中暂无切号记录（后端未记录 switch 时此处为空，不编造）。")}`;
 }
 
@@ -1742,7 +1759,7 @@ function renderOps(state: ManagerSnapshot): string {
   const orders = state.workOrders ?? [];
   const accounts = state.accounts;
   const head = `${pageHead("运营中心", `${perms.canAdmin ? `<button class="pr-btn ghost" data-desktop-tab="contacts" type="button">成员与账号</button>` : ""}
-    <button class="pr-btn ghost" data-prism-brain="tools" type="button">MCP/CLI 工具</button>
+    <button class="pr-btn ghost" data-prism-brain="tools" type="button">已接入工具</button>
     ${perms.canAdmin ? `<button class="pr-btn primary" data-prism-brain="gateway" type="button">网关与自配模型</button>` : ""}`)}
     ${subTabs([["overview", "运营概览"], ["agents", "智能体账号"], ["quota", "额度成本"], ["accounts", "账号总览"], ["schedule", "分发排期"], ["receipt", "发布回执"], ["inbox", "互动收件箱"], ["review", "作品复盘"], ["topics", "选题与对标"], ["system", "系统"],
       ...(perms.canAdmin ? [["team", "团队成员"] as [string, string]] : [])], tab, "prism-ops-tab")}`;
@@ -1773,16 +1790,16 @@ function renderOps(state: ManagerSnapshot): string {
           <button class="pr-btn ghost" data-desktop-tab="contacts" type="button">智能切号与账号管理</button>` : ""}
         </section>
         <section class="pr-card"><h3>待跟进</h3>
-          ${openOrders(state).slice(0, 5).map((o) => `<div class="pr-todo-row"><span class="pr-tag">${esc(o.status)}</span><span class="pr-todo-title">${esc(o.title || o.content.slice(0, 32))}</span><small>${relTime(o.updatedAtMs)}</small></div>`).join("") || emptyBox("暂无待跟进工单。")}
+          ${openOrders(state).slice(0, 5).map((o) => `<div class="pr-todo-row"><span class="pr-tag">${esc(orderStatusLabels[o.status] ?? "状态待确认")}</span><span class="pr-todo-title">${esc(o.title || o.content.slice(0, 32))}</span><small>${relTime(o.updatedAtMs)}</small></div>`).join("") || emptyBox("暂无待跟进工单。")}
         </section>
       </div>
       <h2 class="pr-h2">工具与网关</h2>
-      <div class="pr-two-cols"><section class="pr-card"><h3>MCP/CLI 工具注册表</h3>${renderToolRegistryTab(state)}</section>
+      <div class="pr-two-cols"><section class="pr-card"><h3>工具注册表</h3>${renderToolRegistryTab(state)}</section>
       ${perms.canAdmin ? `<section class="pr-card"><h3>网关上游（自配模型）</h3>${renderGatewayUpstreams(state)}</section>` : ""}</div>`;
   } else if (tab === "accounts") {
     body = `<h2 class="pr-h2">我的账号 <span class="pr-count-badge">${accounts.length}</span></h2>
       ${accounts.length ? `<div class="pr-project-grid">${accounts.map((a) => `
-        <div class="pr-card"><b>${esc(a.alias)}</b><p class="pr-muted">${esc(a.providerId)} · ${esc(a.authState)}</p>
+        <div class="pr-card"><b>${esc(a.alias)}</b><p class="pr-muted">${esc(agentAccountTag(state, a))} · ${a.authState === "authenticated" ? "已登录" : a.authState === "logged_out" ? "未登录" : "登录状态待确认"}</p>
         <div class="pr-stat-inline"><span>额度</span><b>${esc(prismQuota(a).label)}</b></div>
         <small>${esc(a.quotaText ?? "平台指标未接入，不显示示例数据")}</small></div>`).join("")}</div>`
         : emptyBox("暂无账号。平台运营指标尚未接入，接入后按原周期展示。", perms.canAdmin ? `<button class="pr-btn primary" data-desktop-tab="contacts" type="button">管理账号</button>` : "")}
@@ -1790,12 +1807,12 @@ function renderOps(state: ManagerSnapshot): string {
   } else if (tab === "schedule") {
     const upcoming = openOrders(state).sort((a, b) => a.updatedAtMs - b.updatedAtMs);
     body = `<div class="pr-two-cols"><section class="pr-card"><h3>发布顺序（工单排期）</h3>
-      ${upcoming.length ? upcoming.map((o) => `<div class="pr-todo-row"><small>${fmtDate(o.updatedAtMs)} ${fmtTime(o.updatedAtMs)}</small><span class="pr-todo-title">${esc(o.title || o.content.slice(0, 32))}</span><span class="pr-tag">${esc(o.status)}</span></div>`).join("") : emptyBox("暂无排期工单。")}
+      ${upcoming.length ? upcoming.map((o) => `<div class="pr-todo-row"><small>${fmtDate(o.updatedAtMs)} ${fmtTime(o.updatedAtMs)}</small><span class="pr-todo-title">${esc(o.title || o.content.slice(0, 32))}</span><span class="pr-tag">${esc(orderStatusLabels[o.status] ?? "状态待确认")}</span></div>`).join("") : emptyBox("暂无排期工单。")}
       </section><aside class="pr-card"><h3>人工发布包</h3><p class="pr-muted">平台自动发布未接入：请在对应平台手动发布，再回登记原帖链接。</p>
       <button class="pr-btn ghost full" data-desktop-tab="prism-calendar" type="button">运营日历</button></aside></div>`;
   } else if (tab === "receipt") {
     const done = orders.filter((o) => o.status === "done");
-    body = `<h2 class="pr-h2">核对发布记录</h2>${done.length ? `<div class="pr-card-list">${done.map((o) => `<div class="pr-card"><b>${esc(o.title || o.content.slice(0, 40))}</b><p>${esc(o.content.slice(0, 100))}</p><small>完成 ${fmtDate(o.updatedAtMs)} ${fmtTime(o.updatedAtMs)} · 原帖 ID 待人工登记</small></div>`).join("")}</div>`
+    body = `<h2 class="pr-h2">核对发布记录</h2>${done.length ? `<div class="pr-card-list">${done.map((o) => `<div class="pr-card"><b>${esc(o.title || o.content.slice(0, 40))}</b><p>${esc(o.content.slice(0, 100))}</p><small>完成 ${fmtDate(o.updatedAtMs)} ${fmtTime(o.updatedAtMs)} · 原帖编号待人工登记</small></div>`).join("")}</div>`
       : emptyBox("暂无已完成发布记录。原帖核验需人工登记，不自动抓取平台数据。")}`;
   } else if (tab === "inbox") {
     const msgs = sortedGroups(state).flatMap((g) => g.messages.slice(-2).map((m) => ({ g, m }))).slice(0, 8);
@@ -1825,7 +1842,7 @@ function renderMarketing(state: ManagerSnapshot): string {
   const channelRows = [["小红书", "图文笔记与收藏", memberForPosition(state, "xhs")?.name ?? "阿禾"], ["抖音", "短视频与主页访问", memberForPosition(state, "film")?.name ?? "江屿"], ["老客社群", "试吃/活动邀约", memberForPosition(state, "growth")?.name ?? "陆遥"]]
     .map(([c, d, who]) => `
           <div class="pr-todo-row"><span class="pr-tag">${esc(c)}</span><span class="pr-todo-title">${esc(d)}</span>${avatar(who, "sm")}<small>${esc(who)}</small></div>`).join("");
-  const orderRows = orders.length ? orders.map((o) => `<div class="pr-todo-row"><span class="pr-tag">${esc(o.status)}</span><span class="pr-todo-title">${esc(o.title || o.content.slice(0, 32))}</span><small>${relTime(o.updatedAtMs)}</small></div>`).join("") : emptyBox("暂无营销工单，去工作台派活。");
+  const orderRows = orders.length ? orders.map((o) => `<div class="pr-todo-row"><span class="pr-tag">${esc(orderStatusLabels[o.status] ?? "状态待确认")}</span><span class="pr-todo-title">${esc(o.title || o.content.slice(0, 32))}</span><small>${relTime(o.updatedAtMs)}</small></div>`).join("") : emptyBox("暂无营销工单，去工作台派活。");
   const notes = state.notes ?? [];
   let body = "";
   if (tab === "audience") {
@@ -1913,8 +1930,8 @@ function renderCreative(state: ManagerSnapshot): string {
   // 剪辑不做内置页：剪映 MCP / 即梦 CLI / LibTV 经工具注册表接入。
   const entries: Array<[string, string, string]> = [
     [`data-prism-creative-view="note"`, "图文笔记", "编排图片和正文，预览手机效果（脚本/分镜/视觉稿先记为笔记）"],
-    [`data-prism-brain="tools"`, "工具 · MCP / CLI", "剪映 MCP、即梦 CLI、LibTV 在注册表测试运行与编辑"],
-    [`data-prism-brain="tools"`, "动效演示", "经 MCP / CLI 工具生成转场与演示片段"],
+    [`data-prism-brain="tools"`, "创作工具", "在工具注册表中测试或编辑剪映、即梦和 LibTV"],
+    [`data-prism-brain="tools"`, "动效演示", "用已接入的工具生成转场与演示片段"],
   ];
   const notes = state.notes ?? [];
   const shownEntries = entries; // 工具入口全员可见，条目按岗位过滤、编辑限管理员
@@ -3799,7 +3816,7 @@ args: get("[data-agent-args]")? get("[data-agent-args]").split(/\s+/): [],
 document.querySelector("[data-pr-agent-test-form]")?.addEventListener("click", async () => {
 const f = readAgentForm();
 if (f.kind!== "openai_api") {
-prismPage.agentTestResult = "CLI 类无法在此测试，保存后在成员派活时验证。";
+prismPage.agentTestResult = "命令行工具无法在此测试，保存后在成员派活时验证。";
 ctx.rerender();
 return;
 }
@@ -3823,7 +3840,7 @@ ctx.rerender();
 return;
 }
 if (f.kind === "local_cli" &&!f.command) {
-prismPage.agentNotice = "CLI 类请填命令。";
+prismPage.agentNotice = "请填写要执行的命令。";
 ctx.rerender();
 return;
 }

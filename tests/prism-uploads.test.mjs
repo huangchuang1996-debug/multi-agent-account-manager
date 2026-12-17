@@ -118,3 +118,16 @@ test("preview counts distinct logins and preserves a chosen director after picki
   assert.equal(group.members.length,3);
   assert.equal(calls.find(([cmd])=>cmd==="update_group_workflow")[1].commander.uuid,"5");
 });
+test("operations and marketing show Simplified Chinese account and task states",()=>{
+  const {s}=harness();
+  s.workOrders=[{id:"draft",status:"in_progress",title:"核对资料",content:"准备材料",updatedAtMs:1}];
+  p.prismPage.opsTab="schedule";
+  const schedule=p.renderPrismPage(s,"prism-ops");
+  assert.match(schedule,/进行中/);
+  assert.doesNotMatch(schedule,/>in_progress</);
+  p.prismPage.opsTab="accounts";
+  const accounts=p.renderPrismPage(s,"prism-ops");
+  assert.match(accounts,/已登录/);
+  assert.doesNotMatch(accounts,/>[^<]*authenticated</);
+  p.prismPage.opsTab="overview";
+});

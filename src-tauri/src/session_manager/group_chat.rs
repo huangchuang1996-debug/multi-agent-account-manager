@@ -4439,8 +4439,17 @@ impl SessionManager {
       None
     };
 
+    let mut language_sections = Vec::new();
+    if !self.ui_english.load(Ordering::Relaxed) && group.shared_context.lines()
+      .any(|line| line.trim() == "[prism-auto-team-protocol v1]")
+    {
+      language_sections.push(
+        "任务标题、摘要、分工、进展、交接和回复默认使用简体中文。保留专名、文件名、代码和系统标记原文。用户另有语言要求时按要求交付。".to_string(),
+      );
+    }
+
     if is_webview_parallel {
-      let mut sys_sections: Vec<String> = Vec::new();
+      let mut sys_sections = language_sections;
       if needs_full_sync {
         if group.cross_member_context && group.members.len() > 1 {
           let mut seen_peers: HashSet<AccountKey> = HashSet::new();
@@ -4647,7 +4656,7 @@ impl SessionManager {
     let is_commander_stage =
       group.workflow_mode == GroupWorkflowMode::Commander && stage_clean.is_some();
 
-    let mut sys_sections: Vec<String> = Vec::new();
+    let mut sys_sections = language_sections;
     if needs_full_sync {
       if let Some(role) = my_role {
         if is_commander_stage && is_hark {

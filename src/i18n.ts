@@ -11,7 +11,7 @@ function loadLanguage(): AppLanguage {
     if (saved === "zh-CN" || saved === "en") return saved;
   } catch {
   }
-  return /^zh(?:-|$)/i.test(navigator.language) ? "zh-CN" : "en";
+  return "zh-CN";
 }
 
 let language = loadLanguage();
