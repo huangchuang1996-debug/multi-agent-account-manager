@@ -223,6 +223,26 @@ fn muse_creds_cache_key(cookie_header: &str, proxy_url: Option<&url::Url>) -> St
   digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+// The raw websocket TCP transport does not inherit reqwest's proxy rules.
+// Match only the origin, before any per-request parameters are attached.
+fn muse_ws_route(
+  account: Option<&url::Url>,
+  gateway: &url::Url,
+  system: impl FnOnce() -> hyper_util::client::proxy::matcher::Matcher,
+) -> Result<Option<url::Url>, &'static str> {
+  if let Some(proxy) = account {
+    return Ok(Some(proxy.clone()));
+  }
+  let scheme = match gateway.scheme() {
+    "wss" => "https",
+    "ws" => "http",
+    _ => return Err("Muse 网关协议无效"),
+  };
+  let host = gateway.host_str().ok_or("Muse 网关缺少主机名")?;
+  let port = gateway.port_or_known_default().ok_or("Muse 网关缺少端口")?;
+  crate::protocol_client::matched_proxy(&system(), &format!("{scheme}://{host}:{port}/"))
+}
+
 pub fn resolve_noise_ws_url(gateway_url: &str) -> url::Url {
   let trimmed = gateway_url.trim();
   if !trimmed.is_empty() {
@@ -2289,6 +2309,10 @@ async fn connect_muse_noise(
       continue;
     };
     let ws_port = ws_url.port_or_known_default().unwrap_or(443);
+    let route = match muse_ws_route(proxy_url, &ws_url, hyper_util::client::proxy::matcher::Matcher::from_system) {
+      Ok(route) => route,
+      Err(reason) => return ProtocolOutcome::FallbackWebView(reason.to_string()),
+    };
     {
       let mut q = ws_url.query_pairs_mut();
       q.append_pair("vm_id", &creds.vm_id);
@@ -2300,7 +2324,7 @@ async fn connect_muse_noise(
       q.append_pair("request_id", &request_id);
     }
 
-    let tcp_stream = match crate::proxy_bridge::connect_proxied_tcp(proxy_url, &ws_host, ws_port).await {
+    let tcp_stream = match crate::proxy_bridge::connect_proxied_tcp(route.as_ref(), &ws_host, ws_port).await {
       Ok(s) => s,
       Err(e) => {
         last_ws_err = Some(format!("Muse Noise 代理隧道建立失败: {e}"));
@@ -5945,6 +5969,41 @@ where
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn muse_ws_route_respects_system_bypass_and_account_priority() {
+    use hyper_util::client::proxy::matcher::Matcher;
+    let system = || Matcher::builder()
+      .http("http://127.0.0.1:8080")
+      .https("http://127.0.0.1:8443")
+      .no("bypass.example")
+      .build();
+    let wss = url::Url::parse("wss://gateway.example:9443/path?unused=value").unwrap();
+    let ws = url::Url::parse("ws://gateway.example/").unwrap();
+    let skip = url::Url::parse("wss://bypass.example/").unwrap();
+    assert_eq!(muse_ws_route(None, &wss, system).unwrap().unwrap().port(), Some(8443));
+    assert_eq!(muse_ws_route(None, &ws, system).unwrap().unwrap().port(), Some(8080));
+    assert_eq!(muse_ws_route(None, &skip, system).unwrap(), None);
+    assert_eq!(muse_ws_route(None, &wss, || Matcher::builder().build()).unwrap(), None);
+    let fixed = url::Url::parse("socks5://localhost:1080").unwrap();
+    assert_eq!(muse_ws_route(Some(&fixed), &wss, || panic!()).unwrap(), Some(fixed));
+  }
+
+  // Opt-in diagnostic. Verify the public gateway certificate without a login
+  // or a message, and never print the user's network configuration.
+  #[cfg(desktop)]
+  #[tokio::test]
+  #[ignore = "requires live network access to the public Muse gateway"]
+  async fn muse_ws_route_live_tls() {
+    let url = url::Url::parse(DEFAULT_MUSE_NOISE_WS).unwrap();
+    let host = url.host_str().unwrap();
+    let route = muse_ws_route(None, &url, hyper_util::client::proxy::matcher::Matcher::from_system).unwrap();
+    let stream = crate::proxy_bridge::connect_proxied_tcp(route.as_ref(), host, 443).await.unwrap();
+    let tls = tokio_native_tls::TlsConnector::from(native_tls::TlsConnector::new().unwrap());
+    tokio::time::timeout(Duration::from_secs(12), tls.connect(host, stream))
+      .await.unwrap().unwrap();
+    println!("Verified public TLS handshake, system proxy selected = {}", route.is_some());
+  }
 
   #[test]
   fn pb_codec_roundtrip_and_noise_pattern_valid() {

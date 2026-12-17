@@ -573,6 +573,31 @@ pub fn is_provider_first_party_media_url(
     .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
+// No match permits a direct connection. A broken matched route must fail
+// instead of silently changing the network used by the account.
+pub(crate) fn matched_proxy(
+  matcher: &hyper_util::client::proxy::matcher::Matcher,
+  destination: &str,
+) -> Result<Option<url::Url>, &'static str> {
+  let dst = destination.parse().map_err(|_| "无效的网络目标")?;
+  let Some(proxy) = matcher.intercept(&dst) else {
+    return Ok(None);
+  };
+  let mut upstream = url::Url::parse(&proxy.uri().to_string()).map_err(|_| "系统代理地址无效")?;
+  if !matches!(upstream.scheme(), "http" | "https" | "socks5" | "socks5h") {
+    return Err("系统代理协议不受支持");
+  }
+  let basic = proxy.basic_auth().and_then(|value| {
+    let encoded = value.to_str().ok()?.strip_prefix("Basic ")?;
+    String::from_utf8(base64::engine::general_purpose::STANDARD.decode(encoded).ok()?).ok()
+  });
+  if let Some((username, password)) = proxy.raw_auth().or_else(|| basic.as_deref()?.split_once(':')) {
+    upstream.set_username(username).map_err(|_| "系统代理配置无效")?;
+    upstream.set_password(Some(password)).map_err(|_| "系统代理配置无效")?;
+  }
+  Ok(Some(upstream))
+}
+
 pub async fn fetch_media_response(
   proxy_url: Option<&url::Url>,
   provider_id: &crate::providers::ProviderId,
@@ -599,22 +624,9 @@ pub async fn fetch_media_response(
       .user_agent(CHROME_UA)
       .connect_timeout(Duration::from_secs(10))
       .timeout(deadline.checked_duration_since(tokio::time::Instant::now())?);
-    let matched = system_proxy.as_ref().and_then(|matcher| {
-      matcher.intercept(&url.as_str().parse().ok()?)
-    });
-    let system_url = if let Some(proxy) = matched {
-      let mut upstream = url::Url::parse(&proxy.uri().to_string()).ok()?;
-      let basic = proxy.basic_auth().and_then(|value| {
-        let encoded = value.to_str().ok()?.strip_prefix("Basic ")?;
-        String::from_utf8(base64::engine::general_purpose::STANDARD.decode(encoded).ok()?).ok()
-      });
-      if let Some((username, password)) = proxy.raw_auth().or_else(|| basic.as_deref()?.split_once(':')) {
-        upstream.set_username(username).ok()?;
-        upstream.set_password(Some(password)).ok()?;
-      }
-      Some(upstream)
-    } else {
-      None
+    let system_url = match system_proxy.as_ref() {
+      Some(matcher) => matched_proxy(matcher, url.as_str()).ok()?,
+      None => None,
     };
     if let Some(upstream) = proxy_url.or(system_url.as_ref()) {
       let proxy = crate::proxy_bridge::resolve_media_http_proxy(upstream).ok()?;
