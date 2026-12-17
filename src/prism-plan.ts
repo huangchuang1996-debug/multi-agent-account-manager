@@ -66,12 +66,13 @@ export function planRows(state: ManagerSnapshot, now: number): PlanRow[] {
     const schedule = manual ? t : t.schedule;
     const dueAtMs = schedule?.dueAtMs || 0;
     const status = manual ? (t.done ? "done" : "pending") : t.status;
+    const cycle = !manual && t.workflowMode==="decision" ? state.decisions?.find(r=>"cycle-"+r.id===t.id)?.cycle : undefined;
     const pid = manual ? t.positionId : t.position;
     return {
       id: t.id, title: t.title || (manual ? "" : t.content.slice(0,60)), manual, status,
       project: manual ? "personal" : t.groupId ? "g:"+t.groupId : "direct",
       projectName: manual ? (state.settings.teamModeEnabled ? "工作台待办" : "个人待办") : t.groupId ? groups.get(t.groupId) || "原项目" : "单聊任务",
-      owner: pid ? teamPositionName(state,pid) : manual ? (state.settings.teamModeEnabled ? "共享待办" : "本人") : "未分配",
+      owner: cycle ? (cycle.phase==="reviewing" ? cycle.reviewerLabel : cycle.executorLabel) : pid ? teamPositionName(state,pid) : manual ? (state.settings.teamModeEnabled ? "共享待办" : "本人") : "未分配",
       startAtMs: schedule?.startAtMs || 0, dueAtMs, priority: schedule?.priority ?? null,
       overdue: status !== "done" && !!dueAtMs && dueAtMs < now, updated: t.updatedAtMs,
     };
@@ -125,7 +126,7 @@ export function renderPlan(state: ManagerSnapshot, rows: PlanRow[], f: PlanFilte
   const metrics = [["","全部任务"],["in_progress","进行中"],["done","已完成"],["unscheduled","待排期"],["late","已逾期"]];
   const bars = list.slice(0,f.limit).map((r,i) => {
     const span = rangeFor(r.startAtMs,r.dueAtMs,from,f.days);
-    const edit = write ? `data-pr-${r.manual ? "todo" : "wo"}-edit="${esc(r.id)}"` : "disabled";
+    const edit = write && !r.id.startsWith("cycle-") ? `data-pr-${r.manual ? "todo" : "wo"}-edit="${esc(r.id)}"` : "disabled";
     const attr = `title="${esc(r.title)} · ${span?.label || (r.status==="done" ? "未设日期" : "待排期")}"${write ? ' aria-label="编辑 '+esc(r.title)+'"' : ""}`;
     const bar = !span
       ? `<button class="pp-unset" ${edit}>${r.status==="done" ? "未设日期" : write ? "＋ 设置排期" : "待排期"}</button>`

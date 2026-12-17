@@ -1,19 +1,20 @@
+import { bindCycles, clearPlans, planForm, readPlan, tracking } from "./prism-cycle";
 import type { DecisionRecord, DecisionResult, ManagerSnapshot } from "./types";
 import type { PrismUiCtx } from "./prism-ui";
 import { prismEsc as esc, snapshotInvoke, teamGate } from "./prism-team";
 
 const labels: Record<DecisionResult,string> = {
-  adopt:"已采纳 · 尚未执行", revise:"已退回补充", reject:"不采纳", hold:"暂缓", reopen:"待拍板",
+  adopt:"已采纳", revise:"已退回补充", reject:"不采纳", hold:"暂缓", reopen:"待拍板",
 };
 const scopes: Record<string,string> = {
   "prism-home":"综合", "prism-ops":"运营", "prism-marketing":"营销", "prism-creative":"创作",
   "prism-projects":"项目", "prism-tasks":"任务", "prism-calendar":"排期", "prism-knowledge":"研究",
 };
 function session() {
-  return { expanded:false, form:false, history:false, all:false, area:"", fields:new Map<string,string>(), notes:new Map<string,string>() };
+  return { expanded:false, cycles:false, form:false, history:false, all:false, area:"", fields:new Map<string,string>(), notes:new Map<string,string>() };
 }
 let ui = session();
-export function resetDecisions() { ui = session(); }
+export function resetDecisions() { clearPlans(); ui = session(); }
 export function openPendingDecisions() {
   ui.history=false;
   ui.expanded=true;
@@ -55,9 +56,11 @@ export function renderDecisions(state: ManagerSnapshot, tab: string, groupId?: s
       <dt>影响</dt><dd>${esc(b.impact || "暂未提供")}</dd></dl>
       <div class="pd-question">${esc(b.question)}</div>
       ${recent?.note?`<p>处理意见 · ${esc(recent.note)}</p>`:""}${history}
-      ${gate.canAdmin ? `<div class="pd-actions">
+      ${gate.canAdmin && open ? planForm(state,r) : ""}
+      ${recent?.result==="adopt"&&!r.cycle?'<p class="pr-muted">历史决定，未自动派单。</p>':""}
+      ${gate.canAdmin && !r.cycle ? `<div class="pd-actions">
         ${open?`<input class="pr-input" aria-label="处理意见" data-decision-note maxlength="500" placeholder="处理意见，退回补充时必填" value="${esc(ui.notes.get(r.id)??"")}">
-        <button class="pr-btn primary" data-decide="adopt">采纳</button>
+        <button class="pr-btn primary" data-decide="adopt">采纳并派单</button>
         <button class="pr-btn ghost" data-decide="revise">退回补充</button>
         ${recent?.result==="hold"?"":'<button class="pr-btn ghost" data-decide="hold">暂缓</button>'}
         <button class="pr-link" data-decide="reject">不采纳</button>` : '<button class="pr-link" data-decide="reopen">重新待拍板</button>'}
@@ -68,19 +71,22 @@ export function renderDecisions(state: ManagerSnapshot, tab: string, groupId?: s
     <div class="pd-head"><h2>${gate.canAdmin?"待我拍板":"待主理人拍板"}</h2><span class="pr-count-badge">${pending.length}</span>
       <span class="pr-spacer"></span>
       ${!home && pending.length ? `<button class="pr-link" data-decision-view="expand">${ui.expanded?"收起":"展开方案"}</button>` : ""}
+      ${!home && !pending.length && records.some(r=>r.cycle) ? `<button class="pr-link" data-decision-view="expand">${ui.expanded?"收起":"执行跟踪"}</button>` : ""}
       <button class="pr-link" data-decision-view="history">${ui.history?"返回待拍板":"决策记录（"+closed.length+"）"}</button>
       ${gate.canWrite?`<button class="pr-btn ghost" data-decision-view="new" data-area="${scopes[tab]}">＋ 提报方案</button>`:""}
     </div>
     ${form}
-    ${!home && !ui.expanded && !ui.history ? "" : cards ? `<p class="pr-muted">仅记录决定，不会自动投放、调价、发布或发消息。</p>${cards}` :
+    ${!home && !ui.expanded && !ui.history ? "" : cards ? `<p class="pr-muted">采纳后将方案和意见发到所选项目群，指定成员执行。取得凭证后开始计时，到期自动复盘。</p>${cards}` :
     `<p class="pr-muted">${ui.history?"还没有已处理的方案。":"暂无需要拍板的方案。完成分析并提出具体调整后，在这里确认。"}</p>`}
     ${cards && selected.length>3 ? `<button class="pr-link" data-decision-view="more">${ui.all?"收起":"查看全部 "+selected.length+" 项"}</button>` : ""}
+    ${home || ui.expanded || ui.history ? tracking(state,records,gate.canAdmin,ui.cycles) : ""}
   </section>`;
 }
 
 export function bindDecisions(ctx: PrismUiCtx) {
   const root = document.querySelector<HTMLElement>(".pd");
   if (!root) return;
+  bindCycles(root,ctx);
   const scope=ui;
   const refresh = () => { ctx.rerender(); };
   root.querySelectorAll<HTMLInputElement>("[data-brief]").forEach(el=>el.oninput=()=>scope.fields.set(el.dataset.brief!,el.value));
@@ -92,6 +98,7 @@ export function bindDecisions(ctx: PrismUiCtx) {
     switch(el.dataset.decisionView){
       case "expand": ui.expanded=!ui.expanded; ui.history=false; break;
       case "history": ui.history=!ui.history; ui.all=false; break;
+      case "cycles": ui.cycles=!ui.cycles; break;
       case "more": ui.all=!ui.all; break;
       case "new": ui.form=true; ui.area=el.dataset.area!; ui.history=false; break;
       case "cancel": ui.fields.clear(); ui.form=false; break;
@@ -110,10 +117,11 @@ export function bindDecisions(ctx: PrismUiCtx) {
         const id=card.dataset.decisionId!;
         const note=card.querySelector<HTMLInputElement>("[data-decision-note]")?.value.trim()||"";
         if (btn.dataset.decide==="revise" && !note) {ctx.notice("请写明需要补充什么");return;}
-        await snapshotInvoke(ctx,"resolve_prism_decision",{id,revision:Number(card.dataset.revision),result:btn.dataset.decide,note});
+        const plan=btn.dataset.decide==="adopt"?readPlan(state,id,card):null;
+        await snapshotInvoke(ctx,"resolve_prism_decision",{id,revision:Number(card.dataset.revision),result:btn.dataset.decide,note,plan});
         if (scope!==ui) return;
         ui.notes.delete(id);
-        ctx.notice("已记录决定，未执行或外发");
+        ctx.notice(plan?"已建立跟踪工单，等待执行回执":"已记录决定，未派单");
       } else {
         const values = new Map(ui.fields);
         root.querySelectorAll<HTMLInputElement>("[data-brief]").forEach(el=>values.set(el.dataset.brief!,el.value));

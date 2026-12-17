@@ -890,7 +890,7 @@ function planFields(task?: WorkOrder["schedule"] | HomeTodo) {
 }
 
 function needsAttention(o: WorkOrder, perms: TeamPerms, now: number) {
-  if (o.status === "done") return false;
+  if (o.workflowMode === "decision" || o.status === "done") return false;
   const assigned = !!o.position && perms.positions.includes(o.position);
   return assigned || o.status === "failed" || o.status === "paused" ||
     (o.status === "in_progress" && perms.canApprove) || (!!o.schedule?.dueAtMs && o.schedule.dueAtMs < now);
@@ -1172,8 +1172,8 @@ function renderTasks(state: ManagerSnapshot): string {
   const groupName = (o: WorkOrder) => o.groupId ? state.groupChats.find((g) => g.id === o.groupId)?.name ?? "群聊" : "单聊";
   const card = (o: WorkOrder) => `
     <div class="pr-task-card pr-hover-row">
-      <span class="pr-tag">${esc(groupName(o))}</span>
-      ${perms.canWrite ? `<span class="pr-row-ops pr-task-card-ops">
+      <span class="pr-tag">${esc(groupName(o))}</span>${o.workflowMode==="decision"?'<span class="pr-tag">执行跟踪</span>':""}
+      ${perms.canWrite && o.workflowMode !== "decision" ? `<span class="pr-row-ops pr-task-card-ops">
         <button class="pr-hover-btn" data-pr-wo-edit="${esc(o.id)}" title="编辑工单" type="button">✎</button>
         <button class="pr-hover-btn danger" data-pr-wo-delete="${esc(o.id)}" title="删除工单" type="button">×</button>
       </span>` : ""}
@@ -1181,7 +1181,7 @@ function renderTasks(state: ManagerSnapshot): string {
       <b>${esc(o.title || o.content.slice(0, 40))}</b>
       <p>${esc(o.content.slice(0, 80))}</p>
       <div class="pr-task-meta"><small>${fmtDate(o.updatedAtMs)} ${fmtTime(o.updatedAtMs)}${o.status === "paused" ? " · 已暂停" : ""}${o.lastError ? ` · ${esc(o.lastError)}` : ""}</small>
-      ${perms.canWrite ? `<span class="pr-task-ops">
+      ${perms.canWrite && o.workflowMode !== "decision" ? `<span class="pr-task-ops">
         ${o.status === "in_progress" || o.status === "pending" ? `<button class="pr-mini" data-prism-wo-status="paused" data-prism-wo-id="${esc(o.id)}" type="button">暂停</button>` : ""}
         ${o.status === "paused" || o.status === "failed" ? `<button class="pr-mini primary" data-prism-wo-status="in_progress" data-prism-wo-id="${esc(o.id)}" type="button">继续</button>` : ""}
         ${o.status !== "done" && perms.canApprove ? `<button class="pr-mini primary" data-prism-wo-status="done" data-prism-wo-id="${esc(o.id)}" type="button">审结</button>` : ""}
@@ -1197,7 +1197,7 @@ function renderTasks(state: ManagerSnapshot): string {
           <button class="pr-btn primary" data-pr-wo-return-save="${esc(o.id)}" type="button">退回并暂停</button>
         </div></div>` : ""}
     </div>`;
-  const approvalQueue = orders.filter((o) => o.status === "in_progress");
+  const approvalQueue = orders.filter((o) => o.workflowMode !== "decision" && o.status === "in_progress");
   const todoQueue = allOrders.filter(o=>needsAttention(o,perms,Date.now()));
   const tabs = renderDecisions(state,"prism-tasks")+subTabs([["all", "全部任务"], ["approval", `待审队列（${approvalQueue.length}）`], ["todo", `待跟进工单（${todoQueue.length}）`],
     ...(chatHistory.length ? [["history",`历史对话（${chatHistory.length}）`] as [string,string]] : [])], prismPage.taskTab, "prism-task-tab");
@@ -2203,12 +2203,15 @@ export function prismNotifications(state: ManagerSnapshot): PrismNotification[] 
   const now = Date.now();
   if (teamPerms(state).canAdmin) {
     for (const r of state.decisions ?? []) {
+      if (r.cycle && ["needs_evidence","blocked","reviewed"].includes(r.cycle.phase)) {
+        out.push({id:`cycle:${r.id}:${r.cycle.updatedMs}`,kind:"decision",title:r.cycle.phase==="reviewed"?"已收到复盘":"执行跟踪待处理",body:r.brief.title,tsMs:r.cycle.updatedMs});
+      }
       if (waiting(r)) out.push({ id:`decision:${r.id}:${r.history.length}`, kind:"decision", title:"方案待拍板",
         body:r.brief.title, tsMs:r.history.at(-1)?.atMs ?? r.createdAtMs });
     }
   }
   for (const o of state.workOrders ?? []) {
-    if (!managedOrder(o)) continue;
+    if (o.workflowMode==="decision" || !managedOrder(o)) continue;
     if (o.status === "done") {
       out.push({ id: `done:${o.id}:${o.updatedAtMs}`, kind: "order-done", title: "工单完成", body: o.title || o.content.slice(0, 40), groupId: o.groupId ?? undefined, tsMs: o.updatedAtMs });
     } else if (o.status === "in_progress") {
@@ -2446,6 +2449,7 @@ async function scanAgentMarkersOnce(ctx: PrismUiCtx): Promise<void> {
       // 只认本会话启动后产生的新消息，导入/同步进来的历史消息不触发
       if (msg.role !== "assistant" || msg.createdAtMs < markerSessionStartMs - 60_000) { settle(); continue; }
       if (markerProcessed.has(flightKey) || hasAutoTeamDoneMark(group, msg.id)) { settle(); continue; }
+      if (["决策执行","效果复盘"].includes(msg.stageLabel ?? "")) { settle(); continue; }
       const auto = parseAutoTeamMarker(msg.content);
       const recruit = auto ? null : parseRecruitMarker(msg.content);
       const dismiss = !auto && !recruit && hasDismissTeamMarker(msg.content);

@@ -77,6 +77,7 @@ mod enterprise;
 pub use enterprise::{GroupFileEntry, StorageUsage};
 mod group_chat;
 mod decisions;
+mod decision_cycle;
 mod prism_dispatch;
 mod group_execution;
 mod media_cache;
@@ -3111,6 +3112,8 @@ impl SessionManager {
       let _ = crate::platform::mobile::subscribe_events(app, channel).await;
     }
 
+    #[cfg(desktop)]
+    self.start_decision_scheduler(app);
     self.start_webview_auto_approve_watcher(app.clone());
     crate::extensions::start_pro_background_services(app.clone(), Arc::clone(self)).await;
     self.retry_pending_cleanups(app).await;

@@ -95,9 +95,11 @@ test("decisions appear above project cards, notify only admins and never produce
   assert.ok(!p.renderPrismPage(s,"prism-home").includes("调整投放时间"));
   assert.ok(!p.prismNotifications(s).some(n=>n.kind==="decision"));
 });
-test("business adoption saves one decision and sends no group, posting or tool requests",async()=>{
+test("adoption requires a scoped route and submits once through the decision command",async()=>{
   const s=decisionState(),calls=[];
-  const card={dataset:{decisionId:"ask",revision:"0"},querySelector:()=>({value:""})};
+  const key={providerId:"muse",uuid:"m1"};
+  const values={executor:"muse:m1",reviewer:"muse:m1",metric:"核销率",hours:"24"};
+  const card={dataset:{decisionId:"ask",revision:"0"},querySelector:q=>({value:values[q.split('"')[1]]||""})};
   const btn={dataset:{decide:"revise"},closest:()=>card};
   const root={querySelectorAll:q=>q.includes("data-decide]")?[btn]:[]};
   globalThis.document={querySelectorAll:()=>[],querySelector:q=>q===".pd"?root:null,documentElement:{style:{setProperty(){}}}};
@@ -107,7 +109,21 @@ test("business adoption saves one decision and sends no group, posting or tool r
   assert.equal(calls.length,0);
   btn.dataset.decide="adopt";
   await btn.onclick();
-  assert.deepEqual(calls,[["resolve_prism_decision",{id:"ask",revision:0,result:"adopt",note:""}]]);
+  assert.equal(calls.length,0);
+  s.accounts.push({...key,alias:"负责人",authState:"authenticated"});
+  Object.assign(s.groupChats[0],{members:[key],sharedContext:"[prism-auto-team-protocol v1]"});
+  await btn.onclick();
+  assert.deepEqual(calls,[["resolve_prism_decision",{id:"ask",revision:0,result:"adopt",note:"",
+    plan:{groupId:"a",executor:key,reviewer:key,metric:"核销率",hours:24,analysisOnly:false,baseline:""}}]]);
+  const r=s.decisions[0];
+  r.history=[{result:"adopt",atMs:ms(17),note:"",by:"主理人"}];
+  r.cycle={plan:calls[0][1].plan,phase:"observing",executorLabel:"运营",reviewerLabel:"研究",receipt:"<报告>",dueMs:ms(18),updatedMs:ms(17)};
+  s.workOrders.push({id:"cycle-ask",workflowMode:"decision",groupId:"a",schedule:{startAtMs:ms(17),dueAtMs:ms(18)},title:"观察",status:"in_progress",content:""});
+  const html=p.renderPrismPage(s,"prism-home");
+  assert.ok(html.includes("执行跟踪") && html.includes("观察效果") && html.includes("&lt;报告&gt;") && html.includes("现在复盘"));
+  assert.equal(p.planRows(s,ms(17)).find(r=>r.id==="cycle-ask").owner,"运营");
+  assert.ok(!p.prismNotifications(s).some(n=>n.id.includes("cycle-ask")));
+  assert.ok(!html.includes('data-pr-wo-edit="cycle-ask"'));
 });
 
 test("completed attachment smoke checks stay in history while real QA assignments count",()=>{

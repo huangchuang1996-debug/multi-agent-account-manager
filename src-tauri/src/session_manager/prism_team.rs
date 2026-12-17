@@ -271,6 +271,7 @@ impl SessionManager {
     status: WorkOrderStatus,
   ) -> Result<ManagerSnapshot, String> {
     self.require_team_write("更新工单状态").await?;
+    if id.starts_with("cycle-") { return Err("请在工作台的执行跟踪中操作".into()); }
     let (actor, positions, username) = self.team_actor_context().await;
     let (order_position, order_created_by, order_group_id) = {
       let locked = self.inner.lock().await;
@@ -740,6 +741,7 @@ impl SessionManager {
     schedule: Option<crate::storage::TaskSchedule>,
   ) -> Result<ManagerSnapshot, String> {
     self.require_team_write("编辑工单").await?;
+    if id.starts_with("cycle-") { return Err("请在工作台的执行跟踪中操作".into()); }
     if let Some(plan) = &schedule { plan.validate()?; }
     {
       let (actor, positions, username) = self.team_actor_context().await;
@@ -863,6 +865,7 @@ impl SessionManager {
     id: &str,
   ) -> Result<ManagerSnapshot, String> {
     self.require_team_write("删除工单").await?;
+    if id.starts_with("cycle-") { return Err("请在工作台的执行跟踪中操作".into()); }
     {
       let (actor, positions, username) = self.team_actor_context().await;
       let order = {

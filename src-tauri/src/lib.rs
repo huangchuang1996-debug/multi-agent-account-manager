@@ -3444,13 +3444,24 @@ async fn submit_prism_decision(
 }
 
 #[tauri::command]
+async fn manage_decision_cycle(
+  app: AppHandle, mgr: State<'_, Arc<SessionManager>>, webview: tauri::Webview,
+  id: String, action: String, updated_ms: u64,
+) -> Result<ManagerSnapshot, String> {
+  require_manager_webview(&webview)?;
+  mgr.require_team_admin("管理决策执行与免审规则").await?;
+  mgr.manage_decision_cycle(&app, &id, &action, updated_ms).await
+}
+
+#[tauri::command]
 async fn resolve_prism_decision(
   app: AppHandle, mgr: State<'_, Arc<SessionManager>>, webview: tauri::Webview,
   id: String, revision: usize, result: crate::storage::DecisionResult, note: String,
+  plan: Option<crate::storage::DecisionPlan>,
 ) -> Result<ManagerSnapshot, String> {
   require_manager_webview(&webview)?;
   mgr.require_team_command("resolve_prism_decision").await?;
-  mgr.resolve_prism_decision(&app, id, revision, result, note).await
+  mgr.resolve_prism_decision(&app, id, revision, result, note, plan).await
 }
 
 #[tauri::command]
@@ -4239,6 +4250,7 @@ pub fn run() {
       delete_home_todo,
       reorder_home_todos,
       submit_prism_decision,
+      manage_decision_cycle,
       resolve_prism_decision,
       update_work_order,
       delete_work_order,

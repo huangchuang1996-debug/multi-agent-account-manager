@@ -886,7 +886,7 @@ mod tests {
     let (mut db,mut store,_) = AccountStorage::open(&legacy);
     assert!(store.decisions.is_empty());
     store.decisions.push(DecisionRecord {
-      id:"proposal".into(), group_id:None, source_id:None, submitted_by:"local".into(), created_at_ms:1,
+      id:"proposal".into(), source_member:None, cycle:None, group_id:None, source_id:None, submitted_by:"local".into(), created_at_ms:1,
       brief:DecisionBrief { title:"测试".into(), ..Default::default() },
       history:vec![DecisionEntry {result: DecisionResult::Adopt, by:"local".into(), note:String::new(), at_ms:2}],
     });

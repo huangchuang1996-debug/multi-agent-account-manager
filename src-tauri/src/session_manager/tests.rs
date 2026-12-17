@@ -1,7 +1,7 @@
   use super::*;
   use crate::storage::save_store_atomic;
 
-  fn make_test_account(provider_id: ProviderId, uuid: &str, alias: &str) -> AccountRecord {
+  pub(super) fn make_test_account(provider_id: ProviderId, uuid: &str, alias: &str) -> AccountRecord {
     AccountRecord {
       provider_id,
       uuid: uuid.to_string(),
@@ -2689,7 +2689,7 @@
       locked.active_group_id = Some("second".into());
       for gid in ["first","second",""] {
         locked.store.decisions.push(crate::storage::DecisionRecord {
-          id:format!("d-{gid}"), submitted_by:"test".into(), created_at_ms:1,
+          id:format!("d-{gid}"), source_member:None, cycle:None, submitted_by:"test".into(), created_at_ms:1,
           group_id:(!gid.is_empty()).then(||gid.to_string()), source_id:None,
           brief:Default::default(), history:vec![],
         });

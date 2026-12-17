@@ -2179,7 +2179,48 @@ pub struct DecisionEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DecisionPlan {
+  pub group_id: String,
+  pub executor: AccountKey,
+  pub reviewer: AccountKey,
+  pub metric: String,
+  pub baseline: String,
+  pub hours: u32,
+  #[serde(default)]
+  pub analysis_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CyclePhase { Executing, Observing, Reviewing, NeedsEvidence, Blocked, Reviewed, Stopped }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionCycle {
+  pub plan: DecisionPlan,
+  pub actor: String,
+  pub executor_label: String,
+  pub reviewer_label: String,
+  pub phase: CyclePhase,
+  pub execution_id: String,
+  pub review_id: String,
+  pub receipt: String,
+  pub review: String,
+  pub problem: String,
+  pub next_id: String,
+  pub due_ms: u64,
+  pub updated_ms: u64,
+  pub grant_ms: u64,
+  pub automatic: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DecisionRecord {
+  #[serde(default, skip_serializing_if="Option::is_none")]
+  pub source_member: Option<AccountKey>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cycle: Option<DecisionCycle>,
   pub id: String,
   pub group_id: Option<String>,
   pub source_id: Option<String>,

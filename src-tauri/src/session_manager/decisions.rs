@@ -62,7 +62,7 @@ fn parse(text: &str) -> Option<DecisionBrief> {
 
 fn new_record(brief: DecisionBrief, group_id: Option<String>, source_id: Option<String>, by: String) -> DecisionRecord {
   DecisionRecord {
-    id: format!("decision-{}", Uuid::new_v4().simple()),
+    id: format!("decision-{}", Uuid::new_v4().simple()), source_member: None, cycle: None,
     brief, group_id, source_id, submitted_by: by,
     created_at_ms: now_ms(), history: Vec::new(),
   }
@@ -75,7 +75,9 @@ pub(super) fn from_reply(m: &GroupChatMessage, group: Option<&str>, source: &str
   { return None; }
   let brief = parse(&m.content)?;
   let sender = if m.sender_name.trim().is_empty() { source } else { &m.sender_name };
-  Some(new_record(brief, group.map(str::to_owned), Some(m.id.clone()), sender.chars().take(64).collect()))
+  let mut record = new_record(brief, group.map(str::to_owned), Some(m.id.clone()), sender.chars().take(64).collect());
+  if group.is_some() { record.source_member=m.sender.clone(); }
+  Some(record)
 }
 
 fn is_open(r: &DecisionRecord) -> bool {
@@ -98,7 +100,7 @@ pub(super) fn capture(locked: &mut InnerState, proposal: Option<DecisionRecord>)
   true
 }
 
-fn decide(record: &mut DecisionRecord, revision: usize, result: DecisionResult, mut note: String, by: String) -> Result<(), String> {
+pub(super) fn decide(record: &mut DecisionRecord, revision: usize, result: DecisionResult, mut note: String, by: String) -> Result<(), String> {
   if revision != record.history.len() { return Err("决定已更新，请刷新后再操作".into()); }
   if !is_open(record) && result != DecisionResult::Reopen { return Err("请先重新打开该事项".into()); }
   if result == DecisionResult::Revise && note.trim().is_empty() { return Err("请说明需要补充什么".into()); }
@@ -136,13 +138,20 @@ impl SessionManager {
   }
 
   pub async fn resolve_prism_decision(
-    &self, app: &AppHandle, id: String, revision: usize, result: DecisionResult, note: String,
+    self: &Arc<Self>, app: &AppHandle, id: String, revision: usize, result: DecisionResult, note: String,
+    plan: Option<crate::storage::DecisionPlan>,
   ) -> Result<ManagerSnapshot,String> {
+    if result == DecisionResult::Adopt {
+      return self.start_cycle(app, &id, revision, plan.ok_or("请选择执行成员和复盘安排")?, note, None).await;
+    }
     let snap = {
       let mut locked = self.inner.lock().await;
       if !locked_actor(&locked).can_administer() { return Err("仅主理人或管理员可以拍板".into()); }
       let by = actor_username(&locked);
       let index = locked.store.decisions.iter().position(|r| r.id == id).ok_or("未找到待拍板事项")?;
+      if locked.store.decisions[index].cycle.is_some() {
+        return Err("已派单的决定不能重复提交。请在执行跟踪中管理。".into());
+      }
       decide(&mut locked.store.decisions[index],revision,result,note,by)?;
       let before = locked.store.team_audit.clone();
       audit_team_write_locked(&mut locked,"resolve_prism_decision",&format!("记录决定 {id} 第 {} 次",revision+1));

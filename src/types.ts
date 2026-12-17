@@ -1080,7 +1080,35 @@ export interface RoleMethod {
 export type WorkOrderStatus = "pending" | "in_progress" | "paused" | "done" | "failed";
 
 export type DecisionResult = "adopt" | "revise" | "reject" | "hold" | "reopen";
+export interface DecisionPlan {
+  groupId: string;
+  executor: AccountKey;
+  reviewer: AccountKey;
+  metric: string;
+  baseline: string;
+  hours: number;
+  analysisOnly: boolean;
+}
+export interface DecisionCycle {
+  plan: DecisionPlan;
+  actor: string;
+  executorLabel: string;
+  reviewerLabel: string;
+  phase: "executing"|"observing"|"reviewing"|"needs_evidence"|"blocked"|"reviewed"|"stopped";
+  executionId: string;
+  reviewId: string;
+  receipt: string;
+  review: string;
+  problem: string;
+  nextId: string;
+  dueMs: number;
+  updatedMs: number;
+  grantMs: number;
+  automatic: boolean;
+}
 export interface DecisionRecord {
+  sourceMember?: AccountKey;
+  cycle?: DecisionCycle;
   id: string;
   submittedBy: string;
   createdAtMs: number;
