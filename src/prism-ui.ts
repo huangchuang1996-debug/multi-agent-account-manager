@@ -2804,15 +2804,6 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
       });
       const orderTitles: string[] = [];
       const failures: string[] = [];
-      for (const b of bound) {
-        const title = `${b.member.name}（${b.slot.title}）：${analysis.summary}`;
-        await createWorkOrderFor(ctx, {
-          title,
-          content: `需求：${content}\n岗位职责：${b.slot.title}。按交接顺序协作，完成后 @ ${lead.name} 交接，主审审结。`,
-          groupId: group.id,
-          position: b.member.positionId,
-        }).then(() => orderTitles.push(title), () => failures.push(`${b.member.name} 的工单未创建，请到任务中心补建。`));
-      }
       const announce = [
         `【开团】${content}`,
         `成员：${bound.map((b) => `${b.member.name}（${b.slot.title}）`).join("、")}`,
@@ -2839,6 +2830,26 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
         }).catch(() => failures.push("开团消息未发送，请进原群确认后补发。"));
       } else {
         failures.push("群成员已变更，开团消息未发送，请进原群核对。");
+      }
+      if (store !== uploads) return;
+      // Queue the actual conversation first. Work-order snapshots are
+      // serialized afterwards, without delaying the first member's turn.
+      for (const b of bound) {
+        const latest = ctx.getState();
+        const currentGroup = latest?.groupChats.find((g) => g.id === group.id);
+        if (store !== uploads || !latest || prismOwnerKey(latest) !== prismOwnerKey(state) ||
+            !teamPerms(latest).canWrite || !currentGroup || currentGroup.members.length !== wantMembers.size ||
+            !currentGroup.members.every((m) => wantMembers.has(accountKeyId(m)))) {
+          failures.push("操作人或群成员已变更，已停止补建工单。");
+          break;
+        }
+        const title = `${b.member.name}（${b.slot.title}）：${analysis.summary}`;
+        await createWorkOrderFor(ctx, {
+          title,
+          content: `需求：${content}\n岗位职责：${b.slot.title}。按交接顺序协作，完成后 @ ${lead.name} 交接，主审审结。`,
+          groupId: group.id,
+          position: b.member.positionId,
+        }).then(() => orderTitles.push(title), () => failures.push(`${b.member.name} 的工单未创建，请到任务中心补建。`));
       }
       if (store !== uploads) return;
       const keepDraft = !!files.length && failures.some(msg => msg.includes("开团消息未发送") || msg.includes("群成员已变更"));

@@ -2027,6 +2027,61 @@ impl SessionManager {
     Ok(combined)
   }
 
+  pub async fn prepare_group_routes(
+    &self, app: &AppHandle, group_id: String, targets: Vec<AccountKey>,
+  ) -> Result<(), String> {
+    use futures_util::stream::{self, StreamExt};
+    self.require_team_write("准备群聊连接").await?;
+    self.require_team_project_access("准备群聊连接", &group_id, true).await?;
+    if targets.len() > 3 { return Ok(()); }
+    let routes = {
+      let mut locked = self.inner.lock().await;
+      if locked.active_group_id.as_deref() != Some(group_id.as_str()) || !locked.conflicts.is_empty() {
+        return Ok(());
+      }
+      let Some(idx) = locked.store.group_chats.iter().position(|g| g.id == group_id) else {
+        return Ok(());
+      };
+      let group = &locked.store.group_chats[idx];
+      if !prism_dispatch::active(&group.shared_context) { return Ok(()); }
+      let eligible = Self::collect_group_eligible_members_locked(&locked, idx);
+      let targets = if targets.is_empty() && group.workflow_mode == GroupWorkflowMode::Commander {
+        group.commander.clone().into_iter().collect()
+      } else { targets };
+      let now = now_ms();
+      locked.group_route_warm_ms.retain(|_, at| now.saturating_sub(*at) < 90_000);
+      let mut routes = Vec::new();
+      for k in targets {
+        if !k.provider_id.is_muse() || !eligible.iter().any(|(m, _)| *m == k) { continue; }
+        let key = base_account_key(&k);
+        if locked.in_flight_protocol_muse.contains_key(&key)
+          || locked.group_route_warm_ms.contains_key(&key) { continue; }
+        let Some(acc) = Self::find_group_member_account_locked(&locked, &key) else { continue };
+        let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) else { continue };
+        locked.group_route_warm_ms.insert(key.clone(), now);
+        routes.push((key, proxy));
+      }
+      routes
+    };
+    stream::iter(routes).for_each_concurrent(3, |(key, proxy)| {
+      let id = &group_id;
+      async move {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+        let Ok(_permit) = SLOTS.try_acquire() else { return };
+        let Ok(header) = self.read_protocol_cookie_header_for_key(app, &key).await else { return };
+        if self.require_team_project_access("准备群聊连接", id, true).await.is_err() { return; }
+        {
+          let locked = self.inner.lock().await;
+          if locked.active_group_id.as_ref() != Some(id) || !locked.store.group_chats.iter().any(|g|
+            g.id == *id && prism_dispatch::active(&g.shared_context) && g.members.contains(&key)
+          ) { return; }
+        }
+        crate::protocol_muse::prepare_muse_route(proxy.as_ref(), &header).await;
+      }
+    }).await;
+    Ok(())
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub async fn send_group_message(
     self: &Arc<Self>,
@@ -2264,7 +2319,9 @@ impl SessionManager {
         locked.store.group_chats[g_idx].messages.push(user_msg);
 
         let total_targets = target_accounts.len();
-        let starts_commander = workflow_mode == GroupWorkflowMode::Commander && !has_explicit_targets;
+        let starts_commander = workflow_mode == GroupWorkflowMode::Commander && !has_explicit_targets
+          && !(atts.is_empty() && prism_dispatch::active(&locked.store.group_chats[g_idx].shared_context)
+            && prism_dispatch::quick_question(&trimmed));
         let first_owner_pair = target_accounts
           .first()
           .map(|(k, alias, _)| (k.clone(), alias.clone()));
@@ -4258,7 +4315,11 @@ impl SessionManager {
 
     let enabled_skills: Vec<&GroupSharedSkill> =
       group.shared_skills.iter().filter(|s| s.enabled).collect();
-    let has_shared_ctx = !group.shared_context.trim().is_empty();
+    let prism_group = group.shared_context.lines().any(|l| l.trim() == "[prism-auto-team-protocol v1]");
+    let background = if prism_group {
+      prism_dispatch::background(&group.shared_context)
+    } else { group.shared_context.clone() };
+    let has_shared_ctx = !background.trim().is_empty();
     let stage_clean = stage_instruction.map(str::trim).filter(|s| !s.is_empty());
 
     let format_skill_lines = |max_chars: usize| -> Vec<String> {
@@ -4409,10 +4470,15 @@ impl SessionManager {
     // team mode, from the logged-in user's positions (position ids
     // align with role_methods.role_id).
     let mut prism_role_ids: Vec<String> = Vec::new();
-    if let Some(role_id) = my_role.and_then(crate::prism_team::parse_prism_role) {
+    let tag = my_role.and_then(crate::prism_team::parse_prism_role);
+    let assigned = if prism_group {
+      my_role.and_then(|label| prism_dispatch::assigned(&locked.store.prism_members, member_key, label))
+    } else { None };
+    if let Some(role_id) = assigned.map(|m| m.id.clone()).or_else(|| tag.clone()) {
       prism_role_ids.push(role_id);
     }
-    if locked.store.settings.team_mode_enabled {
+    // A dispatcher's own job is not a second identity for every recipient.
+    if locked.store.settings.team_mode_enabled && assigned.is_none() {
       if let Some(user) = locked.current_team_user_id.as_deref().and_then(|id| {
         locked
           .store
@@ -4464,18 +4530,34 @@ impl SessionManager {
     // taught regardless of the method-injection setting; the frontend
     // parses [auto-team:…] / [recruit:…] / [dismiss-team] markers out
     // of the reply and executes them.
-    let auto_team_section: Option<String> = if prism_role_ids
-      .iter()
-      .any(|id| id == "lead" || id == "director")
-    {
+    let is_plan = group.messages.iter().find(|m| m.id == msg_id)
+      .and_then(|m| m.task.as_ref()).is_some_and(|t| t.kind == GroupTaskKind::CommanderPlan);
+    let can_recruit = if prism_group {
+      prism_dispatch::active(&group.shared_context) && tag.as_deref() == Some("lead")
+        && (is_plan || (stage_clean.is_none() && ["招募", "开团", "拉人"].iter().any(|w| clean_question.contains(w))))
+    } else { prism_role_ids.iter().any(|id| id == "lead" || id == "director") };
+    let auto_team_section: Option<String> = if can_recruit {
       Some(crate::prism_team::AUTO_TEAM_PROTOCOL.to_string())
     } else {
       None
     };
 
     let mut language_sections = Vec::new();
-    if !self.ui_english.load(Ordering::Relaxed) && group.shared_context.lines()
-      .any(|line| line.trim() == "[prism-auto-team-protocol v1]")
+    if prism_group {
+      let project = group.name.lines().next().unwrap_or_default().chars().take(64).collect::<String>();
+      let task = user_msg_id.chars().take(8).collect::<String>();
+      let stage = if is_plan { "统筹" } else if stage_clean.is_some() { "按阶段要求交付" } else { "直接答复，不转派" };
+      language_sections.push(format!("[项目 {project} · 任务 {task} · {stage}] {}", prism_dispatch::handbook("common").unwrap_or_default()));
+      if let Some(person) = assigned {
+        language_sections.push(format!("本轮身份：{}（{}）。", person.name, person.title));
+        if let Some(guide) = prism_dispatch::handbook(&person.id) {
+          if !guide.contains("prism-") || (person.method_enabled && locked.store.settings.role_method_injection_enabled) {
+            language_sections.push(guide.to_string());
+          }
+        }
+      }
+    }
+    if !self.ui_english.load(Ordering::Relaxed) && prism_group
     {
       language_sections.push(
         "任务标题、摘要、分工、进展、交接和回复默认使用简体中文。保留专名、文件名、代码和系统标记原文。用户另有语言要求时按要求交付。".to_string(),
@@ -4524,9 +4606,9 @@ impl SessionManager {
         }
         if has_shared_ctx {
           let ctx_snip = if is_hark {
-            Self::sanitize_shared_context_for_hark(&group.shared_context)
+            Self::sanitize_shared_context_for_hark(&background)
           } else {
-            Self::sanitize_shared_context_for_prompt(&group.shared_context)
+            Self::sanitize_shared_context_for_prompt(&background)
           };
           sys_sections.push(format!("参考背景：\n{ctx_snip}"));
         }
@@ -4709,9 +4791,9 @@ impl SessionManager {
       }
       if has_shared_ctx {
         let ctx_snip = if is_hark {
-          Self::sanitize_shared_context_for_hark(&group.shared_context)
+          Self::sanitize_shared_context_for_hark(&background)
         } else {
-          Self::sanitize_shared_context_for_prompt(&group.shared_context)
+          Self::sanitize_shared_context_for_prompt(&background)
         };
         if is_commander_stage && is_hark {
           sys_sections.push(format!("参考背景：\n{ctx_snip}"));

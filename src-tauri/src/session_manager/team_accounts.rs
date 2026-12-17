@@ -255,6 +255,7 @@ impl SessionManager {
       | "create_group_chat"
       | "update_group_chat"
       | "delete_group_chat"
+      | "prepare_group_routes"
       | "send_group_message"
       | "retry_group_message"
       | "clear_group_messages"

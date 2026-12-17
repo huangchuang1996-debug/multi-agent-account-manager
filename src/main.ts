@@ -3345,6 +3345,8 @@ function modalOverlayClass(): string {
 const groupDrafts: Record<string, string> = {};
 const groupReplyToMsgId: Record<string, string | null> = {};
 const groupAttachedFiles: Record<string, DirectDraftAttachment[]> = {};
+let lastGroupWarmIntent = "";
+let groupWarmTimer: number | undefined;
 const groupTargets: Record<string, AccountKey[]> = {};
 const groupAutoChannels: Record<string, string[]> = {};
 const groupSelectedTemplateIds: Record<string, string> = {};
@@ -18914,7 +18916,36 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     };
 
+    // Warm just the visible conversation. Neither draft text nor attachments
+    // leave the composer. Re-rendering the same selection must not keep a VM awake.
+    const prepareVisibleTargets = () => {
+      if (!activeGroup?.sharedContext?.includes("[prism-auto-team-protocol v1]")) return;
+      const inline = extractComposerAtMentions(groupInputEl.value, composerMembers);
+      const targets = inline.hasMention ? inline.targets : groupTargets[activeGid] ?? [];
+      if (inline.isAll || (!targets.length && (groupAutoChannels[activeGid]?.length ||
+          activeWorkflowMode !== "commander" || groupInputEl.value.includes("@")))) {
+        window.clearTimeout(groupWarmTimer);
+        lastGroupWarmIntent = "";
+        return;
+      }
+      const intent = JSON.stringify([activeGid, targets, activeGroup.commander]);
+      window.clearTimeout(groupWarmTimer);
+      if (intent === lastGroupWarmIntent) return;
+      groupWarmTimer = window.setTimeout(() => {
+        if (!groupInputEl.isConnected || document.hidden || !document.hasFocus() ||
+            state.activeGroupId !== activeGid || groupInputEl.disabled) return;
+        lastGroupWarmIntent = intent;
+        void invoke("prepare_group_routes", { groupId: activeGid, targets: targets.slice(0, 3) })
+          .catch(() => { /* 发送时仍走正常连接和报错流程 */ });
+      }, 180);
+    };
+    groupInputEl.addEventListener("focus", () => {
+      lastGroupWarmIntent = "";
+      prepareVisibleTargets();
+    });
+    prepareVisibleTargets();
     const updateComposerHint = () => {
+      prepareVisibleTargets();
       if (!targetHintEl || !activeGroup) return;
       const validSelected = (groupTargets[activeGid] ?? []).filter((t) =>
         activeGroup.members.some((m) => sameAccountKey(m, t))

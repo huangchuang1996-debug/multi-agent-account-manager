@@ -285,3 +285,7 @@ test("composer recognizes only bound role labels and can recruit beyond four", (
   assert.deepEqual(p.withGroupRoles(group,[alias]).map(r => r.alias),["Demo","小林","独立主审"]);
   assert.equal(p.parseAutoTeamMarker("[auto-team:film,edit,copy,visual,red,social,product,motion,ops|测试]").positionIds.length,8);
 });
+
+test("the backend strips exactly the default recruitment block and no project notes", () => {
+  assert.equal(readFileSync("src-tauri/prism/recruitment.txt", "utf8").trim(), p.PRISM_AUTO_TEAM_PROTOCOL);
+});

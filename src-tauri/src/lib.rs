@@ -2733,6 +2733,21 @@ async fn delete_group_chat(
 }
 
 #[tauri::command]
+async fn prepare_group_routes(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  targets: Vec<AccountKey>,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以准备群聊连接".to_string());
+  }
+  mgr.require_team_command("prepare_group_routes").await?;
+  mgr.prepare_group_routes(&app, group_id, targets).await
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn send_group_message(
   app: AppHandle,
@@ -4121,6 +4136,7 @@ pub fn run() {
       create_group_chat,
       update_group_chat,
       delete_group_chat,
+      prepare_group_routes,
       send_group_message,
       retry_group_message,
       resolve_group_approval,

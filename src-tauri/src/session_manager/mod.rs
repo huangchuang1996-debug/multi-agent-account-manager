@@ -76,6 +76,7 @@ pub(crate) use direct_chat::ResolvedBrainTarget;
 mod enterprise;
 pub use enterprise::{GroupFileEntry, StorageUsage};
 mod group_chat;
+mod prism_dispatch;
 mod group_execution;
 mod media_cache;
 mod notes_desktop_tools;
@@ -438,6 +439,7 @@ pub(crate) struct InnerState {
   in_flight_group_members: HashMap<AccountKey, usize>,
   in_flight_protocol_muse: HashMap<AccountKey, usize>,
   recent_muse_activity_ms: HashMap<AccountKey, u64>,
+  group_route_warm_ms: HashMap<AccountKey, u64>,
   group_context_synced: HashMap<(String, AccountKey), (u64, u64)>,
   group_member_context_ids: HashMap<(String, AccountKey), HashSet<String>>,
   group_member_locks: HashMap<AccountKey, Arc<tokio::sync::Mutex<()>>>,
@@ -1275,6 +1277,7 @@ impl SessionManager {
         in_flight_group_members: HashMap::new(),
         in_flight_protocol_muse: HashMap::new(),
         recent_muse_activity_ms: HashMap::new(),
+        group_route_warm_ms: HashMap::new(),
         group_context_synced: HashMap::new(),
         group_member_context_ids: HashMap::new(),
         group_member_locks: HashMap::new(),

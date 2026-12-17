@@ -53,6 +53,7 @@ test("a file alone opens one group, reaches only its announcement, then clears",
   assert.equal(calls.filter(([c])=>c==="create_group_chat").length,1);
   const sent=calls.filter(([c])=>c==="send_group_message");
   assert.equal(sent.length,1);
+  assert.ok(calls.findIndex(([c])=>c==="create_work_order") > calls.indexOf(sent[0]));
   assert.equal(sent[0][1].attachments[0].dataBase64,"YQ==");
   assert.ok(!calls.filter(([c])=>c==="create_work_order").some(([,a])=>JSON.stringify(a).includes("YQ==")));
   assert.doesNotMatch(p.renderPrismPage(s,"prism-home"),/sample&lt;/);

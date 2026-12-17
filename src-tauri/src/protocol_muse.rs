@@ -1117,6 +1117,18 @@ fn route_preparation_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
   lock
 }
 
+// Only prepare the existing transport route. No chat creation, rename,
+// user text, or message submission. A real send shares the same route lock.
+pub(crate) async fn prepare_muse_route(proxy_url: Option<&url::Url>, cookie_header: &str) {
+  if cookie_header.trim().is_empty() { return; }
+  if let Ok(client) = build_protocol_http_client(proxy_url, 30) {
+    let _ = tokio::time::timeout(
+      Duration::from_secs(18),
+      get_cached_or_fetch_creds(&client, cookie_header, proxy_url, false),
+    ).await;
+  }
+}
+
 async fn get_cached_or_fetch_creds(
   client: &reqwest::Client,
   cookie_header: &str,
