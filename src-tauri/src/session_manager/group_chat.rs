@@ -672,7 +672,7 @@ impl SessionManager {
 
       self.hide_foreground_slot(app, next_seq, &mut locked).await;
       locked.notice = None;
-      locked.active_group_id = resolved.as_ref().map(|g| g.id.clone());
+      locked.select_active_group(resolved.as_ref().map(|g| g.id.clone()));
       #[cfg(desktop)]
       Self::apply_desktop_layout_locked(app, &locked);
       (Self::snapshot_from_locked(&locked), resolved.map(|g| g.name))
@@ -757,7 +757,7 @@ impl SessionManager {
       );
 
       self.hide_foreground_slot(app, next_seq, &mut locked).await;
-      locked.active_group_id = Some(new_id);
+      locked.select_active_group(Some(new_id));
       locked.notice = None;
       #[cfg(desktop)]
       Self::apply_desktop_layout_locked(app, &locked);
@@ -1083,7 +1083,8 @@ impl SessionManager {
         .retain(|(gid, _), _| gid != &group_id);
       let was_active = locked.active_group_id.as_deref() == Some(group_id.as_str());
       if was_active {
-        locked.active_group_id = locked.store.group_chats.first().map(|g| g.id.clone());
+        let next = locked.store.group_chats.first().map(|g| g.id.clone());
+        locked.select_active_group(next);
       }
       let next_name = locked
         .active_group_id
@@ -2034,6 +2035,7 @@ impl SessionManager {
     self.require_team_write("准备群聊连接").await?;
     self.require_team_project_access("准备群聊连接", &group_id, true).await?;
     if targets.len() > 3 { return Ok(()); }
+    let stop_ver = self.group_stop_version(&group_id);
     let routes = {
       let mut locked = self.inner.lock().await;
       if locked.active_group_id.as_deref() != Some(group_id.as_str()) || !locked.conflicts.is_empty() {
@@ -2058,7 +2060,6 @@ impl SessionManager {
           || locked.group_route_warm_ms.contains_key(&key) { continue; }
         let Some(acc) = Self::find_group_member_account_locked(&locked, &key) else { continue };
         let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) else { continue };
-        locked.group_route_warm_ms.insert(key.clone(), now);
         routes.push((key, proxy));
       }
       routes
@@ -2075,13 +2076,20 @@ impl SessionManager {
           self.read_protocol_cookie_header_for_key(app, &key),
         ).await else { return };
         if self.require_team_project_access("准备群聊连接", id, true).await.is_err() { return; }
-        {
-          let locked = self.inner.lock().await;
-          if locked.active_group_id.as_ref() != Some(id) || !locked.store.group_chats.iter().any(|g|
-            g.id == *id && prism_dispatch::active(&g.shared_context) && g.members.contains(&key)
-          ) { return; }
-        }
-        crate::protocol_muse::prepare_muse_route(&key.uuid, id, proxy.as_ref(), &header).await;
+        let prepare = {
+          let mut locked = self.inner.lock().await;
+          if locked.active_group_id.as_ref() != Some(id) || self.group_stop_version(id) != stop_ver
+            || locked.in_flight_protocol_muse.contains_key(&key) || !locked.conflicts.is_empty()
+            || locked.group_route_warm_ms.contains_key(&key)
+            || !locked.store.group_chats.iter().any(|g|
+              g.id == *id && prism_dispatch::active(&g.shared_context) && g.members.contains(&key)
+            ) { return; }
+          let Some(prepare) = crate::protocol_muse::prepare_muse_route(&key.uuid, id, proxy, header) else { return };
+          locked.group_route_warm_ms.insert(key, now_ms());
+          prepare
+        };
+        drop(_permit);
+        prepare.await;
       }
     }).await;
     Ok(())
@@ -2567,6 +2575,7 @@ impl SessionManager {
     hop_depth: u8,
     auto_channel: Option<&ProviderId>,
   ) -> Option<(AccountKey, String)> {
+    let stop_ver = self.group_stop_version(group_id);
     let prepared = {
       let mut locked = self.inner.lock().await;
       let message = locked.store.group_chats.iter_mut().find(|group| group.id == group_id)?
@@ -2638,7 +2647,6 @@ impl SessionManager {
         else {
           return None;
         };
-        let stop_ver = self.group_stop_version(group_id);
         let can_failover = self.group_stop_version(group_id) == stop_ver
           && locked.store.group_chats[g_idx]
             .messages
@@ -2745,7 +2753,15 @@ impl SessionManager {
     let message_index = locked.store.group_chats[group_index].messages.iter()
       .position(|message| message.id == msg_id)
       .ok_or_else(|| "未找到原任务".to_string())?;
-    let task = locked.store.group_chats[group_index].messages[message_index].task.as_mut()
+    let message = &mut locked.store.group_chats[group_index].messages[message_index];
+    // Stop may have been pressed while this member was waiting for a seat
+    // or connecting. Keep cleanup and late delivery receipts available.
+    if unconfirmed && receipt.is_none() && message.status == GroupReplyStatus::Error
+      && message.error.as_deref() == Some("已手动停止接力")
+    {
+      return Err("已手动停止接力".into());
+    }
+    let task = message.task.as_mut()
       .ok_or_else(|| "未找到原任务".to_string())?;
     if task.submission_unconfirmed == unconfirmed && task.dot_receipt == receipt
       && task.submitted_prompt.as_deref() == submitted_prompt

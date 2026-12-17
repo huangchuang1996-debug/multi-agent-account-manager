@@ -402,6 +402,16 @@ fn evaluate_account_quota(acc: &AccountRecord) -> AccountQuotaEval {
 }
 
 impl InnerState {
+  fn select_active_group(&mut self, next: Option<String>) {
+    if self.active_group_id != next {
+      if let Some(id) = &self.active_group_id {
+        crate::protocol_muse::discard_group_standby(id);
+      }
+      self.group_route_warm_ms.clear();
+      self.active_group_id = next;
+    }
+  }
+
   pub(crate) fn persist(&mut self) -> Result<(), String> {
     self.storage.save(&mut self.store, MessageWrites::All)
   }
@@ -1419,6 +1429,7 @@ impl SessionManager {
     let base_key = base_account_key(key);
     {
       let mut locked = self.inner.lock().await;
+      locked.group_route_warm_ms.remove(&base_key);
       *locked
         .in_flight_protocol_muse
         .entry(base_key.clone())

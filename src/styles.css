@@ -15092,3 +15092,10 @@ body.wx-split-dragging {
   border-radius: 8px;
   white-space: nowrap;
 }
+
+.turn-time-host:empty { display: none; }
+.turn-time-host { min-width: 0; max-width: 100%; }
+.turn-time { font-size: 11px; line-height: 1.55; color: var(--text-sub); font-variant-numeric: tabular-nums; }
+.turn-time summary { cursor: pointer; }
+.turn-time summary:hover, .turn-time[open] summary { color: var(--primary); }
+.turn-time[open] div { max-width: 42em; padding: 4px 0; overflow-wrap: anywhere; }

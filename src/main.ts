@@ -1,5 +1,7 @@
 /// <reference types="vite/client" />
 import { invoke } from "@tauri-apps/api/core";
+import { createWarmScheduler } from "./group-warm";
+import { createTimingView, type TimingEvent } from "./group-timing";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
 
@@ -2317,6 +2319,7 @@ const inFlightGroupApprovals = new Set<string>();
 let snapshotEventSeq = 0;
 
 let snapshot: ManagerSnapshot | null = null;
+const groupTimings = createTimingView();
 const proLicenseStatus: ProLicenseStatusSnapshot | null = null;
 const proPluginAvailable = false; // 本版本无 Pro 插件：不探活、不按错误文案猜测可用性
 let accountAuthOpSeq = 0;
@@ -3347,7 +3350,7 @@ const groupReplyToMsgId: Record<string, string | null> = {};
 const groupAttachedFiles: Record<string, DirectDraftAttachment[]> = {};
 let lastGroupWarmIntent = "";
 let lastGroupWarmTime = 0;
-let groupWarmTimer: number | undefined;
+const groupWarm = createWarmScheduler();
 const groupTargets: Record<string, AccountKey[]> = {};
 const groupAutoChannels: Record<string, string[]> = {};
 const groupSelectedTemplateIds: Record<string, string> = {};
@@ -14436,6 +14439,7 @@ function renderGroupMessagesHtml(
   memberAliases: string[],
   page = chatPage(state, `group:${activeGroup.id}`, activeGroup.messages, groupSearchQuery.trim().toLowerCase())
 ): string {
+  const timingOwner = prismOwnerKey(state);
   const groupAliasCounts = new Map<string, number>();
   for (const m of activeGroup.members) {
     const meta = resolveMemberMeta(state, m);
@@ -14690,6 +14694,7 @@ function renderGroupMessagesHtml(
                     ${msg.autoRoutedChannel ? `<span class="group-auto-pill" title="${tHtml("由渠道按剩余额度自动选号")}">${tHtml("自动选号")}</span>` : ""}
                     ${stagePill}
                     ${statusPill}
+                    <div class="turn-time-host">${groupTimings.get(timingOwner, activeGroup.id, msg.id)}</div>
                   </div>
                   <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
                     ${bodyContent}
@@ -18589,6 +18594,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         templateId: groupSelectedTemplateIds[gid] || null,
       });
       if (ok) {
+        lastGroupWarmTime = 0;
         forceChatScrollBottomKeys.add(`group:${gid}`);
         const sentGroup = snapshot?.groupChats.find((g) => g.id === gid);
         const rootMsg = sentGroup ? [...sentGroup.messages].reverse().find((m) => m.role === "user") : undefined;
@@ -18943,21 +18949,23 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const targets = inline.hasMention ? inline.targets : groupTargets[activeGid] ?? [];
       if (inline.isAll || (!targets.length && (groupAutoChannels[activeGid]?.length ||
           activeWorkflowMode !== "commander" || groupInputEl.value.includes("@")))) {
-        window.clearTimeout(groupWarmTimer);
+        groupWarm.cancel();
         lastGroupWarmIntent = "";
         return;
       }
-      const intent = JSON.stringify([activeGid, targets, activeGroup.commander]);
-      window.clearTimeout(groupWarmTimer);
-      if (intent === lastGroupWarmIntent && (!editing || Date.now() - lastGroupWarmTime < 30_000)) return;
-      groupWarmTimer = window.setTimeout(() => {
+      const intent = JSON.stringify([currentActor, activeGid, targets, activeGroup.commander]);
+      if (intent === lastGroupWarmIntent && (!editing || Date.now() - lastGroupWarmTime < 30_000)) {
+        groupWarm.cancel();
+        return;
+      }
+      groupWarm.schedule(intent, () => {
         if (!groupInputEl.isConnected || document.hidden || !document.hasFocus() ||
-            state.activeGroupId !== activeGid || groupInputEl.disabled) return;
+            !stillOwnsDraft() || snapshot?.activeGroupId !== activeGid || groupInputEl.disabled) return;
         lastGroupWarmIntent = intent;
         lastGroupWarmTime = Date.now();
         void invoke("prepare_group_routes", { groupId: activeGid, targets: targets.slice(0, 3) })
           .catch(() => { /* 发送时仍走正常连接和报错流程 */ });
-      }, 180);
+      });
     };
     groupInputEl.addEventListener("focus", () => {
       lastGroupWarmIntent = "";
@@ -26258,6 +26266,22 @@ async function bootstrap(): Promise<void> {
     deliveryNotice = code ? {uuid, code, until: Date.now() + 16_000} : undefined;
     updateDeliveryLabel();
     if (code) deliveryTimer = window.setTimeout(updateDeliveryLabel, 16_100);
+  }, { target: "manager" });
+  await safeListen<TimingEvent>("group-turn-timing", ({ payload }) => {
+    if (!snapshot || !Array.isArray(payload)) return;
+    const [group, message] = payload;
+    if (typeof group !== "string" || typeof message !== "string" ||
+        !snapshot.groupChats.some(g => g.id === group)) return;
+    const html = groupTimings.record(prismOwnerKey(snapshot), payload);
+    if (!html || snapshot.activeGroupId !== group) return;
+    const host = document.querySelector<HTMLElement>(
+      `.group-messages[data-chat-scroll-key="group:${CSS.escape(group)}"] .group-msg[data-msg-id="${CSS.escape(message)}"] .turn-time-host`
+    );
+    if (host) {
+      const expanded = !!host.querySelector("details[open]");
+      host.innerHTML = html;
+      if (expanded) host.querySelector("details")?.setAttribute("open", "");
+    }
   }, { target: "manager" });
   await safeListen<[string, string, string]>("manager-stream-text", ({ payload: [key, id, content] }) => {
     if (!snapshot) return;

@@ -5,6 +5,7 @@ mod doc_extract;
 mod extensions;
 mod group_orchestrator;
 mod group_transport;
+mod group_timing;
 #[cfg(desktop)]
 mod im_channel;
 #[cfg(desktop)]

@@ -850,7 +850,7 @@ impl SessionManager {
           } else {
             return Err("未找到对应的 API / CLI 成员配置".to_string());
           };
-          locked.active_group_id = None;
+          locked.select_active_group(None);
           locked.cue_browser_waiting_uuid = None;
           locked.hark_browser_waiting_uuid = None;
           locked.notice = None;
@@ -891,7 +891,7 @@ impl SessionManager {
             return Ok(Self::snapshot_from_locked(&locked));
           };
 
-          locked.active_group_id = None;
+          locked.select_active_group(None);
           locked.selected_provider_id = key.provider_id.clone();
           locked.cue_browser_waiting_uuid = None;
           locked.hark_browser_waiting_uuid = None;
@@ -1146,7 +1146,7 @@ impl SessionManager {
           if !has_ext && !is_virtual_brain {
             return Err("未找到对应的 API / CLI 成员配置".to_string());
           }
-          locked.active_group_id = None;
+          locked.select_active_group(None);
           locked.notice = None;
           self.hide_foreground_slot(app, next_seq, &mut locked).await;
           locked.active_slot = Some(ActiveSessionSlot {
@@ -1180,7 +1180,7 @@ impl SessionManager {
           return Ok(Self::snapshot_from_locked(&locked));
         };
         platform::parse_account_proxy(acc.proxy_url.as_deref().unwrap_or_default())?;
-        locked.active_group_id = None;
+        locked.select_active_group(None);
         locked.selected_provider_id = key.provider_id.clone();
         locked.notice = None;
         self.hide_foreground_slot(app, next_seq, &mut locked).await;

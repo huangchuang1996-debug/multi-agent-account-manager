@@ -218,6 +218,7 @@ impl SessionManager {
       let locked = self.inner.lock().await;
       locked.app_data_dir.join("profiles").join(&base_key.uuid)
     };
+    crate::group_timing::mark("profile");
     let cookie_res = self.read_protocol_cookie_header_for_key(app, &base_key).await;
     let has_dot_oauth =
       member_key.provider_id.is_dot() && crate::protocol_dot::has_oauth_credentials(&dot_profile_dir);
@@ -312,11 +313,15 @@ impl SessionManager {
     let app_prog = app.clone();
     let gid_prog = group_id.to_string();
     let mid_prog = msg_id.to_string();
+    let mut first_text = crate::group_timing::current();
     let fwd_handle = tauri::async_runtime::spawn(async move {
       while let Some(mut partial) = prog_rx.recv().await {
         // Progress events are cumulative, not deltas. Skip superseded frames
         // when a busy UI falls behind, and always drain before the final reply.
         while let Ok(newer) = prog_rx.try_recv() { partial = newer; }
+        if !partial.trim().is_empty() {
+          if let Some(t) = first_text.take() { t.mark("first"); }
+        }
         let _ = mgr_prog
           .update_group_message_state(
             &app_prog,
@@ -331,6 +336,7 @@ impl SessionManager {
       }
     });
 
+    crate::group_timing::mark("seat");
     let turn_started_ms = now_ms();
     let mut cue_followup_meta: Option<(Option<String>, Option<String>)> = None;
     let mut dot_followup_meta: Option<crate::protocol_dot::DotFollowupMeta> = None;
@@ -669,10 +675,7 @@ impl SessionManager {
         Some(None)
       }
       crate::protocol_client::ProtocolOutcome::FallbackWebView(reason) => {
-        eprintln!(
-          "[protocol] {:?} {} -> FallbackWebView: {}",
-          member_key.provider_id, member_key.uuid, reason
-        );
+        // Report the failure through the scoped UI, not the process log.
         let (mut submission_unconfirmed, dot_receipt_has_id) = {
           let locked = self.inner.lock().await;
           locked.store.group_chats.iter().find(|group| group.id == group_id)
@@ -950,6 +953,7 @@ impl SessionManager {
     hop_depth: u8,
     allow_read_followup: bool,
   ) -> Option<String> {
+    let turn_start = std::time::Instant::now();
     let transport = {
       let mut locked = self.inner.lock().await;
       let message = locked.store.group_chats.iter_mut().find(|group| group.id == group_id)?
@@ -1033,8 +1037,7 @@ impl SessionManager {
           } else {
             None
           };
-          proto_done = self
-            .try_protocol_member_turn(
+          let turn = self.try_protocol_member_turn(
               app,
               group_id,
               member_key,
@@ -1046,8 +1049,10 @@ impl SessionManager {
               attachment,
               hop_depth,
               side_title.as_deref(),
-            )
-            .await;
+            );
+          proto_done = if side_title.is_some() {
+            crate::group_timing::Timer::new(app, group_id, msg_id, turn_start).measure(turn).await
+          } else { turn.await };
           if proto_done.is_none() && (side_title.is_some() || member_key.provider_id.is_cue() || member_key.provider_id.is_xiaodou()) {
             let msg = if side_title.is_some() {
               "团队旁聊未能启动，未转发到 Muse 主聊天。请检查连接。"
@@ -2546,6 +2551,10 @@ impl SessionManager {
     self.bump_group_stop_version(&group_id);
     let (snap, stopped_msg_ids, desktop_approval_ids) = {
       let mut locked = self.inner.lock().await;
+      crate::protocol_muse::discard_group_standby(&group_id);
+      if locked.active_group_id.as_ref() == Some(&group_id) {
+        locked.group_route_warm_ms.clear();
+      }
       let g_idx = locked
         .store
         .group_chats

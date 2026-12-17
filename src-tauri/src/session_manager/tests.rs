@@ -2628,6 +2628,37 @@
   }
 
   #[tokio::test]
+  async fn stopped_member_cannot_submit_after_connecting_but_explicit_retry_can() {
+    let root = std::env::temp_dir().join(format!("maam-stop-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mgr = SessionManager::new(root.clone());
+    {
+      let mut locked = mgr.inner.lock().await;
+      let mut group: GroupChatRecord = serde_json::from_value(serde_json::json!({
+        "id": "g", "name": "g", "messages": [{"id":"m", "role":"assistant"}]
+      })).unwrap();
+      let msg = &mut group.messages[0];
+      msg.task = Some(Box::new(GroupReplyTask::new("u", "test", GroupTaskKind::Reply)));
+      msg.status = GroupReplyStatus::Error;
+      msg.error = Some("已手动停止接力".into());
+      locked.store.group_chats.push(group);
+    }
+    assert_eq!(mgr.store_group_submission("g","m",None,true,Some("test")).await.unwrap_err(),
+      "已手动停止接力");
+    {
+      let mut locked = mgr.inner.lock().await;
+      let msg = &mut locked.store.group_chats[0].messages[0];
+      assert!(!msg.task.as_ref().unwrap().submission_unconfirmed);
+      msg.status = GroupReplyStatus::Sending;
+      msg.error = None;
+    }
+    mgr.store_group_submission("g","m",None,true,Some("test")).await.unwrap();
+    assert!(mgr.inner.lock().await.store.group_chats[0].messages[0].task.as_ref().unwrap().submission_unconfirmed);
+    drop(mgr);
+    let _ = std::fs::remove_dir_all(root);
+  }
+
+  #[tokio::test]
   async fn team_role_switch_scopes_snapshot_writes_and_audit() {
     let root = std::env::temp_dir().join(format!("maam-team-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();

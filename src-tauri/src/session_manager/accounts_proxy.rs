@@ -14,7 +14,7 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       let spec = resolve_provider(&provider_id)
         .ok_or_else(|| "未找到对应的服务配置".to_string())?;
-      locked.active_group_id = None;
+      locked.select_active_group(None);
       locked.selected_provider_id = provider_id.clone();
       self.hide_foreground_slot(app, next_seq, &mut locked).await;
       // R2-01: warm restore brings a logged-in account to the
@@ -53,7 +53,7 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       let _ = resolve_provider(&provider_id)
         .ok_or_else(|| "未找到对应的服务配置".to_string())?;
-      locked.active_group_id = None;
+      locked.select_active_group(None);
       locked.selected_provider_id = provider_id;
       self.hide_foreground_slot(app, next_seq, &mut locked).await;
       return Ok(Self::snapshot_from_locked(&locked));

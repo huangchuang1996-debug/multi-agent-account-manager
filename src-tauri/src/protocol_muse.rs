@@ -1116,10 +1116,32 @@ fn route_preparation_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
   lock
 }
 
-// Only this short-lived task owns the idle transport. The table stores a
-// single-use rendezvous, never a message or an open conversation.
-type TakeTransport = tokio::sync::oneshot::Sender<MuseNoiseConn>;
+// Transfer ownership of the actual, still-pinned setup operation. A send
+// during warm-up must not discard it, block on its lock and dial again.
+// The registry only holds a single-use signal. No message is prepared here.
+enum Preparation<T> {
+  Connecting(futures_util::future::BoxFuture<'static, T>),
+  Ready(Box<T>),
+}
+
+type SetupResult = ProtocolOutcome<MuseNoiseConn>;
+type TakeTransport = tokio::sync::oneshot::Sender<Preparation<SetupResult>>;
 type Handoff = tokio::sync::oneshot::Sender<TakeTransport>;
+
+async fn prepare_or_transfer<T: Send + 'static>(
+  mut setup: futures_util::future::BoxFuture<'static, T>,
+  request: &mut tokio::sync::oneshot::Receiver<tokio::sync::oneshot::Sender<Preparation<T>>>,
+) -> Option<T> {
+  tokio::select! {
+    biased;
+    claim = request => {
+      if let Ok(reply) = claim { let _ = reply.send(Preparation::Connecting(setup)); }
+      None
+    }
+    outcome = &mut setup => Some(outcome),
+  }
+}
+
 #[derive(Clone, Eq, PartialEq, Hash)]
 struct StandbyKey {
   account: String,
@@ -1136,23 +1158,12 @@ impl StandbyKey {
   }
 }
 
-fn standby_routes() -> &'static Mutex<HashMap<StandbyKey, (Uuid, Option<Handoff>)>> {
-  static ROUTES: OnceLock<Mutex<HashMap<StandbyKey, (Uuid, Option<Handoff>)>>> = OnceLock::new();
+fn standby_routes() -> &'static Mutex<HashMap<StandbyKey, (Uuid, Handoff)>> {
+  static ROUTES: OnceLock<Mutex<HashMap<StandbyKey, (Uuid, Handoff)>>> = OnceLock::new();
   ROUTES.get_or_init(Default::default)
 }
 
-struct StandbyRegistration(StandbyKey, Uuid, Option<Handoff>);
-impl StandbyRegistration {
-  // A real send can only claim a finished handshake. If it already
-  // arrived, the reservation is gone and this transport is discarded.
-  fn publish(&mut self) -> bool {
-    let Ok(mut routes) = standby_routes().lock() else { return false };
-    let Some((id, slot)) = routes.get_mut(&self.0) else { return false };
-    if *id != self.1 || slot.is_some() { return false; }
-    *slot = self.2.take();
-    slot.is_some()
-  }
-}
+struct StandbyRegistration(StandbyKey, Uuid);
 impl Drop for StandbyRegistration {
   fn drop(&mut self) {
     if let Ok(mut routes) = standby_routes().lock() {
@@ -1168,30 +1179,57 @@ fn register_standby(key: StandbyKey) -> Option<(StandbyRegistration, tokio::sync
   if routes.len() >= 3 || routes.contains_key(&key) { return None; }
   let id = Uuid::new_v4();
   let (tx, rx) = tokio::sync::oneshot::channel();
-  routes.insert(key.clone(), (id, None));
-  Some((StandbyRegistration(key, id, Some(tx)), rx))
+  routes.insert(key.clone(), (id, tx));
+  Some((StandbyRegistration(key, id), rx))
 }
 
-async fn take_standby(key: StandbyKey) -> Option<MuseNoiseConn> {
+async fn take_standby(key: StandbyKey) -> Option<Preparation<SetupResult>> {
   let (_, tx) = standby_routes().lock().ok()?.remove(&key)?;
   let (reply, rx) = tokio::sync::oneshot::channel();
-  tx?.send(reply).ok()?;
+  tx.send(reply).ok()?;
   // Only allow time to transfer ownership between local tasks.
   tokio::time::timeout(Duration::from_millis(100), rx).await.ok()?.ok()
 }
 
-pub(crate) async fn prepare_muse_route(
-  account: &str, group_id: &str, proxy: Option<&url::Url>, header: &str,
+// A claimed connection has already left the registry and belongs to the
+// sender. Only unclaimed work is cancelled on stop or a change of group.
+pub(crate) fn discard_group_standby(group_id: &str) {
+  let title = format!("折光团队 · {group_id}");
+  if let Ok(mut routes) = standby_routes().lock() {
+    routes.retain(|key, _| key.title != title);
+  }
+}
+
+tokio::task_local! {
+  static SPECULATIVE_CONNECT: ();
+}
+
+// Register synchronously while the caller still holds the selection lock.
+// The returned future performs network work only after that lock is released.
+pub(crate) fn prepare_muse_route(
+  account: &str, group_id: &str, proxy: Option<url::Url>, header: String,
+) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+  if header.trim().is_empty() || group_id.trim().is_empty() { return None; }
+  let key = StandbyKey::new(account, &format!("折光团队 · {group_id}"), proxy.as_ref(), &header);
+  let (registration, request) = register_standby(key)?;
+  Some(run_standby(registration, request, proxy, header))
+}
+
+async fn run_standby(
+  _registration: StandbyRegistration, mut request: tokio::sync::oneshot::Receiver<TakeTransport>,
+  proxy: Option<url::Url>, header: String,
 ) {
-  if header.trim().is_empty() || group_id.trim().is_empty() { return; }
-  let key = StandbyKey::new(account, &format!("折光团队 · {group_id}"), proxy, header);
-  let Some((mut registration, mut request)) = register_standby(key) else { return };
-  let Ok(client) = build_protocol_http_client(proxy, 30) else { return };
-  // No subscription, thread resolution, history read, title change or send.
-  let Ok(ProtocolOutcome::Ok(mut conn)) = tokio::time::timeout(
-    Duration::from_secs(18), connect_muse_attempts(&client, proxy, header, 1),
+  // No subscription, history read, conversation creation or send.
+  let setup = Box::pin(async move {
+    let client = match build_protocol_http_client(proxy.as_ref(), 30) {
+      Ok(c) => c,
+      Err(e) => return ProtocolOutcome::FallbackWebView(e),
+    };
+    connect_muse_noise(&client, proxy.as_ref(), &header).await
+  });
+  let Ok(Some(ProtocolOutcome::Ok(mut conn))) = tokio::time::timeout(
+    Duration::from_secs(18), SPECULATIVE_CONNECT.scope((), prepare_or_transfer(setup, &mut request)),
   ).await else { return };
-  if !registration.publish() { return; }
   let expires = tokio::time::sleep(Duration::from_secs(24));
   tokio::pin!(expires);
   loop {
@@ -1206,7 +1244,9 @@ pub(crate) async fn prepare_muse_route(
         _ => return, // closed or unexpected data: use the normal send path
       },
       result = &mut request => {
-        if let Ok(reply) = result { let _ = reply.send(conn); }
+        if let Ok(reply) = result {
+          let _ = reply.send(Preparation::Ready(Box::new(ProtocolOutcome::Ok(conn))));
+        }
         return;
       }
     }
@@ -2410,8 +2450,11 @@ async fn connect_muse_attempts(
   let mut last_ws_err = None;
   for attempt in 0..attempts {
     if attempt > 0 {
+      // Once transferred the send task polls this future outside this scope.
+      if SPECULATIVE_CONNECT.try_with(|_| ()).is_ok() { break; }
       tokio::time::sleep(Duration::from_millis(800)).await;
     }
+    crate::group_timing::mark("route");
     let creds = match get_cached_or_fetch_creds(client, cookie_header, proxy_url, attempt > 0).await {
       ProtocolOutcome::Ok(c) => c,
       ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
@@ -2419,6 +2462,7 @@ async fn connect_muse_attempts(
       ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
     };
 
+    crate::group_timing::mark("handshake");
     let request_id = Uuid::new_v4().hyphenated().to_string();
     let mut ws_url = if attempt == 0 {
       resolve_noise_ws_url(&creds.gateway_url)
@@ -5770,12 +5814,23 @@ pub async fn send_side_chat_stream_reply(
     Ok(c) => c,
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
+  crate::group_timing::mark("lookup");
   let prepared = if title.starts_with("折光团队 · ") {
     take_standby(StandbyKey::new(account_uuid, title, proxy_url, cookie_header)).await
   } else { None };
   let connection = match prepared {
-    Some(conn) => ProtocolOutcome::Ok(conn),
-    None => connect_muse_noise(&client, proxy_url, cookie_header).await,
+    Some(Preparation::Ready(result)) => {
+      crate::group_timing::mark("ready");
+      *result
+    }
+    Some(Preparation::Connecting(setup)) => {
+      crate::group_timing::mark("connecting");
+      setup.await
+    }
+    None => {
+      crate::group_timing::mark("cold");
+      connect_muse_noise(&client, proxy_url, cookie_header).await
+    }
   };
   let mut conn = match connection {
     ProtocolOutcome::Ok(c) => c,
@@ -5784,39 +5839,29 @@ pub async fn send_side_chat_stream_reply(
     ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
   };
 
+  crate::group_timing::mark("thread");
   let clean_title = title.trim();
-  let cache_key = format!("{}::{}", account_uuid.trim().to_ascii_lowercase(), clean_title);
-
-  for attempt in 0..2 {
-    let sid = match ensure_side_chat_session(&mut conn, account_uuid, clean_title).await {
-      Ok(s) => s,
-      Err(err) => return ProtocolOutcome::FallbackWebView(err),
-    };
-    let res = send_on_connected_muse(
-      &mut conn,
-      proxy_url,
-      cookie_header,
-      Some(&sid),
-      prompt,
-      attachments,
-      progress_tx.clone(),
-      auto_approve,
-      checkpoint,
-    )
-    .await;
-    match res {
-      ProtocolOutcome::FallbackWebView(ref msg)
-        if attempt == 0 && (msg.contains("404") || msg.to_ascii_lowercase().contains("not found")) =>
-      {
-        if let Ok(mut map) = side_chat_cache().lock() {
-          map.remove(&cache_key);
-        }
-        continue;
+  let sid = match ensure_side_chat_session(&mut conn, account_uuid, clean_title).await {
+    Ok(s) => s,
+    Err(err) => return ProtocolOutcome::FallbackWebView(err),
+  };
+  // From here on, even a "not found" may refer to a tool or an attachment
+  // after submission. Never replay the request. Invalidate a stale binding
+  // only for a subsequent, independently authorized turn.
+  crate::group_timing::mark("prepare");
+  let result = send_on_connected_muse(
+    &mut conn, proxy_url, cookie_header, Some(&sid), prompt, attachments,
+    progress_tx, auto_approve, checkpoint,
+  ).await;
+  if let ProtocolOutcome::FallbackWebView(reason) = &result {
+    if reason.contains("404") || reason.to_ascii_lowercase().contains("not found") {
+      let key = format!("{}::{}", account_uuid.trim().to_ascii_lowercase(), clean_title);
+      if let Ok(mut map) = side_chat_cache().lock() {
+        if map.get(&key) == Some(&sid) { map.remove(&key); }
       }
-      other => return other,
     }
   }
-  ProtocolOutcome::FallbackWebView("Muse 旁聊会话重建失败".to_string())
+  result
 }
 
 async fn send_and_stream_reply_in_session(
@@ -5911,6 +5956,7 @@ async fn send_on_connected_muse(
   }
   let chat_body = chat_json.to_string();
   let stream_sid = conn.alloc_stream_id();
+  crate::group_timing::mark("submit");
   if let Some(checkpoint) = checkpoint {
     if let Err(error) = checkpoint(true).await {
       return ProtocolOutcome::FallbackWebView(error);
@@ -5923,6 +5969,7 @@ async fn send_on_connected_muse(
     return ProtocolOutcome::FallbackWebView(format!("Muse chat.stream 发送失败: {e}"));
   }
 
+  crate::group_timing::mark("response");
   stream_muse_reply_with_session(
     conn,
     proxy_url,
@@ -6111,19 +6158,51 @@ where
 #[cfg(test)]
 mod tests {
   #[tokio::test]
-  async fn real_send_does_not_queue_behind_an_unfinished_handshake() {
-    let key = StandbyKey::new("waiting", "g", None, "");
-    let (mut pending, _rx) = register_standby(key.clone()).unwrap();
-    let result = tokio::time::timeout(Duration::from_millis(50), take_standby(key)).await;
-    assert!(matches!(result, Ok(None)));
-    assert!(!pending.publish());
+  async fn real_send_takes_over_pending_setup_before_network_completes() {
+    use tokio::sync::oneshot;
+    let (claim, mut request) = oneshot::channel();
+    let (started, startup) = oneshot::channel();
+    let (release, gate) = oneshot::channel();
+    let worker = tokio::spawn(async move {
+      let setup = Box::pin(async move {
+        assert!(SPECULATIVE_CONNECT.try_with(|_| ()).is_ok());
+        started.send(()).unwrap();
+        let value = gate.await.unwrap();
+        assert!(SPECULATIVE_CONNECT.try_with(|_| ()).is_err());
+        value
+      });
+      SPECULATIVE_CONNECT.scope((), prepare_or_transfer(setup, &mut request)).await
+    });
+    startup.await.unwrap();
+    let (reply, rx) = oneshot::channel();
+    assert!(claim.send(reply).is_ok());
+    // This must complete with the simulated network still blocked.
+    let Ok(Ok(Preparation::Connecting(work))) = tokio::time::timeout(
+      Duration::from_millis(100), rx
+    ).await else { panic!("handoff blocked on network") };
+    assert!(worker.await.unwrap().is_none());
+    release.send(42).unwrap();
+    assert_eq!(work.await, 42);
+  }
+
+  #[tokio::test]
+  async fn abandoned_warmup_releases_resources_before_dialing() {
+    let (tx, mut request) = tokio::sync::oneshot::channel();
+    drop(tx);
+    let setup = Box::pin(async { panic!("cancelled work was polled"); });
+    assert!(prepare_or_transfer(setup, &mut request).await.is_none());
+  }
+
+  #[tokio::test]
+  async fn warmup_finishes_before_a_claim_without_dialing_twice() {
+    let (_tx, mut request) = tokio::sync::oneshot::channel();
+    assert_eq!(prepare_or_transfer(Box::pin(async { 12 }), &mut request).await, Some(12));
   }
 
   #[tokio::test]
   async fn standby_transport_is_scoped_single_use_and_cancellation_safe() {
     let key = StandbyKey::new("demo", "group-a", None, "");
-    let (mut first, mut rx) = register_standby(key.clone()).unwrap();
-    assert!(first.publish());
+    let (first, mut rx) = register_standby(key.clone()).unwrap();
     assert!(register_standby(key.clone()).is_none());
     let proxy = url::Url::parse("http://127.0.0.1:1234").unwrap();
     for mismatch in [
@@ -6146,6 +6225,18 @@ mod tests {
     drop(second);
     assert!(rx.await.is_err());
     assert!(standby_routes().lock().unwrap().get(&key).is_none());
+  }
+
+  #[tokio::test]
+  async fn leaving_group_releases_only_its_unclaimed_routes() {
+    let a = StandbyKey::new("test-a", "折光团队 · leaving", None, "");
+    let b = StandbyKey::new("test-a", "折光团队 · other", None, "");
+    let (_old, old_rx) = register_standby(a.clone()).unwrap();
+    let (_other, mut other_rx) = register_standby(b).unwrap();
+    discard_group_standby("leaving");
+    assert!(old_rx.await.is_err());
+    assert!(matches!(other_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    assert!(register_standby(a).is_some());
   }
 
   #[tokio::test]
