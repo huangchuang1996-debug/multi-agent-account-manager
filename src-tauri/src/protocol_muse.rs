@@ -1082,6 +1082,9 @@ fn encrypt_noise_request(
 }
 
 pub fn invalidate_account_caches(account_uuid: &str) {
+  if let Ok(mut routes) = standby_routes().lock() {
+    routes.retain(|k, _| !k.account.eq_ignore_ascii_case(account_uuid.trim()));
+  }
   if let Some(cache) = MUSE_CREDS_CACHE.get() {
     if let Ok(mut guard) = cache.lock() {
       guard.clear();
@@ -1113,15 +1116,88 @@ fn route_preparation_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
   lock
 }
 
-// Only prepare the existing transport route. No chat creation, rename,
-// user text, or message submission. A real send shares the same route lock.
-pub(crate) async fn prepare_muse_route(proxy_url: Option<&url::Url>, cookie_header: &str) {
-  if cookie_header.trim().is_empty() { return; }
-  if let Ok(client) = build_protocol_http_client(proxy_url, 30) {
-    let _ = tokio::time::timeout(
-      Duration::from_secs(18),
-      get_cached_or_fetch_creds(&client, cookie_header, proxy_url, false),
-    ).await;
+// Only this short-lived task owns the idle transport. The table stores a
+// single-use rendezvous, never a message or an open conversation.
+type TakeTransport = tokio::sync::oneshot::Sender<MuseNoiseConn>;
+type Handoff = tokio::sync::oneshot::Sender<TakeTransport>;
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct StandbyKey {
+  account: String,
+  title: String,
+  route: String,
+}
+impl StandbyKey {
+  fn new(account: &str, title: &str, proxy: Option<&url::Url>, header: &str) -> Self {
+    Self {
+      account: account.trim().to_ascii_lowercase(),
+      title: title.trim().to_owned(),
+      route: muse_creds_cache_key(header, proxy),
+    }
+  }
+}
+
+fn standby_routes() -> &'static Mutex<HashMap<StandbyKey, (Uuid, Handoff)>> {
+  static ROUTES: OnceLock<Mutex<HashMap<StandbyKey, (Uuid, Handoff)>>> = OnceLock::new();
+  ROUTES.get_or_init(Default::default)
+}
+
+struct StandbyRegistration(StandbyKey, Uuid);
+impl Drop for StandbyRegistration {
+  fn drop(&mut self) {
+    if let Ok(mut routes) = standby_routes().lock() {
+      if routes.get(&self.0).is_some_and(|(id, _)| *id == self.1) {
+        routes.remove(&self.0);
+      }
+    }
+  }
+}
+
+fn register_standby(key: StandbyKey) -> Option<(StandbyRegistration, tokio::sync::oneshot::Receiver<TakeTransport>)> {
+  let mut routes = standby_routes().lock().ok()?;
+  if routes.len() >= 3 || routes.contains_key(&key) { return None; }
+  let id = Uuid::new_v4();
+  let (tx, rx) = tokio::sync::oneshot::channel();
+  routes.insert(key.clone(), (id, tx));
+  Some((StandbyRegistration(key, id), rx))
+}
+
+async fn take_standby(key: StandbyKey) -> Option<MuseNoiseConn> {
+  let (_, tx) = standby_routes().lock().ok()?.remove(&key)?;
+  let (reply, rx) = tokio::sync::oneshot::channel();
+  tx.send(reply).ok()?;
+  // Never wait through a second full setup timeout behind speculation.
+  tokio::time::timeout(Duration::from_secs(4), rx).await.ok()?.ok()
+}
+
+pub(crate) async fn prepare_muse_route(
+  account: &str, group_id: &str, proxy: Option<&url::Url>, header: &str,
+) {
+  if header.trim().is_empty() || group_id.trim().is_empty() { return; }
+  let key = StandbyKey::new(account, &format!("折光团队 · {group_id}"), proxy, header);
+  let Some((_registration, mut request)) = register_standby(key) else { return };
+  let Ok(client) = build_protocol_http_client(proxy, 30) else { return };
+  // No subscription, thread resolution, history read, title change or send.
+  let Ok(ProtocolOutcome::Ok(mut conn)) = tokio::time::timeout(
+    Duration::from_secs(18), connect_muse_attempts(&client, proxy, header, 1),
+  ).await else { return };
+  let expires = tokio::time::sleep(Duration::from_secs(24));
+  tokio::pin!(expires);
+  loop {
+    tokio::select! {
+      _ = &mut expires => return,
+      frame = conn.ws.next() => match frame {
+        Some(Ok(Message::Ping(_))) => {
+          if tokio::time::timeout(Duration::from_secs(1), conn.ws.flush()).await
+              .map_or(true, |r| r.is_err()) { return; }
+        }
+        Some(Ok(Message::Pong(_))) => {}
+        _ => return, // closed or unexpected data: use the normal send path
+      },
+      result = &mut request => {
+        if let Ok(reply) = result { let _ = reply.send(conn); }
+        return;
+      }
+    }
   }
 }
 
@@ -2309,9 +2385,18 @@ async fn connect_muse_noise(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> ProtocolOutcome<MuseNoiseConn> {
+  connect_muse_attempts(client, proxy_url, cookie_header, 3).await
+}
+
+async fn connect_muse_attempts(
+  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  attempts: usize,
+) -> ProtocolOutcome<MuseNoiseConn> {
   let mut connected_ws = None;
   let mut last_ws_err = None;
-  for attempt in 0..3 {
+  for attempt in 0..attempts {
     if attempt > 0 {
       tokio::time::sleep(Duration::from_millis(800)).await;
     }
@@ -5673,7 +5758,14 @@ pub async fn send_side_chat_stream_reply(
     Ok(c) => c,
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
-  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+  let prepared = if title.starts_with("折光团队 · ") {
+    take_standby(StandbyKey::new(account_uuid, title, proxy_url, cookie_header)).await
+  } else { None };
+  let connection = match prepared {
+    Some(conn) => ProtocolOutcome::Ok(conn),
+    None => connect_muse_noise(&client, proxy_url, cookie_header).await,
+  };
+  let mut conn = match connection {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
@@ -6006,6 +6098,34 @@ where
 
 #[cfg(test)]
 mod tests {
+  #[tokio::test]
+  async fn standby_transport_is_scoped_single_use_and_cancellation_safe() {
+    let key = StandbyKey::new("demo", "group-a", None, "");
+    let (first, mut rx) = register_standby(key.clone()).unwrap();
+    assert!(register_standby(key.clone()).is_none());
+    let proxy = url::Url::parse("http://127.0.0.1:1234").unwrap();
+    for mismatch in [
+      StandbyKey::new("other", "group-a", None, ""),
+      StandbyKey::new("demo", "group-b", None, ""),
+      StandbyKey::new("demo", "group-a", Some(&proxy), ""),
+      StandbyKey::new("demo", "group-a", None, "changed"),
+    ] {
+      assert!(take_standby(mismatch).await.is_none());
+    }
+    assert!(rx.try_recv().is_err());
+    let waiter = tokio::spawn(take_standby(key.clone()));
+    let reply = rx.await.unwrap();
+    assert!(take_standby(key.clone()).await.is_none());
+    drop(reply);
+    assert!(waiter.await.unwrap().is_none());
+    let (second, rx) = register_standby(key.clone()).unwrap();
+    drop(first);
+    assert!(register_standby(key.clone()).is_none());
+    drop(second);
+    assert!(rx.await.is_err());
+    assert!(standby_routes().lock().unwrap().get(&key).is_none());
+  }
+
   #[tokio::test]
   async fn bootstrap_recovers_on_same_route_without_replaying_a_message() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

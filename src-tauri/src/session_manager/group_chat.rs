@@ -2049,7 +2049,7 @@ impl SessionManager {
         group.commander.clone().into_iter().collect()
       } else { targets };
       let now = now_ms();
-      locked.group_route_warm_ms.retain(|_, at| now.saturating_sub(*at) < 90_000);
+      locked.group_route_warm_ms.retain(|_, at| now.saturating_sub(*at) < 30_000);
       let mut routes = Vec::new();
       for k in targets {
         if !k.provider_id.is_muse() || !eligible.iter().any(|(m, _)| *m == k) { continue; }
@@ -2076,7 +2076,7 @@ impl SessionManager {
             g.id == *id && prism_dispatch::active(&g.shared_context) && g.members.contains(&key)
           ) { return; }
         }
-        crate::protocol_muse::prepare_muse_route(proxy.as_ref(), &header).await;
+        crate::protocol_muse::prepare_muse_route(&key.uuid, id, proxy.as_ref(), &header).await;
       }
     }).await;
     Ok(())
