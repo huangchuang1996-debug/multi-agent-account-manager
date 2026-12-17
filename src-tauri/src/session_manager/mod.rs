@@ -59,6 +59,8 @@ const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
 const MAX_CONCURRENT_PREWARMS: usize = 3;
 
 
+#[cfg(desktop)]
+mod desktop_load;
 mod webview_scripts;
 use webview_scripts::*;
 
@@ -1081,6 +1083,32 @@ pub struct SessionManager {
   pub(crate) inner: Mutex<InnerState>,
 }
 
+// The page already watches approval controls. Avoid rebuilding an auxiliary
+// network connection every 2.5 s when there is no outstanding work.
+#[derive(Default)]
+struct ApprovalPoll {
+  next_ms: u64,
+  failures: u8,
+}
+
+impl ApprovalPoll {
+  fn due(&self, now: u64, busy: bool) -> bool {
+    now >= self.next_ms || (busy && self.failures == 0)
+  }
+
+  fn record(&mut self, now: u64, ok: bool, active: bool) {
+    self.failures = if ok { 0 } else { (self.failures + 1).min(4) };
+    let delay = if !ok {
+      (2500u64 << self.failures).min(30_000)
+    } else if active {
+      0
+    } else {
+      15_000
+    };
+    self.next_ms = now.saturating_add(delay);
+  }
+}
+
 impl SessionManager {
   pub fn new(app_data_dir: PathBuf) -> Self {
     // R3-03: let the sensitive-path check exempt exactly our own
@@ -1433,8 +1461,10 @@ impl SessionManager {
         Arc::new(std::sync::Mutex::new(HashSet::new()));
       let msg_auto_counts: Arc<std::sync::Mutex<HashMap<String, usize>>> =
         Arc::new(std::sync::Mutex::new(HashMap::new()));
+      let mut polls: HashMap<AccountKey, ApprovalPoll> = HashMap::new();
       loop {
         if !mgr.auto_approve.load(Ordering::SeqCst) {
+          polls.clear();
           if let Ok(mut g) = triggered_waiting.lock() {
             g.clear();
           }
@@ -1618,20 +1648,48 @@ impl SessionManager {
           tokio::time::sleep(std::time::Duration::from_secs(3)).await;
           continue;
         }
+        polls.retain(|k, _| targets.iter().any(|(key, _)| key == k));
         for (key, proxy_url) in targets {
+          #[cfg(desktop)]
+          let (busy, page) = {
+            let locked = mgr.inner.lock().await;
+            let busy = locked.in_flight_protocol_muse.contains_key(&key)
+              || locked.in_flight_group_members.keys().any(|k| base_account_key(k) == key);
+            let page = locked.warm_pool.get(&key)
+              .filter(|e| e.paint_ready && !e.suspended.load(Ordering::SeqCst))
+              .map(|e| e.webview_label.clone());
+            (busy, page)
+          };
+          let poll = polls.entry(key.clone()).or_default();
+          #[cfg(desktop)]
+          let mut active = busy;
+          #[cfg(desktop)]
+          if !active && poll.failures == 0 {
+            if let Some(wv) = page.and_then(|label| app.get_webview(&label)) {
+              // Read only a boolean. A pending web send keeps the original cadence.
+              active = tokio::time::timeout(std::time::Duration::from_millis(250),
+                Self::eval_json_callback(&wv, "Boolean(window.__maamWebReplyTracker?.pending)"))
+                .await.ok().flatten().and_then(|v| v.as_bool()).unwrap_or(false);
+            }
+          }
+          #[cfg(mobile)]
+          let active = true;
+          if !poll.due(now_ms(), active) { continue; }
           let cookie_header = mgr
             .read_protocol_cookie_header_for_key(&app, &key)
             .await
             .unwrap_or_default();
           if cookie_header.trim().is_empty() {
+            poll.record(now_ms(), true, false);
             continue;
           }
-          let _ = crate::protocol_muse::poll_and_decide_pending_approvals(
+          let result = crate::protocol_muse::poll_and_decide_pending_approvals(
             proxy_url.as_ref(),
             &cookie_header,
             pick_muse_auto_approve_decision,
           )
           .await;
+          poll.record(now_ms(), result.is_ok(), active || matches!(result, Ok(n) if n > 0));
         }
         tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
       }
@@ -3425,6 +3483,28 @@ impl SessionManager {
       let isolate_same_proxy = locked.store.settings.isolate_same_proxy_keep_alive;
       let mut closed_any = false;
 
+      // Do not reclaim any previously used view here. It may hold a draft,
+      // a running job, a popup or an approval awaiting the operator.
+      #[cfg(target_os = "macos")]
+      if desktop_load::memory_pressure() {
+        let unused: Vec<_> = locked.warm_pool.iter()
+          .filter(|(k, e)| {
+            e.last_used_ms == 0 && e.paint_ready && e.popup_label.is_none()
+              && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
+              && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == *k)
+              && !locked.in_flight_group_members.keys().any(|m| base_account_key(m) == **k)
+              && !locked.in_flight_protocol_muse.contains_key(*k)
+              && !needs_auth_members.contains(*k)
+          })
+          .map(|(k, _)| k.clone()).collect();
+        for k in unused {
+          if let Some(entry) = locked.warm_pool.remove(&k) {
+            Self::close_warm_entry(app, entry);
+            closed_any = true;
+          }
+        }
+      }
+
       if isolate_same_proxy {
         let mut all_entries: Vec<(AccountKey, u64)> = locked
           .warm_pool
@@ -4003,4 +4083,5 @@ struct DesktopProbeResult {
   quota_pct: Option<u8>,
   quota_detail: Option<QuotaDetail>,
   pending_hotkey: Option<u8>,
+  muse_delivery: u8,
 }

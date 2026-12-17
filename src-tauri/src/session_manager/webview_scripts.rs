@@ -2593,6 +2593,42 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         window.__maamEmailScanAt = emailNow;
       }
     }
+    // Reuse the existing visible-page probe. Return a small enum only, never
+    // a draft, a message, or a claim that a socket is connected.
+    const museDelivery = () => {
+      try {
+        if (!(host === 'muse.ai' || host.endsWith('.muse.ai')) || document.hidden) return 0;
+        if (navigator.onLine === false) return 1;
+        const tracker = window.__maamWebReplyTracker;
+        const pending = tracker && tracker.pending;
+        const labels = document.querySelectorAll('[role="status"],[role="alert"],[aria-live],[aria-label*="发送中"],[aria-label*="连接"],[aria-label*="预热"]');
+        const read = (el) => {
+          if (el.closest('[contenteditable="true"],textarea,pre,code,blockquote')) return 0;
+          const label = el.getAttribute('aria-label') ||
+            (el.childElementCount === 0 && el.firstChild && el.firstChild.nodeValue) || '';
+          if (!label || label.length > 64) return 0;
+          const short = label.trim().replace(/[.…。]+$/, '');
+          const value = /^(?:网络连接失败|连接失败|网络连接已断开|重新连接中|正在重新连接|连接已断开|connection failed|reconnecting|disconnected)$/i.test(short) ? 2
+            : /^(?:仍在发送中|still sending)$/i.test(short) ? 3
+            : /^(?:.{1,32}\s*)?(?:正在预热|is warming up|warming up)$/i.test(short) ? 4 : 0;
+          return value && el.getClientRects().length ? value : 0;
+        };
+        let result = 0;
+        for (let i = labels.length - 1; i >= Math.max(0, labels.length - 48); i--) {
+          const code = read(labels[i]);
+          if (code === 2 || code === 3) return code;
+          if (code) result = code;
+        }
+        if (pending && !tracker.sawBusy && Date.now() - tracker.sentAt >= 8000) {
+          const tail = document.querySelectorAll('span,small,div[dir="auto"]');
+          for (let i = tail.length - 1; i >= Math.max(0, tail.length - 80); i--) {
+            const code = read(tail[i]);
+            if (code) return code;
+          }
+        }
+        return result;
+      } catch (_) { return 0; }
+    };
     const displayName = (window.__maamApiName || window.__maamNextFName || '').trim();
     return JSON.stringify({
       auth: true,
@@ -2606,6 +2642,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       quotaText: quota.text || '',
       quotaPct: quota.pct,
       quotaDetail: quota.detail || null,
+      museDelivery: museDelivery(),
       pendingHotkey
     });
   } catch (_) {

@@ -2681,3 +2681,21 @@
     drop(mgr);
     std::fs::remove_dir_all(root).unwrap();
   }
+
+  #[test]
+  fn approval_idle_polls_yield_to_work_and_failures_back_off() {
+    let mut poll = ApprovalPoll::default();
+    assert!(poll.due(0, false));
+    poll.record(0, true, false);
+    assert!(!poll.due(2500, false));
+    assert!(poll.due(2500, true));
+    assert!(poll.due(15_000, false));
+    poll.record(15_000, false, true);
+    assert!(!poll.due(17_500, true));
+    assert!(poll.due(20_000, true));
+    for _ in 0..10 { poll.record(20_000, false, false); }
+    assert!(!poll.due(49_999, false));
+    assert!(poll.due(50_000, false));
+    poll.record(50_000, true, true);
+    assert!(poll.due(52_500, true));
+  }

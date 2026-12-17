@@ -5674,6 +5674,7 @@ function renderDesktopStageArea(
                 ? `<button class="wx-hdr-btn icon-only danger" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-remove-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("移除该账号")}">${ICON_TRASH}</button>`
                 : ""
             }
+            ${activeAcc.providerId === "muse" ? `<span class="wx-delivery" role="status" data-muse-delivery="${escapeHtml(activeAcc.uuid)}" title="等待连接恢复。若持续异常，先保存草稿，确认消息是否送达，再决定是否刷新。">${escapeHtml(deliveryLabel(activeAcc.uuid))}</span>` : ""}
             <button class="wx-hdr-btn icon-only" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-reload-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("刷新网页")}">${ICON_REFRESH}</button>
             <button id="desktop-drawer-toggle-btn" class="wx-hdr-btn icon-only ${drawerOpen ? "active" : ""}" type="button" title="${drawerOpen ? t("收起详情面板") : t("展开详情面板")}">${ICON_MORE_DOTS}</button>
             ${renderDesktopLeftStageSplitBtn()}
@@ -26144,6 +26145,18 @@ function shouldDeferStateChangedWhileModalOpen(
   return false;
 }
 
+// Short-lived and account-scoped. Never infer delivery from page load or login.
+let deliveryNotice: { uuid: string; code: number; until: number } | undefined;
+let deliveryTimer: number | undefined;
+function deliveryLabel(uuid: string): string {
+  if (deliveryNotice?.uuid !== uuid || Date.now() >= deliveryNotice.until) return "";
+  return ["", "网络离线", "消息连接异常", "仍在发送，请勿重发", "消息通道预热中"][deliveryNotice.code] || "";
+}
+function updateDeliveryLabel(): void {
+  const el = document.querySelector<HTMLElement>("[data-muse-delivery]");
+  if (el) el.textContent = deliveryLabel(el.dataset.museDelivery || "");
+}
+
 const bootListenErrors: string[] = [];
 async function bootstrap(): Promise<void> {
   // listen 失败逐个降级（R2 白屏修复）：单个事件通道不可用不阻断取快照与首屏，
@@ -26176,6 +26189,13 @@ async function bootstrap(): Promise<void> {
   document.addEventListener("compositionend", finishComposition, true);
   document.addEventListener("focusout", finishComposition, true);
 
+  await safeListen<[string, number]>("muse-delivery", ({payload: [uuid, code]}) => {
+    if (snapshot?.activeAccount?.providerId !== "muse" || snapshot.activeAccount.uuid !== uuid) return;
+    window.clearTimeout(deliveryTimer);
+    deliveryNotice = code ? {uuid, code, until: Date.now() + 16_000} : undefined;
+    updateDeliveryLabel();
+    if (code) deliveryTimer = window.setTimeout(updateDeliveryLabel, 16_100);
+  });
   await safeListen<[string, string, string]>("manager-stream-text", ({ payload: [key, id, content] }) => {
     if (!snapshot) return;
     const group = snapshot.groupChats.find((entry) => `group:${entry.id}` === key);

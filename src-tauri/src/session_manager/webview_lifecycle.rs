@@ -2211,29 +2211,57 @@ impl SessionManager {
     platform::configure_desktop_proxy(webview, proxy_url).await?;
     #[cfg(target_os = "macos")]
     {
-      let on_failed = if uses_proxy {
+      let on_failed = if uses_proxy || key.provider_id.is_muse() {
         let mgr = Arc::clone(self);
         let app = app.clone();
         let key = key.clone();
-        Some(Box::new(move || {
+        let gen = Arc::clone(load_gen);
+        let label = webview.label().to_owned();
+        let retry_home = key.provider_id.is_muse() && entry_url_str == "https://muse.ai/";
+        let retried = AtomicBool::new(false);
+        Some(Box::new(move |transient: bool| {
           let mgr = Arc::clone(&mgr);
           let app = app.clone();
           let key = key.clone();
+          let label = label.clone();
+          let gen = Arc::clone(&gen);
+          let generation = gen.load(Ordering::SeqCst);
+          let retry = retry_home && transient && generation <= 1
+            && !retried.swap(true, Ordering::SeqCst);
           tauri::async_runtime::spawn(async move {
-            mgr
-              .fail_initial_proxy_load(
-                &app,
-                key,
-                view_instance_id,
-                "页面加载失败，请检查该账号的代理地址和连接",
-              )
-              .await;
+            if retry {
+              tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+              let Some(wv) = app.get_webview(&label) else { return };
+              // A redirect or a later successful load takes precedence. Reuse
+              // this exact view and route. Only retry the initial GET, never a chat.
+              if gen.load(Ordering::SeqCst) != generation
+                || platform::is_macos_webview_loading(&wv).await {
+                return;
+              }
+              {
+                let locked = mgr.inner.lock().await;
+                if !locked.warm_pool.get(&key).is_some_and(|e|
+                  e.view_instance_id == view_instance_id && !e.navigation_reached
+                    && !e.paint_ready && e.popup_label.is_none()) {
+                  return;
+                }
+              }
+              if gen.load(Ordering::SeqCst) != generation { return; }
+              if wv.navigate(Url::parse("https://muse.ai/").expect("static URL")).is_ok() {
+                return;
+              }
+            }
+            if gen.load(Ordering::SeqCst) == generation {
+              mgr.fail_initial_proxy_load(&app, key, view_instance_id,
+                if uses_proxy { "页面加载失败，请检查该账号的代理地址和连接" }
+                else { "Muse 网页加载失败，请检查系统网络后重新打开账号" }).await;
+            }
           });
-        }) as Box<dyn Fn() + Send + 'static>)
+        }) as Box<dyn Fn(bool) + Send + 'static>)
       } else {
         None
       };
-      platform::configure_macos_navigation_delegate(webview, on_failed).await?;
+      platform::configure_macos_navigation_delegate(webview, uses_proxy, on_failed).await?;
     }
     #[cfg(windows)]
     if uses_proxy {
@@ -2289,7 +2317,7 @@ impl SessionManager {
     }
     webview.navigate(entry_url).map_err(|err| format!("导航到服务入口失败: {err}"))?;
 
-    if uses_proxy {
+    if uses_proxy || (cfg!(target_os = "macos") && key.provider_id.is_muse()) {
       let mgr = Arc::clone(self);
       let app = app.clone();
       let key = key.clone();
@@ -2299,7 +2327,8 @@ impl SessionManager {
           &app,
           key,
           view_instance_id,
-          "页面加载超时，请检查该账号的代理地址和连接",
+          if uses_proxy { "页面加载超时，请检查该账号的代理地址和连接" }
+          else { "Muse 网页加载超时，请检查系统网络后重新打开账号" },
         )
         .await;
       });
@@ -2785,6 +2814,9 @@ impl SessionManager {
       {
         return Ok(None);
       }
+      if !allow_evict_for_group && !desktop_load::may_prewarm(&locked) {
+        return Ok(None);
+      }
       let max_warm = Self::effective_max_warm_views(&locked.store.settings)
         .max(min_capacity.unwrap_or(0));
       if allow_evict_for_group && locked.warm_pool.len() >= max_warm {
@@ -2820,6 +2852,9 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       if let Some(entry) = locked.warm_pool.get(&key) {
         return Ok(Some((entry.view_instance_id, entry.readiness.subscribe())));
+      }
+      if !allow_evict_for_group && !desktop_load::may_prewarm(&locked) {
+        return Ok(None);
       }
       let max_warm = Self::effective_max_warm_views(&locked.store.settings)
         .max(min_capacity.unwrap_or(0));
@@ -2909,8 +2944,9 @@ impl SessionManager {
       }
       let key = AccountKey { provider_id, uuid };
       let acc_opt = {
-        let mut locked = self.inner.lock().await;
-        if locked.warm_pool.contains_key(&key)
+        let locked = self.inner.lock().await;
+        if !desktop_load::may_prewarm(&locked)
+          || locked.warm_pool.contains_key(&key)
           || locked.store.pending_cleanup.contains(&key)
           || (locked.store.settings.isolate_same_proxy_keep_alive
             && Self::has_warm_proxy_conflict(&locked, &key))
@@ -2926,16 +2962,7 @@ impl SessionManager {
         else {
           return Ok(());
         };
-        let max_warm = Self::effective_max_warm_views(&locked.store.settings);
-        if locked.warm_pool.len() >= max_warm {
-          Self::evict_warm_pool_if_needed(
-            app,
-            &mut locked,
-            Some(&key),
-            max_warm.saturating_sub(1),
-          );
-        }
-        if locked.warm_pool.len() >= max_warm {
+        if acc.auth_state != AuthState::Authenticated {
           return Ok(());
         }
         Some(acc)
@@ -2961,12 +2988,7 @@ impl SessionManager {
     Box::pin(async move {
       let next_cold = {
         let locked = mgr.inner.lock().await;
-        let in_flight = locked.warm_pool.values().filter(|e| !e.paint_ready).count();
-        let max_warm = Self::effective_max_warm_views(&locked.store.settings);
-        if locked.active_group_id.is_some()
-          || locked.warm_pool.len() >= max_warm
-          || in_flight >= MAX_CONCURRENT_PREWARMS
-        {
+        if !desktop_load::may_prewarm(&locked) {
           None
         } else {
           let isolate_same_proxy = locked.store.settings.isolate_same_proxy_keep_alive;
@@ -3014,15 +3036,6 @@ impl SessionManager {
                 .filter(is_eligible_cold)
                 .find(|a| a.auth_state == AuthState::Authenticated)
             })
-            .or_else(|| {
-              locked
-                .store
-                .accounts
-                .iter()
-                .filter(is_eligible_cold)
-                .find(|a| a.provider_id == locked.selected_provider_id)
-            })
-            .or_else(|| locked.store.accounts.iter().find(is_eligible_cold))
             .cloned()
         }
       };
@@ -4231,6 +4244,14 @@ impl SessionManager {
           continue;
         };
 
+        if is_visible && key.provider_id.is_muse() {
+          let locked = mgr.inner.lock().await;
+          if locked.active_slot.as_ref().is_some_and(|s|
+            s.account_key == key && s.view_instance_id == view_instance_id) {
+            let _ = app.emit_to("manager", "muse-delivery", (&key.uuid, probe.muse_delivery));
+          }
+        }
+
         if let Some(idx) = probe.pending_hotkey {
           let mgr_hotkey = Arc::clone(&mgr);
           let app_hotkey = app.clone();
@@ -4504,6 +4525,8 @@ impl SessionManager {
       quota_pct,
       quota_detail,
       pending_hotkey,
+      muse_delivery: val.get("museDelivery").and_then(|v| v.as_u64())
+        .filter(|n| *n <= 4).unwrap_or(0) as u8,
     })
   }
 

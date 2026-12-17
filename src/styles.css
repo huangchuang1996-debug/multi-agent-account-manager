@@ -15082,3 +15082,13 @@ body.wx-split-dragging {
     max-height: calc(100vh - 36px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
   }
 }
+
+.wx-delivery:not(:empty) {
+  color: var(--wx-text);
+  background: rgba(245, 158, 11, .18);
+  font-size: 12px;
+  line-height: 22px;
+  padding-inline: 8px;
+  border-radius: 8px;
+  white-space: nowrap;
+}

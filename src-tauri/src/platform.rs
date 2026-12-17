@@ -955,6 +955,13 @@ fn should_fail_macos_navigation(domain: &str, code: isize) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+fn transient_provisional_error(domain: &str, code: isize) -> bool {
+  // Timeout, host lookup, connection and network loss only. Never retry
+  // cancellation, authentication, certificate or policy failures.
+  domain == "NSURLErrorDomain" && matches!(code, -1001 | -1003 | -1004 | -1005 | -1006)
+}
+
+#[cfg(target_os = "macos")]
 mod macos_nav_delegate {
   use super::should_fail_macos_navigation;
   use objc2::rc::{Retained, Weak};
@@ -965,7 +972,8 @@ mod macos_nav_delegate {
 
   struct MaamNavigationDelegateIvars {
     inner: Option<Weak<AnyObject>>,
-    on_fail: Option<Box<dyn Fn()>>,
+    explicit_proxy: bool,
+    on_fail: Option<Box<dyn Fn(bool)>>,
   }
 
   define_class!(
@@ -1070,7 +1078,7 @@ mod macos_nav_delegate {
           let err = unsafe { &*error };
           if should_fail_macos_navigation(&err.domain().to_string(), err.code()) {
             if let Some(on_fail) = &self.ivars().on_fail {
-              on_fail();
+              on_fail(super::transient_provisional_error(&err.domain().to_string(), err.code()));
             }
           }
         }
@@ -1096,7 +1104,7 @@ mod macos_nav_delegate {
           let err = unsafe { &*error };
           if should_fail_macos_navigation(&err.domain().to_string(), err.code()) {
             if let Some(on_fail) = &self.ivars().on_fail {
-              on_fail();
+              on_fail(false);
             }
           }
         }
@@ -1130,10 +1138,10 @@ mod macos_nav_delegate {
         } else {
           false
         };
-        if is_proxy {
+        if is_proxy && self.ivars().explicit_proxy {
           if let Some(on_fail) = &self.ivars().on_fail {
             completion_handler.call((2, std::ptr::null_mut()));
-            on_fail();
+            on_fail(false);
             return;
           }
         }
@@ -1146,7 +1154,8 @@ mod macos_nav_delegate {
 
   pub(super) unsafe fn attach_macos_nav_delegate(
     view: &WKWebView,
-    on_failed: Option<Box<dyn Fn() + Send + 'static>>,
+    explicit_proxy: bool,
+    on_failed: Option<Box<dyn Fn(bool) + Send + 'static>>,
   ) -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or_else(|| "当前不在 macOS 主线程".to_string())?;
     let prev: Option<Retained<AnyObject>> = msg_send![view, navigationDelegate];
@@ -1154,7 +1163,8 @@ mod macos_nav_delegate {
     let allocated = mtm.alloc::<MaamNavigationDelegateProxy>();
     let set = allocated.set_ivars(MaamNavigationDelegateIvars {
       inner,
-      on_fail: on_failed.map(|f| f as Box<dyn Fn()>),
+      explicit_proxy,
+      on_fail: on_failed.map(|f| f as Box<dyn Fn(bool)>),
     });
     let proxy: Retained<MaamNavigationDelegateProxy> = msg_send![super(set), init];
     objc2::ffi::objc_setAssociatedObject(
@@ -1620,7 +1630,8 @@ pub async fn is_macos_webview_loading(webview: &tauri::Webview) -> bool {
 #[cfg(target_os = "macos")]
 pub async fn configure_macos_navigation_delegate(
   webview: &tauri::Webview,
-  on_failed: Option<Box<dyn Fn() + Send + 'static>>,
+  explicit_proxy: bool,
+  on_failed: Option<Box<dyn Fn(bool) + Send + 'static>>,
 ) -> Result<(), String> {
   use objc2_web_kit::WKWebView;
 
@@ -1628,7 +1639,7 @@ pub async fn configure_macos_navigation_delegate(
   webview
     .with_webview(move |platform_view| unsafe {
       let view: &WKWebView = &*platform_view.inner().cast();
-      let result = macos_nav_delegate::attach_macos_nav_delegate(view, on_failed);
+      let result = macos_nav_delegate::attach_macos_nav_delegate(view, explicit_proxy, on_failed);
       let _ = sender.send(result);
     })
     .map_err(|err| format!("访问 macOS WebView 失败: {err}"))?;
@@ -1643,7 +1654,7 @@ pub fn attach_macos_popup_navigation_delegate(window: &tauri::WebviewWindow) {
 
   let _ = window.with_webview(|platform_view| unsafe {
     let view: &WKWebView = &*platform_view.inner().cast();
-    let _ = macos_nav_delegate::attach_macos_nav_delegate(view, None);
+    let _ = macos_nav_delegate::attach_macos_nav_delegate(view, false, None);
   });
 }
 
@@ -5235,6 +5246,10 @@ mod tests {
       assert!(create_http_connect_proxy(&url).is_ok(), "failed for {raw}");
     }
 
+    assert!(transient_provisional_error("NSURLErrorDomain", -1005));
+    assert!(!transient_provisional_error("NSURLErrorDomain", -1202));
+    assert!(!transient_provisional_error("NSURLErrorDomain", -999));
+    assert!(!transient_provisional_error("WebKitErrorDomain", -1001));
     assert!(!should_fail_macos_navigation("NSURLErrorDomain", -999));
     assert!(!should_fail_macos_navigation("WebKitErrorDomain", 102));
     assert!(should_fail_macos_navigation("NSURLErrorDomain", -1004));
