@@ -675,3 +675,21 @@ img.pr-avatar{object-fit:cover;display:block}
 :root[data-theme="dark"] .pr-exit.unique{color:#62dbb6}
 :root[data-theme="dark"] .pr-exit.shared{color:#ffbf72}
 :root[data-theme="dark"] .pr-exit.failed{color:#ff8b99}
+
+/* Flexible text area below the separate attachment strip. */
+.composer-input-box .group-chat-input,
+.pr-composer #pr-home-input, .pr-share-card #pr-share-input {
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  max-height: none;
+  resize: none;
+  overflow-wrap: anywhere;
+}
+.composer-input-box .composer-attach-tray { max-height: 20vh; overflow-y: auto; flex: none }
+.pr-upload-tray { display:flex; flex-wrap:wrap; gap:8px; max-height:20vh; overflow:auto; padding:4px 0 }
+.pr-upload-tray:empty { display:none }
+.pr-upload-item { display:inline-flex; align-items:center; gap:8px; min-width:0; max-width:100%; padding:6px 10px; border-radius:12px; background:var(--pr-soft); color:var(--pr-ink) }
+.pr-upload-item span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:26ch }
+.pr-upload-item button { background:transparent; color:inherit; border:0; cursor:pointer; font-size:17px }
+.pr-composer-bar { flex-wrap:wrap }
+.pr-file-action { flex:none; display:inline-flex; align-items:center; gap:5px; white-space:nowrap }

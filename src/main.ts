@@ -17,6 +17,7 @@ function localizeAccountAlias(alias: string | null | undefined): string {
   const clean = (alias ?? "").trim();
   return clean === "已登录账号" ? t("已登录账号") : (alias ?? "");
 }
+import { autoResizeComposerTextarea, observeComposerWidths } from "./composer-size";
 import "./styles.css";
 import "./prism-ui.css";
 import {
@@ -1165,7 +1166,7 @@ async function buildUploadAttachmentsWithPdfText(
         mimeType: f.mimeType,
         dataBase64: b64,
         size: f.size,
-        localPath: f.localPath,
+        ...(b64 ? {} : { localPath: f.localPath }),
         ...(extractedText ? { extractedText } : {}),
       };
     })
@@ -1241,13 +1242,6 @@ function utf8ToBase64(text: string): string {
   return btoa(binary);
 }
 
-function autoResizeComposerTextarea(el: HTMLTextAreaElement | null): void {
-  if (!el) return;
-  el.style.height = "auto";
-  const next = Math.min(Math.max(el.scrollHeight, 36), 132);
-  el.style.height = `${next}px`;
-}
-
 function renderComposerAttachTray(files: DirectDraftAttachment[], removeAttr: string): string {
   if (!files || files.length === 0) return "";
   const cards = files
@@ -1278,7 +1272,7 @@ function renderComposerAttachTray(files: DirectDraftAttachment[], removeAttr: st
       });
       const sizeText = formatFileBytes(f.size);
       const sizeLabel =
-        f.localPath && !f.dataBase64
+        f.localPath && !f.dataBase64 && f.textContent == null
           ? `${sizeText ? `${sizeText} · ` : ""}${t("路径")}`
           : sizeText;
       return `
@@ -12905,7 +12899,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
         <input id="direct-file-input" type="file" multiple hidden />
         <div id="direct-slash-menu" class="group-mention-menu slash-menu" hidden></div>
         <div class="group-input-row">
-          <button id="direct-attach-btn" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>
+          <button id="direct-attach-btn" aria-label="添加本机文件" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>
           <button id="direct-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("管理 / 插入 Prompt 模板（输入 / 也可呼出）")}">${ICON_TEMPLATE}</button>
           <button id="direct-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>
           <div class="composer-input-box">
@@ -15214,7 +15208,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           <div id="group-slash-menu" class="group-mention-menu slash-menu" hidden></div>
           <input id="group-file-input" type="file" multiple hidden />
           <div class="group-input-row">
-            <button id="group-attach-btn" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>+</button>
+            <button id="group-attach-btn" aria-label="添加本机文件" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>+</button>
             <button id="group-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("Prompt 快捷指令模板（输入 / 呼出）")}">${ICON_TEMPLATE}</button>
             <button id="group-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>
             <div class="composer-input-box">
@@ -16173,7 +16167,11 @@ function bindGroupMessageRegionEvents(
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   bindPrismEvents(prismCtx());
+  observeComposerWidths();
   bindPrismUiEvents({
+    prepareUploads: buildUploadAttachmentsWithPdfText,
+    pickFiles: (files, key, input) => pickDesktopComposerFiles(files, key, input, showInlineNotice),
+    appendFiles: (files, store, key) => appendComposerFiles(files, store, key, showInlineNotice),
     syncOverlay: syncDesktopOverlayActive,
     invoke: <T,>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args),
     getState: () => snapshot,
@@ -16198,7 +16196,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         });
       rerenderPreservingScroll();
     },
-    dispatchToGroup: async (groupId, content) => {
+    dispatchToGroup: async (groupId, content, attachments) => {
+      const actor = snapshot && prismOwnerKey(snapshot);
       const guard = new ScopeGuard();
       guard.capture({ kind: "group", groupId });
       // 防串号（R2-F09）：先校验目标群存在再切换激活群，取消时恢复原激活群
@@ -16209,7 +16208,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       const prevActiveGroupId = snapshot.activeGroupId;
       await callCommand("select_group_chat", { groupId });
-      if (!snapshot?.activeGroupId || !guard.verify({ kind: "group", groupId: snapshot.activeGroupId })) {
+      if (!snapshot?.activeGroupId || prismOwnerKey(snapshot) !== actor || !guard.verify({ kind: "group", groupId: snapshot.activeGroupId })) {
         if (prevActiveGroupId && prevActiveGroupId !== groupId) {
           await callCommand("select_group_chat", { groupId: prevActiveGroupId });
         }
@@ -16218,7 +16217,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         return false;
       }
       const ok = await callCommand("send_group_message", {
-        groupId, content, targetMembers: null, autoChannels: null, replyToId: null,
+        groupId, content, attachments, targetMembers: null, autoChannels: null, replyToId: null,
       });
       if (ok) {
         const sentGroup = snapshot?.groupChats.find((g) => g.id === groupId);
@@ -18332,6 +18331,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  const currentActor = prismOwnerKey(state);
+  const stillOwnsDraft = () => snapshot && currentActor === prismOwnerKey(snapshot);
   const appendComposerFiles = async (
     files: FileList | File[] | null,
     store: Record<string, DirectDraftAttachment[]>,
@@ -18346,6 +18347,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         onError(t("单次最多附加 6 个文件"));
         break;
       }
+      if (!file.size) { onError("不能发送空文件"); continue; }
       if (file.size > maxSize) {
         onError(
           isMobilePlatform(state.platform)
@@ -18389,6 +18391,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         onError(t("读取文件「{0}」失败", file.name));
       }
     }
+    if (!stillOwnsDraft()) return;
     store[key] = current;
     rerenderPreservingScroll();
   };
@@ -18434,6 +18437,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       for (const item of picked) {
         if (item.skippedReason) continue;
+        if (!item.size) { onError("不能发送空文件"); continue; }
         if (current.length >= 6) break;
         current.push({
           name: item.name,
@@ -18446,6 +18450,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           localPath: item.localPath,
         });
       }
+      if (!stillOwnsDraft()) return;
       store[key] = current;
       rerenderPreservingScroll();
     } catch (err) {
@@ -18542,7 +18547,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       groupReplyToMsgId[gid] = null;
       render();
       restoreScrollPosition();
-      if (!snapshot?.activeGroupId || !prismGuard.verify({ kind: "group", groupId: snapshot.activeGroupId })) {
+      if (!stillOwnsDraft() || !snapshot?.activeGroupId || !prismGuard.verify({ kind: "group", groupId: snapshot.activeGroupId })) {
         showInlineNotice(t("已切换群聊，为防串号已取消发送，草稿已恢复"));
         return;
       }
@@ -18572,7 +18577,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     } finally {
       prismReplyState.end(prismReplyKey);
       groupSending = false;
-      if (!ok) {
+      if (!ok && stillOwnsDraft()) {
         if (!groupDrafts[gid] && raw) groupDrafts[gid] = raw;
         if ((groupAttachedFiles[gid] ?? []).length === 0 && files.length > 0) {
           groupAttachedFiles[gid] = files;
@@ -21870,15 +21875,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       prismGuard.capture(prismScope);
       const prismReplyKey = prismReplyState.tryBegin(prismScopeKey(prismScope), text);
       if (!prismReplyKey) return;
-      const uploadAttachments = await buildUploadAttachmentsWithPdfText(binFiles);
       const directScrollKey = `direct:${activeDirectPid}:${activeCueUuid}`;
       cueDirectSending = true;
       cueStageError = "";
       forceChatScrollBottomKeys.add(directScrollKey);
       rerenderPreservingScroll();
       try {
+        const uploadAttachments = await buildUploadAttachmentsWithPdfText(binFiles);
         const curAcc = snapshot?.activeAccount;
-        if (!curAcc || !prismGuard.verify({ kind: "direct", providerId: curAcc.providerId, uuid: curAcc.uuid })) {
+        const target = modal.kind === "cue-auth" ? { providerId: modal.providerId ?? "cue", uuid: modal.uuid } : curAcc;
+        if (!stillOwnsDraft() || !target || !prismGuard.verify({ kind: "direct", providerId: target.providerId, uuid: target.uuid })) {
           cueStageError = t("已切换账号，为防串号已取消发送，草稿已保留");
           return;
         }
@@ -26781,6 +26787,9 @@ async function bootstrap(): Promise<void> {
     syncDesktopLeftPaneWidthToBackend(false);
   };
   window.addEventListener("resize", handleDesktopLayoutChange);
+  window.addEventListener("resize", () => {
+    document.querySelectorAll<HTMLTextAreaElement>(".group-chat-input,#pr-home-input,#pr-share-input").forEach(autoResizeComposerTextarea);
+  });
   window.visualViewport?.addEventListener("resize", handleDesktopLayoutChange);
   requestAnimationFrame(handleDesktopLayoutChange);
   void refreshProxyHealth(snapshot.selectedProviderId);

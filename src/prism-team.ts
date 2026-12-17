@@ -638,26 +638,33 @@ if (i < 0) return false;
 pool.splice(i, 1);
 return true;
 };
-// 第一遍：成员库里绑定了账号的优先用绑定账号（额度不足/不可用时第二遍自动换号）
+// 固定岗位不可隐式交给其他账号。同一账号兼任时只建一个席位。
 const pending: PrismMember[] = [];
+const notes: string[] = [];
 for (const m of members) {
-if (m.account && take(m.account)) bound.push({ member: m, slot: memberSlot(m), account: m.account});
-else pending.push(m);
+  const key = m.account;
+  if (!key) { pending.push(m); continue; }
+  const seat = bound.find(b => accountKeyId(b.account) === accountKeyId(key));
+  if (seat) {
+    seat.slot = { ...seat.slot, title: (seat.slot.title + " / " + m.title).slice(0,64) };
+    notes.push(m.name + "的" + m.title + "由" + seat.member.name + "兼任。");
+  } else if (take(key)) {
+    bound.push({ member: m, slot: memberSlot(m), account: key });
+  } else {
+    unbound.push(m);
+    notes.push(m.name + "的固定账号当前不可用，岗位待补。");
+  }
 }
 for (const m of pending) {
-const next = pool.shift();
-if (next) bound.push({ member: m, slot: memberSlot(m), account: next});
-else unbound.push(m);
+  const next = pool.shift();
+  if (next) bound.push({ member: m, slot: memberSlot(m), account: next });
+  else unbound.push(m);
 }
-// 恢复传入顺序（总监在前）
-bound.sort((a, b) => members.indexOf(a.member) - members.indexOf(b.member));
-const notes: string[] = [];
+bound.sort((a,b) => members.indexOf(a.member) - members.indexOf(b.member));
 for (const b of bound) {
-if (b.member.account && accountKeyId(b.member.account)!== accountKeyId(b.account)) {
-notes.push(`${b.member.name}绑定账号不可用，已自动换号。`);
-} else if (b.account.providerId === "api" || b.account.providerId === "cli") {
-notes.push(`${b.member.name}使用外部智能体账号。`);
-}
+  if (b.account.providerId === "api" || b.account.providerId === "cli") {
+    notes.push(b.member.name + "使用外部智能体账号。");
+  }
 }
 return { bound, unbound, notes};
 }
