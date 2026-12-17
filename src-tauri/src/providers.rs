@@ -59,6 +59,12 @@ impl ProviderId {
     self.0 == "dot"
   }
 
+  // Dot remains a chat/media provider. Never delegate control of this
+  // computer or a connected desktop to it, even through the local director.
+  pub(crate) fn allows_desktop_control(&self) -> bool {
+    !self.is_dot()
+  }
+
   pub fn is_api(&self) -> bool {
     self.0 == "api"
   }

@@ -2102,6 +2102,7 @@ impl SessionManager {
           None
         };
         let bridge_js = crate::desktop_tools::build_webview_desktop_bridge_js(
+          &key.provider_id,
           local_os,
           &remote_hosts,
           true,
@@ -3184,7 +3185,7 @@ impl SessionManager {
       let desktop_bridge_script = if remote_hosts.is_empty() {
         None
       } else {
-        Some(crate::desktop_tools::build_mobile_webview_desktop_bridge_js(&remote_hosts))
+        Some(crate::desktop_tools::build_mobile_webview_desktop_bridge_js(&account.provider_id, &remote_hosts))
       };
       (spec, target_entry_url, resolved_mobile_proxy, desktop_bridge_script)
     };
@@ -3704,7 +3705,13 @@ impl SessionManager {
         let mgr = Arc::clone(self);
         let app_e = app.clone();
         tauri::async_runtime::spawn(async move {
-          let actions = crate::desktop_tools::parse_desktop_action_json(&raw_json);
+          let actions = {
+            let locked = mgr.inner.lock().await;
+            let Some(slot) = locked.active_slot.as_ref().filter(|s| s.switch_seq == switch_seq) else {
+              return;
+            };
+            crate::desktop_tools::parse_desktop_action_json(&slot.account_key.provider_id, &raw_json)
+          };
           let (res_ok, host_label, summary_text) = if actions.is_empty() {
             (false, "远程电脑".to_string(), "未解析到有效的 diehao-desktop 指令".to_string())
           } else {

@@ -4309,6 +4309,7 @@ impl SessionManager {
         .messages
         .iter()
         .find(|m| m.id == user_msg_id)
+        .filter(|_| member_key.provider_id.allows_desktop_control())
         .and_then(|m| {
           Self::format_cached_attachment_paths(
             &locked.app_data_dir,
@@ -4377,7 +4378,9 @@ impl SessionManager {
     } else {
       None
     };
-    let desktop_section = if !member_key.provider_id.is_external() {
+    let desktop_section = if !member_key.provider_id.is_external()
+      && member_key.provider_id.allows_desktop_control()
+    {
       Self::build_context_desktop_prompt(&locked)
     } else {
       None

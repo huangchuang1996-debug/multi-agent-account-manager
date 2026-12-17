@@ -1,3 +1,4 @@
+use crate::providers::ProviderId;
 use crate::storage::ComputerUseSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -255,10 +256,14 @@ pub fn build_desktop_control_prompt() -> String {
 }
 
 pub fn build_webview_desktop_bridge_js(
+  provider: &ProviderId,
   local_os: Option<&str>,
   remote_hosts: &[(String, String, String)],
   is_desktop: bool,
 ) -> String {
+  if !provider.allows_desktop_control() {
+    return String::new();
+  }
   let mut host_items: Vec<Value> = Vec::new();
   if let Some(os) = local_os {
     host_items.push(json!({ "id": "__local__", "name": "本机", "platform": os }));
@@ -870,8 +875,11 @@ pub fn build_webview_desktop_bridge_js(
 }
 
 #[cfg_attr(desktop, allow(dead_code))]
-pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, String)]) -> String {
-  build_webview_desktop_bridge_js(None, remote_hosts, false)
+pub fn build_mobile_webview_desktop_bridge_js(
+  provider: &ProviderId,
+  remote_hosts: &[(String, String, String)],
+) -> String {
+  build_webview_desktop_bridge_js(provider, None, remote_hosts, false)
 }
 
 fn is_known_desktop_tool(name: &str) -> bool {
@@ -943,7 +951,14 @@ fn push_parsed_desktop_value(val: Value, out: &mut Vec<ParsedDesktopAction>) {
   }
 }
 
-pub fn parse_desktop_action_json(raw_json: &str) -> Vec<ParsedDesktopAction> {
+pub fn parse_desktop_action_json(provider: &ProviderId, raw_json: &str) -> Vec<ParsedDesktopAction> {
+  if !provider.allows_desktop_control() {
+    return Vec::new();
+  }
+  parse_desktop_json(raw_json)
+}
+
+fn parse_desktop_json(raw_json: &str) -> Vec<ParsedDesktopAction> {
   let trimmed = raw_json.trim();
   if trimmed.is_empty() {
     return Vec::new();
@@ -966,7 +981,10 @@ pub fn parse_desktop_action_json(raw_json: &str) -> Vec<ParsedDesktopAction> {
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
-pub fn parse_desktop_action_blocks(reply: &str) -> Vec<ParsedDesktopAction> {
+pub fn parse_desktop_action_blocks(provider: &ProviderId, reply: &str) -> Vec<ParsedDesktopAction> {
+  if !provider.allows_desktop_control() {
+    return Vec::new();
+  }
   let mut out = Vec::new();
   let mut fallback = Vec::new();
   let mut rest = reply;
@@ -998,14 +1016,14 @@ pub fn parse_desktop_action_blocks(reply: &str) -> Vec<ParsedDesktopAction> {
       continue;
     }
     if is_explicit {
-      for act in parse_desktop_action_json(block_text) {
+      for act in parse_desktop_json(block_text) {
         out.push(act);
         if out.len() >= 6 {
           return out;
         }
       }
     } else if out.is_empty() && is_generic_json {
-      let parsed = parse_desktop_action_json(block_text);
+      let parsed = parse_desktop_json(block_text);
       if !parsed.is_empty() && parsed.iter().all(|a| is_known_desktop_tool(&a.tool)) {
         for act in parsed {
           fallback.push(act);
@@ -3345,6 +3363,37 @@ mod tests {
   }
 
   #[test]
+  fn dot_desktop_bridge_is_absent_even_with_remote_hosts() {
+    let hosts = vec![("test".into(), "测试机".into(), "Linux".into())];
+    let dot = ProviderId::dot();
+    for local_os in [None, Some("macOS")] {
+      assert!(build_webview_desktop_bridge_js(&dot, local_os, &hosts, true).is_empty());
+      assert!(build_webview_desktop_bridge_js(&dot, local_os, &hosts, false).is_empty());
+    }
+    let muse = build_webview_desktop_bridge_js(&ProviderId::muse(), Some("macOS"), &hosts, true);
+    assert!(muse.contains("__diehaoUpdateHosts"));
+  }
+
+  #[test]
+  fn dot_desktop_requests_are_inert_in_chat_and_webview() {
+    let dot = ProviderId::dot();
+    for raw in [
+      r#"{"tool":"desktop_ui_tree","args":{}}"#,
+      r#"[{"name":"desktop_open","target":"test","arguments":{"target":"Calculator"}}]"#,
+    ] {
+      assert!(parse_desktop_action_json(&dot, raw).is_empty());
+      assert_eq!(parse_desktop_action_json(&ProviderId::muse(), raw).len(), 1);
+      for fence in ["diehao-desktop", "DIEHAO_DESKTOP", "json", ""] {
+        let text = format!("附图已生成\n```{fence}\n{raw}\n```");
+        assert!(parse_desktop_action_blocks(&dot, &text).is_empty());
+        for other in [ProviderId::muse(), ProviderId::cue(), ProviderId::hark(), ProviderId::xiaodou()] {
+          assert_eq!(parse_desktop_action_blocks(&other, &text).len(), 1);
+        }
+      }
+    }
+  }
+
+  #[test]
   fn parse_desktop_action_blocks_supports_single_array_and_aliases() {
     let text = r#"先看下控件树：
 ```diehao-desktop
@@ -3361,7 +3410,7 @@ mod tests {
   {"tool":"desktop_shell","args":{"command":"ls ~/Desktop"}}
 ]
 ```"#;
-    let parsed = parse_desktop_action_blocks(text);
+    let parsed = parse_desktop_action_blocks(&ProviderId::muse(), text);
     assert_eq!(parsed.len(), 3);
     assert_eq!(parsed[0].tool, "desktop_ui_tree");
     assert_eq!(parsed[0].target.as_deref(), Some("Diehao macOS"));
@@ -3375,7 +3424,7 @@ mod tests {
     let flat_text = r#"```diehao-desktop
 {"tool": "desktop_shell", "command": "ls -1 ~/Desktop", "timeout": 15}
 ```"#;
-    let flat_parsed = parse_desktop_action_blocks(flat_text);
+    let flat_parsed = parse_desktop_action_blocks(&ProviderId::muse(), flat_text);
     assert_eq!(flat_parsed.len(), 1);
     assert_eq!(flat_parsed[0].tool, "desktop_shell");
     assert_eq!(flat_parsed[0].args["command"], "ls -1 ~/Desktop");
@@ -3397,7 +3446,7 @@ mod tests {
 
   #[test]
   fn webview_desktop_bridge_contains_rerender_and_history_dedup_guards() {
-    let js = build_webview_desktop_bridge_js(Some("macOS"), &[], true);
+    let js = build_webview_desktop_bridge_js(&ProviderId::muse(), Some("macOS"), &[], true);
     assert!(js.contains("hasBridgeResultAfter"));
     assert!(js.contains("executedFingerprints"));
     assert!(js.contains("__dh_desktop_exec_v1:"));

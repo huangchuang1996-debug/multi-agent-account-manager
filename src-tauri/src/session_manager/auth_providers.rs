@@ -1068,7 +1068,7 @@ impl SessionManager {
               }
               if only_assistant_push
                 && m.role == "assistant"
-                && !crate::desktop_tools::parse_desktop_action_blocks(&existing.content).is_empty()
+                && !crate::desktop_tools::parse_desktop_action_blocks(&key.provider_id, &existing.content).is_empty()
               {
                 desktop_action_target = Some((existing.id.clone(), existing.content.clone()));
               }
@@ -1155,7 +1155,7 @@ impl SessionManager {
           let local_msg_id = format!("cue-{}", m.id);
           if only_assistant_push
             && m.role == "assistant"
-            && !crate::desktop_tools::parse_desktop_action_blocks(&clean_text).is_empty()
+            && !crate::desktop_tools::parse_desktop_action_blocks(&key.provider_id, &clean_text).is_empty()
           {
             desktop_action_target = Some((local_msg_id.clone(), clean_text.clone()));
           }
@@ -2324,7 +2324,7 @@ impl SessionManager {
         if remote_hosts.is_empty() {
           None
         } else {
-          Some(crate::desktop_tools::build_mobile_webview_desktop_bridge_js(&remote_hosts))
+          Some(crate::desktop_tools::build_mobile_webview_desktop_bridge_js(&account.provider_id, &remote_hosts))
         }
       };
       let timezone_init_script = Self::build_mobile_session_init_script(

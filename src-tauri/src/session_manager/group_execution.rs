@@ -596,7 +596,7 @@ impl SessionManager {
           });
         } else if member_key.provider_id.is_dot() && !await_dispatch {
           if let Some(dmeta) = dot_followup_meta {
-            if crate::desktop_tools::parse_desktop_action_blocks(&clean_text).is_empty() {
+            if crate::desktop_tools::parse_desktop_action_blocks(&member_key.provider_id, &clean_text).is_empty() {
               self.spawn_group_dot_followup_watcher(
                 app,
                 group_id.to_string(),

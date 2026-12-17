@@ -1509,7 +1509,8 @@ impl SessionManager {
               continue;
             }
             let has_desktop_actions =
-              !desktop_handled_ids.contains(&mid) && !crate::desktop_tools::parse_desktop_action_blocks(&txt).is_empty();
+              !desktop_handled_ids.contains(&mid)
+                && !crate::desktop_tools::parse_desktop_action_blocks(&key.provider_id, &txt).is_empty();
             if !note_handled_ids.contains(&mid)
               && !crate::note_agent::parse_note_actions(&txt).is_empty()
             {
@@ -1799,7 +1800,7 @@ impl SessionManager {
               continue;
             }
             if !desktop_handled_ids.contains(&mid)
-              && !crate::desktop_tools::parse_desktop_action_blocks(&txt).is_empty()
+              && !crate::desktop_tools::parse_desktop_action_blocks(&member_key.provider_id, &txt).is_empty()
             {
               desktop_handled_ids.insert(mid.clone());
               if let Some((followup_prompt, followup_atts, aborted)) = mgr

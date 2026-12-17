@@ -1425,7 +1425,7 @@ impl SessionManager {
         )?
       };
       #[cfg(desktop)]
-      let cached_attach_note = if !user_media.is_empty() {
+      let cached_attach_note = if key.provider_id.allows_desktop_control() && !user_media.is_empty() {
         Self::format_cached_attachment_paths(
           &locked.app_data_dir,
           &user_media,
@@ -1575,7 +1575,7 @@ impl SessionManager {
         });
         ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
       }
-      if !key.provider_id.is_external() {
+      if !key.provider_id.is_external() && key.provider_id.allows_desktop_control() {
         if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked) {
           let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
           crate::desktop_tools::reset_chat_desktop_session(&chat_key);
@@ -2201,7 +2201,9 @@ impl SessionManager {
                     provider_id: account.provider_id.clone(),
                     uuid: account.uuid.clone(),
                   };
-                  let proto_prompt = if let Some(ref prefix) = cu_prefix_for_proto {
+                  let proto_prompt = if let Some(prefix) = cu_prefix_for_proto.as_ref()
+                    .filter(|_| t_key.provider_id.allows_desktop_control())
+                  {
                     let is_desktop_followup = base_prompt.contains("[本机桌面控制执行结果]");
                     if !is_desktop_followup {
                       crate::desktop_tools::reset_chat_desktop_session(&brain_chat_key);
@@ -2370,8 +2372,9 @@ impl SessionManager {
                   true,
                 )
                 .await;
+              // The local director's channel key can differ from the answering account.
               let has_desktop_actions =
-                !crate::desktop_tools::parse_desktop_action_blocks(&final_reply_copy).is_empty();
+                !crate::desktop_tools::parse_desktop_action_blocks(&target_key.provider_id, &final_reply_copy).is_empty();
               mgr
                 .handle_direct_reply_note_actions(
                   &app_handle,
@@ -2385,17 +2388,19 @@ impl SessionManager {
                   allow_read_followup && !has_desktop_actions,
                 )
                 .await;
-              mgr
-                .handle_direct_reply_desktop_actions(
-                  &app_handle,
-                  &key,
-                  &t_proxy,
-                  &t_tz,
-                  &orig_content,
-                  &assistant_msg_id,
-                  &final_reply_copy,
-                )
-                .await;
+              if has_desktop_actions {
+                mgr
+                  .handle_direct_reply_desktop_actions(
+                    &app_handle,
+                    &key,
+                    &t_proxy,
+                    &t_tz,
+                    &orig_content,
+                    &assistant_msg_id,
+                    &final_reply_copy,
+                  )
+                  .await;
+              }
             }
             crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
               mgr.invalidate_windows_protocol_cookie_cache(&base_account_key(&target_key));
@@ -2923,7 +2928,7 @@ impl SessionManager {
             )
             .await;
           let has_desktop_actions =
-            !crate::desktop_tools::parse_desktop_action_blocks(&final_reply_copy).is_empty();
+            !crate::desktop_tools::parse_desktop_action_blocks(&key.provider_id, &final_reply_copy).is_empty();
           if let Some(dmeta) = dot_followup_meta {
             if !has_desktop_actions {
               mgr.spawn_direct_dot_followup_watcher(
@@ -3313,7 +3318,7 @@ impl SessionManager {
         return Err("纯附件消息缓存已失效，请重新选择附件发送".to_string());
       }
       #[cfg(desktop)]
-      let retry_cached_attach_note = if !retry_user_media.is_empty() {
+      let retry_cached_attach_note = if key.provider_id.allows_desktop_control() && !retry_user_media.is_empty() {
         Self::format_cached_attachment_paths(
           &locked.app_data_dir,
           &retry_user_media,
@@ -3354,7 +3359,7 @@ impl SessionManager {
         });
         ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
       }
-      if !key.provider_id.is_external() {
+      if !key.provider_id.is_external() && key.provider_id.allows_desktop_control() {
         if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked) {
           let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
           crate::desktop_tools::reset_chat_desktop_session(&chat_key);
@@ -3849,7 +3854,7 @@ impl SessionManager {
             )
             .await;
           let has_desktop_actions =
-            !crate::desktop_tools::parse_desktop_action_blocks(&final_text).is_empty();
+            !crate::desktop_tools::parse_desktop_action_blocks(&key.provider_id, &final_text).is_empty();
           mgr
             .handle_direct_reply_note_actions(
               &app_handle,

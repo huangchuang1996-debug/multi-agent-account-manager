@@ -1145,7 +1145,7 @@ impl SessionManager {
     };
     use crate::storage::{ComputerUseApprovalMode, DirectApprovalOption};
 
-    let actions = parse_desktop_action_blocks(raw_reply);
+    let actions = parse_desktop_action_blocks(member_pid, raw_reply);
     if actions.is_empty() {
       return None;
     }
@@ -1791,11 +1791,16 @@ impl SessionManager {
     self: &Arc<Self>,
     app: &AppHandle,
   ) {
-    let (local_enabled, remote_hosts) = {
+    let (local_enabled, remote_hosts, excluded_views) = {
       let locked = self.inner.lock().await;
+      let excluded_views = locked.warm_pool.iter()
+        .filter(|(key, _)| !key.provider_id.allows_desktop_control())
+        .flat_map(|(_, entry)| std::iter::once(entry.webview_label.clone()).chain(entry.popup_label.clone()))
+        .collect::<std::collections::HashSet<_>>();
       (
         locked.store.settings.computer_use.enabled,
         Self::collect_online_remote_control_hosts(&locked),
+        excluded_views,
       )
     };
     let os_label = if cfg!(target_os = "macos") {
@@ -1820,7 +1825,7 @@ impl SessionManager {
       "(() => {{ try {{ if (typeof window.__diehaoUpdateHosts === 'function') window.__diehaoUpdateHosts({hosts_json}, {hint_json}); }} catch (_) {{}} }})();"
     );
     for (label, wv) in app.webviews() {
-      if label == "manager" {
+      if label == "manager" || excluded_views.contains(&label) {
         continue;
       }
       let _ = wv.eval(&script);
@@ -1843,7 +1848,7 @@ impl SessionManager {
     };
     use crate::storage::ComputerUseApprovalMode;
 
-    let actions = parse_desktop_action_json(&raw_json);
+    let actions = parse_desktop_action_json(&key.provider_id, &raw_json);
     let actions = if self.team_actor_can_write().await {
       actions
     } else {
