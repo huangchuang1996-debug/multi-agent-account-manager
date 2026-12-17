@@ -2309,7 +2309,6 @@ impl SessionManager {
       for upstream in &mut gateway_upstreams {
         upstream.api_key = mask_secret(&upstream.api_key);
         upstream.base_url = mask_url_credentials(&upstream.base_url);
-        upstream.account_keys.clear();
       }
       // R2-05: restricted members do not need sync identity, IM
       // allowlists/bindings, local paths, or endpoint hosts.
