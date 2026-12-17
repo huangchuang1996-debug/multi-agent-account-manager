@@ -166,73 +166,6 @@ impl SessionManager {
     }
   }
 
-  #[cfg(desktop)]
-  pub(super) fn resolve_markdown_local_path(raw_target: &str) -> Option<std::path::PathBuf> {
-    let trimmed = raw_target
-      .trim()
-      .trim_matches(['<', '>'])
-      .split_whitespace()
-      .next()
-      .unwrap_or("")
-      .trim();
-    if trimmed.is_empty() {
-      return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://")
-      || lower.starts_with("https://")
-      || lower.starts_with("mailto:")
-      || lower.starts_with("data:")
-      || lower.starts_with("javascript:")
-      || lower.starts_with('#')
-    {
-      return None;
-    }
-    if lower.starts_with("file://") {
-      if let Ok(parsed) = url::Url::parse(trimmed) {
-        if let Ok(p) = parsed.to_file_path() {
-          return Some(p);
-        }
-      }
-      let stripped = trimmed.trim_start_matches("file://");
-      return Some(std::path::PathBuf::from(stripped));
-    }
-    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
-      let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from)?;
-      let rest = trimmed.trim_start_matches('~').trim_start_matches(['/', '\\']);
-      return Some(if rest.is_empty() { home } else { home.join(rest) });
-    }
-    let bytes = trimmed.as_bytes();
-    let is_win_abs = bytes.len() >= 3
-      && bytes[0].is_ascii_alphabetic()
-      && bytes[1] == b':'
-      && (bytes[2] == b'\\' || bytes[2] == b'/');
-    if trimmed.starts_with('/') || is_win_abs {
-      return Some(std::path::PathBuf::from(trimmed));
-    }
-    None
-  }
-
-
-  /// Extensions an AI reply may auto-attach from a local path:
-  /// media + PDF only. Text/config/archive/executable files are
-  /// never auto-read (credential exfiltration via prompt injection).
-  #[cfg(desktop)]
-  fn local_auto_attach_ext_allowed(path: &std::path::Path) -> bool {
-    let ext = path
-      .extension()
-      .map(|e| e.to_string_lossy().to_ascii_lowercase())
-      .unwrap_or_default();
-    matches!(
-      ext.as_str(),
-      "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "avif" | "heic" | "heif"
-        | "mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "mp3" | "wav"
-        | "ogg" | "m4a" | "flac" | "aac" | "opus" | "pdf"
-    )
-  }
-
   fn path_under_roots(roots: &[std::path::PathBuf], canonical: &std::path::Path) -> bool {
     roots.iter().any(|root| {
       let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
@@ -244,23 +177,6 @@ impl SessionManager {
     std::env::var_os("HOME")
       .or_else(|| std::env::var_os("USERPROFILE"))
       .map(std::path::PathBuf::from)
-  }
-
-  /// Roots an AI reply may auto-attach from (R2-08): only files this
-  /// app generated/cached (media_cache) and the OS temp dir (CLI/tool
-  /// outputs). The user's Documents/Desktop/Downloads are NOT roots:
-  /// prompt injection must not turn a markdown link into an upload
-  /// of ~/Documents/护照.pdf. Sending those needs desktop_send_file
-  /// (HighRisk approval) or the user's own picker selection.
-  #[cfg(desktop)]
-  fn local_auto_attach_root_allowed(
-    app_data_dir: &std::path::Path,
-    canonical: &std::path::Path,
-  ) -> bool {
-    Self::path_under_roots(
-      &[app_data_dir.join("media_cache"), std::env::temp_dir()],
-      canonical,
-    )
   }
 
   /// Roots a user-picked large attachment may live under (R2-02):
@@ -337,17 +253,6 @@ impl SessionManager {
         );
       }
     }
-  }
-
-  #[cfg(desktop)]
-  fn local_auto_attach_allowed(
-    app_data_dir: &std::path::Path,
-    canonical: &std::path::Path,
-  ) -> bool {
-    Self::local_auto_attach_ext_allowed(canonical)
-      && crate::desktop_tools::detect_sensitive_file_path(canonical).is_none()
-      && !crate::desktop_tools::file_has_multiple_hardlinks(canonical)
-      && Self::local_auto_attach_root_allowed(app_data_dir, canonical)
   }
 
   /// Local-only key signing "本地大文件路径" markers, so a marker
@@ -453,163 +358,6 @@ impl SessionManager {
     }
   }
 
-  #[cfg(desktop)]
-  pub(super) fn extract_and_cache_local_markdown_media(
-    app_data_dir: &std::path::Path,
-    text: &str,
-  ) -> (String, Vec<GroupMediaAttachment>) {
-    use base64::Engine as _;
-
-    const MAX_LOCAL_FILES: usize = 12;
-    const MAX_LOCAL_FILE_BYTES: u64 = 25 * 1024 * 1024;
-    let cache_dir = app_data_dir.join("media_cache");
-    let mut cache_dir_ready = false;
-    let mut seen_paths = HashSet::<std::path::PathBuf>::new();
-    let mut out_media = Vec::<GroupMediaAttachment>::new();
-    let mut cleaned = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-
-    while cursor < text.len() {
-      let rest = &text[cursor..];
-      let Some(open_rel) = rest.find('[') else {
-        cleaned.push_str(rest);
-        break;
-      };
-      let bracket_start = cursor + open_rel;
-      let is_image = bracket_start > 0 && text.as_bytes()[bracket_start - 1] == b'!';
-      let prefix_start = if is_image { bracket_start - 1 } else { bracket_start };
-      cleaned.push_str(&text[cursor..prefix_start]);
-
-      let after_open = &text[bracket_start + 1..];
-      let Some(close_bracket_rel) = after_open.find("](") else {
-        cleaned.push_str(&text[prefix_start..bracket_start + 1]);
-        cursor = bracket_start + 1;
-        continue;
-      };
-      let label = &after_open[..close_bracket_rel];
-      if label.contains('\n') || label.contains('[') {
-        cleaned.push_str(&text[prefix_start..bracket_start + 1]);
-        cursor = bracket_start + 1;
-        continue;
-      }
-      let target_start = bracket_start + 1 + close_bracket_rel + 2;
-      let after_paren = &text[target_start..];
-      let (raw_target, close_paren_end_rel) = if let Some(inner) = after_paren.strip_prefix('<') {
-        if let Some(gt_rel) = inner.find(">)") {
-          (&inner[..gt_rel], 1 + gt_rel + 1)
-        } else {
-          let Some(close_paren_rel) = after_paren.find(')') else {
-            cleaned.push_str(&text[prefix_start..bracket_start + 1]);
-            cursor = bracket_start + 1;
-            continue;
-          };
-          (&after_paren[..close_paren_rel], close_paren_rel)
-        }
-      } else {
-        let Some(close_paren_rel) = after_paren.find(')') else {
-          cleaned.push_str(&text[prefix_start..bracket_start + 1]);
-          cursor = bracket_start + 1;
-          continue;
-        };
-        (&after_paren[..close_paren_rel], close_paren_rel)
-      };
-      if raw_target.contains('\n') {
-        cleaned.push_str(&text[prefix_start..bracket_start + 1]);
-        cursor = bracket_start + 1;
-        continue;
-      }
-      let token_end = target_start + close_paren_end_rel + 1;
-      let full_token = &text[prefix_start..token_end];
-
-      if let Some(path) = Self::resolve_markdown_local_path(raw_target) {
-        let meta_ok = std::fs::metadata(&path)
-          .ok()
-          .filter(|m| m.is_file() && m.len() <= MAX_LOCAL_FILE_BYTES);
-        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if meta_ok.is_some()
-          && Self::local_auto_attach_allowed(app_data_dir, &canonical)
-        {
-          if seen_paths.contains(&canonical) {
-            if !is_image {
-              cleaned.push_str(label);
-            }
-            cursor = token_end;
-            continue;
-          }
-          if out_media.len() < MAX_LOCAL_FILES {
-            if let Ok(bytes) = std::fs::read(&canonical) {
-              if (bytes.len() as u64) <= MAX_LOCAL_FILE_BYTES {
-                if !cache_dir_ready {
-                  let _ = std::fs::create_dir_all(&cache_dir);
-                  cache_dir_ready = true;
-                }
-                let file_name = canonical
-                  .file_name()
-                  .map(|s| s.to_string_lossy().to_string())
-                  .unwrap_or_else(|| "file.bin".to_string());
-                let kind = crate::protocol_client::classify_media_kind("", None, Some(&file_name));
-                let ext = Self::safe_media_cache_ext(None, Some(&file_name), "");
-                let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
-                if std::fs::write(cache_dir.join(&cache_name), &bytes).is_ok() {
-                  seen_paths.insert(canonical);
-                  let resolved_mime = Self::mime_from_cache_filename(&cache_name).to_string();
-                  let text_preview =
-                    Self::extract_utf8_text_preview(&bytes, Some(&resolved_mime), Some(&file_name), "");
-                  let inline_url = if kind == "image" && bytes.len() <= 256 * 1024 {
-                    format!(
-                      "data:{};base64,{}",
-                      resolved_mime,
-                      base64::engine::general_purpose::STANDARD.encode(&bytes)
-                    )
-                  } else {
-                    String::new()
-                  };
-                  out_media.push(GroupMediaAttachment {
-                    kind: kind.to_string(),
-                    url: inline_url,
-                    mime_type: Some(resolved_mime),
-                    name: Some(file_name.clone()),
-                    local_path: Some(cache_name),
-                    text_preview,
-                    size_bytes: Some(bytes.len() as u64),
-                    sync_blob_sha256: None,
-                  });
-                  if !is_image {
-                    cleaned.push_str(if label.trim().is_empty() {
-                      &file_name
-                    } else {
-                      label
-                    });
-                  }
-                  cursor = token_end;
-                  continue;
-                }
-              }
-            }
-          }
-        }
-      }
-
-      cleaned.push_str(full_token);
-      cursor = token_end;
-    }
-
-    if !out_media.is_empty() {
-      Self::prune_media_cache_dir(&cache_dir);
-    }
-    let normalized = if out_media.is_empty() {
-      text.to_string()
-    } else {
-      cleaned
-        .lines()
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
-    };
-    (normalized, out_media)
-  }
-
   pub(super) async fn process_reply_text_and_media(
     &self,
     raw_text: String,
@@ -622,12 +370,10 @@ impl SessionManager {
       let locked = self.inner.lock().await;
       locked.app_data_dir.clone()
     };
-    #[cfg(desktop)]
-    let (clean_text, mut all_media) =
-      Self::extract_and_cache_local_markdown_media(&app_data_dir, &raw_text);
-    #[cfg(not(desktop))]
-    let (clean_text, mut all_media) = (raw_text, Vec::<GroupMediaAttachment>::new());
-
+    // A path in model output is text, never consent to read a file or
+    // add it to syncable message media. Explicit uploads use the picker.
+    let clean_text = raw_text;
+    let mut all_media = Vec::new();
     for item in crate::protocol_client::extract_markdown_media(&clean_text) {
       if !remote_media.iter().any(|m| m.url == item.url) {
         remote_media.push(item);

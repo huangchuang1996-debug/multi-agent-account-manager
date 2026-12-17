@@ -2045,8 +2045,8 @@
   }
 
   #[cfg(desktop)]
-  #[test]
-  fn extract_and_cache_local_markdown_media_handles_common_formats() {
+  #[tokio::test]
+  async fn reply_paths_stay_text_and_never_become_sync_attachments() {
     let base_dir = std::env::temp_dir().join(format!("maam-local-media-{}", Uuid::new_v4()));
     let src_dir = base_dir.join("src");
     let app_dir = base_dir.join("app");
@@ -2062,25 +2062,27 @@
     std::fs::write(&mp4_p, b"ftypmp42").expect("write mp4");
     std::fs::write(&zip_p, b"PK\x03\x04").expect("write zip");
 
+    let sensitive = src_dir.join(".ssh").join("example.pdf");
+    std::fs::create_dir_all(sensitive.parent().unwrap()).unwrap();
+    std::fs::write(&sensitive, b"synthetic").unwrap();
+    assert!(crate::desktop_tools::detect_sensitive_file_path(&sensitive).is_some());
+    let cache = app_dir.join("media_cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let cached = cache.join("sample.png");
+    std::fs::copy(&png_p, &cached).unwrap();
+    let mgr = SessionManager::new(app_dir);
     let md = format!(
-      "![首页]({})\n[报告](file://{})\n![视频]({})\n[压缩包]({})\n[官网](https://example.com)",
-      png_p.display(),
-      pdf_p.display(),
-      mp4_p.display(),
-      zip_p.display()
+      "![image]({}) [pdf](file://{}) ![video]({}) [zip]({}) [private]({}) ![cached]({})",
+      png_p.display(), pdf_p.display(), mp4_p.display(), zip_p.display(),
+      sensitive.display(), cached.display()
     );
-    let (cleaned, media) = SessionManager::extract_and_cache_local_markdown_media(&app_dir, &md);
-    // zip is not on the auto-attach extension whitelist (B-06).
-    assert_eq!(media.len(), 3);
-    assert_eq!(media[0].kind, "image");
-    assert!(media[0].url.starts_with("data:image/png;base64,"));
-    assert_eq!(media[1].kind, "document");
-    assert_eq!(media[2].kind, "video");
-    assert!(cleaned.contains("https://example.com"));
-    assert!(!cleaned.contains(&png_p.to_string_lossy().to_string()));
-    assert!(cleaned.contains("报告"));
-    assert!(cleaned.contains("压缩包"));
-
+    let (text, media) = mgr.process_reply_text_and_media(
+      md.clone(), Vec::new(), &ProviderId::muse(), None, ""
+    ).await;
+    assert_eq!(text, md);
+    assert!(media.is_empty());
+    assert_eq!(std::fs::read_dir(cache).unwrap().count(), 1);
+    drop(mgr);
     let _ = std::fs::remove_dir_all(&base_dir);
   }
 
