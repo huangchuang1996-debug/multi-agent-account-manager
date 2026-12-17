@@ -2596,3 +2596,58 @@
     assert_eq!(preview.chars().count(), 1500);
     let _ = std::fs::remove_dir_all(&tmp);
   }
+
+  #[tokio::test]
+  async fn team_role_switch_scopes_snapshot_writes_and_audit() {
+    let root = std::env::temp_dir().join(format!("maam-team-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mgr = SessionManager::new(root.clone());
+    assert!(!mgr.get_snapshot().await.settings.auto_approve);
+    mgr.require_team_command("create_group_chat").await.unwrap();
+    let marker = Uuid::new_v4().to_string();
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.settings.team_mode_enabled = true;
+      locked.store.settings.local_gateway.api_key = marker.clone();
+      locked.store.settings.local_mcp.token = marker.clone();
+      locked.store.gateway_upstreams = vec![serde_json::from_value(serde_json::json!({
+        "id": "qa", "apiKey": marker,
+      })).unwrap()];
+      for id in ["first", "second"] {
+        locked.store.group_chats.push(serde_json::from_value(serde_json::json!({
+          "id": id, "name": id,
+        })).unwrap());
+      }
+      locked.active_group_id = Some("second".into());
+      for role in ["admin", "member", "readonly"] {
+        locked.store.team_users.push(serde_json::from_value(serde_json::json!({
+          "id": role, "username": role, "role": role, "projectIds": ["first"],
+        })).unwrap());
+      }
+    }
+    for role in [Some("admin"), Some("member"), Some("readonly"), None, Some("admin")] {
+      mgr.inner.lock().await.current_team_user_id = role.map(str::to_owned);
+      let admin = role == Some("admin");
+      let write = admin || role == Some("member");
+      let snap = mgr.get_snapshot().await;
+      assert_eq!(serde_json::to_string(&snap).unwrap().contains(&marker), admin);
+      assert_eq!(snap.active_group_id.is_some(), admin);
+      assert_eq!(snap.group_chats.len(), if admin { 2 } else { usize::from(role.is_some()) });
+      if role.is_some() && !admin {
+        assert_eq!(snap.group_chats[0].id, "first");
+      }
+      assert_eq!(mgr.require_team_project_access("read", "first", false).await.is_ok(), role.is_some());
+      assert_eq!(mgr.require_team_project_access("read", "second", false).await.is_ok(), admin);
+      assert_eq!(mgr.require_team_project_access("write", "first", true).await.is_ok(), write);
+      assert_eq!(mgr.require_team_project_access("write", "second", true).await.is_ok(), admin);
+      for cmd in ["send_group_message", "create_work_order", "pick_local_attachment_files", "run_registry_tool"] {
+        assert_eq!(mgr.require_team_command(cmd).await.is_ok(), write, "{role:?}: {cmd}");
+      }
+      assert_eq!(mgr.require_team_command("team_save_user").await.is_ok(), admin);
+      assert_eq!(mgr.team_export_audit().await.is_ok(), admin);
+    }
+    let audit: Vec<serde_json::Value> = serde_json::from_str(&mgr.team_export_audit().await.unwrap()).unwrap();
+    assert!(!audit.is_empty());
+    drop(mgr);
+    std::fs::remove_dir_all(root).unwrap();
+  }
