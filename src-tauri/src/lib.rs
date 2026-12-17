@@ -1124,6 +1124,45 @@ async fn set_app_theme(
   mgr.set_app_theme(&app, &mode, effective_dark).await
 }
 
+// Keep the native menu items, roles, and keyboard shortcuts. AppKit localizes
+// its dialogs, but Tauri supplies its own menu titles in English.
+#[cfg(target_os = "macos")]
+fn localize_mac_menu(app: &AppHandle, english: bool) -> tauri::Result<()> {
+  use tauri::menu::MenuItemKind;
+  fn title(text: &str, english: bool) -> Option<&'static str> {
+    let name = text.replace('&', "");
+    let labels = [
+      ("File", "文件"), ("Edit", "编辑"), ("View", "显示"), ("Window", "窗口"),
+      ("Help", "帮助"), ("Close Window", "关闭窗口"), ("Minimize", "最小化"),
+      ("Zoom", "缩放"), ("Toggle Full Screen", "切换全屏幕"), ("Undo", "撤销"),
+      ("Redo", "重做"), ("Cut", "剪切"), ("Copy", "拷贝"), ("Paste", "粘贴"),
+      ("Select All", "全选"), ("Services", "服务"), ("Hide Others", "隐藏其他应用"),
+      ("Show All", "全部显示"), ("About 叠号", "关于叠号"), ("Hide 叠号", "隐藏叠号"),
+      ("Quit 叠号", "退出叠号"),
+    ];
+    labels.into_iter().find_map(|(en, zh)| {
+      if english { (name == zh).then_some(en) } else { (name == en).then_some(zh) }
+    })
+  }
+  if let Some(menu) = app.menu() {
+    for item in menu.items()? {
+      if let MenuItemKind::Submenu(sub) = item {
+        if let Some(label) = title(&sub.text()?, english) {
+          sub.set_text(label)?;
+        }
+        for entry in sub.items()? {
+          if let MenuItemKind::Predefined(cmd) = entry {
+            if let Some(label) = title(&cmd.text()?, english) {
+              cmd.set_text(label)?;
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
 #[tauri::command]
 async fn set_app_language(
   app: AppHandle,
@@ -1139,6 +1178,8 @@ async fn set_app_language(
     _ => return Err("Unsupported app language".to_string()),
   };
   app.state::<Arc<SessionManager>>().set_ui_language(english);
+  #[cfg(target_os = "macos")]
+  localize_mac_menu(&app, english).map_err(|_| "无法更新菜单语言".to_string())?;
 
   #[cfg(desktop)]
   {
