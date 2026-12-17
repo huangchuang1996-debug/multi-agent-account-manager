@@ -16,7 +16,7 @@ const SING_BOX_VERSION = "1.12.24";
 // If no expected hash is available the script refuses to download/package
 // anything -- it never falls back to unverified execution.
 const EXPECTED_ARCHIVE_SHA256 = {
-  "aarch64-apple-darwin": "",
+  "aarch64-apple-darwin": "74327e8cf7a78c584857a2214d0cfb4b0f29abcde8a063730723236117911b41",
   "x86_64-apple-darwin": "",
   "x86_64-pc-windows-msvc": "",
 };
@@ -28,7 +28,7 @@ const EXPECTED_ARCHIVE_SHA256 = {
 // re-downloaded, archive-verified and re-extracted, replacing whatever was
 // on disk. Fill these after a verified fetch (script prints binary sha256).
 const EXPECTED_BINARY_SHA256 = {
-  "aarch64-apple-darwin": "",
+  "aarch64-apple-darwin": "37bc855ecf20b5d81ff4ba4767528107776c424893594f7db548eaac4c5163f3",
   "x86_64-apple-darwin": "",
   "x86_64-pc-windows-msvc": "",
 };
