@@ -109,3 +109,13 @@ test("business adoption saves one decision and sends no group, posting or tool r
   await btn.onclick();
   assert.deepEqual(calls,[["resolve_prism_decision",{id:"ask",revision:0,result:"adopt",note:""}]]);
 });
+
+test("completed attachment smoke checks stay in history while real QA assignments count",()=>{
+  const s=fixture(),probe={sourceKind:"direct",title:"独立复核岗｜验证附件上传与中文回执",status:"done",id:"qa",content:"",updatedAtMs:ms(16)};
+  s.workOrders=[probe];
+  assert.equal(p.managedOrder(probe),false);
+  assert.equal(p.planRows(s,ms(17)).some(r=>r.id==="qa"),false);
+  assert.equal(p.managedOrder({...probe,title:"为项目验证附件上传和交付"}),true);
+  assert.equal(p.managedOrder({...probe,schedule:{}}),true);
+  assert.ok(!p.prismNotifications(s).some(r=>r.kind==="order-done"));
+});

@@ -14,7 +14,12 @@ export function chatHasAssignment(text: string): boolean {
 }
 
 export function managedOrder(o: WorkOrder) {
-  if (o.schedule || o.position || o.orderType || o.status !== "pending") return true;
+  if (o.schedule || o.position || o.orderType) return true;
+  // Legacy installation and upload probes were sometimes marked complete.
+  // Only the known probe envelopes are excluded, never arbitrary QA work.
+  if (/^PRISM-(?:CHECK\b|\d{4}-(?:M\d+|Dot)\b)/i.test(o.content.trim()) ||
+    (o.sourceKind === "direct" && /^独立复核岗[｜|]验证附件上传与中文回执[。.]?$/.test(o.title.trim()))) return false;
+  if (o.status !== "pending") return true;
   if (!o.rootMsgId && !o.account && !/^PRISM-/i.test(o.content) && !/只回复|只回答/.test(o.content)) return true;
   return chatHasAssignment(o.content || o.title);
 }
@@ -121,7 +126,7 @@ export function renderPlan(state: ManagerSnapshot, rows: PlanRow[], f: PlanFilte
   const bars = list.slice(0,f.limit).map((r,i) => {
     const span = rangeFor(r.startAtMs,r.dueAtMs,from,f.days);
     const edit = write ? `data-pr-${r.manual ? "todo" : "wo"}-edit="${esc(r.id)}"` : "disabled";
-    const attr = `title="${esc(r.title)} · ${span?.label || "待排期"}"${write ? ' aria-label="编辑 '+esc(r.title)+'"' : ""}`;
+    const attr = `title="${esc(r.title)} · ${span?.label || (r.status==="done" ? "未设日期" : "待排期")}"${write ? ' aria-label="编辑 '+esc(r.title)+'"' : ""}`;
     const bar = !span
       ? `<button class="pp-unset" ${edit}>${r.status==="done" ? "未设日期" : write ? "＋ 设置排期" : "待排期"}</button>`
       : !span.width

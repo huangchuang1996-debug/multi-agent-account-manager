@@ -2208,6 +2208,7 @@ export function prismNotifications(state: ManagerSnapshot): PrismNotification[] 
     }
   }
   for (const o of state.workOrders ?? []) {
+    if (!managedOrder(o)) continue;
     if (o.status === "done") {
       out.push({ id: `done:${o.id}:${o.updatedAtMs}`, kind: "order-done", title: "工单完成", body: o.title || o.content.slice(0, 40), groupId: o.groupId ?? undefined, tsMs: o.updatedAtMs });
     } else if (o.status === "in_progress") {
