@@ -126,7 +126,7 @@ pub async fn ensure_outbound_host_allowed(raw: &str) -> Result<(), String> {
   if host.parse::<std::net::IpAddr>().is_ok() || host.eq_ignore_ascii_case("localhost") {
     return Ok(());
   }
-  let port = parsed.port_or_known_port().unwrap_or(443);
+  let port = parsed.port_or_known_default().unwrap_or(443);
   let addrs = tokio::net::lookup_host((host, port))
     .await
     .map_err(|e| format!("解析上游主机 {host} 失败: {e}"))?;
