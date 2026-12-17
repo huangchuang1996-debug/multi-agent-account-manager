@@ -2068,7 +2068,12 @@ impl SessionManager {
       async move {
         static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
         let Ok(_permit) = SLOTS.try_acquire() else { return };
-        let Ok(header) = self.read_protocol_cookie_header_for_key(app, &key).await else { return };
+        // Background work must not monopolize the platform's login-state
+        // reader. A real send still performs its full normal checks.
+        let Ok(Ok(header)) = tokio::time::timeout(
+          std::time::Duration::from_millis(800),
+          self.read_protocol_cookie_header_for_key(app, &key),
+        ).await else { return };
         if self.require_team_project_access("准备群聊连接", id, true).await.is_err() { return; }
         {
           let locked = self.inner.lock().await;

@@ -1136,12 +1136,23 @@ impl StandbyKey {
   }
 }
 
-fn standby_routes() -> &'static Mutex<HashMap<StandbyKey, (Uuid, Handoff)>> {
-  static ROUTES: OnceLock<Mutex<HashMap<StandbyKey, (Uuid, Handoff)>>> = OnceLock::new();
+fn standby_routes() -> &'static Mutex<HashMap<StandbyKey, (Uuid, Option<Handoff>)>> {
+  static ROUTES: OnceLock<Mutex<HashMap<StandbyKey, (Uuid, Option<Handoff>)>>> = OnceLock::new();
   ROUTES.get_or_init(Default::default)
 }
 
-struct StandbyRegistration(StandbyKey, Uuid);
+struct StandbyRegistration(StandbyKey, Uuid, Option<Handoff>);
+impl StandbyRegistration {
+  // A real send can only claim a finished handshake. If it already
+  // arrived, the reservation is gone and this transport is discarded.
+  fn publish(&mut self) -> bool {
+    let Ok(mut routes) = standby_routes().lock() else { return false };
+    let Some((id, slot)) = routes.get_mut(&self.0) else { return false };
+    if *id != self.1 || slot.is_some() { return false; }
+    *slot = self.2.take();
+    slot.is_some()
+  }
+}
 impl Drop for StandbyRegistration {
   fn drop(&mut self) {
     if let Ok(mut routes) = standby_routes().lock() {
@@ -1157,16 +1168,16 @@ fn register_standby(key: StandbyKey) -> Option<(StandbyRegistration, tokio::sync
   if routes.len() >= 3 || routes.contains_key(&key) { return None; }
   let id = Uuid::new_v4();
   let (tx, rx) = tokio::sync::oneshot::channel();
-  routes.insert(key.clone(), (id, tx));
-  Some((StandbyRegistration(key, id), rx))
+  routes.insert(key.clone(), (id, None));
+  Some((StandbyRegistration(key, id, Some(tx)), rx))
 }
 
 async fn take_standby(key: StandbyKey) -> Option<MuseNoiseConn> {
   let (_, tx) = standby_routes().lock().ok()?.remove(&key)?;
   let (reply, rx) = tokio::sync::oneshot::channel();
-  tx.send(reply).ok()?;
-  // Never wait through a second full setup timeout behind speculation.
-  tokio::time::timeout(Duration::from_secs(4), rx).await.ok()?.ok()
+  tx?.send(reply).ok()?;
+  // Only allow time to transfer ownership between local tasks.
+  tokio::time::timeout(Duration::from_millis(100), rx).await.ok()?.ok()
 }
 
 pub(crate) async fn prepare_muse_route(
@@ -1174,12 +1185,13 @@ pub(crate) async fn prepare_muse_route(
 ) {
   if header.trim().is_empty() || group_id.trim().is_empty() { return; }
   let key = StandbyKey::new(account, &format!("折光团队 · {group_id}"), proxy, header);
-  let Some((_registration, mut request)) = register_standby(key) else { return };
+  let Some((mut registration, mut request)) = register_standby(key) else { return };
   let Ok(client) = build_protocol_http_client(proxy, 30) else { return };
   // No subscription, thread resolution, history read, title change or send.
   let Ok(ProtocolOutcome::Ok(mut conn)) = tokio::time::timeout(
     Duration::from_secs(18), connect_muse_attempts(&client, proxy, header, 1),
   ).await else { return };
+  if !registration.publish() { return; }
   let expires = tokio::time::sleep(Duration::from_secs(24));
   tokio::pin!(expires);
   loop {
@@ -6099,9 +6111,19 @@ where
 #[cfg(test)]
 mod tests {
   #[tokio::test]
+  async fn real_send_does_not_queue_behind_an_unfinished_handshake() {
+    let key = StandbyKey::new("waiting", "g", None, "");
+    let (mut pending, _rx) = register_standby(key.clone()).unwrap();
+    let result = tokio::time::timeout(Duration::from_millis(50), take_standby(key)).await;
+    assert!(matches!(result, Ok(None)));
+    assert!(!pending.publish());
+  }
+
+  #[tokio::test]
   async fn standby_transport_is_scoped_single_use_and_cancellation_safe() {
     let key = StandbyKey::new("demo", "group-a", None, "");
-    let (first, mut rx) = register_standby(key.clone()).unwrap();
+    let (mut first, mut rx) = register_standby(key.clone()).unwrap();
+    assert!(first.publish());
     assert!(register_standby(key.clone()).is_none());
     let proxy = url::Url::parse("http://127.0.0.1:1234").unwrap();
     for mismatch in [
