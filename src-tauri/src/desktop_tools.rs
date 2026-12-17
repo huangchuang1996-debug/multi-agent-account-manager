@@ -756,7 +756,7 @@ pub fn build_webview_desktop_bridge_js(
     function ensureBadge() {{
       if (!document.body) return;
       var old = document.querySelector('[data-dh-pill]');
-      if (old) old.remove();
+      if (old) {{ if (old.disposeBadge) old.disposeBadge(); old.remove(); }}
       if (!window.__diehaoDesktopHosts || !window.__diehaoDesktopHosts.length) return;
       var pill = document.createElement('div');
       pill.setAttribute('data-dh-pill', '1');
@@ -769,9 +769,6 @@ pub fn build_webview_desktop_bridge_js(
       btn.style.cssText = 'padding:4px 9px;border-radius:999px;border:1px solid rgba(37,99,235,0.35);background:rgba(255,255,255,0.92);backdrop-filter:blur(8px);color:#1d4ed8;font-size:11px;font-weight:600;box-shadow:0 2px 8px rgba(0,0,0,0.08);cursor:pointer;';
       var pop = document.createElement('div');
       pop.style.cssText = 'display:none;margin-top:6px;width:248px;padding:10px;border-radius:12px;border:1px solid #e2e8f0;background:#fff;box-shadow:0 8px 24px rgba(15,23,42,0.16);color:#0f172a;font-size:12px;';
-      btn.onclick = function() {{
-        pop.style.display = pop.style.display === 'none' ? 'block' : 'none';
-      }};
       var popTitle = document.createElement('div');
       popTitle.style.cssText = 'font-weight:600;margin-bottom:4px;';
       popTitle.textContent = '可操控电脑设备';
@@ -801,6 +798,7 @@ pub fn build_webview_desktop_bridge_js(
       pill.appendChild(btn);
       pill.appendChild(pop);
       document.body.appendChild(pill);
+      {badge_drag}
     }}
 
     window.__diehaoUpdateHosts = function(newHosts, newHint) {{
@@ -867,6 +865,7 @@ pub fn build_webview_desktop_bridge_js(
     }}
   }} catch (_) {{}}
 }})();"#,
+    badge_drag = include_str!("desktop_badge.js"),
   )
 }
 

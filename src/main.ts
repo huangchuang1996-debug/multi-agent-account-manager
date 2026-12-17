@@ -5653,7 +5653,9 @@ function renderDesktopStageArea(
           <span class="wx-mode-opt active">${tHtml("网页")}</span>
         </div>
       `
-      : `<span class="wx-stage-mode-pill webview">${tHtml("网页隔离")}</span>`;
+      : prov.isCustom && /^https:\/\/grok\.com(?:\/|$)/i.test(prov.entryUrl)
+        ? `<span class="wx-stage-mode-pill webview" title="${tHtml("与外部浏览器分开保存。首次请在右侧网页登录原订阅账号，之后用同一折光账号打开。")}">${tHtml("独立网页 · 登录状态以网页为准")}</span>`
+        : `<span class="wx-stage-mode-pill webview">${tHtml("网页隔离")}</span>`;
     return `
       <main class="wx-stage wx-stage-webview">
         <header class="wx-stage-header" data-wx-drag="1">
