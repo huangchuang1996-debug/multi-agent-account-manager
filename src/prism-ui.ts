@@ -2464,17 +2464,17 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
         workflowMode: "commander",
         maxRelayHops: 2,
         commander,
-      }).catch(() => {});
+      });
       const orderTitles: string[] = [];
+      const failures: string[] = [];
       for (const b of bound) {
         const title = `${b.member.name}（${b.member.title}）：${analysis.summary}`;
-        orderTitles.push(title);
         await createWorkOrderFor(ctx, {
           title,
           content: `需求：${content}\n岗位职责：${b.member.title}。按交接顺序协作，完成后 @ ${lead.name} 交接，主审审结。`,
           groupId: group.id,
           position: b.member.positionId,
-        }).catch(() => {});
+        }).then(() => orderTitles.push(title), () => failures.push(`${b.member.name} 的工单未创建，请到任务中心补建。`));
       }
       const announce = [
         `【开团】${content}`,
@@ -2498,14 +2498,16 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
           targetMembers: null,
           autoChannels: null,
           replyToId: null,
-        }).catch(() => {});
+        }).catch(() => failures.push("开团消息未发送，请进原群确认后补发。"));
+      } else {
+        failures.push("群成员已变更，开团消息未发送，请进原群核对。");
       }
       prismPage.lastTeam = {
         groupId: group.id,
         name: groupName,
         memberNames: bound.map((b) => b.member.name),
         unboundNames: unbound.map((m) => `${m.name}·${m.title}`),
-        notes,
+        notes: [...notes, ...failures],
         orderTitles,
         summary: analysis.summary,
       };
@@ -2514,7 +2516,9 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
       prismPage.homeTeamName = "";
       prismPage.homeTeamNameEdited = false;
       try { localStorage.removeItem(homeDraftStorageKey(state)); } catch { /* ignore */ }
-      ctx.notice(`已开团「${groupName}」，${bound.length} 位成员已绑号并拆工单`);
+      ctx.notice(failures.length
+        ? `「${groupName}」已建群，${failures.join(" ")}`
+        : `已开团「${groupName}」，${bound.length} 位成员已绑号并拆工单`);
     } catch (err) {
       ctx.notice(createdGroupId
         ? `开团未完成：群已创建（id ${createdGroupId}），后续配置失败：${String(err)}。请进该群补配置，不要重复发送以免建重复群。`
