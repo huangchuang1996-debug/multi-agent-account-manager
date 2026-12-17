@@ -25,6 +25,7 @@ import {
   bindAccountsForMembers,
   createWorkOrderFor,
   effectiveActivityPrefs,
+  dissolveTeam,
   effectiveHomeTodos,
   effectivePrismMembers,
   effectiveProjectCardPrefs,
@@ -754,7 +755,7 @@ function renderHome(state: ManagerSnapshot): string {
         <span class="pr-muted">${esc(lastTeam.summary)}</span><span class="pr-spacer"></span>
         <button class="pr-btn ghost" data-prism-open-group="${esc(lastTeam.groupId)}" type="button">进群</button>
         <button class="pr-btn ghost" data-pr-team-save-template="1" type="button">存为模板</button>
-        <button class="pr-btn ghost" data-pr-team-dissolve="1" type="button">解散</button>
+        <button class="pr-btn ghost" data-pr-team-dissolve="1" type="button">解散团队（保留群聊）</button>
         <button class="pr-icon-btn" data-pr-team-result-close="1" title="收起" type="button">×</button></div>
       <div class="pr-team-result-members">
         ${lastTeamGroup.memberRoles.map((r) => {
@@ -3097,10 +3098,16 @@ ctx.notice(`组合已存为模板「${group.name}组合」`);
 } catch (err) { fail("保存模板", err);}
 ctx.rerender();
 });
-document.querySelector("[data-pr-team-dissolve]")?.addEventListener("click", () => {
-const groupId = prismPage.lastTeam?.groupId;
-prismPage.lastTeam = null;
-if (groupId) void deleteGroupWithUndo(groupId);
+document.querySelector("[data-pr-team-dissolve]")?.addEventListener("click", async () => {
+  const groupId = prismPage.lastTeam?.groupId;
+  if (!groupId) return;
+  try {
+    await dissolveTeam(ctx, groupId);
+    if (prismPage.lastTeam?.groupId === groupId) prismPage.lastTeam = null;
+  } catch (err) {
+    ctx.notice(`解散失败：${String(err)}`);
+  }
+  ctx.rerender();
 });
 
 // ---- 待办编辑 ----

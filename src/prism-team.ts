@@ -629,6 +629,29 @@ const without = base
 return paused? `${without}\n${PAUSED_MARK}（智能体自动派单/招募已暂停，真实成员接管）`: without;
 }
 
+/** 结束自动协作。保留原群 ID、账号绑定、历史、项目权限和工单。 */
+export async function dissolveTeam(
+  ctx: SnapshotCtx & { notice(msg: string): void },
+  groupId: string
+): Promise<void> {
+  const group = ctx.getState()?.groupChats.find((g) => g.id === groupId);
+  if (!group) throw new Error("群聊不存在或已删除");
+  if (!groupAutoTeamPaused(group)) {
+    await snapshotInvoke(ctx, "update_group_knowledge", {
+      groupId,
+      sharedContext: setAutoTeamPausedInContext(group.sharedContext ?? "", true),
+      sharedSkills: group.sharedSkills ?? [],
+      memberRoles: group.memberRoles ?? [],
+    });
+  }
+  try {
+    await snapshotInvoke(ctx, "stop_group_relay", { groupId });
+  } catch (err) {
+    throw new Error(`自动招募已暂停，停止接力失败，请重试：${String(err)}`);
+  }
+  ctx.notice(`「${group.name}」已停止接力和自动招募，群聊与历史已保留。可在群设置中恢复。`);
+}
+
 /** 临时成员标记：sharedContext 行 `[prism-temp:providerId:uuid:positionId] 名称`，可审计、可一键退出。 */
 export interface TempMemberMark { account: AccountKey; positionId: string; name: string}
 export function groupTempMembers(group: GroupChatRecord): TempMemberMark[] {
@@ -1598,7 +1621,7 @@ export function renderPrismDrawerInfo(state: ManagerSnapshot, group: GroupChatRe
       ${temps.length ? `<div class="modal-desc">临时成员：${temps.map((t) => prismEsc(t.name)).join("、")}</div>
       <button class="wx-drawer-btn" data-prism-temp-exit="${prismEsc(group.id)}" type="button">临时成员一键退出</button>` : ""}
       <button class="wx-drawer-btn" data-prism-save-combo="${prismEsc(group.id)}" type="button">当前组合存为模板</button>
-      <button class="wx-drawer-btn" data-prism-dissolve-group="${prismEsc(group.id)}" type="button">解散群组（撤销可重建，历史不恢复）</button>
+      <button class="wx-drawer-btn" data-prism-dissolve-group="${prismEsc(group.id)}" type="button">解散团队（保留群聊和历史）</button>
     </div>` : "";
   if (!rows && !agentControls) return "";
   return `
@@ -2118,26 +2141,8 @@ export function bindPrismEvents(ctx: PrismCtx): void {
       const groupId = btn.dataset.prismDissolveGroup;
       const group = ctx.getState()?.groupChats.find((g) => g.id === groupId);
       if (!groupId || !group) return;
-      const snapshotGroup = { ...group };
       try {
-        await snapshotInvoke(ctx, "delete_group_chat", { groupId });
-        showUndoToast(`已解散群组「${snapshotGroup.name}」（撤销重建空群，历史消息不恢复）`, async () => {
-          const beforeIds = new Set((ctx.getState()?.groupChats ?? []).map((g) => g.id));
-          await snapshotInvoke(ctx, "create_group_chat", {
-            name: snapshotGroup.name,
-            members: snapshotGroup.members,
-          });
-          const created = ctx.getState()?.groupChats.find((g) => !beforeIds.has(g.id));
-          if (created) {
-            await snapshotInvoke(ctx, "update_group_knowledge", {
-              groupId: created.id,
-              sharedContext: snapshotGroup.sharedContext ?? "",
-              sharedSkills: snapshotGroup.sharedSkills ?? [],
-              memberRoles: snapshotGroup.memberRoles ?? [],
-            }).catch(() => {});
-          }
-          ctx.rerender();
-        });
+        await dissolveTeam(ctx, groupId);
       } catch (err) {
         ctx.notice(`解散失败：${String(err)}`);
       }
