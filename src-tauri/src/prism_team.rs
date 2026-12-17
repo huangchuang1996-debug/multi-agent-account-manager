@@ -1210,7 +1210,7 @@ impl LocalGatewayRuntime {
                 }
                 let rt = Arc::clone(&runtime);
                 tauri::async_runtime::spawn(async move {
-                  handle_gateway_http(stream, peer, rt).await;
+                  handle_gateway_http(stream, peer, Arc::clone(&rt)).await;
                   rt.active_connections.fetch_sub(1, Ordering::SeqCst);
                 });
               }
@@ -1456,23 +1456,26 @@ async fn handle_gateway_http(
   let path = raw_path.split('?').next().unwrap_or("/");
 
   // R2-10: per-IP auth-failure lockout (10 failures / 5 min).
-  {
+  let locked_out = {
     let now = std::time::Instant::now();
     if let Ok(mut failures) = runtime.auth_failures.lock() {
       failures.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(300));
       if failures.len() > 4096 {
         failures.clear();
       }
-      if failures.get(&peer.ip()).is_some_and(|(count, _)| *count >= 10) {
-        let _ = write_http_json(
-          &mut stream,
-          429,
-          &json!({ "error": { "message": "too many authentication failures", "type": "rate_limit_error" } }),
-        )
-        .await;
-        return;
-      }
+      failures.get(&peer.ip()).is_some_and(|(count, _)| *count >= 10)
+    } else {
+      false
     }
+  };
+  if locked_out {
+    let _ = write_http_json(
+      &mut stream,
+      429,
+      &json!({ "error": { "message": "too many authentication failures", "type": "rate_limit_error" } }),
+    )
+    .await;
+    return;
   }
   if config.allow_lan && config.api_key.trim().chars().count() < 16 {
     // Defense in depth (sync() already downgrades the bind): never
