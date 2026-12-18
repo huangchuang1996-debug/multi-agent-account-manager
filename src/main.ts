@@ -1,3 +1,4 @@
+import { loadLibrary } from "./prism-library";
 /// <reference types="vite/client" />
 import { attachmentEvidence } from "./prism-context";
 import { businessView, DESKTOP_BRAIN, directorAccount, memoryContext } from "./prism-memory";
@@ -16200,6 +16201,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   bindSeatEvidence(() => snapshot);
   observeComposerWidths();
   if (!isMobilePlatform(state.platform)) bindDesktopComposers();
+  if(!isMobilePlatform(state.platform)) {
+    void loadLibrary(state,()=>invoke("prism_read_libraries")).then(changed=>{
+      if (changed && snapshot && prismOwnerKey(snapshot)===prismOwnerKey(state)
+          && document.querySelector("[data-library-status]")) rerenderPreservingScroll();
+    });
+  }
   bindPrismUiEvents({
     prepareUploads: buildUploadAttachmentsWithPdfText,
     pickFiles: (files, key, input) => pickDesktopComposerFiles(files, key, input, showInlineNotice),

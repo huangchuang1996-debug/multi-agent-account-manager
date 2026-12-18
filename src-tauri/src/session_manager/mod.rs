@@ -70,6 +70,7 @@ pub(crate) use account_exits::ExitStatus;
 mod auth_providers;
 mod bridges_im;
 mod cloud_sync;
+pub(crate) mod project_sync;
 mod direct_chat;
 #[cfg(has_local_extensions)]
 pub(crate) use direct_chat::ResolvedBrainTarget;

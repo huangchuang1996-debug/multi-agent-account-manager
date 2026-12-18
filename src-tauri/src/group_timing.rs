@@ -34,7 +34,12 @@ impl Timer {
   pub(crate) fn mark(&self, stage: &'static str) {
     let Ok(mut marks) = self.marks.lock() else { return };
     if marks.len() >= 32 || marks.last().is_some_and(|(s, _)| *s == "end" || *s == stage) { return; }
-    marks.push((stage, self.start.elapsed().as_millis() as u64));
+    let elapsed = self.start.elapsed().as_millis() as u64;
+    let previous = marks.last().map_or(0, |(_, t)| *t);
+    marks.push((stage, elapsed));
+    // All marks travel in the next snapshot. Avoid rebuilding the DOM for
+    // intermediate metadata within a frame. Never delay first text or end.
+    if !emit_now(stage, elapsed.saturating_sub(previous)) { return; }
     let snapshot = marks.clone();
     drop(marks);
     (self.emit)(snapshot);
@@ -45,6 +50,14 @@ impl Timer {
     let result = ACTIVE.scope(self.clone(), work).await;
     self.mark("end");
     result
+  }
+}
+
+fn emit_now(stage: &str, previous_ms: u64) -> bool {
+  match stage {
+    "member" | "scope" => false, // preflight is shown only after the post-lock cancellation check
+    "attachments" | "profile" | "lookup" | "ready" | "prepare" | "submit" | "settle" => previous_ms >= 16,
+    _ => true,
   }
 }
 
@@ -85,5 +98,31 @@ mod tests {
     let names = |t: &Timer| t.marks.lock().unwrap().iter().map(|m| m.0).collect::<Vec<_>>();
     assert_eq!(names(&a), ["context","connecting","first","end"]);
     assert_eq!(names(&b), ["context","ready","first","end"]);
+  }
+}
+
+
+#[cfg(test)]
+mod batching {
+  use super::*;
+
+  #[test]
+  fn preflight_and_short_metadata_are_batched_but_retained() {
+    assert!(!emit_now("lookup", 15));
+    assert!(emit_now("lookup", 16));
+    for phase in ["context", "thread", "response", "first", "end"] {
+      assert!(emit_now(phase, 0));
+    }
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let target = Arc::clone(&frames);
+    let timer = Timer {
+      start: Instant::now(), marks: Default::default(),
+      emit: Arc::new(move |snapshot| target.lock().unwrap().push(snapshot)),
+    };
+    for stage in ["member", "scope", "context", "response", "first", "end"] { timer.mark(stage); }
+    let sent = frames.lock().unwrap();
+    assert_eq!(sent.len(), 4);
+    let names = sent.last().unwrap().iter().map(|m| m.0).collect::<Vec<_>>();
+    assert_eq!(names, ["member", "scope", "context", "response", "first", "end"]);
   }
 }

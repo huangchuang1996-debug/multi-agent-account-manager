@@ -396,3 +396,47 @@ async fn idempotent_event_retry_and_admin_cleanup() {
   assert_eq!(events[0]["eventId"], json!("ev-c"));
   let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn project_shelf_is_admin_personal_and_compare_and_swap() {
+  let (base,dir)=spawn_test_server(RegisterMode::FirstOnly,None).await;
+  let client=reqwest::Client::new();
+  let password=Uuid::new_v4().to_string();
+  let path=format!("{base}/v1/projects/{}", "a".repeat(64));
+  assert_eq!(client.get(&path).send().await.unwrap().status(),401);
+  let root:Value=client.post(format!("{base}/v1/auth/register"))
+    .json(&json!({"username":"lead","password":password,"platform":"macos"}))
+    .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+  let token=root["accessToken"].as_str().unwrap();
+  let empty:Value=client.get(&path).bearer_auth(token)
+    .send().await.unwrap().json().await.unwrap();
+  let upload=json!({"expectedRevision":0,"ciphertext":"encrypted-test-vector","channel":empty["channel"]});
+  let write=||client.put(&path).bearer_auth(token).json(&upload).send();
+  let (first,second)=tokio::join!(write(),write());
+  let mut codes=[first.unwrap().status().as_u16(),second.unwrap().status().as_u16()];
+  codes.sort();
+  assert_eq!(codes,[200,409]);
+  for role in ["readonly","member","admin"]{
+    let account=json!({"username":format!("other{role}"),"password":password});
+    let mut member=account.clone();member["role"]=json!(role);
+    client.post(format!("{base}/v1/team/members")).bearer_auth(token).json(&member)
+      .send().await.unwrap().error_for_status().unwrap();
+    let login:Value=client.post(format!("{base}/v1/auth/login")).json(&account)
+      .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let other=login["accessToken"].as_str().unwrap();
+    let resp=client.get(&path).bearer_auth(other).send().await.unwrap();
+    if role=="admin"{
+      let separate=resp.error_for_status().unwrap().json::<Value>().await.unwrap();
+      assert_eq!(separate["revision"],0);
+      assert!(separate["ciphertext"].is_null());
+      assert_ne!(separate["channel"],empty["channel"]);
+    }else{
+      assert_eq!(resp.status().as_u16(),403);
+      assert_eq!(client.put(&path).bearer_auth(other).json(&upload).send().await.unwrap().status(),403);
+    }
+  }
+  let latest:Value=client.get(&path).bearer_auth(token).send().await.unwrap().json().await.unwrap();
+  assert_eq!(latest["revision"],1);
+  assert_eq!(latest["ciphertext"],upload["ciphertext"]);
+  let _=std::fs::remove_dir_all(dir);
+}

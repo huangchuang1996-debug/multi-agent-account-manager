@@ -30,3 +30,18 @@ test("independent groups, bounded storage, no data retained across owners", () =
   assert.equal(view.get("one","g","128"),"");
   assert.equal(view.record("team:unauth", event(1)),"");
 });
+
+test("preflight, lock contention and receipt handling stay separate from model wait", () => {
+  const marks = [["member",9],["scope",1809],["context",1820],["attachments",1840],
+    ["profile",1870],["seat",1970],["lookup",2270],["ready",2271],["thread",2272],
+    ["prepare",2972],["submit",2982],["response",3002],["first",3202],["settle",3502],["end",3552]];
+  const view = describeTiming(marks);
+  assert.ok(view.details.includes("等待同席群任务 1.8 秒"));
+  assert.ok(view.details.includes("准备附件上下文 0.03 秒"));
+  assert.ok(view.details.includes("等待账号空闲 0.30 秒"));
+  assert.ok(view.details.includes("定位群旁聊 0.70 秒"));
+  assert.ok(view.details.includes("等待首段 0.20 秒"));
+  assert.ok(view.details.includes("整理回执 0.05 秒"));
+  assert.equal(view.summary, "首段 3.2 秒 · 共 3.6 秒");
+  assert.equal(describeTiming([null]),null);
+});

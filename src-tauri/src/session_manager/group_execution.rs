@@ -137,6 +137,7 @@ impl SessionManager {
     else {
       return None;
     };
+    crate::group_timing::mark("attachments");
     let followup_atts = crate::desktop_tools::take_group_followup_attachments(msg_id);
     let user_uploads: Vec<crate::protocol_client::DirectUploadAttachment> = if !followup_atts.is_empty() {
       followup_atts
@@ -491,6 +492,7 @@ impl SessionManager {
     )
     .await;
     let _ = fwd_handle.await;
+    crate::group_timing::mark("settle");
 
     match outcome {
       crate::protocol_client::ProtocolOutcome::Ok(reply) => {
@@ -954,7 +956,7 @@ impl SessionManager {
     allow_read_followup: bool,
   ) -> Option<String> {
     let turn_start = std::time::Instant::now();
-    let transport = {
+    let (transport, member_lock) = {
       let mut locked = self.inner.lock().await;
       let message = locked.store.group_chats.iter_mut().find(|group| group.id == group_id)?
         .messages.iter_mut().find(|message| message.id == msg_id)?;
@@ -970,7 +972,13 @@ impl SessionManager {
         task.attachment = attachment.cloned();
         message.task = Some(Box::new(task));
       }
-      Self::resolve_member_transport_locked(&locked, member_key).await
+      let transport = Self::resolve_member_transport_locked(&locked, member_key).await;
+      // Take a handle during lookup, then release the store before waiting on
+      // the account. Concurrent groups still serialize on the real account.
+      let member_lock = matches!(&transport, Ok(ResolvedMemberTransport::WebView { .. })).then(|| {
+        Arc::clone(locked.group_member_locks.entry(base_account_key(member_key)).or_default())
+      });
+      (transport, member_lock)
     };
 
     let transport = match transport {
@@ -991,32 +999,27 @@ impl SessionManager {
       }
     };
 
-    let member_guard = if matches!(&transport, ResolvedMemberTransport::WebView { .. }) {
-      let member_lock = {
-        let mut locked = self.inner.lock().await;
-        Arc::clone(locked.group_member_locks.entry(base_account_key(member_key)).or_default())
-      };
+    let timer = (member_lock.is_some() && member_key.provider_id.is_muse())
+      .then(|| crate::group_timing::Timer::new(app, group_id, msg_id, turn_start));
+    let (member_guard, decision_turn) = if let Some(member_lock) = member_lock {
+      if let Some(t) = &timer { t.mark("member"); }
       let guard = member_lock.lock_owned().await;
-      let stopped_while_waiting = {
-        let locked = self.inner.lock().await;
-        let stopped = locked
-          .store
-          .group_chats
-          .iter()
-          .find(|group| group.id == group_id)
-          .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
-          .is_none_or(|message| {
-            message.status == GroupReplyStatus::Error
-              && message.error.as_deref() == Some("已手动停止接力")
-          });
-        stopped
-      };
-      if stopped_while_waiting {
+      if let Some(t) = &timer { t.mark("scope"); }
+      // Recheck cancellation and determine the isolated route from a single
+      // post-lock snapshot. Never hold the store across a transport call.
+      let locked = self.inner.lock().await;
+      let group = locked.store.group_chats.iter().find(|g| g.id == group_id)?;
+      let message = group.messages.iter().find(|m| m.id == msg_id)?;
+      if message.status == GroupReplyStatus::Error
+        && message.error.as_deref() == Some("已手动停止接力")
+      {
         return None;
       }
-      Some(guard)
+      let decision = member_key.provider_id.is_muse() && group.messages.iter().any(|m| m.id == user_msg_id &&
+        matches!(m.stage_label.as_deref(), Some("决策执行" | "效果复盘")));
+      (Some(guard), decision)
     } else {
-      None
+      (None, false)
     };
     let reply_opt = match transport {
       ResolvedMemberTransport::WebView { .. } => {
@@ -1031,11 +1034,7 @@ impl SessionManager {
           // Keep one isolated side thread per root task. Explicit context travels in the prompt.
           // All Muse groups, including manual groups, must use a private side thread.
           let side_title = if member_key.provider_id.is_muse() {
-            let locked = self.inner.lock().await;
-            let group = locked.store.group_chats.iter().find(|g| g.id == group_id)?;
-            let decision = group.messages.iter().any(|m| m.id == user_msg_id &&
-              matches!(m.stage_label.as_deref(), Some("决策执行" | "效果复盘")));
-            Some(if decision {
+            Some(if decision_turn {
               format!("折光决策 · {user_msg_id}")
             } else {
               format!("折光团队 · {group_id} / {user_msg_id}")
@@ -1054,8 +1053,8 @@ impl SessionManager {
               hop_depth,
               side_title.as_deref(),
             );
-          proto_done = if side_title.is_some() {
-            crate::group_timing::Timer::new(app, group_id, msg_id, turn_start).measure(turn).await
+          proto_done = if let Some(timer) = timer {
+            timer.measure(turn).await
           } else { turn.await };
           if proto_done.is_none() && (side_title.is_some() || member_key.provider_id.is_cue() || member_key.provider_id.is_xiaodou()) {
             let msg = if side_title.is_some() {

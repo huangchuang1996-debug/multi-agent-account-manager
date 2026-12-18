@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-prism-read-libraries"
+description = "Enables the prism_read_libraries command without any pre-configured scope."
+commands.allow = ["prism_read_libraries"]
+
+[[permission]]
+identifier = "deny-prism-read-libraries"
+description = "Denies the prism_read_libraries command without any pre-configured scope."
+commands.deny = ["prism_read_libraries"]

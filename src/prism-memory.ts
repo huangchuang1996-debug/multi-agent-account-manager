@@ -1,3 +1,4 @@
+import { libraryRows } from "./prism-library";
 import type { AccountKey, ManagerSnapshot } from "./types";
 import { effectivePrismMembers, effectiveRoleMethods, memberRoleId, teamGate } from "./prism-team";
 import { administrativeOrder, workingView } from "./prism-portfolio";
@@ -27,14 +28,15 @@ export function businessView(s: ManagerSnapshot, archive = false): ManagerSnapsh
     decisions: s.decisions?.filter(d => keep(d.groupId)), workOrders: s.workOrders?.filter(o => keep(o.groupId)) };
 }
 
-export const categories = { review: "项目复盘", decision: "决策记忆", orders: "已完成工单", notes: "学习笔记", methods: "岗位方法" };
+export const categories = { offline:"折光大脑", codex:"Codex 方法", review: "项目复盘", decision: "决策记忆", orders: "已完成工单", notes: "学习笔记", methods: "岗位方法" };
 type Kind = keyof typeof categories;
-type Source = { evidence?:string; validity?:string; excluded?:boolean; id: string; kind: Kind; title: string; body: string; origin: string; at: number; group?: string; role?: string };
+type Source = { links?:string[]; evidence?:string; validity?:string; excluded?:boolean; id: string; kind: Kind; title: string; body: string; origin: string; at: number; group?: string; role?: string };
 
 function sources(s: ManagerSnapshot) {
   const gate = teamGate(s);
   const rows: Source[] = [];
   if (gate.teamMode && !gate.role) return rows;
+  if(gate.canAdmin)rows.push(...libraryRows(s));
   const groups = new Map(s.groupChats.filter(g=>gate.canAdmin || s.teamSession?.projectIds?.includes(g.id)).map(g => [g.id, g.name]));
   for (const d of s.decisions ?? []) {
     const h = d.history.at(-1);
@@ -95,7 +97,7 @@ function terms(input:string) {
 export function recall(snapshot: ManagerSnapshot, input = "", filter = "all", project = "", role = "") {
   const q = input.trim().toLowerCase();
   const items = sources(workingView(businessView(snapshot))).filter(r =>
-    (filter === "all" || r.kind === filter) && (!project || r.group === project) && (!role || r.role === role));
+    (filter === "all" || r.kind === filter || ((filter==="library" || filter==="allLibrary") && (r.kind==="offline" || r.kind==="codex" || (filter==="allLibrary" && r.kind==="notes")))) && (!project || r.group === project) && (!role || r.role === role));
   if (!q) return items.sort((a,b)=>b.at-a.at).map(r=>({...r, score:0, excerpt:r.body.slice(0,180)}));
   const memo = cache.get(snapshot) ?? new Map<string,{text:string;counts:Map<string,number>}>();
   cache.set(snapshot,memo);
@@ -153,12 +155,13 @@ export function memoryContext(snapshot: ManagerSnapshot, question:string) {
   if (projects.length>1) return undefined;
   const group = projects[0];
   if (group && !businessView(snapshot).groupChats.some(g => g.id === group.id)) return undefined;
-  const notes = !group && /^(?:(?:请|帮我|从|在|我的|林岚[，, ]*)\s*)*(?:查找?|检索|搜索|参考|调用|看看|读一下|阅读|翻阅)?(?:我的)?(?:个人)?(?:笔记|知识库)/.test(request);
+  const library = !group && /^(?:(?:请|帮我|从|在|我的|林岚[，, ]*)\s*)*(?:查找?|检索|搜索|参考|调用|看看|读一下|阅读|翻阅)?(?:我的)?(?:知识库|折光大脑|Codex 方法)/i.test(request);
+  const notes = !library && !group && /^(?:(?:请|帮我|从|在|我的|林岚[，, ]*)\s*)*(?:查找?|检索|搜索|参考|调用|看看|读一下|阅读|翻阅)?(?:我的)?(?:个人)?(?:笔记|知识库)/.test(request);
   const query = (group ? request.replaceAll(group.name.trim(),"") : request)
-    .replace(/知识库|查笔记|岗位方法/g,"").trim();
+    .replace(/知识库|折光大脑|Codex 方法|查笔记|岗位方法/gi,"").trim();
   if (!query || (notes && !snapshot.settings.aiNoteAccessEnabled)) return undefined;
   let role = "";
-  if (!group && !notes) {
+  if (!group && !notes && !library) {
     if (snapshot.settings.roleMethodInjectionEnabled === false) return undefined;
     const roster = effectivePrismMembers(snapshot);
     const selected = /岗位方法|岗位技能|工作方法/.test(request)
@@ -167,7 +170,9 @@ export function memoryContext(snapshot: ManagerSnapshot, question:string) {
     if (targets.length !== 1 || !targets[0].methodEnabled) return undefined;
     role = memberRoleId(targets[0]);
   }
-  const matches = recall(snapshot,query,group?"all":notes?"notes":"methods",group?.id,role);
+  const libraryScope = /折光大脑/.test(request) ? "offline" : /Codex 方法/i.test(request) ? "codex" :
+    snapshot.settings.aiNoteAccessEnabled ? "allLibrary" : "library";
+  const matches = recall(snapshot,query,group?"all":library?libraryScope:notes?"notes":"methods",group?.id,role);
   const seen = new Set<string>();
   let result = memoryHeader;
   for (const m of matches) {

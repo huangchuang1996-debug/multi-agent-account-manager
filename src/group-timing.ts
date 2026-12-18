@@ -3,7 +3,8 @@ import { escapeHtml } from "./i18n";
 export type TimingEvent = [string, string, Array<[string, number]>];
 
 const stages = new Map(Object.entries({
-  context: "准备任务", profile: "核对账号状态", seat: "等待账号空闲",
+  member: "等待同席群任务", scope: "核对群任务", context: "准备任务", attachments: "准备附件上下文",
+  profile: "核对账号状态", seat: "等待账号空闲", settle: "整理回执",
   lookup: "检查预热", ready: "连接已就绪", connecting: "接续预热", cold: "新建连接",
   route: "准备云电脑", handshake: "网关握手", thread: "定位群旁聊",
   prepare: "准备消息与附件", submit: "提交消息", response: "等待首段",
@@ -16,7 +17,7 @@ export function describeTiming(marks: TimingEvent[2]) {
   if (!Array.isArray(marks) || marks.length === 0 || marks.length > 32) return null;
   const details: string[] = [];
   let previous = 0;
-  let stage = "等待调度";
+  let stage = marks[0]?.[0] === "member" ? "选择执行路径" : "等待调度";
   let first: number | undefined;
   let route = "";
   for (const pair of marks) {

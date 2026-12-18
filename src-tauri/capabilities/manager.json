@@ -186,6 +186,8 @@
     "allow-delete-work-order",
     "allow-save-activity-prefs",
     "allow-save-project-card-prefs",
+    "allow-sync-prism-projects",
+    "allow-prism-read-libraries",
     "allow-update-group-task-card-status",
     "allow-save-tool-registry-entry",
     "allow-delete-tool-registry-entry",

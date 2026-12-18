@@ -1,3 +1,4 @@
+import { type FeedCache, manualSource, parseDailyReceipt, stores, storeOnly, syncDailyReceipts } from "./prism-business-feed";
 import type { ManagerSnapshot } from "./types";
 import type { PrismUiCtx } from "./prism-ui";
 import { teamGate, prismEsc as esc } from "./prism-team";
@@ -9,6 +10,38 @@ import {
   parseMetrics, previousDay, rate, readLedger, registerReceipt, sameChannel, saveLedger,
   type Campaign, type Ledger, type Metric, type Channel, type Asset,
 } from "./prism-business-data";
+
+let feedStatus="";
+let feedCache:FeedCache={};
+const scopeName=(m:Metric)=>storeOnly(m)?"门店合计":"#"+m.post;
+function dailyPanel(s:ManagerSnapshot,d:Ledger) {
+  if (!teamGate(s).canAdmin) return "";
+  const source=latest(d.metrics.filter(m=>m.daily));
+  const day=previousDay(businessDay(Date.now()));
+  const measured=(m:Metric)=>m.views!==null||m.saves!==null||m.comments!==null;
+  const count=new Set(source.filter(m=>m.day===day&&measured(m)).map(m=>m.store)).size;
+  const status=stores.map(store=>{
+    const rows=source.filter(m=>m.store===store && m.day<=day);
+    const expected=store==="PARTYKING"?["抖音来客"]:["抖音来客","美团经营宝"];
+    const columns=[...new Set([...expected,...rows.map(m=>m.platform)])].map(platform=>{
+      const records=rows.filter(m=>m.platform===platform);
+      const current=records.filter(m=>m.day===day);
+      const last=records.find(measured);
+      const status=current.some(measured)?current.every(m=>m.coverage==="完整")?"已报":"部分":
+        current.length?"未提供指标":last?"最近 "+last.day+" · 待补":"未收到";
+      return esc(platform)+" "+esc(status);
+    });
+    return `<li><b>${esc(store)}</b> · ${columns.join("　")}</li>`;
+  }).join("");
+  return card("五店日报",`<p>${day} · 已收到指标 ${count} / 5 店 · 仅为来源回报，未独立核对平台。</p>
+    <details><summary>查看各店与接入方式</summary>
+    <ul>${status}</ul>
+    <p data-biz-feed-state>${esc(feedStatus)}</p>
+    <p>个人模式下，自动接收 01 在折光独立日报旁聊完成的回执。未开启定时取数。门店合计与作品分开记录，缺项留空。补录时请仅粘贴脱敏后的数值回执。</p>
+    <p>首行“五店日报回执 V1”，其余行按英文逗号分隔，依次为门店、平台、业务日期、取数时间、门店或作品、作品编号、有效曝光、收藏次数、评论次数。门店合计不填作品编号，时间采用北京时间。</p>
+    ${form("daily",'<label class="biz-wide">回执正文<textarea name="daily" required rows="4" maxlength="64000" spellcheck="false"></textarea></label>',"预览补录")}
+    </details>`);
+}
 
 const channelName=(m:Channel)=>[m.store,m.platform,m.alias].join(" · ");
 const time=(ms:number)=>ms?new Date(ms).toLocaleString("zh-CN",{hour12:false}):"待排期";
@@ -22,7 +55,7 @@ const form=(name:string,body:string,action:string)=>`<form data-biz-form="${esc(
 const card=(title:string,body:string)=>`<section class="pr-card"><h3>${title}</h3>${body}</section>`;
 const pct=(n:number|null)=>n===null?"—":n.toFixed(2)+"%";
 const display=(m:Metric)=>`曝光 ${m.views??"—"} · 收藏 ${m.saves??"—"} · 评论 ${m.comments??"—"} · 收藏率 ${pct(rate(m))}`;
-const proof=(m:Metric)=>`${m.day} · #${m.post} · ${m.coverage} · ${display(m)} · 口径 ${m.definition} · 来源 ${m.source} · 取数 ${m.captured}`;
+const proof=(m:Metric)=>`${m.day} · ${scopeName(m)} · ${m.coverage} · ${display(m)} · 口径 ${m.definition} · 来源 ${m.source} · 取数 ${m.captured}`;
 function allGroups(s:ManagerSnapshot) {
   const gate=teamGate(s);
   const groups=s.groupChats.filter(g=>gate.canAdmin||s.teamSession?.projectIds?.includes(g.id));
@@ -65,7 +98,7 @@ export function businessHighlights(state:ManagerSnapshot):string[] {
     for (const m of rows) {
       if (stores.has(m.store) || stores.size>=5) continue;
       stores.add(m.store);
-      lines.push(`${channelName(m)} · ${m.day} #${m.post} · 收藏率 ${pct(rate(m))} · ${observation(m,baseline(rows,m))} · 取数 ${m.captured}`);
+      lines.push(`${channelName(m)} · ${m.day} ${scopeName(m)} · 收藏率 ${pct(rate(m))} · ${observation(m,baseline(rows,m))} · 取数 ${m.captured}`);
     }
     return lines;
   } catch {return ["本机经营数据读取失败，请检查运营中心"]; }
@@ -79,7 +112,7 @@ let preview:Metric[]=[];
 const drafts=new Map<string,Map<string,string>>();
 function resetScope(key:string) {
   if (key===session) return;
-  session=key; drafts.clear(); preview=[]; filter={store:"",channel:"",from:"",to:"",limit:25};
+  session=key; feedStatus=""; feedCache={}; drafts.clear(); preview=[]; filter={store:"",channel:"",from:"",to:"",limit:25};
 }
 // The matrix uses the last selected business day, never a running total across platforms.
 // A missing row is unknown even if that same account reported on an earlier day.
@@ -106,7 +139,7 @@ export function coverageMatrix(rows:Metric[],day:string,store="",channel="") {
     <caption>渠道覆盖 · ${esc(day)} · 北京时间</caption>
     <thead><tr><th scope="col">门店</th>${platforms.map(v=>`<th scope="col">${esc(v)}</th>`).join("")}</tr></thead>
     <tbody>${stores.map(shop=>`<tr><th scope="row">${esc(shop)}</th>${platforms.map(v=>cell(shop,v)).join("")}</tr>`).join("")}</tbody>
-    </table></div><small>按筛选止日或最新业务日查看，展开可查原始来源。仅统计已导入作品，未知渠道未核验。</small>`;
+    </table></div><small>按筛选止日或最新业务日查看，展开可查原始来源。仅统计已导入日报，未知渠道未核验。</small>`;
 }
 function renderMetrics(d:Ledger,write:boolean) {
   const rows=latest(d.metrics);
@@ -119,8 +152,8 @@ function renderMetrics(d:Ledger,write:boolean) {
     <code>${header}</code>
     <p>业务日期 YYYY-MM-DD，时区 Asia/Shanghai，取数时间 YYYY-MM-DDTHH:mm:ss+08:00。完整性填完整、部分、未知或不适用。缺数留空。</p>
     ${form("preview",channelFields+'<label>日报文件<input type="file" name="file" accept=".csv,text/csv" required></label>',"核对文件")}
-    ${preview.length?`<h4>${esc(channelName(preview[0]))} · 待新增 ${preview.length} 行</h4>
-      <div class="biz-scroll">${preview.map(m=>`<p>${esc(proof(m))}</p>`).join("")}</div>
+    ${preview.length?`<h4>${preview[0].source===manualSource?"五店人工回录":esc(channelName(preview[0]))} · 待新增 ${preview.length} 行</h4>
+      <div class="biz-scroll">${preview.map(m=>`<p>${esc(channelName(m))} · ${esc(proof(m))}</p>`).join("")}</div>
       ${form("commit",'<label><input type="checkbox" required name="confirmed">门店、账号、来源及授权已确认</label>',"确认导入")}
       <button type="button" class="pr-btn ghost" data-biz-clear>放弃预览</button>`:""}</details>`):"";
   const choose=form("filter",select("store","门店",[["","全部门店"],...stores.map(v=>[v,v])],filter.store)
@@ -128,13 +161,13 @@ function renderMetrics(d:Ledger,write:boolean) {
     +select("channel","渠道",[["","全部渠道"],...channels],filter.channel),"筛选");
   const list=visible.slice(0,filter.limit).map(m=>{
     const base=baseline(rows,m);
-    return `<article><b>${esc(channelName(m))} · ${esc(m.day)} · #${esc(m.post)}</b>
+    return `<article><b>${esc(channelName(m))} · ${esc(m.day)} · ${esc(scopeName(m))}</b>
       <p>${esc(display(m))} · ${esc(observation(m,base))}</p>
       <small>${esc(m.coverage)} · 来源 ${esc(m.source)} · 口径 ${esc(m.definition)} · 取数 ${esc(m.captured)}</small>
       <details><summary>前日基线与取数历史</summary><p>${base?esc(proof(base)):"缺少前日数据"}</p>
       ${d.metrics.filter(x=>sameChannel(x,m)&&x.post===m.post&&x.day===m.day).map(x=>`<p>${esc(proof(x))}</p>`).join("")}</details></article>`;
   }).join("");
-  return card("门店经营",`<p>已导入 ${stores.length} 家店 · ${channels.length} 个渠道。未导入的渠道状态未知。收藏率按收藏次数 ÷ 有效曝光计算，只比较同作品、同账号、同口径相邻日。仅供观察，不推断因果。</p>
+  return card("门店经营",`<p>已导入 ${stores.length} 家店 · ${channels.length} 个渠道。未导入的渠道状态未知。收藏率按收藏次数 ÷ 有效曝光计算，只比较同对象、同渠道、同口径相邻日。仅供观察，不推断因果。</p>
     ${rows.length?choose:""}${coverageMatrix(rows,filter.to||visible[0]?.day||filter.from,filter.store,filter.channel)}
     ${list||"<p>当前范围暂无数据。请导入日报或调整筛选。</p>"}
     ${visible.length>filter.limit?'<button type="button" class="pr-btn ghost" data-biz-more>显示更多</button>':""}`)+importer;
@@ -188,7 +221,7 @@ function campaign(s:ManagerSnapshot,d:Ledger,p:Campaign,tab:string,write:boolean
 }
 function matching(d:Ledger,p:Campaign) {
   const r=p.receipt;
-  return r?latest(d.metrics.filter(m=>sameChannel(p,m)&&m.post===r.post&&m.day>=businessDay(r.actual)&&Date.parse(m.captured)>=r.actual)):[];
+  return r?latest(d.metrics.filter(m=>!storeOnly(m)&&sameChannel(p,m)&&m.post===r.post&&m.day>=businessDay(r.actual)&&Date.parse(m.captured)>=r.actual)):[];
 }
 function renderPlans(s:ManagerSnapshot,d:Ledger,tab:string,write:boolean) {
   const queue=orders(s).filter(o=>o.orderType==="publish"&&!d.plans.some(p=>p.order===o.id));
@@ -210,7 +243,7 @@ export function renderBusiness(s:ManagerSnapshot,tab:string) {
   try {
     const d=relevant(s,readLedger(s)),write=teamGate(s).canWrite;
     const body=tab==="assets"?assets(s,d,write):
-      (tab==="overview"||tab==="review"?renderMetrics(d,write):"")+(tab!=="overview"?renderPlans(s,d,tab,write):"");
+      (tab==="overview"||tab==="review"?dailyPanel(s,d)+renderMetrics(d,write):"")+(tab!=="overview"?renderPlans(s,d,tab,write):"");
     return `<div class="pr-biz" data-biz-rev="${d.revision}"><small>仅存本机当前身份 · 不共享、不派发 · 请勿填写凭据或个人信息</small>${body}</div>`;
   } catch {return card("无法读取本机经营记录","原数据保留，请检查本机存储。");}
 }
@@ -234,6 +267,19 @@ export function bindBusiness(ctx:PrismUiCtx) {
   const active=ctx.getState();
   resetScope(active?ledgerKey(active):"");
   const root=document.querySelector<HTMLElement>("[data-biz-rev]");
+  if (active && !preview.length) {
+    try {
+      const run=syncDailyReceipts(active, Date.now(), root?undefined:feedCache);
+      feedStatus=run.reason || [run.pending?run.pending+" 份等待回执":"",run.rejected?run.rejected+" 份未通过格式或来源核对":"",run.pending||run.rejected?"":"等待新的独立日报"].filter(Boolean).join(" · ");
+      if(run.added>0 && root) {
+        // Rebuild only this page. Never interrupt a conversation or re-send its input.
+        queueMicrotask(()=>{if(root.isConnected && session===ledgerKey(active))ctx.rerender()});
+        return;
+      }
+    } catch {feedStatus="自动接入失败，请核对本机存储。"}
+    const note=root?.querySelector("[data-biz-feed-state]");
+    if(note)note.textContent=feedStatus;
+  }
   if (!root) return;
   const key=session;
   function current() {
@@ -248,8 +294,8 @@ export function bindBusiness(ctx:PrismUiCtx) {
     if (draft) restore(el,draft);
     el.oninput=()=>{
       if (session!==key||!root.isConnected) return;
-      drafts.set(name,inputValues(el));
-      if (name==="preview" && preview.length) {
+      if(name!=="daily")drafts.set(name,inputValues(el));
+      if ((name==="preview" || name==="daily") && preview.length) {
         preview=[];
         root.querySelector<HTMLFormElement>('form[data-biz-form="commit"]')?.remove();
         ctx.notice("文件或核对信息已变化，请重新核对");
@@ -295,9 +341,16 @@ export function bindBusiness(ctx:PrismUiCtx) {
           return;
         }
         if (!teamGate(s).canWrite) throw Error("当前身份只读");
+        if (kind==="daily") {
+          if(!teamGate(s).canAdmin)throw Error("仅管理员可补录日报");
+          preview=newMetrics(data.metrics,parseDailyReceipt(get("daily")));
+          ctx.notice(preview.length?"回执通过格式核对，请确认导入":"已全部导入，无需重复写入");
+          ctx.rerender();return;
+        }
         if (kind==="preview") {
           if (!file || file.size>1000000) throw Error("请选择 1 MB 内的 UTF-8 CSV 文件");
           const rows=parseMetrics(await file.text(),channel());
+          if(rows.some(r=>r.alias==="门店日汇总"||r.alias==="作品日报"))throw Error("该别名由五店日报保留，请使用平台脱敏别名");
           if (file!==el.querySelector<HTMLInputElement>('input[type="file"]')?.files?.[0]) throw Error("文件已变化，请重新核对");
           current();
           preview=newMetrics(data.metrics,rows);

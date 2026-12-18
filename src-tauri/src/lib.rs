@@ -14,6 +14,7 @@ mod mcp_bridge;
 mod note_agent;
 mod platform;
 mod prism_team;
+mod prism_library;
 mod protocol_client;
 mod protocol_cue;
 mod protocol_dot;
@@ -3564,6 +3565,18 @@ async fn save_activity_prefs(
 }
 
 #[tauri::command]
+async fn sync_prism_projects(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  owner: String,
+  upload: Option<session_manager::project_sync::Upload>,
+) -> Result<serde_json::Value, String> {
+  require_manager_webview(&webview)?;
+  mgr.require_team_admin("sync_prism_projects").await?;
+  mgr.sync_prism_projects(&owner, upload).await
+}
+
+#[tauri::command]
 async fn save_project_card_prefs(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -4099,6 +4112,7 @@ pub fn run() {
       Ok(())
     })
     .invoke_handler(tauri::generate_handler![
+      prism_library::prism_read_libraries,
       get_manager_state,
       select_provider,
       add_account,
@@ -4277,6 +4291,7 @@ pub fn run() {
       update_work_order,
       delete_work_order,
       save_activity_prefs,
+      sync_prism_projects,
       save_project_card_prefs,
       update_group_task_card_status,
       save_tool_registry_entry,

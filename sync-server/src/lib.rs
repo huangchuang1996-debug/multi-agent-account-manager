@@ -1,3 +1,4 @@
+mod project_sync;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
@@ -188,6 +189,14 @@ impl AppState {
 
         CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id);
 
+        CREATE TABLE IF NOT EXISTS project_shelves (
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          profile TEXT NOT NULL,
+          revision INTEGER NOT NULL,
+          ciphertext TEXT NOT NULL,
+          PRIMARY KEY (user_id, profile)
+        );
+
         CREATE TABLE IF NOT EXISTS snapshots (
           user_id TEXT PRIMARY KEY,
           revision INTEGER NOT NULL,
@@ -304,6 +313,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     .route("/v1/auth/devices", get(list_devices_handler))
     .route("/v1/auth/devices/:device_id", delete(revoke_device_handler))
     .route("/v1/auth/logout", post(logout_handler))
+    .route("/v1/projects/:profile", get(project_sync::read).put(project_sync::write))
     .route("/v1/snapshot", get(get_snapshot_handler).put(put_snapshot_handler))
     .route("/v1/events", get(get_events_handler).post(post_events_handler))
     .route("/v1/ws", get(ws_handler))

@@ -1,3 +1,4 @@
+import { libraryState, loadLibrary } from "./prism-library";
 import { workingView, portfolio, bindPortfolio, maintenance } from "./prism-portfolio";
 import { calendarItems, focusBar, bindFocus, agendaGrid } from "./prism-focus";
 import { businessHighlights, businessMilestones } from "./prism-business";
@@ -1438,7 +1439,7 @@ function renderKnowledge(state: ManagerSnapshot): string {
   };
   const item = recall(state, "", tab, project, prismPage.knowledgeRole).find(r=>r.id===prismPage.knowledgeDetailId);
   if (item) {
-    const related = recall(state,item.title,item.group ? "all" : item.kind,item.group,item.role).filter(x=>x.id!==item.id && x.group===item.group && x.role===item.role).slice(0,4);
+    const related = (item.links?.length ? recall(state,"",item.kind).filter(x=>item.links!.includes(x.id)) : recall(state,item.title,item.group ? "all" : item.kind,item.group,item.role)).filter(x=>x.id!==item.id && x.group===item.group && x.role===item.role).slice(0,4);
     return `<div class="pr-page">
       ${pageHead(categories[item.kind], '<button class="pr-btn ghost" data-prism-knowledge-back>返回知识库</button>')}
       <article class="pr-card pr-memory-detail">
@@ -1454,13 +1455,14 @@ function renderKnowledge(state: ManagerSnapshot): string {
   const rows = recall(state,query,tab,project,prismPage.knowledgeRole);
   return `<div class="pr-page">
     ${pageHead("知识库", perms.canAdmin ? '<button class="pr-btn primary" data-desktop-tab="notes">＋ 添加笔记</button>' : "")}
+    ${perms.canAdmin?`<div class="pr-memory-summary"><span data-library-status>${esc(libraryState(state))}</span><button type="button" class="pr-link" data-library-refresh>重新读取本机知识库</button></div>`:""}
     ${perms.canAdmin?'<details class="p2-guidance"><summary>管理知识有效期</summary>笔记可加标签「有效至：2027-12-31」「已废止」或「已替代」。过期和停用笔记保留在搜索结果中，总控不再自动引用。</details>':""}
     <div class="pr-memory-tools">
       <div class="pr-search-big">${I.search}<input id="pr-knowledge-search" type="search" placeholder="检索项目、复盘结论、笔记或方法" value="${esc(query)}" /></div>
       <select class="pr-input" data-knowledge-project aria-label="按项目检索"><option value="">全部可见资料</option>
       ${state.groupChats.map(g=>`<option value="${esc(g.id)}" ${g.id===project?"selected":""}>${esc(g.name)}</option>`).join("")}</select>
     </div>
-    ${subTabs([["all","全部"], ["review","项目复盘"], ["decision","决策记忆"], ["orders","已完成工单"], ...(!project ? [["methods","岗位方法"], ...(perms.canAdmin ? [["notes","学习笔记"]] : [])] as [string,string][] : [])],tab,"prism-knowledge-tab")}
+    ${subTabs([["all","全部"], ["review","项目复盘"], ["decision","决策记忆"], ["orders","已完成工单"], ...(!project ? [["methods","岗位方法"], ...(perms.canAdmin ? [["offline","折光大脑"],["codex","Codex 方法"],["notes","学习笔记"]] : [])] as [string,string][] : [])],tab,"prism-knowledge-tab")}
     <div class="pr-memory-summary"><b>${query ? "检索结果" : "最近更新"} · ${rows.length}</b>
       <span>关键词与概念检索 · 本机更新</span></div>
     ${rows.slice(0,limit).map(r=>`<button class="pr-memory-row" data-prism-knowledge-detail="${esc(r.id)}">
@@ -2665,6 +2667,12 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
   bindGlobalPrismListeners(ctx);
   const stateAtBind = ctx.getState();
   if (stateAtBind) {
+    const refreshLibrary=async (refresh=false)=>{
+      const changed=await loadLibrary(stateAtBind,()=>ctx.invoke("prism_read_libraries"),refresh);
+      const current=ctx.getState();
+      if(changed&&current&&prismOwnerKey(current)===prismOwnerKey(stateAtBind)&&document.querySelector("[data-library-status]"))ctx.rerender();
+    };
+    document.querySelector("[data-library-refresh]")?.addEventListener("click",()=>void refreshLibrary(true));
     bindPortfolio(ctx,businessView(stateAtBind));
     bindFocus(ctx,prismPage);
     currentExitCheck(stateAtBind);

@@ -5,6 +5,7 @@ import { teamGate } from "./prism-team";
 export interface Channel { store:string; platform:string; alias:string }
 export interface Metric extends Channel {
   day:string; post:string; source:string; captured:string; definition:string;
+  daily?:{kind:"chat"|"manual";scope:"门店"|"作品";message?:string};
   coverage:string; views:number|null; saves:number|null; comments:number|null;
 }
 export interface Asset {
@@ -128,7 +129,7 @@ export function rate(m:Metric) {
 export function observation(m:Metric,base:Metric|undefined,now=Date.now()) {
   if (m.coverage!=="完整") return m.coverage+" · 不作比较";
   if (rate(m)===null) return m.views===0 ? "零曝光 · 无法计算" : "指标缺失";
-  if (!base || !sameChannel(m,base) || m.post!==base.post || previousDay(m.day)!==base.day) return "缺少同作品前一日基线";
+  if (!base || !sameChannel(m,base) || m.post!==base.post || previousDay(m.day)!==base.day) return m.daily?.scope==="门店"?"缺少同店同平台前一日基线":"缺少同作品前一日基线";
   if (base.definition!==m.definition) return "口径变化 · 暂停比较";
   const b=rate(base);
   if (b===null) return "基线不完整或零曝光";

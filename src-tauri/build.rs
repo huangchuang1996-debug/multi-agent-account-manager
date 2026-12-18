@@ -178,6 +178,8 @@ const APP_COMMANDS: &[&str] = &[
   "delete_work_order",
   "save_activity_prefs",
   "save_project_card_prefs",
+  "sync_prism_projects",
+  "prism_read_libraries",
   "update_group_task_card_status",
   "save_tool_registry_entry",
   "delete_tool_registry_entry",
