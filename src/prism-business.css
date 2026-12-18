@@ -18,3 +18,4 @@
 .pr-biz th {background:var(--pr-soft);color:var(--pr-ink)}
 .pr-biz td details {padding:0;border:0}
 .pr-biz td summary {font-weight:500}
+.pr-biz .biz-daily {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-block:10px}

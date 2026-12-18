@@ -72,6 +72,7 @@ mod bridges_im;
 mod cloud_sync;
 pub(crate) mod project_sync;
 mod direct_chat;
+mod business_report;
 #[cfg(has_local_extensions)]
 pub(crate) use direct_chat::ResolvedBrainTarget;
 mod enterprise;
@@ -1453,7 +1454,7 @@ impl SessionManager {
       prompt,
       attachments,
       progress_tx,
-      Some(&muse_auto),
+      (prompt != business_report::PROMPT).then_some(&muse_auto),
       checkpoint,
     )
     .await;

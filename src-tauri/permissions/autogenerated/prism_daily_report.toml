@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-prism-daily-report"
+description = "Enables the prism_daily_report command without any pre-configured scope."
+commands.allow = ["prism_daily_report"]
+
+[[permission]]
+identifier = "deny-prism-daily-report"
+description = "Denies the prism_daily_report command without any pre-configured scope."
+commands.deny = ["prism_daily_report"]

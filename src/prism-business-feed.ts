@@ -17,6 +17,13 @@ export function parseDailyReceipt(text:string, message?:string, now=Date.now()) 
   const source=message?"旁聊 "+message.slice(0,8):manualSource;
   if(text.length>64000) throw Error("日报过长，请拆分");
   const lines=linesOf(text);
+  // Discard one trailing plain-text footnote only. Its contents never reach the ledger.
+  const tail=lines.at(-1)?.trim()??"";
+  if (/^缺项说明：[^\r\n\u2028\u2029\u0000-\u001f<>\x60]+$/u.test(tail)
+    && tail.slice(5).trim() && tail.split(",").length<9) {
+    lines.pop();
+    while(lines.length && !lines.at(-1)!.trim()) lines.pop();
+  }
   if(lines.shift()!==reply || !lines.length || lines.length>300) throw Error("需提供完整的五店日报回执，最多 300 行");
   const seen=new Set<string>();
   return lines.map((line,index)=>{

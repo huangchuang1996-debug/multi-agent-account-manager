@@ -42,6 +42,7 @@ const APP_COMMANDS: &[&str] = &[
   "prewarm_account",
   "batch_set_lightweight_chat",
   "send_direct_message",
+  "prism_daily_report",
   "resolve_direct_approval",
   "clear_direct_chat",
   "cancel_direct_message",

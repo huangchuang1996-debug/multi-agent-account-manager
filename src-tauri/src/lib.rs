@@ -558,6 +558,21 @@ async fn batch_set_lightweight_chat(
 }
 
 #[tauri::command]
+async fn prism_daily_report(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  action: String,
+) -> Result<serde_json::Value, String> {
+  require_manager_webview(&webview)?;
+  mgr.require_team_admin("prism_daily_report").await?;
+  if !matches!(action.as_str(), "status" | "enable" | "disable") {
+    return Err("仅本机时钟可以触发取数".into());
+  }
+  mgr.business_report(&app, &action).await
+}
+
+#[tauri::command]
 async fn send_direct_message(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3918,6 +3933,18 @@ pub fn run() {
 
       #[cfg(desktop)]
       {
+        let mgr = Arc::clone(&session_mgr);
+        let handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move {
+          loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            let _ = mgr.business_report(&handle, "tick").await;
+          }
+        });
+      }
+
+      #[cfg(desktop)]
+      {
         use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
         use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
@@ -4156,6 +4183,7 @@ pub fn run() {
       prewarm_account,
       batch_set_lightweight_chat,
       send_direct_message,
+      prism_daily_report,
       resolve_direct_approval,
       clear_direct_chat,
       cancel_direct_message,

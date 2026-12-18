@@ -2075,6 +2075,7 @@ impl SessionManager {
     let mgr = Arc::clone(self);
     let app_handle = app.clone();
     let orig_content = content.clone();
+    let daily = key.provider_id.is_muse() && content == business_report::PROMPT && context_prompt.is_none();
     tauri::async_runtime::spawn(async move {
       let cancel_key = (key.provider_id.clone(), key.uuid.clone(), assistant_msg_id.clone());
       let resolved_targets = if !brain_targets.is_empty() {
@@ -2803,6 +2804,7 @@ impl SessionManager {
               },
             }
           };
+          if daily { return initial_outcome; }
           auto_resolve_protocol_approvals(
             &key.provider_id,
             proxy_url.as_ref(),
@@ -2827,6 +2829,17 @@ impl SessionManager {
       }
       let _ = fwd_handle.await;
 
+      if daily {
+        // Daily ingestion never follows model-supplied actions, downloads or approvals.
+        let (status,text,error) = match outcome_opt.unwrap() {
+          crate::protocol_client::ProtocolOutcome::Ok(reply) if reply.media.is_empty() && reply.text.len()<=64000 =>
+            (GroupReplyStatus::Done,reply.text,None),
+          _ => (GroupReplyStatus::Error,String::new(),Some("日报未确认，请检查 01 旁聊，不会自动补发".to_string())),
+        };
+        mgr.update_direct_reply(&app_handle,&key.provider_id,&key.uuid,&assistant_msg_id,
+          status,Some(text),Some(error),None,None,Some(None),true).await;
+        return;
+      }
       match outcome_opt.unwrap() {
         crate::protocol_client::ProtocolOutcome::Ok(mut reply) => {
           let (clean_text, cached_media) = mgr

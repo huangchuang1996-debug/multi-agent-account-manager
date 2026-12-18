@@ -34,10 +34,12 @@ function dailyPanel(s:ManagerSnapshot,d:Ledger) {
     return `<li><b>${esc(store)}</b> · ${columns.join("　")}</li>`;
   }).join("");
   return card("五店日报",`<p>${day} · 已收到指标 ${count} / 5 店 · 仅为来源回报，未独立核对平台。</p>
+    ${teamGate(s).teamMode?"":`<div class="biz-daily"><span role="status" data-daily-status>检查本机日报…</span>
+      <button class="pr-btn ghost" type="button" data-daily-toggle disabled>定时取数</button></div>`}
     <details><summary>查看各店与接入方式</summary>
     <ul>${status}</ul>
     <p data-biz-feed-state>${esc(feedStatus)}</p>
-    <p>个人模式下，自动接收 01 在折光独立日报旁聊完成的回执。未开启定时取数。门店合计与作品分开记录，缺项留空。补录时请仅粘贴脱敏后的数值回执。</p>
+    <p>个人模式下，自动接收 01 在折光独立日报旁聊完成的回执。定时取数须先在 01 独立旁聊完成第一轮，再启用。应用运行且网络可用时每日北京时间 09:30 查前一日，休眠后当日补查，提交状态不明不重发。门店合计与作品分开记录，缺项留空。补录时请仅粘贴脱敏后的数值回执。</p>
     <p>首行“五店日报回执 V1”，其余行按英文逗号分隔，依次为门店、平台、业务日期、取数时间、门店或作品、作品编号、有效曝光、收藏次数、评论次数。门店合计不填作品编号，时间采用北京时间。</p>
     ${form("daily",'<label class="biz-wide">回执正文<textarea name="daily" required rows="4" maxlength="64000" spellcheck="false"></textarea></label>',"预览补录")}
     </details>`);
@@ -282,6 +284,27 @@ export function bindBusiness(ctx:PrismUiCtx) {
   }
   if (!root) return;
   const key=session;
+  const toggle=root.querySelector<HTMLButtonElement>("[data-daily-toggle]");
+  const info=root.querySelector<HTMLElement>("[data-daily-status]");
+  if(toggle&&info&&active&&!teamGate(active).teamMode){
+    const refresh=async (action:"status"|"enable"|"disable")=>{
+      toggle.disabled=true;
+      try{
+        const s=ctx.getState();
+        if(!s||!root.isConnected||ledgerKey(s)!==key||teamGate(s).teamMode)return;
+        const result=await ctx.invoke<{enabled:boolean;summary:string}>("prism_daily_report",{action});
+        if(!root.isConnected||session!==key)return;
+        info.textContent=result.summary;
+        toggle.textContent=result.enabled?"关闭定时取数":"启用 01 日报 · 09:30";
+        toggle.onclick=()=>void refresh(result.enabled?"disable":"enable");
+      }catch{
+        info.textContent="无法核对定时状态，请检查本机桌面版";
+        toggle.textContent="重新检查";
+        toggle.onclick=()=>void refresh("status");
+      }finally{toggle.disabled=false}
+    };
+    void refresh("status");
+  }
   function current() {
     const state=ctx.getState();
     if (!state || !root?.isConnected || !key || ledgerKey(state)!==key) throw Error("会话已变化，请重新核对");

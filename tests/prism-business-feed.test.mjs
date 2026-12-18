@@ -101,3 +101,17 @@ test("自动接入在界面绑定时生效，重载不发消息，不调用外�
     assert.equal(p.readLedger(s).metrics[0].daily.kind,"chat");
   } finally {globalThis.document=oldDoc;}
 });
+test("只忽略末尾单行缺项说明及其前后的空行，不写入台账或解释为动作",()=>{
+  const s=fixture();
+  const note="缺项说明：昨日部分渠道无收藏数据，保持空值。";
+  const input=body+"\r\n\r\n   \r\n"+note+"\r\n\r\n";
+  assert.deepEqual(p.parseDailyReceipt(input,undefined,now),p.parseDailyReceipt(body,undefined,now));
+  channel(s).messages=pair(input);
+  assert.equal(p.syncDailyReceipts(s,now).added,1);
+  assert.doesNotMatch(JSON.stringify(p.readLedger(s)),/缺项说明|保持空值/);
+  for(const invalid of [
+    p.reply+"\n"+note,body+"\n"+note+"\n"+note,body+"\n"+note+"\n另发消息",
+    body+"\n缺项说明：",body+"\n缺项说明："+row,body+"\n缺项说明：<script>",
+    p.reply+"\n\n"+row+"\n"+note,body+",多余列\n"+note,body.replace("苏杭汇","未授权店")+"\n"+note
+  ]) assert.throws(()=>p.parseDailyReceipt(invalid,undefined,now));
+});
