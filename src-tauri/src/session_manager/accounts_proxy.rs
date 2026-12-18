@@ -1787,9 +1787,9 @@ impl SessionManager {
     key: &AccountKey,
     label_prefix: &str,
   ) -> Result<Option<(PathBuf, Uuid, tauri::Webview, Option<tokio::sync::OwnedSemaphorePermit>)>, String> {
-    let uuid = Uuid::parse_str(&key.uuid).map_err(|_| "账号资料标识无效".to_string())?;
-    let (profile_dir, existing, proxy) = {
+    let (profile_dir, uuid, existing, proxy) = {
       let locked = self.inner.lock().await;
+      let uuid = Self::account_profile_id(&locked.store, key)?;
       let p_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
       let existing_wv = locked
         .warm_pool
@@ -1806,7 +1806,7 @@ impl SessionManager {
           .ok_or_else(|| "未找到可用的账号".to_string())?;
         Self::resolve_account_effective_proxy(&locked.store, account)?
       };
-      (p_dir, existing_wv, proxy_opt)
+      (p_dir, uuid, existing_wv, proxy_opt)
     };
 
     if let Some(webview) = existing {
@@ -1822,6 +1822,7 @@ impl SessionManager {
       .map_err(|_| "Cookie 读取队列不可用".to_string())?;
     {
       let locked = self.inner.lock().await;
+      Self::account_profile_id(&locked.store, key)?;
       if let Some(webview) = locked
         .warm_pool
         .get(key)

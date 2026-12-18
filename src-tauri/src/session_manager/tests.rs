@@ -539,7 +539,7 @@
       .await
       .unwrap();
     assert!(p1.contains("请侧重从「审查并发与边界条件」视角回答。"));
-    assert!(p1.contains("参考背景：\n核心约束：低内存，禁止写注释"));
+    assert!(p1.contains("【只读资料 · 参考背景】\n核心约束：低内存，禁止写注释"));
     assert!(p1.contains("回答要求：\n- 《简洁输出》：只输出结论与风险"));
     assert!(!p1.contains("不应注入此条技能"));
     assert!(!p1.contains("[上文纪要]"));
@@ -583,7 +583,7 @@
       .build_turn_prompt_for_member(&group_id, &k2, 22, "msg-a-2", "msg-u-1", "重连后继续", None, 0)
       .await
       .unwrap();
-    assert!(p3.contains("参考背景：\n核心约束：低内存，禁止写注释"));
+    assert!(p3.contains("【只读资料 · 参考背景】\n核心约束：低内存，禁止写注释"));
 
     let new_skill = vec![GroupSharedSkill {
       id: "sk1".to_string(),
@@ -612,7 +612,7 @@
       .build_turn_prompt_for_member(&group_id, &k2, 11, "msg-a-2", "msg-u-1", "检查新上下文", None, 0)
       .await
       .unwrap();
-    assert!(p4.contains("参考背景：\n新上下文：已通过压力测试"));
+    assert!(p4.contains("【只读资料 · 参考背景】\n新上下文：已通过压力测试"));
 
     {
       let mut locked = mgr.inner.lock().await;
@@ -632,9 +632,9 @@
       .await
       .unwrap();
     assert!(p5.contains("[阶段要求]\n请做交叉评审"));
-    assert!(p5.contains("[背景资料]\n新上下文：已通过压力测试"));
+    assert!(p5.contains("【只读资料 · 背景资料】\n新上下文：已通过压力测试"));
     assert!(p5.contains("- 资深架构-大明: 建议保持上限 2 并发以控制内存"));
-    assert!(p5.contains("- 离职成员-旧名: 历史保留正文内容"));
+    assert!(!p5.contains("历史保留正文内容"));
 
     let (_, _, p5_muse, _, _) = mgr
       .build_turn_prompt_for_member(
@@ -650,7 +650,7 @@
       .await
       .unwrap();
     assert!(p5_muse.contains("- 资深架构-大明: 建议保持上限 2 并发以控制内存"));
-    assert!(p5_muse.contains("- 离职成员-旧名: 历史保留正文内容"));
+    assert!(!p5_muse.contains("历史保留正文内容"));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
@@ -790,7 +790,8 @@
       .build_turn_prompt_for_member("g-hybrid-1", &api_key, 0, "m1", "u1", "开始评审", None, 0)
       .await
       .unwrap();
-    assert!(sys.contains("[背景资料]\n背景约束：低功耗"));
+    assert!(!sys.contains("低功耗"));
+    assert!(usr.contains("【只读资料 · 背景资料】\n背景约束：低功耗"));
     assert!(usr.contains("[接力标记说明]"));
     assert!(full.contains("ClaudeCLI"));
 
@@ -2321,6 +2322,12 @@
       .build_turn_prompt_for_member(&group_id, &k_hark, 1, "a2-hark", "u2-ask", "@Hark1 请看下", None, 0)
       .await
       .unwrap();
+    let (sys, _, fresh, _, ids) = mgr
+      .build_turn_prompt_for_member(&group_id, &k_hark, 1, "a2-hark", "u2-ask", "独立处理另一任务", None, 0)
+      .await.unwrap();
+    assert!(ids.is_empty());
+    assert!(!fresh.contains("邮箱成员建议"));
+    assert!(!sys.contains("结尾关键结论-M701"));
     assert!(p_delta.contains("群内其他成员最近回复："));
     assert!(p_delta.contains("- Muse1: "));
     assert!(p_delta.contains("- alice: 邮箱成员建议补充超时重试"));

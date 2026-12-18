@@ -278,7 +278,7 @@ fn extract_docx_text(bytes: &[u8]) -> Option<String> {
   if sections.is_empty() {
     None
   } else {
-    Some(sections.join("\n\n"))
+    Some(format!("{}\n{}", crate::context_guard::BOUNDARY, sections.join("\n\n")))
   }
 }
 
@@ -668,21 +668,21 @@ pub fn format_extracted_documents_block(attachments: &[DirectUploadAttachment]) 
     if let Some(text) = extract_attachment_text(att) {
       let clipped = clip_with_notice(&text, remaining.min(MAX_CHARS_PER_DOC));
       remaining = remaining.saturating_sub(clipped.chars().count());
-      sections.push(format!("[附件文档内容: {}]\n{}", att.name, clipped));
+      sections.push(crate::context_guard::reference("附件文档内容", &format!("{}\n{clipped}", att.name)));
       if remaining == 0 {
         break;
       }
     } else if file_ext_lower(&att.name) == "pdf" || mime == "application/pdf" {
       sections.push(format!(
         "[附件文档: {}]\n（未能提取到可选中文本，可能为扫描图片版 PDF 或受密码保护）",
-        att.name
+        crate::context_guard::data(&att.name)
       ));
     }
   }
   if sections.is_empty() {
     None
   } else {
-    Some(sections.join("\n\n"))
+    Some(format!("{}\n{}", crate::context_guard::BOUNDARY, sections.join("\n\n")))
   }
 }
 

@@ -1649,12 +1649,12 @@ pub async fn configure_macos_navigation_delegate(
 }
 
 #[cfg(target_os = "macos")]
-pub fn attach_macos_popup_navigation_delegate(window: &tauri::WebviewWindow) {
+pub fn attach_macos_popup_navigation_delegate(window: &tauri::WebviewWindow, explicit_proxy: bool) {
   use objc2_web_kit::WKWebView;
 
-  let _ = window.with_webview(|platform_view| unsafe {
+  let _ = window.with_webview(move |platform_view| unsafe {
     let view: &WKWebView = &*platform_view.inner().cast();
-    let _ = macos_nav_delegate::attach_macos_nav_delegate(view, false, None);
+    let _ = macos_nav_delegate::attach_macos_nav_delegate(view, explicit_proxy, None);
   });
 }
 
@@ -1692,6 +1692,99 @@ fn create_http_connect_proxy(
   }
 }
 
+#[cfg(any(target_os = "macos", all(test, desktop)))]
+fn check_store_owners(expected: Uuid, opener: Option<Uuid>, target: Option<Uuid>) -> Result<(), String> {
+  if expected.is_nil() || opener != Some(expected) || target != Some(expected) {
+    return Err("网页资料未绑定当前账号，已阻止使用默认或其他账号的资料".into());
+  }
+  Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_store_id(config: &objc2_web_kit::WKWebViewConfiguration) -> Option<Uuid> {
+  if !objc2::available!(macos = 14.0) {
+    return None;
+  }
+  // Only called from WebKit's main-thread callbacks. The default store has no ID.
+  let identifier = unsafe { config.websiteDataStore().identifier()? };
+  Uuid::parse_str(&identifier.UUIDString().to_string()).ok()
+}
+
+#[cfg(target_os = "macos")]
+pub fn verify_macos_popup_profile(
+  features: &tauri::webview::NewWindowFeatures,
+  expected: Uuid,
+) -> Result<(), String> {
+  // Wry uses the supplied WKWebViewConfiguration verbatim for window.open.
+  // Setting data_store_identifier on the builder would not override that store.
+  let opener = features.opener();
+  let source = unsafe { opener.webview.configuration() };
+  check_store_owners(expected, macos_store_id(&source), macos_store_id(&opener.target_configuration))
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn account_profile_rejects_default_wrong_owner_and_unbound_popup() {
+  let a = Uuid::from_u128(1);
+  let b = Uuid::from_u128(2);
+  assert!(check_store_owners(a, Some(a), Some(a)).is_ok());
+  for (source, target) in [
+    (None, None), (None, Some(a)), (Some(a), None),
+    (Some(a), Some(b)), (Some(b), Some(a)), (Some(b), Some(b)),
+  ] {
+    assert!(check_store_owners(a, source, target).is_err());
+  }
+  let nil = Uuid::nil();
+  assert!(check_store_owners(nil, Some(nil), Some(nil)).is_err());
+}
+
+#[cfg(all(desktop, not(target_os = "macos")))]
+fn check_account_directory(dir: &Path, expected: Uuid) -> Result<(), String> {
+  if expected.is_nil() || !dir.is_absolute()
+    || dir.file_name().and_then(|s| s.to_str()).and_then(|s| Uuid::parse_str(s).ok()) != Some(expected)
+  {
+    return Err("账号资料路径与所属账号不符".into());
+  }
+  let meta = std::fs::symlink_metadata(dir).map_err(|_| "无法确认账号资料目录".to_string())?;
+  if !meta.is_dir() || meta.is_symlink() {
+    return Err("账号资料必须使用独立目录".into());
+  }
+  #[cfg(windows)]
+  {
+    use std::os::windows::fs::MetadataExt;
+    if meta.file_attributes() & 0x400 != 0 {
+      return Err("账号资料目录不可重定向".into());
+    }
+  }
+  Ok(())
+}
+
+#[cfg(windows)]
+pub fn verify_windows_profile_dir(
+  env: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment,
+  expected_dir: &Path,
+  expected_uuid: Uuid,
+) -> Result<(), String> {
+  use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment7;
+  use windows::core::Interface;
+  check_account_directory(expected_dir, expected_uuid)?;
+  let env7: ICoreWebView2Environment7 = env.cast().map_err(|_| "无法核对账号浏览器环境".to_string())?;
+  let actual = unsafe {
+    let mut folder = windows::core::PWSTR::null();
+    env7.UserDataFolder(&mut folder).map_err(|_| "无法读取账号浏览器目录".to_string())?;
+    if folder.is_null() {
+      return Err("账号浏览器没有独立目录".into());
+    }
+    let value = folder.to_string();
+    windows::Win32::System::Com::CoTaskMemFree(Some(folder.0 as *const _));
+    value.map_err(|_| "无法解析账号浏览器目录".to_string())?
+  };
+  if normalize_win_path(Path::new(&actual)) != normalize_win_path(expected_dir) {
+    return Err("账号浏览器目录与配置不一致，已停止加载".into());
+  }
+  Ok(())
+}
+
 #[cfg(desktop)]
 pub fn verify_desktop_profile_binding(
   webview: &tauri::Webview,
@@ -1705,41 +1798,27 @@ pub fn verify_desktop_profile_binding(
     let res = webview
       .with_webview(move |platform_wv| unsafe {
         let wk: &objc2_web_kit::WKWebView = &*platform_wv.inner().cast();
-        let store = wk.configuration().websiteDataStore();
-        let check = match store.identifier() {
-          Some(ns_uuid) => {
-            let actual = ns_uuid.UUIDString().to_string();
-            let expected = expected_uuid.hyphenated().to_string();
-            if actual.eq_ignore_ascii_case(&expected) {
-              Ok(())
-            } else {
-              Err(format!(
-                "WKWebsiteDataStore 标识不匹配（期望 {expected}，实际 {actual}）"
-              ))
-            }
-          }
-          None => Err("WKWebsiteDataStore 未绑定独立 UUID（落入默认资料），已阻止加载".to_string()),
-        };
-        let _ = tx.send(check);
+        let actual = macos_store_id(&wk.configuration());
+        let _ = tx.send(check_store_owners(expected_uuid, actual, actual));
       });
 
     async move {
       res.map_err(|e| format!("访问 macOS WebView 失败: {e}"))?;
-      rx
+      tokio::time::timeout(std::time::Duration::from_secs(8), rx)
         .await
-        .map_err(|_| "核对 macOS WKWebsiteDataStore 超时或中断".to_string())?
+        .map_err(|_| "核对 macOS 网页资料超时，已停止加载".to_string())?
+        .map_err(|_| "核对 macOS 网页资料中断".to_string())?
     }
   }
 
   #[cfg(windows)]
   {
-    let _ = expected_uuid;
     let expected_owned = expected_dir.to_path_buf();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let res = webview
       .with_webview(move |platform_wv| unsafe {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
-          ICoreWebView2Controller4, ICoreWebView2Environment7, ICoreWebView2_2,
+          ICoreWebView2Controller4, ICoreWebView2_2,
         };
         use windows::core::Interface;
 
@@ -1757,43 +1836,28 @@ pub fn verify_desktop_profile_binding(
           let env = core2
             .Environment()
             .map_err(|e| format!("获取 WebView2 Environment 失败: {e}"))?;
-          let env7: ICoreWebView2Environment7 = env
-            .cast()
-            .map_err(|e| format!("转换 ICoreWebView2Environment7 失败: {e}"))?;
-          let mut raw_folder = windows::core::PWSTR::null();
-          env7
-            .UserDataFolder(&mut raw_folder)
-            .map_err(|e| format!("读取 WebView2 UserDataFolder 失败: {e}"))?;
-          let actual_str = raw_folder
-            .to_string()
-            .map_err(|e| format!("解析 UserDataFolder 失败: {e}"))?;
-          windows::Win32::System::Com::CoTaskMemFree(Some(raw_folder.0 as *const _));
-
-          let actual_norm = normalize_win_path(Path::new(&actual_str));
-          let expected_norm = normalize_win_path(&expected_owned);
-          if actual_norm == expected_norm {
-            Ok(())
-          } else {
-            Err(format!(
-              "Windows WebView2 实际数据目录被系统配置覆盖（实际: {actual_str}），已阻止打开以防串号"
-            ))
-          }
+          verify_windows_profile_dir(&env, &expected_owned, expected_uuid)
         })();
         let _ = tx.send(check);
       });
 
     async move {
       res.map_err(|e| format!("访问 Windows WebView2 失败: {e}"))?;
-      rx
+      tokio::time::timeout(std::time::Duration::from_secs(8), rx)
         .await
+        .map_err(|_| "核对 Windows 网页资料超时，已停止加载".to_string())?
         .map_err(|_| "核对 Windows WebView2 数据目录中断".to_string())?
     }
   }
 
   #[cfg(all(not(target_os = "macos"), not(windows)))]
   {
-    let _ = (webview, expected_uuid, expected_dir);
-    async move { Ok(()) }
+    // WebKitGTK uses the builder's per-account data_directory.
+    let _ = webview;
+    let result = std::fs::create_dir_all(expected_dir)
+      .map_err(|_| "无法创建独立网页资料目录".to_string())
+      .and_then(|_| check_account_directory(expected_dir, expected_uuid));
+    async move { result }
   }
 }
 

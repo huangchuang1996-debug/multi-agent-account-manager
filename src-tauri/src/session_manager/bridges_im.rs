@@ -48,6 +48,7 @@ impl SessionManager {
   pub(crate) async fn execute_bridge_ai_turn(
     self: &Arc<Self>,
     app: &AppHandle,
+    thread: &str,
     provider_id: &ProviderId,
     raw_uuid: &str,
     prompt: &str,
@@ -196,8 +197,9 @@ impl SessionManager {
           .await
         } else if key.provider_id.is_muse() {
           self
-            .send_muse_protocol_with_tracking(
+            .send_muse_side_chat_with_tracking(
               &key,
+              thread,
               proxy_url.as_ref(),
               &cookie_header,
               prompt,
@@ -1072,7 +1074,8 @@ impl SessionManager {
     source_label: &str,
     allow_read_followup: bool,
   ) -> (Vec<AiNoteActionRecord>, Option<String>) {
-    let parsed = note_agent::parse_note_actions(raw_reply);
+    let parsed = note_agent::requested_note_actions(orig_prompt, raw_reply, false);
+    if !self.team_actor_is_admin().await {return (Vec::new(),None);}
     if parsed.is_empty() {
       return (Vec::new(), None);
     }

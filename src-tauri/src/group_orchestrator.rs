@@ -172,10 +172,10 @@ pub fn build_commander_synthesis_instruction(
     match res {
       Ok(txt) => {
         let body: String = txt.trim().chars().take(2800).collect();
-        parts.push(format!("{header}\n{body}"));
+        parts.push(format!("{header}\n{}", crate::context_guard::reference("协作结果", &body)));
       }
       Err(err) => {
-        parts.push(format!("{header}\n[执行失败: {err}]"));
+        parts.push(format!("{header}\n[执行失败: {}]", crate::context_guard::data(err)));
       }
     }
   }

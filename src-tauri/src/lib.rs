@@ -1,5 +1,6 @@
 #[cfg(desktop)]
 mod browser_bridge;
+mod context_guard;
 mod desktop_tools;
 mod doc_extract;
 mod extensions;

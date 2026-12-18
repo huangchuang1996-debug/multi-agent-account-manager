@@ -110,6 +110,8 @@ fn group_followup_attachments(
 pub fn reset_chat_desktop_session(chat_key: &str) {
   reset_emergency_stop();
   if let Ok(mut map) = chat_sessions().lock() {
+    let scope = format!("{chat_key}#");
+    map.retain(|k,_| !k.starts_with(&scope));
     map.insert(chat_key.to_string(), DesktopChatSession::default());
   }
 }
@@ -421,7 +423,14 @@ pub fn build_webview_desktop_bridge_js(
 
     function extractPayload(el) {{
       if (!el || isEditable(el)) return null;
+      if (el.closest('blockquote, [data-message-author-role="user"], [data-role="user"], [data-dh-desktop-card]')) return null;
+      var code = el.matches('pre') ? el.querySelector('code') : el;
+      var lang = [el, code].filter(Boolean).map(function(n) {{
+        return [n.className, n.getAttribute('data-language'), n.getAttribute('lang')].join(' ');
+      }}).join(' ');
       var txt = (el.innerText || el.textContent || '').trim();
+      if (!/(?:^|\s)(?:language-)?diehao[-_]desktop(?:\s|$)/i.test(lang) &&
+          !/^diehao[-_]desktop\s*\n/i.test(txt)) return null;
       if (!txt || txt.length > 20000) return null;
       txt = txt.replace(/^(diehao[-_]desktop|jsonc?|javascript|txt)\s*\n+/i, '').trim();
       var startIdx = -1;
@@ -541,7 +550,7 @@ pub fn build_webview_desktop_bridge_js(
       var span = document.createElement('span');
       span.textContent = (isDesktop ? '💻 正在本机执行：' : '💻 正在远程电脑执行：') + formatBatchSummary(info.items) + ' …';
       card.appendChild(span);
-      pendingRequests.set(reqId, {{ el: el, card: card, info: info, fp: fp }});
+      pendingRequests.set(reqId, {{ el: el, card: card, info: info, fp: fp, href: String(location.href) }});
       if (!postToNative(reqId, info.rawJson, approved)) {{
         pendingRequests.delete(reqId);
         inFlightJson.delete(info.rawJson);
@@ -562,7 +571,8 @@ pub fn build_webview_desktop_bridge_js(
       btnOk.type = 'button';
       btnOk.textContent = isBaseline ? '在电脑上执行' : '允许执行';
       btnOk.style.cssText = 'padding:5px 10px;border:none;border-radius:7px;background:#2563eb;color:#fff;font-size:12px;font-weight:600;cursor:pointer;';
-      btnOk.onclick = function() {{
+      btnOk.onclick = function(event) {{
+        if (!event.isTrusted) return;
         triggerExecute(el, info, true, true);
       }};
       var btnCancel = document.createElement('button');
@@ -609,8 +619,9 @@ pub fn build_webview_desktop_bridge_js(
           return;
         }}
         processedEls.add(el);
-        if (isDesktop || isReadOnlyBatch(latest.items)) {{
-          triggerExecute(el, latest, isDesktop ? true : false, false);
+        var assistant = el.closest('[data-message-author-role="assistant"], [data-role="assistant"]');
+        if (assistant && (isDesktop || isReadOnlyBatch(latest.items))) {{
+          triggerExecute(el, latest, false, false);
         }} else {{
           renderManualOrApproval(el, latest, false);
         }}
@@ -721,6 +732,7 @@ pub fn build_webview_desktop_bridge_js(
         inFlightJson.delete(entry.info.rawJson);
         lastExecAtByJson.set(entry.info.rawJson, Date.now());
       }}
+      if (!entry || !entry.el.isConnected || entry.href !== String(location.href)) return;
       if (res && res.needsApproval && entry && entry.el && entry.info) {{
         renderManualOrApproval(entry.el, entry.info, false);
         return;
@@ -982,63 +994,40 @@ fn parse_desktop_json(raw_json: &str) -> Vec<ParsedDesktopAction> {
 
 #[cfg_attr(not(desktop), allow(dead_code))]
 pub fn parse_desktop_action_blocks(provider: &ProviderId, reply: &str) -> Vec<ParsedDesktopAction> {
-  if !provider.allows_desktop_control() {
-    return Vec::new();
-  }
+  desktop_blocks(provider, reply, None)
+}
+
+// A model can quote an old answer or show JSON as an example. Only a complete
+// explicit fence bearing this assistant message's id can reach the executor.
+pub(crate) fn parse_turn_desktop_actions(provider: &ProviderId, reply: &str, turn: &str) -> Vec<ParsedDesktopAction> {
+  if turn.is_empty() { return Vec::new(); }
+  desktop_blocks(provider, reply, Some(turn))
+}
+
+fn desktop_blocks(provider: &ProviderId, reply: &str, turn: Option<&str>) -> Vec<ParsedDesktopAction> {
+  if !provider.allows_desktop_control() { return Vec::new(); }
   let mut out = Vec::new();
-  let mut fallback = Vec::new();
-  let mut rest = reply;
-  while let Some(start_rel) = rest.find("```") {
-    let after_ticks = &rest[start_rel + 3..];
-    let Some(line_end_rel) = after_ticks.find('\n') else {
-      break;
-    };
-    let tag = after_ticks[..line_end_rel].trim().to_ascii_lowercase();
-    let is_explicit = tag == "diehao-desktop"
-      || tag == "diehao_desktop"
-      || tag.starts_with("diehao-desktop ")
-      || tag.starts_with("diehao_desktop ");
-    let is_generic_json = tag.is_empty() || tag == "json" || tag == "jsonc";
-    let body = &after_ticks[line_end_rel + 1..];
-    let (block_end, next_offset) =
-      if let Some((line_start, line_end)) = crate::note_agent::find_closing_fence_line(body) {
-        (line_start, line_end)
-      } else if let Some(fallback_end) = body.find("```") {
-        (fallback_end, fallback_end + 3)
-      } else if is_explicit {
-        (body.len(), body.len())
-      } else {
-        break;
-      };
-    let block_text = body[..block_end].trim();
-    rest = &body[next_offset..];
-    if block_text.is_empty() {
-      continue;
+  let mut lines = reply.lines();
+  while let Some(line) = lines.next() {
+    let Some(header) = line.strip_prefix("```") else {continue};
+    let mut words = header.split_whitespace();
+    let tag = words.next().unwrap_or_default();
+    let label = words.next();
+    let matched = (tag.eq_ignore_ascii_case("diehao-desktop") || tag.eq_ignore_ascii_case("diehao_desktop"))
+      && words.next().is_none() && turn.is_none_or(|id|label==Some(id));
+    let mut body=String::new();
+    let mut closed=false;
+    for content in lines.by_ref() {
+      if content.trim()=="```" {closed=true; break;}
+      if matched {body.push_str(content);body.push('\n');}
     }
-    if is_explicit {
-      for act in parse_desktop_json(block_text) {
-        out.push(act);
-        if out.len() >= 6 {
-          return out;
-        }
-      }
-    } else if out.is_empty() && is_generic_json {
-      let parsed = parse_desktop_json(block_text);
-      if !parsed.is_empty() && parsed.iter().all(|a| is_known_desktop_tool(&a.tool)) {
-        for act in parsed {
-          fallback.push(act);
-          if fallback.len() >= 6 {
-            break;
-          }
-        }
-      }
-    }
+    if !matched || !closed {continue;}
+    let batch=parse_desktop_json(body.trim());
+    if batch.is_empty() || batch.iter().any(|a| !is_known_desktop_tool(&a.tool)) {return Vec::new();}
+    out.extend(batch);
+    if out.len()>=6 {out.truncate(6); break;}
   }
-  if !out.is_empty() {
-    out
-  } else {
-    fallback
-  }
+  out
 }
 
 pub fn cancel_all_pending_desktop_approvals() {
@@ -1392,7 +1381,6 @@ pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str
         | "local state"
         | "auth.json"
         | "hosts.yml"
-        | ".git-credentials"
         | "shadow"
         | "gshadow"
     ) {
@@ -3387,9 +3375,20 @@ mod tests {
         let text = format!("附图已生成\n```{fence}\n{raw}\n```");
         assert!(parse_desktop_action_blocks(&dot, &text).is_empty());
         for other in [ProviderId::muse(), ProviderId::cue(), ProviderId::hark(), ProviderId::xiaodou()] {
-          assert_eq!(parse_desktop_action_blocks(&other, &text).len(), 1);
+          assert_eq!(parse_desktop_action_blocks(&other, &text).len(), usize::from(fence.to_lowercase().starts_with("diehao")));
         }
       }
+    }
+  }
+
+  #[test]
+  fn desktop_actions_require_the_current_turn_and_a_complete_control_fence() {
+    let p=ProviderId::muse();
+    let valid="```diehao-desktop current\n{\"tool\":\"desktop_ui_tree\"}\n```";
+    assert_eq!(parse_turn_desktop_actions(&p,valid,"current").len(),1);
+    for stale in [valid.replace("current","other"),valid.replace(" current",""),valid.replace("diehao-desktop current","json"),
+      valid.trim_end_matches('`').to_string(),format!("> {valid}"),format!("```text\n{valid}\n```")] {
+      assert!(parse_turn_desktop_actions(&p,&stale,"current").is_empty());
     }
   }
 
@@ -3432,6 +3431,16 @@ mod tests {
   }
 
   #[test]
+  fn temporary_desktop_grants_do_not_survive_next_root_or_cross_members() {
+    let key = "group:scope-test";
+    set_chat_desktop_session_allow("group:scope-test#one", true);
+    assert!(get_chat_desktop_session_allows("group:scope-test#one").1);
+    assert_eq!(get_chat_desktop_session_allows("group:scope-test#two"), (false,false));
+    reset_chat_desktop_session(key);
+    assert_eq!(get_chat_desktop_session_allows("group:scope-test#one"), (false,false));
+  }
+
+  #[test]
   fn chat_desktop_step_caps_at_max_steps() {
     let key = "test:step:cap";
     reset_chat_desktop_session(key);
@@ -3451,6 +3460,8 @@ mod tests {
     assert!(js.contains("executedFingerprints"));
     assert!(js.contains("__dh_desktop_exec_v1:"));
     assert!(js.contains("baselineUntil"));
+    assert!(js.contains("entry.href !== String(location.href)"));
+    assert!(js.contains("!entry.el.isConnected"));
     assert!(js.contains("inFlightJson"));
     assert!(js.contains("pendingBlocks"));
     assert!(js.contains("flushTimer"));

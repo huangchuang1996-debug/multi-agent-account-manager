@@ -27,9 +27,10 @@ fn parse(text: &str) -> Option<DecisionBrief> {
   let mut in_code = false;
   let mut d = DecisionBrief::default();
   let mut started = false;
+  let mut ended = false;
   for line in text.lines() {
     let line = line.trim();
-    if line.starts_with("```") { in_code = !in_code; continue; }
+    if line.starts_with("```") || line.starts_with("~~~") { in_code = !in_code; continue; }
     if in_code || line.starts_with('>') { continue; }
     let line = line.trim_matches('*').trim();
     if let Some(title) = line.strip_prefix("【待拍板】") {
@@ -39,7 +40,8 @@ fn parse(text: &str) -> Option<DecisionBrief> {
       continue;
     }
     if !started { continue; }
-    if line == "【结束】" { break; }
+    if ended { continue; }
+    if line == "【结束】" { ended = true; continue; }
     let Some((key, value)) = line.split_once(['：', ':']) else { continue };
     let value = value.trim().trim_matches('*').trim();
     let field = match key.trim().trim_matches('*') {
@@ -54,7 +56,7 @@ fn parse(text: &str) -> Option<DecisionBrief> {
     if !field.is_empty() { return None; }
     *field = value.to_owned();
   }
-  if !started { return None; }
+  if !ended { return None; }
   if d.area.is_empty() { d.area = "项目调优".into(); }
   validate(&mut d).ok()?;
   Some(d)
@@ -66,6 +68,15 @@ fn new_record(brief: DecisionBrief, group_id: Option<String>, source_id: Option<
     brief, group_id, source_id, submitted_by: by,
     created_at_ms: now_ms(), history: Vec::new(),
   }
+}
+
+// Approval shortcuts only apply to a live, completed reply whose sole
+// proposal still agrees with the original local decision record.
+pub(super) fn matches_proposal(m: &GroupChatMessage, brief: &DecisionBrief) -> bool {
+  m.role == "assistant" && m.status == GroupReplyStatus::Done
+    && m.error.is_none() && m.pending_approval.is_none()
+    && !m.content.contains("【执行回执】") && !m.content.contains("【复盘回执】")
+    && parse(&m.content).as_ref() == Some(brief)
 }
 
 pub(super) fn from_reply(m: &GroupChatMessage, group: Option<&str>, source: &str) -> Option<DecisionRecord> {
@@ -175,6 +186,9 @@ mod tests {
   #[test]
   fn only_completed_explicit_assistant_reports_are_proposals() {
     assert!(parse(&format!("```text\n{REPORT}\n```")).is_none());
+    assert!(parse(REPORT.trim_end_matches("【结束】")).is_none());
+    assert!(parse(&format!("{REPORT}\n{REPORT}")).is_none());
+    assert!(parse(&format!("~~~\n{REPORT}\n~~~")).is_none());
     assert!(parse("【待拍板】调整时间\n建议：错峰").is_none());
     let mut m: GroupChatMessage = serde_json::from_value(serde_json::json!({"id":"1","role":"assistant","content":REPORT})).unwrap();
     m.status = GroupReplyStatus::Streaming;

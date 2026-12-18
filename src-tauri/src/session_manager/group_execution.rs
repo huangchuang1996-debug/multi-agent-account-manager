@@ -116,7 +116,7 @@ impl SessionManager {
         } else {
           let clipped: String = att.content.trim().chars().take(6000).collect();
           let header = stage_instruction.unwrap_or("请完整阅读以下附加资料并给出回答：");
-          Some(format!("{header}\n\n[{}]\n{clipped}", att.filename))
+          Some(format!("{header}\n\n{}", crate::context_guard::reference("阶段附件", &format!("{}\n{clipped}", att.filename))))
         }
       }
       None => stage_instruction.map(ToString::to_string),
@@ -1028,15 +1028,19 @@ impl SessionManager {
           || member_key.provider_id.is_dot()
         {
           // PRISM work must never fall back into an unrelated personal chat.
-          // Key by immutable group id, so renames cannot split or merge threads.
+          // Keep one isolated side thread per root task. Explicit context travels in the prompt.
+          // All Muse groups, including manual groups, must use a private side thread.
           let side_title = if member_key.provider_id.is_muse() {
             let locked = self.inner.lock().await;
-            locked.store.group_chats.iter().find(|g| g.id == group_id)
-              .filter(|g| g.shared_context.lines().any(|line| line.trim() == "[prism-auto-team-protocol v1]"))
-              .map(|_| format!("折光团队 · {group_id}"))
-          } else {
-            None
-          };
+            let group = locked.store.group_chats.iter().find(|g| g.id == group_id)?;
+            let decision = group.messages.iter().any(|m| m.id == user_msg_id &&
+              matches!(m.stage_label.as_deref(), Some("决策执行" | "效果复盘")));
+            Some(if decision {
+              format!("折光决策 · {user_msg_id}")
+            } else {
+              format!("折光团队 · {group_id} / {user_msg_id}")
+            })
+          } else { None };
           let turn = self.try_protocol_member_turn(
               app,
               group_id,
@@ -1163,6 +1167,7 @@ impl SessionManager {
       if let Some(followup_prompt) = self
         .process_ai_note_actions_for_group(
           app,
+          member_key,
           group_id,
           msg_id,
           reply_text,
@@ -2521,6 +2526,8 @@ impl SessionManager {
     } else {
       snippet
     };
+    let body = crate::context_guard::reference("上游返回", &body);
+    let speaker_alias = crate::context_guard::data(speaker_alias);
     let mut prompt = format!(
       "请接力回应上一跳「{speaker_alias}」的协作结果：\n{body}"
     );

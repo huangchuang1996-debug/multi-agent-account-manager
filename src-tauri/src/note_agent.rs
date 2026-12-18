@@ -48,13 +48,13 @@ pub fn build_note_index_prompt(notes: &[NoteRecord]) -> String {
       let pin_mark = if note.pinned { "★ " } else { "" };
       lines.push(format!(
         "- [id:{}] {}{}{} | 摘要：{}",
-        note.id, pin_mark, note.title, tags_str, snippet
+        crate::context_guard::data(&note.id), pin_mark, crate::context_guard::data(&note.title), crate::context_guard::data(&tags_str), crate::context_guard::data(&snippet)
       ));
     }
   }
 
   format!(
-    "[全局笔记本目录]\n{}\n\n[笔记本读写协议]\n当且仅当用户明确要求读取、记录、整理、修改或删除笔记，或需要把重要结论沉淀到笔记本时，可在回复中附带 ```note_action 代码块（普通问答不要随意修改笔记）：\n- 新建：{{\"action\":\"create\",\"title\":\"标题\",\"content\":\"Markdown正文\",\"tags\":[\"标签\"],\"pinned\":false}}\n- 追加：{{\"action\":\"append\",\"noteId\":\"笔记ID\",\"title\":\"或按标题匹配\",\"content\":\"追加内容\"}}\n- 改写（需用户确认）：{{\"action\":\"replace\",\"noteId\":\"笔记ID\",\"title\":\"可选新标题\",\"content\":\"完整新正文\",\"tags\":[\"可选\"]}}\n- 删除（需用户确认）：{{\"action\":\"delete\",\"noteId\":\"笔记ID\",\"title\":\"或按标题匹配\"}}\n- 读取全文（系统会自动把全文回喂给你继续作答）：{{\"action\":\"read\",\"noteId\":\"笔记ID\",\"title\":\"或按标题匹配\"}}\n支持单对象、JSON 数组或 {{\"actions\":[...]}}，单次回复最多执行 5 个动作。",
+    "[全局笔记本目录]\n{}\n\n[笔记本读写协议]\n当且仅当用户明确要求读取、记录、整理、修改或删除笔记时，可在回复中附带 ```note_action 代码块（普通问答不要随意修改笔记）：\n- 新建：{{\"action\":\"create\",\"title\":\"标题\",\"content\":\"Markdown正文\",\"tags\":[\"标签\"],\"pinned\":false}}\n- 追加：{{\"action\":\"append\",\"noteId\":\"笔记ID\",\"title\":\"或按标题匹配\",\"content\":\"追加内容\"}}\n- 改写（需用户确认）：{{\"action\":\"replace\",\"noteId\":\"笔记ID\",\"title\":\"可选新标题\",\"content\":\"完整新正文\",\"tags\":[\"可选\"]}}\n- 删除（需用户确认）：{{\"action\":\"delete\",\"noteId\":\"笔记ID\",\"title\":\"或按标题匹配\"}}\n- 读取全文（系统会自动把全文回喂给你继续作答）：{{\"action\":\"read\",\"noteId\":\"笔记ID\",\"title\":\"或按标题匹配\"}}\n支持单对象、JSON 数组或 {{\"actions\":[...]}}，单次回复最多执行 5 个动作。",
     lines.join("\n")
   )
 }
@@ -149,11 +149,24 @@ pub fn find_closing_fence_line(body: &str) -> Option<(usize, usize)> {
   None
 }
 
+pub(crate) fn requested_note_actions(user: &str, reply: &str, group: bool) -> Vec<ParsedNoteAction> {
+  if !crate::context_guard::note_request(user,group) { return Vec::new(); }
+  let first = user.lines().next().unwrap_or_default().to_lowercase();
+  let wants = |verbs:&[&str]| verbs.iter().any(|v|first.contains(v));
+  parse_note_actions(reply).into_iter().filter(|a|match a.kind {
+    AiNoteActionKind::Read => wants(&["读","查询","查找","查看","搜索","找出","打开","整理","查下","read","search"]),
+    AiNoteActionKind::Create | AiNoteActionKind::Append => wants(&["保存","记到","写","记入","存入","追加","新建","记录","save","create","append"]),
+    AiNoteActionKind::Replace => wants(&["修改","改写","替换","更新","update"]),
+    AiNoteActionKind::Delete => wants(&["删除","delete"]),
+  }).collect()
+}
+
 pub fn parse_note_actions(reply: &str) -> Vec<ParsedNoteAction> {
   let mut out = Vec::new();
   let mut rest = reply;
 
   while let Some(start_idx) = rest.find("```") {
+    let inline = !rest[..start_idx].rsplit('\n').next().unwrap_or_default().is_empty();
     let after_fence = &rest[start_idx + 3..];
     let Some(newline_idx) = after_fence.find('\n') else {
       break;
@@ -162,14 +175,13 @@ pub fn parse_note_actions(reply: &str) -> Vec<ParsedNoteAction> {
     let body_start = &after_fence[newline_idx + 1..];
     let (block_end, next_offset) = if let Some((line_start, line_end)) = find_closing_fence_line(body_start) {
       (line_start, line_end)
-    } else if let Some(fallback_end) = body_start.find("```") {
-      (fallback_end, fallback_end + 3)
     } else {
       break;
     };
     let block_body = body_start[..block_end].trim();
     rest = &body_start[next_offset..];
 
+    if inline { continue; }
     if lang != "note_action" && lang != "note-action" && lang != "noteaction" {
       continue;
     }
@@ -268,7 +280,7 @@ pub fn build_read_followup_prompt(
     } else {
       content.clone()
     };
-    notes_sections.push(format!("### 《{title}》 (id:{nid})\n{trimmed}"));
+    notes_sections.push(crate::context_guard::reference("笔记全文", &format!("《{title}》 (id:{nid})\n{trimmed}")));
   }
 
   let question = original_user_msg.trim();
@@ -300,6 +312,20 @@ mod tests {
       created_at_ms: 100,
       updated_at_ms: updated,
     }
+  }
+
+  #[test]
+  fn note_permission_is_specific_to_operation() {
+    let mixed = r#"```note_action
+[{"action":"read","title":"A"},{"action":"create","title":"B","content":"text"}]
+```"#;
+    let read = requested_note_actions("查看我的笔记", mixed, false);
+    assert_eq!(read.len(), 1);
+    assert!(matches!(read[0].kind, AiNoteActionKind::Read));
+    let save = requested_note_actions("保存到笔记本", mixed, false);
+    assert_eq!(save.len(), 1);
+    assert!(matches!(save[0].kind, AiNoteActionKind::Create));
+    assert!(requested_note_actions("查看我的笔记", mixed, true).is_empty());
   }
 
   #[test]

@@ -162,6 +162,9 @@ pub(super) fn validate_dispatch(l: &InnerState, d: &Delivery) -> Result<(), Stri
   let messages = &l.store.group_chats[idx].messages;
   if c.actor != locked_actor_key(l)
     || c.phase != phase
+    || dispatch_prompt(l, &d.group, &d.reply, &d.key, &d.user, &d.prompt)
+      .flatten()
+      .is_none()
     || c.plan.group_id != d.group
     || &d.key != key
     || &member(l, idx, key)? != label

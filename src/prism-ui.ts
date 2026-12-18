@@ -1,3 +1,4 @@
+import { LocalTeamRequests } from "./prism-context";
 import { businessView, categories, directorAccount, recall } from "./prism-memory";
 import { bindDecisions, renderDecisions, resetDecisions, openPendingDecisions, waiting } from "./prism-decisions";
 import { dayIndex, weekOf, managedOrder, planFilters, planRows, readSchedule, renderPlan, statusName } from "./prism-plan";
@@ -1451,9 +1452,9 @@ function renderKnowledge(state: ManagerSnapshot): string {
     const m = r.role && roster.find(x=>memberRoleId(x)===r.role);
     return m ? m.name + " · " + m.title : r.origin;
   };
-  const item = recall(state).find(r=>r.id===prismPage.knowledgeDetailId);
+  const item = recall(state, "", tab, project, prismPage.knowledgeRole).find(r=>r.id===prismPage.knowledgeDetailId);
   if (item) {
-    const related = recall(state,item.title,item.group ? "all" : item.kind,item.group).filter(x=>x.id!==item.id).slice(0,4);
+    const related = recall(state,item.title,item.group ? "all" : item.kind,item.group,item.role).filter(x=>x.id!==item.id && x.group===item.group && x.role===item.role).slice(0,4);
     return `<div class="pr-page">
       ${pageHead(categories[item.kind], '<button class="pr-btn ghost" data-prism-knowledge-back>返回知识库</button>')}
       <article class="pr-card pr-memory-detail">
@@ -2288,6 +2289,21 @@ function maybeSystemNotify(ctx: PrismUiCtx, state: ManagerSnapshot): void {
 // 安全约束：标记单独一行（解析器强制）；仅总监（lead）绑定账号发送的消息触发；
 // 历史/导入消息不触发（首次见到群只登记水位基线，且只认本会话启动后产生的新消息）；
 // dismiss 只提示真实成员确认、绝不自动删群；done 落盘失败重试 + 本地已处理集防重复招募。
+const localTeamRequests = new LocalTeamRequests();
+
+// Register only the receipt of an actual submission from this group composer.
+// Imported history, workflow announcements and assistant messages never register.
+function canManageTeamHere(state: ManagerSnapshot, id: string) {
+  const gate = teamGate(state);
+  return gate.canDispatch && (gate.canAdmin || state.teamSession?.projectIds?.includes(id));
+}
+export function recordLocalTeamRequest(before: ManagerSnapshot, after: ManagerSnapshot, id: string, text: string) {
+  if (prismOwnerKey(before) !== prismOwnerKey(after) || !canManageTeamHere(before, id) || !canManageTeamHere(after, id)) return;
+  syncMarkerOwner(after);
+  const prev = before.groupChats.find(g => g.id === id);
+  const next = after.groupChats.find(g => g.id === id);
+  if (prev && next && !groupAutoTeamPaused(next)) localTeamRequests.remember(markerOwner, prev, next, text);
+}
 const markerInFlight = new Set<string>();
 const markerBaseline = new Map<string, Set<string>>(); // groupId -> 已见消息 id 水位
 const markerSessionStartMs = Date.now();
@@ -2302,6 +2318,10 @@ function syncMarkerOwner(state: ManagerSnapshot): void {
   const owner = prismOwnerKey(state);
   if (markerOwner === owner) return;
   markerOwner = owner;
+  markerBaseline.clear();
+  markerPendingDone.clear();
+  markerAttempts.clear();
+  localTeamRequests.clear();
   markerProcessed = new Set();
   markerRates = { global: [], groups: {}, dismiss: {} };
   try {
@@ -2424,7 +2444,8 @@ async function scanAgentMarkersOnce(ctx: PrismUiCtx): Promise<void> {
       primedNow.add(group.id);
     }
   }
-  if (!teamPerms(state).canWrite) {
+  if (!teamGate(state).canDispatch) {
+    localTeamRequests.clear();
     // 只读/未登录期间的终态消息登记水位，恢复写权限后不回放执行；
     // 未终态不登记，避免流式完成后的标记被水位吞掉（R3-02）。
     for (const group of state.groupChats) {
@@ -2441,6 +2462,7 @@ async function scanAgentMarkersOnce(ctx: PrismUiCtx): Promise<void> {
     const baseline = markerBaseline.get(group.id)!;
     if (primedNow.has(group.id)) continue;
     if (groupAutoTeamPaused(group)) {
+      localTeamRequests.clear(group.id);
       // 暂停期间完成的标记登记水位，恢复后不回放执行；仍在流式的不登记（R3-02）
       for (const m of group.messages) if (markerMsgSettled(m.status)) baseline.add(m.id);
       continue;
@@ -2459,7 +2481,9 @@ async function scanAgentMarkersOnce(ctx: PrismUiCtx): Promise<void> {
       const recruit = auto ? null : parseRecruitMarker(msg.content);
       const dismiss = !auto && !recruit && hasDismissTeamMarker(msg.content);
       if (!auto && !recruit && !dismiss) { settle(); continue; }
-      if (!isLeadSender(state, group, msg.sender)) { settle(); continue; }
+      const action = auto ? "auto" : recruit ? "recruit" : "dismiss";
+      if (!isLeadSender(state, group, msg.sender) ||
+          !localTeamRequests.permits(prismOwnerKey(state), group, msg, action)) { settle(); continue; }
       if (markerInFlight.has(flightKey)) continue;
       markerInFlight.add(flightKey);
       try {
@@ -2473,7 +2497,10 @@ async function scanAgentMarkersOnce(ctx: PrismUiCtx): Promise<void> {
         }
         // R3-02: 复核时消息又回到非终态（重试/续流）则不执行、不 settle，下轮重扫
         if (!markerMsgSettled(curMsg.status)) continue;
+        if (!canManageTeamHere(curState, cur.id) || curMsg.content !== msg.content ||
+            !localTeamRequests.permits(prismOwnerKey(curState), cur, curMsg, action)) { settle(); continue; }
         if (dismiss) {
+          localTeamRequests.clear(group.id);
           // 不自动删群：只提示真实成员确认，解散须手动操作；提示限频防刷屏挤出已处理集
           markerProcessed.add(flightKey);
           persistMarkerProcessed();
@@ -2495,9 +2522,12 @@ async function scanAgentMarkersOnce(ctx: PrismUiCtx): Promise<void> {
           continue;
         }
         const marker = (auto ?? recruit)!;
+        // Never turn a model's free-form explanation into another user's order.
+        const summary = cur.messages.find(m => m.id === curMsg.task?.userMsgId)!.content.slice(0, 120);
         const result = await recruitIntoGroup(ctx, group.id, marker.positionIds,
-          auto ? `总监自主开团：${marker.summary || "复杂任务需要专长支援"}` : `总监临时招募：${marker.summary || "需要专长支援"}`,
-          { temporary: Boolean(recruit), summary: marker.summary || group.name, markerDriven: true });
+          auto ? "按本次请求开团" : "按本次请求临时招募",
+          { temporary: Boolean(recruit), summary, markerDriven: true });
+        localTeamRequests.completed(group.id, curMsg.task?.userMsgId);
         // 先落本地已处理集再写 done：done 失败重试期间绝不重复招募
         markerProcessed.add(flightKey);
         persistMarkerProcessed();

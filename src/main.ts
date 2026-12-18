@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+import { attachmentEvidence } from "./prism-context";
 import { businessView, DESKTOP_BRAIN, directorAccount, memoryContext } from "./prism-memory";
 import { invoke } from "@tauri-apps/api/core";
 import { chatHasAssignment } from "./prism-plan";
@@ -73,6 +74,7 @@ import {
   hasPrismFloatingPanel,
   prismNotificationCount,
   prismOwnerKey,
+  recordLocalTeamRequest,
   prismPageTitle,
   prismTitleIcon,
   renderExitBadge,
@@ -7206,7 +7208,8 @@ let navSwitchGen = 0;
 async function callCommand(
   cmd: string,
   args: Record<string, unknown> = {},
-  optimisticTarget: AccountKey | null = null
+  optimisticTarget: AccountKey | null = null,
+  localTeamText?: string
 ): Promise<boolean> {
   const isNavCmd =
     cmd === "switch_account" || cmd === "select_group_chat" || cmd === "select_provider";
@@ -7243,8 +7246,12 @@ async function callCommand(
   }
   if (isGroupSendCmd) {
     saveScrollPosition();
+    const before = snapshot;
     try {
       snapshot = await invoke<ManagerSnapshot>(cmd, args);
+      if (before && localTeamText && localTeamText === args.content && typeof args.groupId === "string") {
+        recordLocalTeamRequest(before, snapshot, args.groupId, localTeamText);
+      }
       syncViewModeFromSnapshot(snapshot);
       return true;
     } catch (err) {
@@ -18539,12 +18546,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     try {
       const textFiles = files.filter((f) => !f.isBinary && f.textContent != null);
       const binFiles = files.filter((f) => f.isBinary && (f.dataBase64 != null || Boolean(f.localPath)));
-      const attachBlock = textFiles
-        .map((f) => {
-          const ext = f.name.includes(".") ? f.name.split(".").pop()?.toLowerCase() ?? "text" : "text";
-          return `${t("[附件: {0}]", f.name)}\n\`\`\`${ext}\n${(f.textContent ?? "").trimEnd()}\n\`\`\``;
-        })
-        .join("\n\n");
+      const attachBlock = attachmentEvidence(textFiles);
       const combinedContent = [raw, attachBlock].filter(Boolean).join("\n\n");
       const uploadAttachments = await buildUploadAttachmentsWithPdfText(binFiles);
       const currentFiles = groupAttachedFiles[gid] ?? [];
@@ -18563,7 +18565,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         alias: resolveMemberMeta(state, m).alias,
         providerShort: memberProviderTag(m.providerId),
       })));
-      const inline = extractComposerAtMentions(combinedContent, membersForMention);
+      const inline = extractComposerAtMentions(raw, membersForMention);
       let chosenAutoChannels: string[] = [];
       if (!inline.isAll) {
         const explicitForConflict = inline.hasMention ? inline.targets : chosen;
@@ -18600,7 +18602,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
         replyToId,
         templateId: groupSelectedTemplateIds[gid] || null,
-      });
+      }, null, !files.length && !replyToId && !groupSelectedTemplateIds[gid] ? raw : undefined);
       if (ok) {
         lastGroupWarmTime = 0;
         forceChatScrollBottomKeys.add(`group:${gid}`);
@@ -21943,12 +21945,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const binFiles = uploadAllAsBinary
         ? files.filter((f) => f.dataBase64 != null || f.textContent != null || Boolean(f.localPath))
         : files.filter((f) => f.isBinary && (f.dataBase64 != null || Boolean(f.localPath)));
-      const attachBlock = textFiles
-        .map((f) => {
-          const ext = f.name.includes(".") ? f.name.split(".").pop()?.toLowerCase() ?? "text" : "text";
-          return `${t("[附件: {0}]", f.name)}\n\`\`\`${ext}\n${(f.textContent ?? "").trimEnd()}\n\`\`\``;
-        })
-        .join("\n\n");
+      const attachBlock = attachmentEvidence(textFiles);
       const text = [baseText, attachBlock].filter(Boolean).join("\n\n");
       const prismGuard = new ScopeGuard();
       const prismScope = { kind: "direct", providerId: activeDirectPid, uuid: activeCueUuid } as const;

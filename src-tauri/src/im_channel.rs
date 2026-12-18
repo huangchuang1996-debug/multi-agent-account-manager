@@ -1491,6 +1491,7 @@ async fn handle_inbound_message(
       mgr
         .execute_bridge_ai_turn(
           &app,
+          &format!("折光消息任务 · {}", uuid::Uuid::new_v4()),
           &key.provider_id,
           &key.uuid,
           &msg.text,

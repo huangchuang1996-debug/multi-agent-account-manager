@@ -3,6 +3,51 @@ use super::*;
 use crate::storage::TranslateTextResult;
 use serde_json::Value;
 
+// Only the latest user turn in the active topic can produce side effects.
+// The target must still own this reply when an approval waiter returns.
+fn active_turn<'a>(messages: &'a [GroupChatMessage], key: &AccountKey, id: &str, group: bool)
+  -> Option<(&'a GroupChatMessage, &'a GroupChatMessage)> {
+  let start = messages.iter().rposition(|m| m.role == "user")?;
+  let user = &messages[start];
+  let reply = messages[start + 1..].iter().find(|m| m.id == id)?;
+  if user.id.is_empty() || user.sender.is_some() || reply.role != "assistant"
+    || reply.sender.as_ref() != Some(key)
+    || matches!(reply.status, GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth)
+    || (group && reply.task.as_ref()?.user_msg_id != user.id)
+  { return None; }
+  Some((user,reply))
+}
+
+fn live_turn<'a>(store: &'a AccountsStoreFile, group: Option<&str>, key: &AccountKey, id: &str)
+  -> Option<(&'a GroupChatMessage, &'a GroupChatMessage)> {
+  if let Some(gid) = group {
+    let g = store.group_chats.iter().find(|g|g.id == gid && g.members.contains(key))?;
+    active_turn(&g.messages,key,id,true)
+  } else {
+    let c = store.cue_direct_chats.iter().find(|c| c.account_uuid == key.uuid &&
+      c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id)?;
+    active_turn(&c.messages,key,id,false)
+  }
+}
+
+#[cfg(test)]
+#[test]
+fn only_live_owner_can_act_before_a_new_user_turn() {
+  let key = AccountKey {provider_id:ProviderId::muse(), uuid:Uuid::new_v4().to_string()};
+  let other = AccountKey {provider_id:ProviderId::muse(), uuid:Uuid::new_v4().to_string()};
+  let user:GroupChatMessage = serde_json::from_value(serde_json::json!({"id":"u","role":"user"})).unwrap();
+  let mut reply:GroupChatMessage = serde_json::from_value(serde_json::json!({"id":"r","role":"assistant","sender":key})).unwrap();
+  reply.task = Some(Box::new(GroupReplyTask::new("u","test",GroupTaskKind::Reply)));
+  let mut messages = vec![user.clone(),reply];
+  assert!(active_turn(&messages,&key,"r",true).is_some());
+  assert!(active_turn(&messages,&key,"r",false).is_some());
+  assert!(active_turn(&messages,&other,"r",true).is_none());
+  messages[1].task.as_mut().unwrap().user_msg_id = "old".into();
+  assert!(active_turn(&messages,&key,"r",true).is_none());
+  messages.push(GroupChatMessage {id:"next".into(),..user});
+  assert!(active_turn(&messages,&key,"r",false).is_none());
+}
+
 enum TranslateCandidate {
   ProtocolAccount {
     key: AccountKey,
@@ -623,7 +668,7 @@ impl SessionManager {
     orig_user_msg: &str,
     allow_read_followup: bool,
   ) -> Option<String> {
-    let parsed = note_agent::parse_note_actions(raw_reply);
+    let parsed = crate::note_agent::requested_note_actions(orig_user_msg, raw_reply, false);
     if parsed.is_empty() {
       return None;
     }
@@ -631,7 +676,11 @@ impl SessionManager {
     let target_id = format!("{}:{}", key.provider_id.as_str(), key.uuid);
     let (snap_opt, followup_opt) = {
       let mut locked = self.inner.lock().await;
-      if !locked.store.settings.ai_note_access_enabled {
+      if !locked.store.settings.ai_note_access_enabled || !super::team_accounts::locked_actor(&locked).can_administer() {
+        return None;
+      }
+      let (user, reply) = live_turn(&locked.store, None, key, msg_id)?;
+      if !reply.note_actions.is_empty() || user.content.trim() != orig_user_msg.trim() {
         return None;
       }
       let source_label = locked
@@ -670,20 +719,25 @@ impl SessionManager {
   pub(super) async fn process_ai_note_actions_for_group(
     &self,
     app: &AppHandle,
+    key: &AccountKey,
     group_id: &str,
     msg_id: &str,
     raw_reply: &str,
     orig_user_msg: &str,
     allow_read_followup: bool,
   ) -> Option<String> {
-    let parsed = note_agent::parse_note_actions(raw_reply);
+    let parsed = crate::note_agent::requested_note_actions(orig_user_msg, raw_reply, true);
     if parsed.is_empty() {
       return None;
     }
 
     let (snap_opt, followup_opt) = {
       let mut locked = self.inner.lock().await;
-      if !locked.store.settings.ai_note_access_enabled {
+      if !locked.store.settings.ai_note_access_enabled || !super::team_accounts::locked_actor(&locked).can_administer() {
+        return None;
+      }
+      let (user, reply) = live_turn(&locked.store, Some(group_id), key, msg_id)?;
+      if !reply.note_actions.is_empty() || user.content.trim() != orig_user_msg.trim() {
         return None;
       }
       let source_label = locked
@@ -762,6 +816,7 @@ impl SessionManager {
       }) else {
         return;
       };
+      if active_turn(&chat.messages, key, assistant_msg_id, false).is_none() { return; }
       let followup_id = Uuid::new_v4().hyphenated().to_string();
       let new_msg = GroupChatMessage {
         id: followup_id.clone(),
@@ -783,20 +838,8 @@ impl SessionManager {
         reply_to_id: None,
         task: None,
       };
-      let (bound_thread_url, last_remote_event_id) = if chat.messages.iter().any(|m| m.id == assistant_msg_id) {
-        chat.messages.push(new_msg);
-        (chat.thread_url.clone(), chat.last_remote_event_id.clone())
-      } else if let Some(topic) = chat
-        .archived_topics
-        .iter_mut()
-        .find(|t| t.messages.iter().any(|m| m.id == assistant_msg_id))
-      {
-        topic.messages.push(new_msg);
-        (topic.thread_url.clone(), topic.last_remote_event_id.clone())
-      } else {
-        chat.messages.push(new_msg);
-        (chat.thread_url.clone(), chat.last_remote_event_id.clone())
-      };
+      chat.messages.push(new_msg);
+      let (bound_thread_url, last_remote_event_id) = (chat.thread_url.clone(), chat.last_remote_event_id.clone());
       if locked.persist().is_err() {
         return;
       }
@@ -896,7 +939,7 @@ impl SessionManager {
     None
   }
 
-  pub(super) fn build_context_desktop_prompt(locked: &InnerState) -> Option<String> {
+  pub(super) fn build_context_desktop_prompt(locked: &InnerState, turn: &str) -> Option<String> {
     let local_os = if cfg!(desktop) && locked.store.settings.computer_use.enabled {
       Some(if cfg!(target_os = "macos") {
         "macOS"
@@ -915,7 +958,7 @@ impl SessionManager {
     Some(crate::desktop_tools::build_desktop_control_prompt_with_hosts(
       local_os,
       &remote_hosts,
-    ))
+    ).replace("```diehao-desktop", &format!("```diehao-desktop {turn}")))
   }
 
   #[cfg(desktop)]
@@ -1139,16 +1182,28 @@ impl SessionManager {
     use base64::Engine as _;
     use crate::desktop_tools::{
       classify_tool_risk, execute_desktop_tool, get_chat_desktop_session_allows,
-      is_emergency_stopped, next_chat_desktop_step, parse_desktop_action_blocks,
+      is_emergency_stopped, next_chat_desktop_step, parse_turn_desktop_actions,
       register_approval_waiter, set_chat_desktop_session_allow, summarize_tool_call,
       DesktopControlProgress, DesktopToolRisk,
     };
     use crate::storage::{ComputerUseApprovalMode, DirectApprovalOption};
 
-    let actions = parse_desktop_action_blocks(member_pid, raw_reply);
+    let actions = parse_turn_desktop_actions(member_pid, raw_reply, msg_id);
     if actions.is_empty() {
       return None;
     }
+    let key = AccountKey { provider_id: member_pid.clone(), uuid: member_uuid.to_owned() };
+    let scope = is_group.then_some(target_id);
+    let active_key = |locked: &InnerState| {
+      let (user, _) = live_turn(&locked.store, scope, &key, msg_id)?;
+      let identity = (super::team_accounts::locked_actor_key(locked), member_pid.as_str(), member_uuid, &user.id);
+      Some(format!("{chat_key}#{}", serde_json::to_string(&identity).ok()?))
+    };
+    let session = {
+      let locked = self.inner.lock().await;
+      active_key(&locked)?
+    };
+    let chat_key = session.as_str();
     // Team-mode readonly/anonymous sessions may not drive the desktop.
     // R2-03: non-admin members always get an approval prompt for
     // Gui/HighRisk actions — global auto_approve and AutoAll do not
@@ -1392,6 +1447,8 @@ impl SessionManager {
           "allow_once" => approved = true,
           "allow_session" => {
             approved = true;
+            let locked = self.inner.lock().await;
+            if active_key(&locked)?.as_str() != chat_key { return None; }
             set_chat_desktop_session_allow(chat_key, risk == DesktopToolRisk::HighRisk);
           }
           _ => approved = false,
@@ -1404,6 +1461,13 @@ impl SessionManager {
         break;
       }
 
+      {
+        let locked = self.inner.lock().await;
+        if active_key(&locked)?.as_str() != chat_key { return None; }
+      }
+      if !self.team_actor_can_write().await || (!force_member_approval && !self.team_actor_is_admin().await) {
+        return None;
+      }
       if !approved {
         result_blocks.push(format!("[工具 {}] 用户拒绝执行（{summary}）", act.tool));
         continue;
@@ -1597,13 +1661,13 @@ impl SessionManager {
       return None;
     }
 
-    let summary_text = result_blocks.join("\n\n");
+    let summary_text = crate::context_guard::reference("工具输出", &result_blocks.join("\n\n"));
     let mut trace = format!("[本机桌面控制执行结果]\n{summary_text}");
     if !screenshot_atts.is_empty() {
       trace.push_str(&format!("\n\n（已附带 {} 张最新屏幕截图，请结合截图继续）", screenshot_atts.len()));
     }
     if !aborted {
-      trace.push_str("\n\n请根据以上执行结果继续下一步操作（输出 ```diehao-desktop 代码块），或若任务已完成则直接向用户汇报结果（不要再输出代码块）。");
+      trace.push_str("\n\n请根据以上执行结果继续下一步操作（只使用本轮电脑控制协议中指定的代码块），或若任务已完成则直接向用户汇报结果（不要再输出代码块）。");
     }
     Some((trace, screenshot_atts, aborted))
   }
@@ -1693,6 +1757,7 @@ impl SessionManager {
       }) else {
         return;
       };
+      if active_turn(&chat.messages, key, assistant_msg_id, false).is_none() { return; }
       let followup_id = Uuid::new_v4().hyphenated().to_string();
       let new_msg = GroupChatMessage {
         id: followup_id.clone(),
@@ -1715,36 +1780,9 @@ impl SessionManager {
         task: None,
       };
       let keep_ctx_history = key.provider_id.is_muse() || crate::storage::is_local_brain_channel_key(&key);
-      let (bound_thread_url, last_remote_event_id, muse_ctx_msgs) =
-        if chat.messages.iter().any(|m| m.id == assistant_msg_id) {
-          let ctx_msgs = if keep_ctx_history {
-            chat.messages.clone()
-          } else {
-            Vec::new()
-          };
-          chat.messages.push(new_msg);
-          (chat.thread_url.clone(), chat.last_remote_event_id.clone(), ctx_msgs)
-        } else if let Some(topic) = chat
-          .archived_topics
-          .iter_mut()
-          .find(|t| t.messages.iter().any(|m| m.id == assistant_msg_id))
-        {
-          let ctx_msgs = if keep_ctx_history {
-            topic.messages.clone()
-          } else {
-            Vec::new()
-          };
-          topic.messages.push(new_msg);
-          (topic.thread_url.clone(), topic.last_remote_event_id.clone(), ctx_msgs)
-        } else {
-          let ctx_msgs = if keep_ctx_history {
-            chat.messages.clone()
-          } else {
-            Vec::new()
-          };
-          chat.messages.push(new_msg);
-          (chat.thread_url.clone(), chat.last_remote_event_id.clone(), ctx_msgs)
-        };
+      let muse_ctx_msgs = if keep_ctx_history { chat.messages.clone() } else { Vec::new() };
+      chat.messages.push(new_msg);
+      let (bound_thread_url, last_remote_event_id) = (chat.thread_url.clone(), chat.last_remote_event_id.clone());
       if locked.persist().is_err() {
         return;
       }
@@ -1754,7 +1792,7 @@ impl SessionManager {
     self.emit_snapshot(app, &prep.4);
     let cu_prefix = {
       let locked = self.inner.lock().await;
-      Self::build_context_desktop_prompt(&locked).unwrap_or_default()
+      Self::build_context_desktop_prompt(&locked, &prep.0).unwrap_or_default()
     };
     let effective_followup = if key.provider_id.is_muse() || crate::storage::is_local_brain_channel_key(&key) {
       Self::build_muse_direct_prompt(&prep.3, &followup_prompt).unwrap_or(followup_prompt)
@@ -1848,6 +1886,21 @@ impl SessionManager {
     };
     use crate::storage::ComputerUseApprovalMode;
 
+    // Web pages may request an action but cannot assert human approval.
+    // Snapshot the real app selection and page. Check them again after waits.
+    let Some(view) = app.get_webview(&webview_label) else { return };
+    let Some(spec) = resolve_provider(&key.provider_id) else { return };
+    let Ok(page) = view.url() else { return };
+    if !is_verified_callback_origin(&spec, &page) { return; }
+    let selection = |locked: &InnerState| {
+      let slot = locked.active_slot.as_ref()?;
+      let live = locked.warm_pool.get(&key)?;
+      (slot.committed && slot.account_key == key && live.account_key == key &&
+        live.view_instance_id == slot.view_instance_id && live.webview_label == webview_label &&
+        live.alive_flag.load(Ordering::SeqCst) && Self::account_profile_id(&locked.store, &key).is_ok())
+        .then(|| (slot.switch_seq, slot.view_instance_id, super::team_accounts::locked_actor_key(locked)))
+    };
+    let Some(initial) = ({ let locked = self.inner.lock().await; selection(&locked) }) else { return };
     let actions = parse_desktop_action_json(&key.provider_id, &raw_json);
     let actions = if self.team_actor_can_write().await {
       actions
@@ -1888,8 +1941,7 @@ impl SessionManager {
           let auto_pass = !force_member_approval
             && global_auto_enabled
             && !Self::is_catastrophic_desktop_command(&act.tool, &act.args);
-          let must_ask = !approved_by_user
-            && !auto_pass
+          let must_ask = !auto_pass
             && (force_member_approval && risk != DesktopToolRisk::ReadOnly
               || match (cu_settings.approval_mode, risk) {
               (_, DesktopToolRisk::ReadOnly) => false,
@@ -1902,6 +1954,15 @@ impl SessionManager {
           if must_ask {
             need_confirm_labels.push(summarize_tool_call(&act.tool, &act.args));
           }
+        }
+        if approved_by_user && !need_confirm_labels.is_empty() {
+          use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+          let (tx,rx) = tokio::sync::oneshot::channel();
+          app.dialog().message(need_confirm_labels.join("\n"))
+            .title(format!("允许 {caller_name} 执行以下电脑操作？"))
+            .buttons(MessageDialogButtons::OkCancelCustom("允许本次".into(),"取消".into()))
+            .show(move |yes| { let _ = tx.send(yes); });
+          if rx.await.unwrap_or(false) { need_confirm_labels.clear(); }
         }
         if !need_confirm_labels.is_empty() {
           needs_approval = true;
@@ -1916,6 +1977,14 @@ impl SessionManager {
           let mut last_host = "本机".to_string();
           let max_steps = cu_settings.max_steps.min(100);
           for (idx, act) in actions.iter().enumerate() {
+            if view.url().ok().as_ref() != Some(&page) || is_emergency_stopped()
+              || !self.team_actor_can_write().await
+              || (!force_member_approval && !self.team_actor_is_admin().await)
+            { return; }
+            {
+              let locked = self.inner.lock().await;
+              if selection(&locked).as_ref() != Some(&initial) { return; }
+            }
             let summary = summarize_tool_call(&act.tool, &act.args);
             let _ = app.emit(
               "desktop-control-progress",
@@ -2023,16 +2092,21 @@ impl SessionManager {
               target_name: String::new(),
             },
           );
-          let body = parts.join("\n\n");
+          let body = crate::context_guard::reference("网页电脑操作回执", &parts.join("\n\n"));
           let summary = format!(
-            "[本机桌面控制执行结果]\n{body}\n\n请根据以上执行结果继续下一步操作（输出 ```diehao-desktop 代码块），或若任务已完成则直接向用户汇报结果（不要再输出代码块）。"
+            "[本机桌面控制执行结果]\n{body}\n\n请根据以上执行结果继续下一步操作（只使用本轮电脑控制协议中指定的代码块），或若任务已完成则直接向用户汇报结果（不要再输出代码块）。"
           );
           (all_ok, last_host, summary)
         }
       }
     };
 
+    {
+      let locked = self.inner.lock().await;
+      if selection(&locked).as_ref() != Some(&initial) { return; }
+    }
     if let Some(wv) = app.get_webview(&webview_label) {
+      if wv.url().ok().as_ref() != Some(&page) { return; }
       let req_json = serde_json::to_string(&request_id).unwrap_or_else(|_| "\"\"".to_string());
       let res_json = serde_json::json!({
         "ok": res_ok,

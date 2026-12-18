@@ -5816,7 +5816,9 @@ pub async fn send_side_chat_stream_reply(
   };
   crate::group_timing::mark("lookup");
   let prepared = if title.starts_with("折光团队 · ") {
-    take_standby(StandbyKey::new(account_uuid, title, proxy_url, cookie_header)).await
+    // Preparation only opens a transport. Never reuse another task's side session.
+    let route = title.split_once(" / ").map_or(title, |(group, _)| group);
+    take_standby(StandbyKey::new(account_uuid, route, proxy_url, cookie_header)).await
   } else { None };
   let connection = match prepared {
     Some(Preparation::Ready(result)) => {

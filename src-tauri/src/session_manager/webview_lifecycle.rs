@@ -1,6 +1,82 @@
 use super::*;
 
+#[cfg(desktop)]
+fn reusable_account_view(expected: &AccountKey, owner: &AccountKey, id: u64, label: &str, live: bool) -> bool {
+  live && id != 0 && expected == owner && label == format!("account-{id}")
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn account_profile_reuse_requires_a_live_matching_instance() {
+  let a = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+  let b = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+  assert!(reusable_account_view(&a, &a, 2, "account-2", true));
+  assert!(!reusable_account_view(&a, &b, 2, "account-2", true));
+  assert!(!reusable_account_view(&a, &a, 2, "account-1", true));
+  assert!(!reusable_account_view(&a, &a, 2, "account-2", false));
+  assert!(!reusable_account_view(&a, &a, 0, "account-0", true));
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn account_profile_requires_unique_owner_even_for_alternate_uuid_formats() {
+  use super::tests::make_test_account;
+  let id = Uuid::new_v4();
+  let key = AccountKey { provider_id: ProviderId::muse(), uuid: id.to_string() };
+  let other = AccountKey { provider_id: ProviderId::dot(), uuid: id.simple().to_string() };
+  let mut store = AccountsStoreFile::default();
+  assert!(SessionManager::account_profile_id(&store, &key).is_err());
+  store.accounts.push(make_test_account(ProviderId::muse(), &key.uuid, "A"));
+  assert_eq!(SessionManager::account_profile_id(&store, &key), Ok(id));
+  assert!(SessionManager::account_profile_id(&store, &other).is_err());
+  store.accounts.push(make_test_account(ProviderId::dot(), &other.uuid, "B"));
+  assert!(SessionManager::account_profile_id(&store, &key).is_err());
+  store.accounts.pop();
+  store.pending_cleanup.push(other);
+  assert!(SessionManager::account_profile_id(&store, &key).is_err());
+}
+
 impl SessionManager {
+  #[cfg(desktop)]
+  pub(super) fn account_profile_id(store: &AccountsStoreFile, key: &AccountKey) -> Result<Uuid, String> {
+    let id = Uuid::parse_str(&key.uuid).map_err(|_| "账号资料标识无效".to_string())?;
+    let mut owners = store.accounts.iter().filter(|a| Uuid::parse_str(&a.uuid).ok() == Some(id));
+    if id.is_nil() || store.pending_cleanup.iter().any(|k| Uuid::parse_str(&k.uuid).ok() == Some(id))
+      || !owners.next().is_some_and(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      || owners.next().is_some()
+    {
+      return Err("账号资料归属不唯一或正在清理，已阻止加载".into());
+    }
+    Ok(id)
+  }
+
+  // Never hold the session lock across WebKit / WebView2 callbacks. Callers must
+  // match the returned instance again under the lock before reusing its view.
+  #[cfg(desktop)]
+  async fn verified_warm_instance(&self, app: &AppHandle, key: &AccountKey) -> Result<Option<u64>, String> {
+    let (id, label, ready, uuid, dir) = {
+      let locked = self.inner.lock().await;
+      let Some(entry) = locked.warm_pool.get(key) else { return Ok(None) };
+      if !reusable_account_view(key, &entry.account_key, entry.view_instance_id,
+          &entry.webview_label, entry.alive_flag.load(Ordering::SeqCst)) {
+        return Err("账号窗口归属异常，已停止复用".into());
+      }
+      (entry.view_instance_id, entry.webview_label.clone(), entry.paint_ready,
+       Self::account_profile_id(&locked.store, key)?, locked.app_data_dir.join("profiles").join(&key.uuid))
+    };
+    let Some(view) = app.get_webview(&label) else {
+      // A prewarm reservation can exist before add_child. It cannot be shown
+      // until navigate_desktop_account and paint finalization verify the store.
+      return Ok((!ready).then_some(id));
+    };
+    if let Err(err) = platform::verify_desktop_profile_binding(&view, uuid, &dir).await {
+      let mut locked = self.inner.lock().await;
+      self.discard_desktop_view_locked(app, &mut locked, key, id, err.clone());
+      return Err(err);
+    }
+    Ok(Some(id))
+  }
+
   #[cfg(desktop)]
   #[cfg_attr(not(has_local_extensions), allow(dead_code))]
   pub async fn set_extra_desktop_webviews(
@@ -105,10 +181,11 @@ impl SessionManager {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let key = AccountKey { provider_id, uuid };
+    let Some(verified_id) = self.verified_warm_instance(app, &key).await? else { return Ok(()) };
     let label_opt = {
       let locked = self.inner.lock().await;
       let auto_approve = locked.store.settings.auto_approve;
-      locked.warm_pool.get(&key).map(|e| {
+      locked.warm_pool.get(&key).filter(|e| e.view_instance_id == verified_id).map(|e| {
         Self::resume_warm_entry_if_needed(app, e, auto_approve);
         e.webview_label.clone()
       })
@@ -555,6 +632,9 @@ impl SessionManager {
         if idx > 0 {
           tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
         }
+        if !matches!(self.verified_warm_instance(app, &key).await, Ok(Some(id)) if id == vid) {
+          continue;
+        }
         if let Some(wv) = app.get_webview(&wv_label) {
           let _ = wv.eval(r#"(() => {
             try {
@@ -745,7 +825,16 @@ impl SessionManager {
         if let Some(slot) = &locked.active_slot {
           if slot.committed && slot.account_key == key && !is_cold_start {
             #[cfg(desktop)]
-            return Ok(Self::snapshot_from_locked(&locked));
+            {
+              if !locked.warm_pool.contains_key(&key) {
+                return Ok(Self::snapshot_from_locked(&locked));
+              }
+              let current = slot.view_instance_id;
+              drop(locked);
+              if self.verified_warm_instance(app, &key).await? == Some(current) {
+                return Ok(self.get_snapshot().await);
+              }
+            }
           }
         }
       }
@@ -827,8 +916,17 @@ impl SessionManager {
         Abort(ManagerSnapshot),
       }
 
+      let verified_id = self.verified_warm_instance(app, &key).await?;
       let plan = {
         let mut locked = self.inner.lock().await;
+        if self.current_seq.load(Ordering::SeqCst) != next_seq {
+          return Ok(Self::snapshot_from_locked(&locked));
+        }
+        if let Some(entry) = locked.warm_pool.get(&key) {
+          if Some(entry.view_instance_id) != verified_id && app.get_webview(&entry.webview_label).is_some() {
+            return Err("账号窗口正在切换，请稍后重试".into());
+          }
+        }
         if !locked.conflicts.is_empty() {
           return Err("存在 UUID 归属冲突，已停留在管理页".to_string());
         }
@@ -1536,6 +1634,10 @@ impl SessionManager {
     let app_for_popup = app.clone();
     let spec_for_popup = provider_spec.clone();
     let key_for_popup = key.clone();
+    #[cfg(target_os = "macos")]
+    let popup_uses_proxy = proxy_url.is_some();
+    #[cfg(not(target_os = "macos"))]
+    let popup_profile_dir = profile_dir.to_path_buf();
     let popup_counter = Arc::new(AtomicU64::new(1));
 
     let alive_load = Arc::clone(&alive_flag);
@@ -1735,6 +1837,14 @@ impl SessionManager {
       {
         return tauri::webview::NewWindowResponse::Deny;
       }
+      #[cfg(target_os = "macos")]
+      if platform::verify_macos_popup_profile(&features, parsed_uuid).is_err() {
+        return tauri::webview::NewWindowResponse::Deny;
+      }
+      #[cfg(windows)]
+      if platform::verify_windows_profile_dir(&features.opener().environment, &popup_profile_dir, parsed_uuid).is_err() {
+        return tauri::webview::NewWindowResponse::Deny;
+      }
       if key_for_popup.provider_id.is_cue() && matches!(url.scheme(), "cuedev" | "cue") {
         let mgr_cb = Arc::clone(&mgr_for_popup);
         let app_cb = app_for_popup.clone();
@@ -1825,6 +1935,8 @@ impl SessionManager {
         "__MAAM_AUTO_APPROVE_WATCHER__",
         WEBVIEW_AUTO_APPROVE_WATCHER_JS,
       ));
+      #[cfg(not(target_os = "macos"))]
+      let popup_builder = popup_builder.data_directory(popup_profile_dir.clone());
       let popup_builder = if let Some(ref tz_script) = popup_tz_js {
         popup_builder.initialization_script(tz_script)
       } else {
@@ -1934,7 +2046,7 @@ impl SessionManager {
       match popup_builder.build() {
         Ok(popup_window) => {
           #[cfg(target_os = "macos")]
-          platform::attach_macos_popup_navigation_delegate(&popup_window);
+          platform::attach_macos_popup_navigation_delegate(&popup_window, popup_uses_proxy);
           let mgr_slot = Arc::clone(&mgr_for_popup);
           let app_slot = app_for_popup.clone();
           let key_slot = key_for_popup.clone();
@@ -2184,6 +2296,7 @@ impl SessionManager {
       let spec = resolve_provider(&key.provider_id)
         .ok_or_else(|| "未找到对应的服务配置".to_string())?;
       let pending_url = locked.pending_open_urls.remove(key);
+      let uuid = Self::account_profile_id(&locked.store, key)?;
       let account = locked
         .store
         .accounts
@@ -2192,7 +2305,6 @@ impl SessionManager {
         .ok_or_else(|| "账号不存在，已阻止加载".to_string())?;
       let proxy_url = Self::resolve_account_effective_proxy(&locked.store, account)?;
       let timezone = account.timezone.clone();
-      let uuid = Uuid::parse_str(&key.uuid).map_err(|err| format!("非法 UUID: {err}"))?;
       let profile_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
       (proxy_url, timezone, uuid, profile_dir, pending_url.unwrap_or(spec.info.entry_url))
     };
@@ -2800,9 +2912,14 @@ impl SessionManager {
       provider_id: account.provider_id,
       uuid: account.uuid.clone(),
     };
+    let verified_id = self.verified_warm_instance(app, &key).await?;
     let app_data_dir = {
       let mut locked = self.inner.lock().await;
+      Self::account_profile_id(&locked.store, &key)?;
       if let Some(entry) = locked.warm_pool.get(&key) {
+        if verified_id != Some(entry.view_instance_id) {
+          return Err("账号窗口已变更，已停止复用".into());
+        }
         return Ok(Some((entry.view_instance_id, entry.readiness.subscribe())));
       }
       if locked.store.pending_cleanup.contains(&key) {
@@ -2851,8 +2968,13 @@ impl SessionManager {
 
     let readiness = {
       let mut locked = self.inner.lock().await;
-      if let Some(entry) = locked.warm_pool.get(&key) {
-        return Ok(Some((entry.view_instance_id, entry.readiness.subscribe())));
+      if locked.warm_pool.contains_key(&key) {
+        drop(locked);
+        let checked = self.verified_warm_instance(app, &key).await?;
+        let locked = self.inner.lock().await;
+        return Ok(locked.warm_pool.get(&key)
+          .filter(|entry| checked == Some(entry.view_instance_id))
+          .map(|entry| (entry.view_instance_id, entry.readiness.subscribe())));
       }
       if !allow_evict_for_group && !desktop_load::may_prewarm(&locked) {
         return Ok(None);

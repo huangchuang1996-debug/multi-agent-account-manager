@@ -4283,6 +4283,11 @@ impl SessionManager {
         return Some((String::new(), sample.clone(), sample, fingerprint, Vec::new()));
       }
     }
+    if let Some(prompt) = decision_cycle::dispatch_prompt(&locked, group_id, msg_id, member_key, user_msg_id, raw_user_content) {
+      let prompt = prompt?;
+      return Some((String::new(), prompt.clone(), prompt, fingerprint, Vec::new()));
+    }
+
     let synced_key = (group_id.to_string(), member_key.clone());
     let context_sync = locked.group_context_synced.get(&synced_key)
       .filter(|(synced_view_id, _)| *synced_view_id == view_instance_id);
@@ -4361,7 +4366,8 @@ impl SessionManager {
       for sk in &enabled_skills {
         let line = format!("- 《{}》：{}", sk.name.trim(), sk.content.trim());
         let count = line.chars().count();
-        if total_chars + count > max_chars && !skill_lines.is_empty() {
+        if total_chars + count > max_chars {
+          if skill_lines.is_empty() { skill_lines.push(line.chars().take(max_chars).collect()); }
           break;
         }
         total_chars += count;
@@ -4373,7 +4379,9 @@ impl SessionManager {
     let is_webview_parallel = !member_key.provider_id.is_external()
       && group.workflow_mode == GroupWorkflowMode::Parallel
       && stage_clean.is_none();
-    let note_section = if locked.store.settings.ai_note_access_enabled {
+    let note_section = if locked.store.settings.ai_note_access_enabled
+      && super::team_accounts::locked_actor(&locked).can_administer()
+      && crate::context_guard::note_request(raw_user_content, true) {
       Some(note_agent::build_note_index_prompt(&locked.store.notes))
     } else {
       None
@@ -4381,7 +4389,7 @@ impl SessionManager {
     let desktop_section = if !member_key.provider_id.is_external()
       && member_key.provider_id.allows_desktop_control()
     {
-      Self::build_context_desktop_prompt(&locked)
+      Self::build_context_desktop_prompt(&locked, msg_id)
     } else {
       None
     };
@@ -4397,7 +4405,31 @@ impl SessionManager {
       }
     }
 
-    let user_msg_opt = group.messages.iter().find(|m| m.id == user_msg_id);
+    let user_msg_opt = group.messages.iter().find(|m| m.id == user_msg_id && m.role == "user");
+    // The transcript contains parallel work, prior tasks and removed members.
+    // Context must belong to this turn, except for explicit quotes or follow-ups.
+    let root_pos = group.messages.iter().position(|m| m.id == user_msg_id && m.role == "user");
+    let continuing = stage_clean.is_none() && (
+      ["继续","接上","接着","刚才","上次","上一条","前面","再改","刚刚"].iter()
+        .any(|word| clean_question.trim_start().starts_with(word))
+        || matches!(clean_question.trim(), "请看下" | "帮我看看" | "请看一下")
+        || clean_question.contains("说的合理吗"));
+    let previous = root_pos.filter(|_|continuing)
+      .and_then(|pos| group.messages[..pos].iter().rev().find(|m|m.role=="user"));
+    // Old local rows may not have a task link. Infer their root once, without a
+    // second scan for each historical message.
+    let mut root = None;
+    let mut eligible = HashSet::new();
+    for message in &group.messages[..cutoff] {
+      if message.role=="user" { root=Some(message.id.as_str()); }
+      let origin=message.task.as_ref().map(|t|t.user_msg_id.as_str()).or(root);
+      if root_pos.is_some() && origin.is_some_and(|id|id==user_msg_id || previous.is_some_and(|m|m.id==id))
+        && (message.role=="user" || message.sender.as_ref().is_some_and(|key|group.members.contains(key)))
+      {
+        eligible.insert(message.id.as_str());
+      }
+    }
+    let in_scope = |m: &GroupChatMessage| eligible.contains(m.id.as_str());
     let quoted_msg_opt = user_msg_opt
       .and_then(|um| um.reply_to_id.as_deref())
       .and_then(|rid| group.messages[..cutoff].iter().find(|m| m.id == rid));
@@ -4465,7 +4497,7 @@ impl SessionManager {
           .iter()
           .rev()
           .find(|m| {
-            m.role == "assistant"
+            in_scope(m) && m.role == "assistant"
               && m.id != msg_id
               && m.status == GroupReplyStatus::Done
               && m.sender.as_ref().is_some_and(|s| s == mk)
@@ -4501,33 +4533,16 @@ impl SessionManager {
       .map(|mr| mr.work_note.trim())
       .filter(|s| !s.is_empty());
 
-    // Role ids come from the member role tag ([prism-role:X]) and, in
-    // team mode, from the logged-in user's positions (position ids
-    // align with role_methods.role_id).
-    let mut prism_role_ids: Vec<String> = Vec::new();
+    // Only the recipient's bound role can supply a method. Never inherit
+    // positions from the human dispatcher or a previous holder of the seat.
     let tag = my_role.and_then(crate::prism_team::parse_prism_role);
     let assigned = if prism_group {
       my_role.and_then(|label| prism_dispatch::assigned(&locked.store.prism_members, member_key, label))
     } else { None };
-    if let Some(role_id) = assigned.map(|m| m.id.clone()).or_else(|| tag.clone()) {
-      prism_role_ids.push(role_id);
-    }
-    // A dispatcher's own job is not a second identity for every recipient.
-    if locked.store.settings.team_mode_enabled && assigned.is_none() {
-      if let Some(user) = locked.current_team_user_id.as_deref().and_then(|id| {
-        locked
-          .store
-          .team_users
-          .iter()
-          .find(|u| u.id == id && !u.disabled)
-      }) {
-        for position in &user.positions {
-          if !prism_role_ids.contains(position) {
-            prism_role_ids.push(position.clone());
-          }
-        }
-      }
-    }
+    let prism_role_ids: Vec<String> = assigned.map(|m| m.id.clone()).or_else(|| {
+      tag.clone().filter(|id| locked.store.prism_members.iter()
+        .any(|m| m.id == *id && m.account.as_ref() == Some(member_key)))
+    }).into_iter().collect();
     // PRISM role-method injection: per-turn selection by the user's
     // message when the member role carries [prism-role:X] and the
     // setting is on. Appended in both sys_sections assemblies below,
@@ -4578,6 +4593,7 @@ impl SessionManager {
     };
 
     let mut language_sections = Vec::new();
+    let mut references = Vec::new();
     if prism_group {
       let project = group.name.lines().next().unwrap_or_default().chars().take(64).collect::<String>();
       let task = user_msg_id.chars().take(8).collect::<String>();
@@ -4642,7 +4658,7 @@ impl SessionManager {
           sys_sections.push(format!("请侧重从「{role}」视角回答。"));
         }
         if let Some(wn) = my_work_note {
-          sys_sections.push(format!("[个人长期工作笔记]\n{wn}"));
+          references.push(crate::context_guard::reference("个人工作笔记", wn));
         }
         if let Some(ref cue_rp) = cue_agent_role_prompt {
           sys_sections.push(format!("[角色设定]\n{cue_rp}"));
@@ -4653,7 +4669,7 @@ impl SessionManager {
           } else {
             Self::sanitize_shared_context_for_prompt(&background)
           };
-          sys_sections.push(format!("参考背景：\n{ctx_snip}"));
+          references.push(crate::context_guard::reference("参考背景", &ctx_snip));
         }
         if !enabled_skills.is_empty() {
           let skill_lines = format_skill_lines(4000);
@@ -4675,18 +4691,18 @@ impl SessionManager {
         sys_sections.push(ds.clone());
       }
 
-      let mut user_sections: Vec<String> = Vec::new();
+      let mut user_sections = references;
       if let Some(ref qb) = quoted_block {
-        user_sections.push(qb.clone());
+        user_sections.push(crate::context_guard::reference("引用消息", qb));
       } else if group.cross_member_context {
         for mb in &mentioned_blocks {
-          user_sections.push(mb.clone());
+          user_sections.push(crate::context_guard::reference("提及回复", mb));
         }
         let delta_lines = group.messages[..cutoff]
           .iter()
           .rev()
           .filter(|m| {
-            m.id != user_msg_id
+            in_scope(m) && m.id != user_msg_id
               && m.id != msg_id
               && !mentioned_msg_ids.contains(&m.id)
               && !was_delivered(m)
@@ -4720,7 +4736,7 @@ impl SessionManager {
           } else {
             "[其他成员增量回复]"
           };
-          user_sections.push(format!("{header}\n{}", delta_lines.join("\n")));
+          user_sections.push(crate::context_guard::reference(header, &delta_lines.join("\n")));
         }
       }
 
@@ -4735,6 +4751,7 @@ impl SessionManager {
       }
 
       user_sections.push(format!("问题：\n{clean_question}"));
+      sys_sections.push(crate::context_guard::BOUNDARY.to_string());
       let system_section = sys_sections.join("\n\n");
       let user_section = user_sections.join("\n\n");
       let full_prompt = if system_section.is_empty() {
@@ -4751,7 +4768,7 @@ impl SessionManager {
         .iter()
         .rev()
         .filter(|m| {
-          m.id != user_msg_id
+          in_scope(m) && m.id != user_msg_id
             && m.id != msg_id
             && !mentioned_msg_ids.contains(&m.id)
             && (stage_clean.is_some() || !was_delivered(m))
@@ -4827,7 +4844,7 @@ impl SessionManager {
         }
       }
       if let Some(wn) = my_work_note {
-        sys_sections.push(format!("[个人长期工作笔记]\n{wn}"));
+        references.push(crate::context_guard::reference("个人工作笔记", wn));
       }
       if let Some(ref cue_rp) = cue_agent_role_prompt {
         sys_sections.push(format!("[角色设定]\n{cue_rp}"));
@@ -4839,9 +4856,9 @@ impl SessionManager {
           Self::sanitize_shared_context_for_prompt(&background)
         };
         if is_commander_stage && is_hark {
-          sys_sections.push(format!("参考背景：\n{ctx_snip}"));
+          references.push(crate::context_guard::reference("参考背景", &ctx_snip));
         } else {
-          sys_sections.push(format!("[背景资料]\n{ctx_snip}"));
+          references.push(crate::context_guard::reference("背景资料", &ctx_snip));
         }
       }
       if !enabled_skills.is_empty() {
@@ -4864,11 +4881,7 @@ impl SessionManager {
       sys_sections.push(ats);
     }
 
-    if !is_commander_stage {
-      if let Some(stage_inst) = stage_clean {
-        sys_sections.push(format!("[阶段要求]\n{stage_inst}"));
-      }
-    }
+
     let include_note_section = !is_commander_stage || !(is_hark || hop_depth == 0);
     if include_note_section {
       if let Some(ns) = note_section {
@@ -4879,14 +4892,14 @@ impl SessionManager {
       }
     }
 
-    let mut user_sections: Vec<String> = Vec::new();
+    let mut user_sections = references;
     if let Some(ref qb) = quoted_block {
-      user_sections.push(qb.clone());
+      user_sections.push(crate::context_guard::reference("引用消息", qb));
     } else {
       for mb in &mentioned_blocks {
-        user_sections.push(mb.clone());
+        user_sections.push(crate::context_guard::reference("提及回复", mb));
       }
-      if !history_lines.is_empty() && (!is_commander_stage || hop_depth == 0) {
+      if !history_lines.is_empty() && !is_commander_stage {
         let history = history_lines
           .into_iter()
           .map(|(id, line)| {
@@ -4895,13 +4908,7 @@ impl SessionManager {
           })
           .collect::<Vec<_>>()
           .join("\n");
-        if is_commander_stage && is_hark {
-          user_sections.push(format!("此前讨论背景：\n{history}"));
-        } else if is_hark {
-          user_sections.push(format!("此前讨论参考：\n{history}"));
-        } else {
-          user_sections.push(format!("[上文纪要]\n{history}"));
-        }
+        user_sections.push(crate::context_guard::reference("上文纪要", &history));
       }
     }
 
@@ -4928,6 +4935,11 @@ impl SessionManager {
       }
     }
 
+    if !is_commander_stage {
+      if let Some(stage_inst) = stage_clean {
+        user_sections.push(format!("[阶段要求]\n{stage_inst}"));
+      }
+    }
     if is_commander_stage {
       if let Some(stage_inst) = stage_clean {
         user_sections.push(stage_inst.to_string());
@@ -4949,7 +4961,8 @@ impl SessionManager {
       ));
     }
 
-    let system_section = sys_sections.join("\n\n");
+    sys_sections.push(crate::context_guard::BOUNDARY.to_string());
+      let system_section = sys_sections.join("\n\n");
     let user_section = user_sections.join("\n\n");
     let full_prompt = if system_section.is_empty() {
       user_section.clone()

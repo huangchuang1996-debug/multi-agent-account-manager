@@ -513,14 +513,15 @@ impl SessionManager {
       .map(|m| {
         let speaker = if m.role == "user" { "用户" } else { "助手" };
         let snippet = m.content.trim().chars().take(600).collect::<String>();
-        format!("{}: {}", speaker, snippet)
+        format!("{}: {}", speaker, crate::context_guard::data(&snippet))
       })
       .collect();
     if history.is_empty() {
       None
     } else {
       Some(format!(
-        "以下是同一会话中的近期上下文，请承接语境继续回复用户最新问题：\n{}\n\n用户最新问题：{}",
+        "{}\n【同话题近期参考】\n{}\n\n用户最新问题：{}",
+        crate::context_guard::BOUNDARY,
         history.join("\n"),
         latest_user_content
       ))
@@ -1560,11 +1561,14 @@ impl SessionManager {
         && super::team_accounts::locked_actor(&locked).can_administer();
       if local_director {
         if let Some(context) = knowledge_context.filter(|v| !v.is_empty()) {
-          let snippets = context.chars().take(3000).collect::<String>();
+          let snippets = crate::context_guard::reference("本轮知识检索", &context.chars().take(3000).collect::<String>());
           let user = ctx_prompt.take().unwrap_or_else(|| content.clone());
-          ctx_prompt = Some(format!("{snippets}\n\n【当前问题】\n{user}"));
+          ctx_prompt = Some(format!("{}\n{snippets}\n\n【当前问题】\n{user}", crate::context_guard::BOUNDARY));
         }
-      } else if locked.store.settings.ai_note_access_enabled {
+      } else if locked.store.settings.ai_note_access_enabled
+        && remote_target_dev.is_none() && brain_targets.is_empty()
+        && super::team_accounts::locked_actor(&locked).can_administer()
+        && crate::context_guard::note_request(&content, false) {
         let note_prefix = note_agent::build_note_index_prompt(&locked.store.notes);
         let base_user = ctx_prompt.take().unwrap_or_else(|| {
           if content.is_empty() && !atts.is_empty() {
@@ -1576,7 +1580,7 @@ impl SessionManager {
         ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
       }
       if !key.provider_id.is_external() && key.provider_id.allows_desktop_control() {
-        if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked) {
+        if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked, &assistant_id) {
           let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
           crate::desktop_tools::reset_chat_desktop_session(&chat_key);
           let base_user = ctx_prompt.take().unwrap_or_else(|| {
@@ -1870,7 +1874,7 @@ impl SessionManager {
     attachments: &[crate::protocol_client::DirectUploadAttachment],
     bound_thread_url: Option<&str>,
     last_remote_event_id: Option<&str>,
-    use_muse_side_chat: bool,
+    muse_side_title: &str,
     prog_tx: tokio::sync::mpsc::UnboundedSender<String>,
   ) -> DirectOutcomeData {
     let dot_profile_dir = {
@@ -1940,32 +1944,10 @@ impl SessionManager {
       )
       .await
     } else if target_key.provider_id.is_muse() {
-      if use_muse_side_chat {
-        mgr
-          .send_muse_side_chat_with_tracking(
-            target_key,
-            crate::protocol_muse::BRAIN_SIDE_CHAT_TITLE,
-            proxy_url.as_ref(),
-            &cookie_header,
-            prompt_for_proto,
-            attachments,
-            Some(prog_tx.clone()),
-            None,
-          )
-          .await
-      } else {
-        mgr
-          .send_muse_protocol_with_tracking(
-            target_key,
-            proxy_url.as_ref(),
-            &cookie_header,
-            prompt_for_proto,
-            attachments,
-            Some(prog_tx.clone()),
-            None,
-          )
-          .await
-      }
+      mgr.send_muse_side_chat_with_tracking(
+        target_key, muse_side_title, proxy_url.as_ref(), &cookie_header,
+        prompt_for_proto, attachments, Some(prog_tx.clone()), None,
+      ).await
     } else if target_key.provider_id.is_xiaodou() {
       let clear_ctx = {
         let mut locked = mgr.inner.lock().await;
@@ -2104,6 +2086,22 @@ impl SessionManager {
         Vec::new()
       };
 
+      let muse_side_title = if key.provider_id.is_muse() || !resolved_targets.is_empty() {
+        let locked = mgr.inner.lock().await;
+        let first = locked.store.cue_direct_chats.iter().find(|c|
+          c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id && c.account_uuid == key.uuid
+        ).and_then(|c| {
+          if c.messages.iter().any(|m|m.id==assistant_msg_id) {
+            c.messages.first()
+          } else {
+            c.archived_topics.iter().find(|t|t.messages.iter().any(|m|m.id==assistant_msg_id))
+              .and_then(|t|t.messages.first())
+          }
+        });
+        let topic = first.map(|m|m.id.as_str()).unwrap_or(&assistant_msg_id);
+        let scope = if key.provider_id.is_muse() { "折光单聊" } else { crate::protocol_muse::BRAIN_SIDE_CHAT_TITLE };
+        format!("{scope} · {topic}")
+      } else { String::new() };
       if !resolved_targets.is_empty() {
         let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let mgr_prog = Arc::clone(&mgr);
@@ -2161,7 +2159,7 @@ impl SessionManager {
         let base_prompt = context_prompt.clone().unwrap_or_else(|| content.clone());
         let cu_prefix_for_proto = {
           let locked = mgr.inner.lock().await;
-          Self::build_context_desktop_prompt(&locked)
+          Self::build_context_desktop_prompt(&locked, &assistant_msg_id)
         };
         let brain_chat_key = format!("direct:{}:{}", key.provider_id.as_str(), key.uuid);
         let mut final_data: Option<DirectOutcomeData> = None;
@@ -2234,7 +2232,7 @@ impl SessionManager {
                     &attachments,
                     use_bound,
                     None,
-                    true,
+                    &muse_side_title,
                     prog_tx.clone(),
                   )
                   .await
@@ -2710,8 +2708,9 @@ impl SessionManager {
           } else if key.provider_id.is_muse() {
             let prompt_to_send = context_prompt.as_deref().unwrap_or(&content);
             mgr
-              .send_muse_protocol_with_tracking(
+              .send_muse_side_chat_with_tracking(
                 &key,
+                &muse_side_title,
                 proxy_url.as_ref(),
                 &cookie_header,
                 prompt_to_send,
@@ -3301,10 +3300,10 @@ impl SessionManager {
       ) {
         return Err("仅支持对失败或待授权的消息点击重试".to_string());
       }
-      let user_msg = locked.store.cue_direct_chats[pos].messages[..msg_idx]
-        .iter()
+      let (user_idx, user_msg) = locked.store.cue_direct_chats[pos].messages[..msg_idx]
+        .iter().enumerate()
         .rev()
-        .find(|m| m.role == "user")
+        .find(|(_, m)| m.role == "user")
         .ok_or_else(|| "找不到该回复对应的用户消息".to_string())?;
       let retry_user_id = user_msg.id.clone();
       let retry_user_media = user_msg.media.clone();
@@ -3333,7 +3332,7 @@ impl SessionManager {
         } else {
           prompt.as_str()
         };
-        Self::build_muse_direct_prompt(&locked.store.cue_direct_chats[pos].messages[..msg_idx], base_p)
+        Self::build_muse_direct_prompt(&locked.store.cue_direct_chats[pos].messages[..user_idx], base_p)
           .or_else(|| {
             if prompt.is_empty() && !retry_atts.is_empty() {
               Some(base_p.to_string())
@@ -3348,7 +3347,10 @@ impl SessionManager {
       } else {
         None
       };
-      if locked.store.settings.ai_note_access_enabled {
+      if locked.store.settings.ai_note_access_enabled
+        && remote_target_dev.is_none() && brain_targets.is_empty()
+        && super::team_accounts::locked_actor(&locked).can_administer()
+        && crate::context_guard::note_request(&prompt, false) {
         let note_prefix = note_agent::build_note_index_prompt(&locked.store.notes);
         let base_user = ctx_prompt.take().unwrap_or_else(|| {
           if prompt.is_empty() && !retry_atts.is_empty() {
@@ -3360,7 +3362,7 @@ impl SessionManager {
         ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
       }
       if !key.provider_id.is_external() && key.provider_id.allows_desktop_control() {
-        if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked) {
+        if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked, msg_id) {
           let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
           crate::desktop_tools::reset_chat_desktop_session(&chat_key);
           let base_user = ctx_prompt.take().unwrap_or_else(|| {
