@@ -1014,7 +1014,7 @@ function renderHome(state: ManagerSnapshot): string {
         <button class="pr-btn primary" data-pr-onboarding-done="1" type="button">知道了</button>
       </div></div>` : ""}
     ${perms.canWrite ? `<div class="pr-composer">
-      <textarea id="pr-home-input" rows="2" placeholder="想做点什么？告诉${esc(lead.name)}，自动组队开团…">${esc(prismPage.homeDraft)}</textarea>
+      <textarea id="pr-home-input" rows="2" placeholder="把任务交给${esc(lead.name)}，说说你想达成的目标…">${esc(prismPage.homeDraft)}</textarea>
       <div id="pr-home-preview">${homeTeamPreviewHtml(state)}</div>
       ${prismPage.homeAsk ? `<div class="pr-ask-bubble">${memberPortrait(lead, "sm")}<span>${esc(prismPage.homeAsk)}</span></div>` : ""}
       <div class="pr-composer-bar">
@@ -1059,12 +1059,13 @@ function renderHome(state: ManagerSnapshot): string {
       ${hiddenCount && perms.canWrite ? `<button class="pr-link" data-pr-project-restore="1" type="button">恢复已移除项目（${hiddenCount}）</button>` : ""}
       <span class="pr-spacer"></span>
       <button class="pr-link" data-desktop-tab="${starters.length ? "prism-newchat" : "prism-projects"}" type="button">查看全部 ${I.chev}</button></div>
-    ${recent.length ? `<div class="pr-project-grid">${recent.map((g, index) => {
+    ${recent.length ? `<div class="pr-project-grid">${recent.map((g) => {
       const displayName = cardPrefs.customNames[g.id] || g.name;
+      const projectKind = effectiveTeamTemplates(state).find(t => groupForTemplate(state,t)?.id === g.id)?.id;
       return `<div class="pr-project-card pr-hover-row">
         <button class="pr-project-open" data-prism-open-group="${esc(g.id)}" type="button">
-          <img class="pr-project-cover" src="/prism/cover-${index + 1}.jpg" alt="" />
-          <span class="pr-project-body"><b>${esc(displayName)}</b>
+          <span class="pr-project-heading">${channelIcon(projectKind,true)}<b>${esc(displayName)}</b></span>
+          <span class="pr-project-body">
           <span class="pr-project-meta">${memberAvatars(state, g)}<small>${relTime(groupLastMs(g))}</small></span></span>
         </button>
         ${perms.canWrite ? hoverMenu(`project:${g.id}`, [

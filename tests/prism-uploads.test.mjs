@@ -132,3 +132,17 @@ test("operations and marketing show Simplified Chinese account and task states",
   assert.doesNotMatch(accounts,/>[^<]*authenticated</);
   p.prismPage.opsTab="overview";
 });
+
+test("only an explicitly expanded chat editor takes the larger writing area",()=>{
+  const el=element("草稿");
+  el.id="group-chat-input";
+  el.scrollHeight=83;
+  const classes=new Set(["is-expanded"]);
+  el.closest=selector=>selector===".pr-write-row"?{classList:{contains:x=>classes.has(x)}}:null;
+  p.autoResizeComposerTextarea(el);
+  assert.equal(el.style.height,"384px");
+  classes.clear();
+  p.autoResizeComposerTextarea(el);
+  assert.equal(el.style.height,"83px");
+  assert.equal(el.value,"草稿");
+});

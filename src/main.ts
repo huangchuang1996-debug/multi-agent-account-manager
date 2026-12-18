@@ -25,6 +25,8 @@ function localizeAccountAlias(alias: string | null | undefined): string {
 import { autoResizeComposerTextarea, observeComposerWidths } from "./composer-size";
 import "./styles.css";
 import "./prism-ui.css";
+import "./prism-desktop.css";
+import { bindDesktopComposers, composerExpand, composerIcon, composerKeys, modeLabel } from "./prism-composer";
 import {
   attachLiquidLens,
   animateModalMorphClose,
@@ -2225,6 +2227,7 @@ const ACCENT_PRESETS: Array<{ label: string; color: string }> = [
 const DEFAULT_APPEARANCE: AppearanceConfig = {
   accent: "#2563eb",
   density: "comfortable",
+  readingSize: "large",
   glassBlurPx: 28,
   reduceMotion: false,
   performanceMode: false,
@@ -2246,6 +2249,7 @@ function loadAppearanceConfig(): AppearanceConfig {
     return {
       accent,
       density,
+      readingSize: parsed.readingSize === "standard" || parsed.readingSize === "larger" ? parsed.readingSize : "large",
       glassBlurPx,
       reduceMotion: Boolean(parsed.reduceMotion),
       performanceMode: Boolean(parsed.performanceMode),
@@ -2283,6 +2287,7 @@ function applyAppearance(): void {
   rootEl.style.setProperty("--accent", appearanceConfig.accent);
   rootEl.style.setProperty("--glass-blur", `${appearanceConfig.glassBlurPx}px`);
   rootEl.dataset.density = appearanceConfig.density;
+  rootEl.dataset.readingSize = appearanceConfig.readingSize;
   rootEl.dataset.reduceMotion = appearanceConfig.reduceMotion ? "true" : "false";
   rootEl.dataset.perfMode = appearanceConfig.performanceMode ? "true" : "false";
 }
@@ -3041,7 +3046,7 @@ function computeDesktopSplitLayout(): {
   const splitWidth = Math.max(minPaneW, Math.min(desktopSplitSocialWidth, maxAllowed));
   return { effectiveListVisible, rightExtra, maxAllowed, minPaneW, splitWidth };
 }
-let groupTargetPopoverOpen = false;
+let targetGroupIdOpen = "";
 const groupTaskSummaryExpanded: Record<string, boolean> = {};
 let groupStoppingId = "";
 type DesktopChatSortMode = "manual" | "recent";
@@ -4562,7 +4567,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
         : lastMsg.media && lastMsg.media.length > 0
           ? t("{0}: [附件 {1}]", lastMsg.senderName || "AI", lastMsg.media.length)
           : t("{0} 位成员协同", g.members.length)
-      : t("{0} 个 AI 成员 · 点击进入协同", g.members.length);
+      : g.members.slice(0, 4).map(m => resolveMemberMeta(state, m).alias).join("、") || t("暂无成员");
     const active = viewMode === "groups" && state.activeGroupId === g.id;
     const needsAuth = groupHasNeedsAuth(g);
     const id = `group:${g.id}`;
@@ -8539,6 +8544,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <button class="appearance-seg-btn ${appearanceConfig.density === "compact" ? "active" : ""}" data-appearance-density="compact" type="button">${tHtml("紧凑")}</button>
           </div>
         </div>
+        ${!isMobile ? `<div class="notify-sound-row">
+          <span class="notify-sound-label">文字大小</span>
+          <div class="appearance-seg" role="group" aria-label="文字大小">
+            ${([["standard","标准"],["large","大号"],["larger","特大"]] as const).map(([size,label]) =>
+              `<button class="appearance-seg-btn ${appearanceConfig.readingSize===size?"active":""}" aria-pressed="${appearanceConfig.readingSize===size}" data-reading-preset="${size}" type="button">${label}</button>`).join("")}
+          </div>
+        </div>` : ""}
         <div class="notify-sound-row">
           <span class="notify-sound-label">${tHtml("界面缩放")}</span>
           <div class="notify-sound-controls">
@@ -12821,7 +12833,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
     : t("附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）");
   const inputPlaceholder = isMobile
     ? t("给 {0} 发消息…", cfg.displayName)
-    : t("给 {0} 发消息（支持图片/文件拖入或粘贴，Enter 发送，Shift+Enter 换行）", cfg.displayName);
+    : t("给 {0} 发消息…", cfg.displayName);
 
   const archivedTopics: DirectChatTopic[] = directChat?.archivedTopics ?? [];
   const hasTopics = archivedTopics.length > 0;
@@ -12924,23 +12936,29 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       <div class="group-composer cue-direct-composer">
         <input id="direct-file-input" type="file" multiple hidden />
         <div id="direct-slash-menu" class="group-mention-menu slash-menu" hidden></div>
-        <div class="group-input-row">
-          <button id="direct-attach-btn" aria-label="添加本机文件" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>
+        <div class="group-input-row ${isMobile ? "" : "pr-write-row"}">
+            ${isMobile ? `<button id="direct-attach-btn" aria-label="添加本机文件" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>
           <button id="direct-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("管理 / 插入提示词模板（输入 / 也可呼出）")}">${ICON_TEMPLATE}</button>
-          <button id="direct-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>
-          <div class="composer-input-box">
+          <button id="direct-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>` : ""}
+            <div class="composer-input-box">
             ${attachTrayHtml}
             <textarea
               id="cue-direct-input"
-              class="group-chat-input"
+              class="group-chat-input" aria-label="消息正文"
               rows="1"
               placeholder="${escapeHtml(inputPlaceholder)}"
             >${escapeHtml(draftVal)}</textarea>
           </div>
+            ${isMobile ? "" : `${composerExpand}
+            <div class="pr-write-tools">
+              <button id="direct-attach-btn" aria-label="添加本机文件" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>${composerIcon("attach")}</button>
+          <button aria-label="提示词模板" id="direct-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("管理 / 插入提示词模板（输入 / 也可呼出）")}">${composerIcon("template")}</button>
+          <button aria-label="引用笔记" id="direct-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${composerIcon("note")}</button>
+            </div>${composerKeys}`}
           ${
             hasBusyMsg
               ? `<button id="cue-direct-stop-btn" class="btn danger-outline group-send-btn" type="button" data-stop-msg-id="${escapeHtml(allMessages.slice().reverse().find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued")?.id ?? "")}">${tHtml("停止")}</button>`
-              : `<button id="cue-direct-send-btn" class="btn primary group-send-btn" type="button" ${cueDirectSending ? "disabled" : ""}>${cueDirectSending ? t("发送中…") : t("发送")}</button>`
+              : `<button id="cue-direct-send-btn" title="发送消息（Enter）" aria-label="发送消息" class="btn primary group-send-btn" type="button" ${cueDirectSending ? "disabled" : ""}>${cueDirectSending ? t("发送中…") : isMobile ? t("发送") : composerIcon("send")}</button>`
           }
         </div>
       </div>
@@ -14465,8 +14483,15 @@ function renderGroupMessagesHtml(
   return renderHistory(page) + (activeGroup.messages.length === 0
     ? `
       <div class="group-empty-chat">
+        ${!isMobilePlatform(state.platform) ? `
+        <div class="pr-team-stack">${activeGroup.members.slice(0,6).map(m => {
+          const meta = resolveMemberMeta(state,m);
+          return renderMemberAvatarNode(state, meta.acc, meta.alias);
+        }).join("")}</div>
+        <div class="group-empty-title">${escapeHtml(activeGroup.name)}</div>
+        <div class="group-empty-desc">${activeGroup.members.length ? "写下任务，或用 @ 指定成员" : "先在群设置中添加成员"}</div>` : `
         <div class="group-empty-title">${tHtml("群聊已就绪")}</div>
-        <div class="group-empty-desc">${tHtml("可在下方切换「并行」「评审流」或「智能体接力」协作模式；输入 @ 可模糊点名，网页成员将自动绑定独立专属会话。")}</div>
+        <div class="group-empty-desc">${tHtml("可在下方切换「并行」「评审流」或「智能体接力」协作模式；输入 @ 可模糊点名，网页成员将自动绑定独立专属会话。")}</div>`}
       </div>
     `
     : page.visible === 0
@@ -14884,12 +14909,13 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   const msgsHtml = renderGroupMessagesHtml(state, activeGroup, memberAliases, page);
 
   const isMobile = isMobilePlatform(state.platform);
+  const groupTargetPopoverOpen = targetGroupIdOpen === activeGroup.id;
   const selectedTargetLabel =
     selectedTargets.length === 0 && selectedAutoChannels.length === 0
       ? t("全体成员")
       : selectedTargets.length + selectedAutoChannels.length === 1
         ? selectedTargets[0]
-          ? `@${resolveMemberMeta(state, selectedTargets[0]).alias}`
+          ? resolveMemberMeta(state, selectedTargets[0]).alias
           : t("{0}(自动)", selectedAutoChannels[0].label)
         : t("已选 {0} 项", selectedTargets.length + selectedAutoChannels.length);
   const desktopTargetChipsHtml = targetCategories
@@ -14936,11 +14962,26 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         <div class="group-header-title-row" data-wx-drag="1">
           ${renderDesktopPaneToggleGroup()}
           <h2 class="group-chat-title">${escapeHtml(activeGroup.name)}</h2>
-          <span class="wx-group-count-txt">(${activeGroup.members.length})</span>
+          <span class="wx-group-count-txt">${activeGroup.members.length} 人</span>
           ${desktopImBadgesHtml}
         </div>
       </div>
       <div class="group-header-actions wx-group-hdr-ops">
+            <div class="wx-toolbar-right">
+              ${
+                newTopicConfirmGroupId === activeGroup.id
+                  ? `<div class="new-topic-confirm compact">
+                      <button id="group-new-topic-keep-btn" class="btn primary" type="button">${tHtml("保留上下文")}</button>
+                      <button id="group-new-topic-clean-btn" class="btn" type="button">${tHtml("全清空")}</button>
+                      <button id="group-new-topic-cancel-btn" class="btn" type="button">${tHtml("取消")}</button>
+                    </div>`
+                  : `<button id="prism-open-workorders-btn" class="wx-toolbar-chip" type="button" title="${tHtml("全局工单进度（暂停/继续）")}">${tHtml("工单")}</button>
+                     ${hasProExtensions() ? `<button id="group-open-tasks-drawer-btn" class="wx-toolbar-chip ${desktopDrawerOpen ? "active" : ""}" type="button" title="${tHtml("查看任务卡、交付物与接力进度")}">${tHtml("任务卡")}${activeTaskCardsCount > 0 ? ` (${activeTaskCardsCount})` : ""}</button>` : ""}
+                     <button id="group-new-topic-btn" class="wx-toolbar-chip" type="button" title="${tHtml("清空记录并让网页成员新开对话")}">${tHtml("新话题")}</button>
+                     ${canPinRound ? `<button id="group-pin-round-btn" class="wx-toolbar-chip" type="button" title="${tHtml("沉淀最近一轮结论至共享上下文")}">${ICON_PIN}<span>${tHtml("沉淀结论")}</span></button>` : ""}`
+              }
+            </div>
+
         <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
         <button id="group-knowledge-btn" class="wx-hdr-btn ${knowledgeCount > 0 ? "active" : ""}" type="button" title="${tHtml("共享上下文与技能")}">${tHtml("知识库{0}", knowledgeCount > 0 ? ` (${knowledgeCount})` : "")}</button>
       </div>
@@ -15087,50 +15128,6 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         ${
           !isMobile
             ? `
-          <div class="wx-composer-toolbar">
-            <div class="wx-toolbar-left">
-              <div class="workflow-mode-group compact">
-                <button class="workflow-mode-btn ${workflowMode === "parallel" ? "active" : ""}" data-workflow-mode="parallel" type="button">${tHtml("并行")}</button>
-                <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button">${tHtml("评审")}</button>
-                <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("接力")}</button>
-                <button class="workflow-mode-btn ${workflowMode === "commander" ? "active" : ""}" data-workflow-mode="commander" type="button">${tHtml("指挥官")}</button>
-              </div>
-              ${commanderSelectHtml}
-              ${
-                workflowMode === "a2a_relay" || workflowMode === "commander"
-                  ? `<div class="workflow-hops-group compact">
-                      <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">${workflowMode === "commander" ? tHtml("2轮") : tHtml("2跳")}</button>
-                      <button class="workflow-hop-btn ${maxRelayHops === 5 ? "active" : ""}" data-relay-hops="5" type="button">${workflowMode === "commander" ? tHtml("5轮") : tHtml("5跳")}</button>
-                      <button class="workflow-hop-btn ${maxRelayHops === 8 ? "active" : ""}" data-relay-hops="8" type="button">${workflowMode === "commander" ? tHtml("8轮") : tHtml("8跳")}</button>
-                      <input id="group-max-hops-input" class="group-hops-input" type="number" min="1" max="15" value="${maxRelayHops}" title="${tHtml("自定义上限 (1~15)")}" aria-label="${tHtml("接力上限")}" />
-                    </div>`
-                  : ""
-              }
-              ${
-                workflowMode === "a2a_relay"
-                  ? `<button class="wx-toolbar-chip ${allowRelayReturn ? "active" : ""}" data-toggle-relay-return="1" type="button" title="${tHtml("允许下游 @ 前序成员退回修改")}">${tHtml("允许退回")}</button>`
-                  : ""
-              }
-              <span class="wx-toolbar-stop-wrap">${renderGroupStopButtonHtml(activeGroup)}</span>
-              ${relayTemplateSelectHtml}
-              <button id="wx-group-target-popover-btn" class="wx-toolbar-chip ${selectedTargets.length > 0 || selectedAutoChannels.length > 0 || groupTargetPopoverOpen ? "active" : ""}" type="button" title="${tHtml("指定接收成员（输入 @ 也可快捷点名）")}">@ ${escapeHtml(selectedTargetLabel)}</button>
-              <button class="wx-toolbar-chip ${crossMemberContext ? "active" : ""}" data-toggle-cross-ctx="1" type="button" title="${tHtml("开启后成员可互看未读回复；盲测对比时可关闭")}">${tHtml("成员互看")}</button>
-            </div>
-            <div class="wx-toolbar-right">
-              ${
-                newTopicConfirmGroupId === activeGroup.id
-                  ? `<div class="new-topic-confirm compact">
-                      <button id="group-new-topic-keep-btn" class="btn primary" type="button">${tHtml("保留上下文")}</button>
-                      <button id="group-new-topic-clean-btn" class="btn" type="button">${tHtml("全清空")}</button>
-                      <button id="group-new-topic-cancel-btn" class="btn" type="button">${tHtml("取消")}</button>
-                    </div>`
-                  : `<button id="prism-open-workorders-btn" class="wx-toolbar-chip" type="button" title="${tHtml("全局工单进度（暂停/继续）")}">${tHtml("工单")}</button>
-                     ${hasProExtensions() ? `<button id="group-open-tasks-drawer-btn" class="wx-toolbar-chip ${desktopDrawerOpen ? "active" : ""}" type="button" title="${tHtml("查看任务卡、交付物与接力进度")}">${tHtml("任务卡")}${activeTaskCardsCount > 0 ? ` (${activeTaskCardsCount})` : ""}</button>` : ""}
-                     <button id="group-new-topic-btn" class="wx-toolbar-chip" type="button" title="${tHtml("清空记录并让网页成员新开对话")}">${tHtml("新话题")}</button>
-                     ${canPinRound ? `<button id="group-pin-round-btn" class="wx-toolbar-chip" type="button" title="${tHtml("沉淀最近一轮结论至共享上下文")}">${ICON_PIN}<span>${tHtml("沉淀结论")}</span></button>` : ""}`
-              }
-            </div>
-          </div>
           ${harkWorkflowHintHtml}
           ${
             groupTargetPopoverOpen
@@ -15237,10 +15234,10 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           <div id="group-mention-menu" class="group-mention-menu" hidden></div>
           <div id="group-slash-menu" class="group-mention-menu slash-menu" hidden></div>
           <input id="group-file-input" type="file" multiple hidden />
-          <div class="group-input-row">
-            <button id="group-attach-btn" aria-label="添加本机文件" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>+</button>
+          <div class="group-input-row ${isMobile ? "" : "pr-write-row"}">
+            ${isMobile ? `<button id="group-attach-btn" aria-label="添加本机文件" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>+</button>
             <button id="group-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("快捷指令模板（输入 / 呼出）")}">${ICON_TEMPLATE}</button>
-            <button id="group-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>
+            <button id="group-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>` : ""}
             <div class="composer-input-box">
               ${
                 activeQuoteMsg
@@ -15253,12 +15250,53 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               ${renderComposerAttachTray(groupAttachedFiles[activeGroup.id] ?? [], "data-remove-group-attach-idx")}
               <textarea
                 id="group-chat-input"
-                class="group-chat-input"
+                class="group-chat-input" aria-label="消息正文"
                 rows="1"
-                placeholder="${isMobilePlatform(state.platform) ? t("输入消息，@ 点名…") : t("输入消息，输入 @ 可点名成员，输入 / 可调出提示词模板（Enter 发送，Shift+Enter 换行）")}"
+                placeholder="${isMobilePlatform(state.platform) ? t("输入消息，@ 点名…") : t("输入消息，@ 点名成员，/ 使用模板")}"
               >${escapeHtml(draftVal)}</textarea>
             </div>
-            <button id="group-send-btn" class="btn primary group-send-btn" type="button" ${groupSending ? "disabled" : ""}>${groupSending ? t("发送中…") : t("发送")}</button>
+            ${isMobile ? "" : `${composerExpand}
+            <div class="pr-write-tools">
+              <button id="group-attach-btn" aria-label="添加本机文件" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>${composerIcon("attach")}</button>
+            <button aria-label="提示词模板" id="group-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("快捷指令模板（输入 / 呼出）")}">${composerIcon("template")}</button>
+            <button aria-label="引用笔记" id="group-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${composerIcon("note")}</button>
+            <span class="pr-write-divider"></span>
+            <button id="wx-group-target-popover-btn" class="pr-recipients ${selectedTargets.length || selectedAutoChannels.length ? "active" : ""} ${groupTargetPopoverOpen ? "is-open" : ""}" aria-expanded="${groupTargetPopoverOpen}" type="button" title="${tHtml("指定接收成员（输入 @ 也可快捷点名）")}">${composerIcon("mention")}<span>${escapeHtml(selectedTargetLabel)}</span></button>
+            <details class="pr-mode">
+              <summary title="设置协作模式、指挥官与轮次">${composerIcon("mode")}<span>${modeLabel(workflowMode,maxRelayHops)}</span>${composerIcon("down")}</summary>
+              <div class="pr-mode-panel">
+                <strong>协作设置</strong>
+            <div class="wx-toolbar-left">
+              <div class="workflow-mode-group compact">
+                <button class="workflow-mode-btn ${workflowMode === "parallel" ? "active" : ""}" data-workflow-mode="parallel" type="button">${tHtml("并行")}</button>
+                <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button">${tHtml("评审")}</button>
+                <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("接力")}</button>
+                <button class="workflow-mode-btn ${workflowMode === "commander" ? "active" : ""}" data-workflow-mode="commander" type="button">${tHtml("指挥官")}</button>
+              </div>
+              ${commanderSelectHtml}
+              ${
+                workflowMode === "a2a_relay" || workflowMode === "commander"
+                  ? `<div class="workflow-hops-group compact">
+                      <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">${workflowMode === "commander" ? tHtml("2轮") : tHtml("2跳")}</button>
+                      <button class="workflow-hop-btn ${maxRelayHops === 5 ? "active" : ""}" data-relay-hops="5" type="button">${workflowMode === "commander" ? tHtml("5轮") : tHtml("5跳")}</button>
+                      <button class="workflow-hop-btn ${maxRelayHops === 8 ? "active" : ""}" data-relay-hops="8" type="button">${workflowMode === "commander" ? tHtml("8轮") : tHtml("8跳")}</button>
+                      <input id="group-max-hops-input" class="group-hops-input" type="number" min="1" max="15" value="${maxRelayHops}" title="${tHtml("自定义上限 (1~15)")}" aria-label="${tHtml("接力上限")}" />
+                    </div>`
+                  : ""
+              }
+              ${
+                workflowMode === "a2a_relay"
+                  ? `<button class="wx-toolbar-chip ${allowRelayReturn ? "active" : ""}" data-toggle-relay-return="1" type="button" title="${tHtml("允许下游 @ 前序成员退回修改")}">${tHtml("允许退回")}</button>`
+                  : ""
+              }
+              ${relayTemplateSelectHtml}
+              <button class="wx-toolbar-chip ${crossMemberContext ? "active" : ""}" data-toggle-cross-ctx="1" type="button" title="${tHtml("开启后成员可互看未读回复；盲测对比时可关闭")}">${tHtml("成员互看")}</button>
+            </div>
+              </div>
+            </details>
+            <span class="wx-toolbar-stop-wrap">${renderGroupStopButtonHtml(activeGroup)}</span>
+            </div>${composerKeys}`}
+            <button id="group-send-btn" title="发送消息（Enter）" aria-label="发送消息" class="btn primary group-send-btn" type="button" ${groupSending ? "disabled" : ""}>${groupSending ? t("发送中…") : isMobile ? t("发送") : composerIcon("send")}</button>
           </div>
         </div>
       </div>
@@ -16198,6 +16236,7 @@ function bindGroupMessageRegionEvents(
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   bindPrismEvents(prismCtx());
   observeComposerWidths();
+  if (!isMobilePlatform(state.platform)) bindDesktopComposers();
   bindPrismUiEvents({
     prepareUploads: buildUploadAttachmentsWithPdfText,
     pickFiles: (files, key, input) => pickDesktopComposerFiles(files, key, input, showInlineNotice),
@@ -17496,12 +17535,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#wx-group-target-popover-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
-    groupTargetPopoverOpen = !groupTargetPopoverOpen;
+    targetGroupIdOpen = targetGroupIdOpen === state.activeGroupId ? "" : state.activeGroupId ?? "";
     rerenderPreservingScroll();
   });
 
+  document.querySelector("#wx-group-target-popover-btn")?.addEventListener("pr-dismiss", () => {
+    targetGroupIdOpen = "";
+  });
   document.querySelector("#wx-target-popover-close")?.addEventListener("click", () => {
-    groupTargetPopoverOpen = false;
+    targetGroupIdOpen = "";
     rerenderPreservingScroll();
   });
 
@@ -25942,6 +25984,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         el.textContent = "";
       });
     }
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-reading-preset]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const readingSize = btn.dataset.readingPreset;
+      if (readingSize === "standard" || readingSize === "large" || readingSize === "larger") updateAppearanceConfig({ readingSize });
+    });
   });
   document.querySelectorAll<HTMLButtonElement>("[data-appearance-density]").forEach((btn) => {
     btn.addEventListener("click", () => {
