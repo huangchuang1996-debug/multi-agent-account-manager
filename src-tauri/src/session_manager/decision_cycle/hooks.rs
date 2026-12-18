@@ -286,7 +286,7 @@ async fn isolated_round_validates_before_capture() {
     valid.replace("4000", "4600"),
     valid.replace("3.00%", "0%"),
   ] {
-    assert!(receipt(&mut cycle(&l), &wrong, stamp).is_none());
+    assert!(receipt(&mut cycle(&l), &wrong, stamp, false).is_none());
   }
   let m = l.store.group_chats[0].messages.last_mut().unwrap();
   m.status = GroupReplyStatus::Done;
@@ -315,6 +315,7 @@ async fn isolated_round_validates_before_capture() {
   l.store.group_chats[0].messages.last_mut().unwrap().content = ok.into();
   advance(&mut l, &id, "tick", stamp + 2, stamp + 3).unwrap();
   assert_eq!(cycle(&l).phase, Phase::Reviewed);
+  assert_eq!(cycle(&l).evidence, Evidence::SampleChecked);
   assert_eq!(l.store.decisions.len(), 2);
   assert_eq!(cycle(&l).next_id, l.store.decisions[1].id);
   assert!(l.store.decisions[1].history.is_empty());

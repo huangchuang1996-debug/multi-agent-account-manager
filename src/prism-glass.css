@@ -1,0 +1,178 @@
+/* PRISM 2 · 透明材质只用于浮在内容上方的导航与操作层。 */
+.desktop-shell.wx-desktop {
+  --glass-prism:color-mix(in srgb,var(--pr-card) 72%,transparent);
+  --prism-edge:rgb(255 255 255/.84);
+  --prism-depth:0 5px 22px -8px rgb(41 56 133/.20),0 1px 2px rgb(41 56 133/.06);
+  --prism-rim:inset 0 1px 0 var(--prism-edge),inset 0 -1px 1px rgb(72 82 152/.07);
+  --prism-blur:saturate(155%) blur(var(--glass-blur,24px));
+  --prism-warning:#a84512;
+  min-width:0;
+  background:radial-gradient(75% 80% at 16% 5%,#dce7ff88,transparent 80%),
+    radial-gradient(60% 50% at 5% 90%,#ede4ff99,transparent),var(--pr-bg);
+}
+:root:not([data-theme=dark]) .desktop-shell.wx-desktop {--pr-primary:#3f4ce0;--pr-primary-hover:#3340cb}
+:root[data-theme=dark] .desktop-shell.wx-desktop {
+  --prism-edge:rgb(255 255 255/.13);--prism-warning:#ffb683;
+  --glass-prism:rgb(31 34 55/.79);--prism-depth:0 6px 26px -7px #07081799;
+  background:radial-gradient(60% 90% at 0 0,#26356388,transparent),var(--pr-bg);
+}
+.wx-desktop .glass-topbar,.wx-desktop .pr-sidebar,.wx-desktop .pr-page .pr-subtabs,
+.wx-desktop .pr-write-row .pr-mode-panel,.wx-desktop .group-composer .wx-target-popover,
+.wx-desktop .group-composer .pr-write-row,.wx-desktop .pr-page.pr-home .pr-composer,
+.wx-desktop .wx-middle-col .wx-search-bar,.wx-desktop .group-chat-header {
+  background:linear-gradient(125deg,rgba(183,201,255,.09),transparent 52%,rgba(202,188,255,.09)),var(--glass-prism);
+  -webkit-backdrop-filter:var(--prism-blur);backdrop-filter:var(--prism-blur);
+  box-shadow:var(--prism-rim),var(--prism-depth);
+}
+.wx-desktop .glass-topbar,.wx-desktop .group-chat-header {box-shadow:var(--prism-rim)}
+.wx-desktop .pr-sidebar {margin:10px 8px 10px 10px;border:1px solid var(--prism-edge);border-radius:22px}
+.wx-desktop #pr-sidebar-resizer {width:8px;margin-left:-8px}
+.wx-desktop .pr-sidebar .pr-brand {padding-bottom:13px;gap:7px}
+.p2-version {font-size:12px;letter-spacing:.035em;color:var(--pr-primary);font-weight:650}
+.wx-desktop .pr-sidebar .pr-nav-item {border-radius:13px;transition:background-color .18s ease,color .18s ease}
+.wx-desktop .pr-sidebar .pr-nav-item.active {
+  color:var(--pr-primary);background:var(--pr-primary-soft);box-shadow:var(--prism-rim),0 2px 5px #485b9d10
+}
+.wx-desktop .pr-sidebar .pr-search {border-radius:14px;background:var(--glass-prism);box-shadow:var(--prism-rim)}
+.wx-desktop .pr-nav-item,.wx-desktop .pr-brand,.wx-desktop .pr-search {min-width:0}
+.wx-desktop .pr-page {container-type:inline-size;border-radius:20px 0 0 0;scroll-padding-block:32px}
+.wx-desktop .pr-page.pr-home {padding-top:clamp(22px,3.2vh,38px)}
+.wx-desktop .pr-home .pr-wave {height:112px;max-width:60%;opacity:.84;mask-image:linear-gradient(black 52%,transparent)}
+.wx-desktop .pr-home .pr-greet-sub {margin:4px 0 18px;color:var(--pr-muted);font-size:var(--pr-label)}
+.wx-desktop .pr-page .pr-subtabs {
+  gap:5px;padding:5px;border:1px solid var(--pr-border);border-radius:19px;max-width:100%;width:fit-content;
+  display:flex;flex-wrap:wrap;box-shadow:var(--prism-rim),0 3px 15px -6px #27357520
+}
+.wx-desktop .pr-page .pr-subtab {
+  min-height:38px;padding:7px 15px;font-size:var(--pr-label);border-radius:14px;color:var(--pr-ink-2);border:0
+}
+.wx-desktop .pr-subtab::after {display:none}
+.wx-desktop .pr-subtab:hover,.wx-desktop .pr-page .pr-subtab.active {background:var(--pr-primary-soft);color:var(--pr-primary)}
+.wx-desktop .pr-page .pr-composer.pr-composer,.wx-desktop .group-composer .pr-write-row {
+  border-radius:22px;border-color:color-mix(in srgb,var(--pr-primary) 18%,var(--pr-border));
+}
+.wx-desktop .group-composer .pr-write-row:focus-within,.wx-desktop .pr-page.pr-home .pr-composer:focus-within {
+  border-color:var(--pr-primary);box-shadow:0 0 0 4px color-mix(in srgb,var(--pr-primary) 10%,transparent),var(--prism-depth)
+}
+.wx-desktop .pr-home .pr-composer #pr-home-input {min-height:38px}
+.wx-desktop .pr-home .pr-composer .pr-composer-bar {margin-top:6px;row-gap:10px}
+.wx-desktop .pr-page .pr-composer {padding:15px 18px 13px}
+.wx-desktop .pr-page :is(.pr-btn,.pr-mini,.pr-send-btn,.pr-round-btn,.pr-icon-btn,.pr-link),
+.wx-desktop .pr-write-row button {transition:background-color .15s,color .15s,box-shadow .16s,scale .16s}
+.wx-desktop .pr-page :is(.pr-btn,.pr-send-btn,.pr-round-btn,.pr-icon-btn):active:not(:disabled),
+.wx-desktop .pr-write-row button:active:not(:disabled) {scale:.97}
+.wx-desktop .pr-page :is(.pr-icon-btn,.pr-hover-btn,.pr-checkbox-btn,.pr-link,.pr-chip-x) {min-width:26px;min-height:26px}
+.wx-desktop .pr-page .pr-hover-row:focus-within :is(.pr-row-ops,.pr-menu-wrap) {opacity:1;visibility:visible;pointer-events:auto}
+.wx-desktop .pr-page .pr-home-cols {grid-template-columns:repeat(2,minmax(0,1fr))}
+.wx-desktop .pr-page :is(.pr-card,.pr-project-card,.pr-task-card) {border-radius:18px;box-shadow:0 3px 16px -9px #27357526}
+.wx-desktop .pr-page .pr-project-card:hover {border-color:var(--pr-primary);box-shadow:var(--prism-depth)}
+.p2-focus {
+  position:relative;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));
+  background:var(--pr-card);border:1px solid var(--pr-border);border-radius:20px;
+  padding:10px;margin:0 0 22px;box-shadow:0 3px 15px -9px #27357520;
+}
+.wx-desktop .p2-focus button {
+  display:flex;min-width:0;gap:2px;flex-direction:column;align-items:flex-start;justify-content:center;
+  font-size:var(--pr-label);font-weight:500;color:var(--pr-ink-2);border:0;box-shadow:none;
+  background:transparent;position:relative;line-height:1.45;padding:8px clamp(10px,1.8cqw,30px);border-radius:13px
+}
+.p2-focus button+button::before {content:"";position:absolute;left:0;height:60%;width:1px;background:var(--pr-border)}
+.p2-focus button strong {font-size:calc(var(--pr-title) + 9px);font-weight:600;color:var(--pr-ink)}
+.p2-focus button:first-child {background:var(--pr-primary-soft);color:var(--pr-primary)}
+.p2-focus button:first-child strong {color:inherit}
+.p2-focus button:nth-child(2)::before {display:none}
+.p2-focus button.warn strong,.p2-wait {color:var(--prism-warning)}
+.p2-focus button:hover {background:var(--pr-soft)}
+.p2-signals,.wx-desktop button.p2-issue {
+  display:block;max-width:100%;overflow-wrap:anywhere;font-size:var(--pr-label);line-height:1.6;
+  text-align:left;background:var(--pr-soft);border-radius:14px;padding:12px 18px;
+  border:0;color:var(--pr-ink-2);box-shadow:none;margin:0 0 16px
+}
+.wx-desktop button.p2-issue {color:var(--prism-warning)}
+.wx-desktop .pr-home .pp-metrics {grid-template-columns:repeat(6,minmax(0,1fr));gap:6px}
+.wx-desktop .pr-home .pp .pp-stat {
+  padding:9px 11px;font-size:var(--pr-label);display:flex;align-items:center;gap:6px;flex-wrap:wrap
+}
+.wx-desktop .pr-home .pp .pp-stat strong {margin:0 0 0 auto;font-size:var(--pr-text)}
+.wx-desktop .pr-home .pp .pp-stat[aria-pressed=true] {border-color:var(--pr-primary);background:var(--pr-primary-soft)}
+.wx-desktop .pr-page .pr-cal-grid {grid-template-columns:repeat(7,minmax(0,1fr))}
+.wx-desktop .pr-cal-grid button.pr-cal-cell {
+  border-radius:0;border-width:0 1px 1px 0;box-shadow:none;background:var(--pr-card);color:var(--pr-ink);
+  min-width:0;display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:5px;text-align:left
+}
+.wx-desktop .pr-cal-cell .pr-cal-event {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wx-desktop .pr-cal-grid button.pr-cal-cell:is(:hover,[aria-pressed=true]) {background:var(--pr-primary-soft)}
+.p2-portfolio,.p2-archive {margin:18px 0 26px;border-radius:18px;border:1px solid var(--pr-border);padding:16px 20px}
+.p2-section,.p2-archive>div,.p2-before {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
+.p2-project {margin-top:12px;border-top:1px solid var(--pr-border);padding-top:12px}
+.p2-portfolio small {color:var(--pr-muted);font-size:var(--pr-caption)}
+.p2-project summary,.p2-archive summary,.p2-signals summary {cursor:pointer;font-weight:600;overflow-wrap:anywhere}
+.p2-project summary small {margin-left:16px}
+.p2-project form {display:grid;gap:16px;grid-template-columns:repeat(2,minmax(0,1fr));padding:18px 0}
+.p2-project fieldset {min-width:0;max-height:220px;overflow:auto;border:1px solid var(--pr-border);border-radius:14px}
+.p2-project label {display:block;padding-block:4px;overflow-wrap:anywhere}
+.p2-project label input:not([type=checkbox]) {width:100%;margin-top:5px}
+.p2-project input[type=checkbox] {margin-right:10px;accent-color:var(--pr-primary)}
+.p2-before select {margin-left:12px;max-width:95%}
+@container (max-width:950px) {
+  .wx-desktop .pr-home .pp-metrics {grid-template-columns:repeat(3,minmax(0,1fr))}
+  .wx-desktop .pr-cal-layout {grid-template-columns:minmax(0,1fr)}
+}
+@container (max-width:760px) {
+  .wx-desktop .pr-page :is(.pr-home-cols,.pr-two-cols,.pr-form-grid,.p2-project form) {grid-template-columns:minmax(0,1fr)}
+  .wx-desktop .pr-page :is(.pr-search-inline,.pr-page-head) {flex-wrap:wrap;min-width:0;max-width:100%}
+  .wx-desktop .pr-cal-grid .pr-cal-cell {padding:5px;min-height:76px}
+  .wx-desktop .pr-home .p2-focus {grid-template-columns:repeat(auto-fit,minmax(min(105px,100%),1fr))}
+}
+@media (max-width:980px) {
+  .wx-desktop .pr-sidebar {--pr-sidebar-w:196px;margin-inline:4px}
+  .wx-desktop .pr-page {padding-inline:18px}
+  .wx-desktop .wx-middle-col {max-width:225px}
+}
+:root:is([data-perf-mode=true],[data-reduce-motion=true]) .desktop-shell.wx-desktop {--prism-blur:none;--glass-prism:var(--pr-card)}
+@media (prefers-reduced-transparency:reduce),(prefers-contrast:more) {
+  .desktop-shell.wx-desktop,.wx-desktop .pr-page {--prism-blur:none;--glass-prism:var(--pr-card);--prism-depth:none}
+}
+@media (prefers-reduced-motion:reduce) {
+  .wx-desktop :is(.pr-page,button,.pr-sidebar .pr-nav-item) {transition:none!important;animation:none!important}
+}
+
+.wx-desktop .pr-sidebar .pr-brand {white-space:nowrap;padding-inline:4px;gap:6px}
+.wx-desktop .pr-sidebar .pr-brand-name {flex:none}
+.wx-desktop .pr-sidebar .pr-logo {flex:none}
+.wx-desktop .pr-sidebar .pr-brand-en {font-size:11px;letter-spacing:.06em}
+.wx-desktop .pr-sidebar .p2-version {font-size:11px}
+.wx-desktop .pr-sidebar {container-name:rail;container-type:inline-size}
+@container rail (max-width:168px) {.wx-desktop .pr-sidebar .p2-version {display:none}}
+.wx-desktop .pr-home .pp-metrics {display:flex;flex-wrap:wrap;gap:6px}
+.wx-desktop .pr-home .pp .pp-stat {flex:none;gap:8px;padding:6px 12px;border-radius:16px;border-color:transparent}
+.wx-desktop .pr-home .pp .pp-stat strong {font-size:var(--pr-label)}
+.wx-desktop .pr-home .pp .pp-stat i {margin-right:0}
+.wx-desktop .pr-home .pp .pp-stat[aria-pressed=true] {color:var(--pr-primary);background:var(--pr-primary-soft)}
+.pr-notify-panel .p2-reminder {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:6px}
+.pr-notify-panel .p2-reminder .pr-link {min-height:36px;font-size:var(--pr-label);padding:0 6px}
+.pr-notify-panel .p2-reminder button:focus-visible {outline:2px solid var(--pr-primary);outline-offset:-2px}
+.wx-desktop .pr-page .pr-btn.full {
+  white-space:normal;line-height:1.5;overflow-wrap:anywhere;height:auto;max-width:100%;
+}
+@container (max-width:760px) {
+  .wx-desktop .pr-page .pr-btn.full {padding-inline:6px}
+}
+.wx-desktop .pr-page .pr-creative-grid {grid-template-columns:repeat(auto-fit,minmax(min(100%,max(282px,44%)),1fr))}
+.wx-desktop .pr-creative-entry {min-width:0;overflow-wrap:anywhere}
+@container (max-width:720px) {
+  .wx-desktop .pr-page .pr-memory-row {grid-template-columns:minmax(0,1fr) auto;gap:8px 12px;padding:14px}
+  .wx-desktop .pr-page .pr-memory-row > span:nth-child(2) {grid-column:1/-1;grid-row:2}
+  .wx-desktop .pr-page .pr-memory-row > span:nth-child(3) {grid-row:3;grid-column:1/-1}
+  .wx-desktop .pr-page .pr-memory-row > small {grid-row:1;grid-column:2}
+  .wx-desktop .pr-page .pr-memory-summary {flex-wrap:wrap}
+}
+
+.wx-desktop .pr-page .pr-creative-entry {font:inherit;color:var(--pr-ink);line-height:1.5;align-items:center}
+.wx-desktop .pr-creative-entry b {font-size:var(--pr-title);font-weight:600}
+.wx-desktop .pr-creative-entry small {font-size:var(--pr-label);color:var(--pr-ink-2)}
+.wx-desktop .pr-creative-entry .pr-entry-icon {flex:none}
+.wx-desktop .pr-creative-entry:nth-child(2) .pr-entry-icon {background:#8d5bde1a;color:var(--pr-primary)}
+.wx-desktop .pr-creative-entry:nth-child(3) .pr-entry-icon {background:#19ab9421;color:#097768}
+:root[data-theme=dark] .wx-desktop .pr-creative-entry:nth-child(3) .pr-entry-icon {color:#76ead4}
+.wx-desktop .pr-creative-entry:nth-child(4) .pr-entry-icon {background:var(--pr-soft);color:var(--pr-ink-2)}

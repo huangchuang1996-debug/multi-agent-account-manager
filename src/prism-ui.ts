@@ -1,3 +1,7 @@
+import { workingView, portfolio, bindPortfolio, maintenance } from "./prism-portfolio";
+import { calendarItems, focusBar, bindFocus, agendaGrid } from "./prism-focus";
+import { businessHighlights, businessMilestones } from "./prism-business";
+import { renderSeatEvidence } from "./prism-chat-seat";
 import { LocalTeamRequests } from "./prism-context";
 import { businessView, categories, directorAccount, recall } from "./prism-memory";
 import { bindDecisions, renderDecisions, resetDecisions, openPendingDecisions, waiting } from "./prism-decisions";
@@ -126,6 +130,7 @@ export const prismPage = {
   knowledgeDetailId: "" as string, // method id or note id
   creativeView: "entry" as string, // entry|note|share
   selectedNoteId: "" as string,
+  calendarDay: 0,
   calendarOffset: 0,
   taskView: "kanban" as string,
   taskTab: "all" as string,
@@ -779,10 +784,10 @@ function renderOwnerArea(state: ManagerSnapshot, activeTab: string): string {
 export function renderPrismSidebar(state: ManagerSnapshot, activeTab: string, unreadTotal: number, inGroup = !!state.activeGroupId): string {
   state = businessView(state);
   const perms = teamPerms(state);
-  const todo = openOrders(state).length;
+  const todo = openOrders(workingView(state)).length;
   const templates = effectiveTeamTemplates(state);
   const navItem = (tab: string, iconHtml: string, label: string, badge = 0) => `
-    <button class="pr-nav-item ${activeTab === tab ? "active" : ""}" data-desktop-tab="${tab}" type="button">
+    <button class="pr-nav-item ${activeTab === tab ? "active" : ""}" data-desktop-tab="${tab}" ${tab==="prism-tasks"?'title="任务中心 · 数字为团队未完成工单"':""} ${activeTab===tab?'aria-current="page"':""} type="button">
       <span class="pr-nav-icon">${iconHtml}</span><span class="pr-nav-label">${esc(label)}</span>
       ${badge > 0 ? `<span class="pr-nav-badge">${badge > 99 ? "99+" : badge}</span>` : ""}
     </button>`;
@@ -813,7 +818,7 @@ export function renderPrismSidebar(state: ManagerSnapshot, activeTab: string, un
         <path fill="url(#prlg)" d="M1 28 15.5 2Q17 -1 18.5 2L23 10 12 28Z"/>
         <path fill="#664aff" d="m23 10 10 18H22l-5-9Z"/><path fill="url(#prlm)" d="m1 28 16-9 5 9Z"/>
       </svg>
-      <span class="pr-brand-name">折光</span><span class="pr-brand-en">PRISM</span>
+      <span class="pr-brand-name">折光</span><span class="pr-brand-en">PRISM</span><span class="p2-version">2.0</span>
     </div>
     <button class="pr-search" data-prism-search="1" type="button">${I.search}<span>搜索</span><span class="pr-kbd">${state.platform === "macos" ? "⌘ K" : "Ctrl K"}</span></button>
     <nav class="pr-nav" aria-label="折光主导航">
@@ -822,7 +827,7 @@ export function renderPrismSidebar(state: ManagerSnapshot, activeTab: string, un
       ${navItem("prism-tasks", I.check, "任务中心", todo)}
       ${navItem("prism-calendar", I.cal, "运营日历")}
       ${navItem("prism-knowledge", I.book, "知识库")}
-      <div class="pr-nav-section">独立工作区</div>
+      <div class="pr-nav-section">经营与创作</div>
       ${navItem("prism-ops", I.chart, "运营中心")}
       ${navItem("prism-marketing", I.mega, "营销策划")}
       ${navItem("prism-creative", I.pen, "创作空间")}
@@ -834,7 +839,7 @@ export function renderPrismSidebar(state: ManagerSnapshot, activeTab: string, un
         ${unreadTotal > 0 ? `<span class="pr-nav-badge">${unreadTotal > 99 ? "99+" : unreadTotal}</span>` : ""}
       </button>
       ${channels}
-      <div class="pr-nav-spacer"></div>
+      <div class="pr-nav-spacer"></div><div class="pr-nav-section">团队与连接</div>
       ${perms.canAdmin ? `<button class="pr-nav-item" data-prism-brain="model" type="button"><span class="pr-nav-icon">${I.brain}</span><span class="pr-nav-label">内置大脑</span></button>` : ""}
       ${perms.canAdmin ? navItem("contacts", I.people, "成员与账号") : ""}
       <button class="pr-nav-item" data-pr-shortcuts="1" type="button"><span class="pr-nav-icon">${I.help}</span><span class="pr-nav-label">快捷键帮助</span><span class="pr-kbd">?</span></button>
@@ -918,7 +923,8 @@ function renderHome(state: ManagerSnapshot): string {
   const week = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"][now.getDay()];
   const manualTodos = effectiveHomeTodos(state).filter((t) => !t.done);
   const rows = planRows(state, now.getTime());
-  const orders = openOrders(state).filter(o=>needsAttention(o,perms,now.getTime())).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  const orders = openOrders(state).filter(o=>needsAttention(o,perms,now.getTime())).sort((a,b)=>
+    (a.schedule?.dueAtMs || Infinity) - (b.schedule?.dueAtMs || Infinity) || b.updatedAtMs - a.updatedAtMs);
   const editOrder = state.workOrders?.find(o => o.id === prismPage.editingWorkOrderId);
   const pendingDecisions = perms.canAdmin ? (state.decisions ?? []).filter(waiting) : [];
   const todoCount = manualTodos.length + orders.length + pendingDecisions.length;
@@ -1002,7 +1008,8 @@ function renderHome(state: ManagerSnapshot): string {
   <div class="pr-page pr-home">
     <div class="pr-wave" aria-hidden="true"></div>
     <h1 class="pr-greet">${greet}，${esc(perms.session?.displayName || "主理人")}</h1>
-    <p class="pr-greet-sub">${now.getMonth() + 1} 月 ${now.getDate()} 日，${week} · ${todoCount} 件待办</p>
+    <p class="pr-greet-sub">${now.getMonth() + 1} 月 ${now.getDate()} 日，${week}</p>
+    ${perms.teamMode && !perms.session ? "" : focusBar(state,rows,todoCount,pendingDecisions.length,businessHighlights(state))}
     ${perms.teamMode && !perms.session ? `<div class="pr-login-banner">
       <div><h2>团队模式 · 请先登录</h2><p class="pr-muted">登录后按管理员分配的角色与授权项目使用工作台；未登录仅可浏览。</p></div>
       ${renderTeamLoginForm(state)}
@@ -1014,7 +1021,7 @@ function renderHome(state: ManagerSnapshot): string {
         <button class="pr-btn primary" data-pr-onboarding-done="1" type="button">知道了</button>
       </div></div>` : ""}
     ${perms.canWrite ? `<div class="pr-composer">
-      <textarea id="pr-home-input" rows="2" placeholder="把任务交给${esc(lead.name)}，说说你想达成的目标…">${esc(prismPage.homeDraft)}</textarea>
+      <textarea aria-label="交给总控或指定成员" id="pr-home-input" rows="1" placeholder="把任务交给${esc(lead.name)}，说说你想达成的目标…">${esc(prismPage.homeDraft)}</textarea>
       <div id="pr-home-preview">${homeTeamPreviewHtml(state)}</div>
       ${prismPage.homeAsk ? `<div class="pr-ask-bubble">${memberPortrait(lead, "sm")}<span>${esc(prismPage.homeAsk)}</span></div>` : ""}
       <div class="pr-composer-bar">
@@ -1092,9 +1099,9 @@ function renderHome(state: ManagerSnapshot): string {
     ${perms.teamMode && !perms.session ? "" : renderPlan(state, rows, prismPage.plan, now.getTime(), perms.canWrite)}
     ${todoForm}
     ${perms.canWrite && editOrder ? renderWorkOrderEditForm(state,editOrder) : ""}
-    <div class="pr-home-cols">
+    <div class="pr-home-cols" id="p2-inbox">
       <section>
-        <div class="pr-section-head"><h2>我的待办</h2><span class="pr-count-badge">${todoCount}</span>
+        <div class="pr-section-head"><h2>需我处理</h2><span class="pr-count-badge">${todoCount}</span>
           <span class="pr-spacer"></span><button class="pr-link" data-desktop-tab="prism-tasks" type="button">任务中心 ${I.chev}</button></div>
         ${pendingDecisions.length ? `<button class="pd-remind" data-jump-decisions>${pendingDecisions.length} 项方案等你拍板 <span>查看建议 ›</span></button>` : ""}
         ${manualTodos.map(todoRow).join("")}
@@ -1169,7 +1176,7 @@ const auditActions = new Map(Object.entries({
 function renderTasks(state: ManagerSnapshot): string {
   const perms = teamPerms(state);
   if (prismPage.taskTab === "history" && !state.workOrders?.some(o=>!managedOrder(o))) prismPage.taskTab = "all";
-  const history = [...(state.workOrders ?? [])].sort((a,b)=>b.updatedAtMs-a.updatedAtMs);
+  const history = [...(workingView(state).workOrders ?? [])].sort((a,b)=>b.updatedAtMs-a.updatedAtMs);
   const allOrders = history.filter(managedOrder);
   const chatHistory = history.filter(o=>!managedOrder(o));
   const posFilter = prismPage.taskPositionFilter;
@@ -1212,7 +1219,7 @@ function renderTasks(state: ManagerSnapshot): string {
     </div>`;
   const approvalQueue = orders.filter((o) => o.workflowMode !== "decision" && o.status === "in_progress");
   const todoQueue = allOrders.filter(o=>needsAttention(o,perms,Date.now()));
-  const tabs = (perms.canAdmin ? '<button class="pr-link" data-pr-lab-view>验收档案</button>' : "") + renderDecisions(state,"prism-tasks")+subTabs([["all", "全部任务"], ["approval", `待审队列（${approvalQueue.length}）`], ["todo", `待跟进工单（${todoQueue.length}）`],
+  const tabs = maintenance(state) + (perms.canAdmin ? '<button class="pr-link" data-pr-lab-view>验收档案</button>' : "") + renderDecisions(state,"prism-tasks")+subTabs([["all", "全部任务"], ["approval", `待审队列（${approvalQueue.length}）`], ["todo", `待跟进工单（${todoQueue.length}）`],
     ...(chatHistory.length ? [["history",`历史对话（${chatHistory.length}）`] as [string,string]] : [])], prismPage.taskTab, "prism-task-tab");
   if (prismPage.taskTab === "history" && chatHistory.length) {
     return `<div class="pr-page">${pageHead("任务中心","")}${tabs}
@@ -1262,17 +1269,19 @@ function renderProjects(state: ManagerSnapshot): string {
   const groups = sortedGroups(state);
   const selected = groups.find((g) => g.id === prismPage.selectedProjectId) ?? groups[0];
   if (!selected) {
-    return `<div class="pr-page">${pageHead("项目空间")}
-      ${emptyBox("还没有项目。项目即团队群聊，先用模板一键建群。", perms.canWrite ? `<button class="pr-btn primary" data-desktop-tab="prism-newchat" type="button">发起对话 · 一键拉群</button>` : "")}</div>`;
+    return `<div class="pr-page">${pageHead("项目空间")}${portfolio(state,[])}
+      ${emptyBox("可以先建独立项目，或从团队群聊开始。", perms.canWrite ? `<button class="pr-btn primary" data-desktop-tab="prism-newchat" type="button">发起对话 · 一键拉群</button>` : "")}</div>`;
   }
   const orders = (state.workOrders ?? []).filter((o) => managedOrder(o) && o.groupId === selected.id);
+  // Only explicitly linked notes belong here. Labels can collide across groups.
+  const projectNotes = perms.canAdmin ? (state.notes ?? []).filter(n=>n.tags?.includes("项目:"+selected.id)) : [];
   const tab = prismPage.projectTab;
   let body = "";
   if (tab === "overview") {
     const running = orders.filter((o) => o.status !== "done").slice(0, 5);
     const acts = selected.messages.slice(-5).reverse();
     body = `
-      <div class="pr-project-hero"><div><small>${esc(selected.workflowMode || "commander")} · ${selected.members.length} 位成员</small>
+      <div class="pr-project-hero"><div><small>${({parallel:"并行协作",commander:"总控调度",review:"交叉评审",a2a_relay:"成员接力"} as Record<string,string>)[selected.workflowMode||"commander"]||"团队协作"} · ${selected.members.length} 位成员</small>
         <h2>${esc(selected.name)}</h2><p>${esc(selected.sharedContext?.slice(0, 90) || "进入群聊继续推进这个项目。")}</p>
         <button class="pr-btn light" data-prism-open-group="${esc(selected.id)}" type="button">▶ 进入项目群聊</button></div></div>
       <div class="pr-two-cols">
@@ -1280,7 +1289,7 @@ function renderProjects(state: ManagerSnapshot): string {
           <button class="pr-link" data-prism-project-tab="tasks" type="button">全部任务 ${I.chev}</button></div>
           ${running.length ? running.map((o) => `<div class="pr-todo-row"><span class="pr-checkbox"></span><span class="pr-todo-title">${esc(o.title || o.content.slice(0, 36))}</span><small>${fmtDate(o.updatedAtMs)}</small></div>`).join("") : emptyBox("暂无进行中的工单。")}
           <h2 class="pr-h2">最近素材</h2>
-          ${(state.notes ?? []).length ? (state.notes ?? []).slice(0, 3).map((n) => `<div class="pr-todo-row"><span class="pr-todo-title">${esc(n.title || "未命名笔记")}</span><small>${fmtDate(n.updatedAtMs)}</small></div>`).join("") : emptyBox("暂无素材笔记。")}
+          ${projectNotes.length ? projectNotes.slice(0, 3).map((n) => `<div class="pr-todo-row"><span class="pr-todo-title">${esc(n.title || "未命名笔记")}</span><small>${fmtDate(n.updatedAtMs)}</small></div>`).join("") : emptyBox("暂无素材笔记。")}
         </section>
         <section class="pr-card"><h3>项目动态</h3>
           ${acts.length ? acts.map((m) => `<div class="pr-activity-row static">${avatar(m.senderName || "主", "sm")}<span class="pr-activity-text"><b>${esc(m.senderName || "主理人")}</b> ${esc(m.content.slice(0, 48))}<br><small>${relTime(m.createdAtMs)}</small></span></div>`).join("") : emptyBox("暂无动态。")}
@@ -1288,7 +1297,7 @@ function renderProjects(state: ManagerSnapshot): string {
         </section>
       </div>`;
   } else if (tab === "assets") {
-    const notes = state.notes ?? [];
+    const notes = projectNotes;
     const files = prismPage.groupFiles?.groupId === selected.id ? prismPage.groupFiles.files : null;
     const storage = prismPage.storageUsage;
     const groupBytes = storage?.groupBytes.find((g) => g.groupId === selected.id)?.bytes;
@@ -1315,7 +1324,7 @@ function renderProjects(state: ManagerSnapshot): string {
       </div>
       <h2 class="pr-h2">素材笔记</h2>
       ${notes.length ? `<div class="pr-card-list">${notes.map((n) => `<div class="pr-card"><b>${esc(n.title || "未命名笔记")}</b><p>${esc(n.content.slice(0, 120))}</p><small>${fmtDate(n.updatedAtMs)}${n.tags?.length ? ` · ${esc(n.tags.join(" / "))}` : ""}</small></div>`).join("")}</div>`
-        : emptyBox("素材库暂无笔记。", `<button class="pr-btn primary" data-desktop-tab="notes" type="button">打开笔记本</button>`)}`;
+        : emptyBox(perms.canAdmin ? `暂无关联笔记。给笔记添加标签「项目:${esc(selected.id)}」即可关联。` : "暂无可见素材。", `<button class="pr-btn primary" data-desktop-tab="notes" type="button">打开笔记本</button>`)}`;
   } else if (tab === "tasks") {
     body = orders.length ? `<div class="pr-task-list">${orders.map((o) => `<div class="pr-task-card"><span class="pr-tag">${esc(orderStatusLabels[o.status] ?? "状态待确认")}</span><b>${esc(o.title || o.content.slice(0, 40))}</b><p>${esc(o.content.slice(0, 100))}</p><small>${fmtDate(o.updatedAtMs)} ${fmtTime(o.updatedAtMs)}</small></div>`).join("")}</div>`
       : emptyBox("该项目暂无工单。");
@@ -1340,6 +1349,7 @@ function renderProjects(state: ManagerSnapshot): string {
     ${pageHead("项目空间", `<label class="pr-select">${I.folder}<select id="pr-project-select">
       ${groups.map((g) => `<option value="${esc(g.id)}" ${g.id === selected.id ? "selected" : ""}>${esc(g.name)}</option>`).join("")}</select></label>
       ${perms.canWrite ? `<button class="pr-btn ghost" data-desktop-tab="prism-newchat" type="button">邀请成员</button>` : ""}`)}
+    ${portfolio(workingView(state),(workingView(state).workOrders??[]).filter(managedOrder))}
     ${renderDecisions(state,"prism-projects",selected.id)}
     <div class="pr-project-title"><h2>${esc(selected.name)}</h2>${memberAvatars(state, selected)}</div>
     ${subTabs([["overview", "项目概览"], ["assets", "素材库"], ["tasks", "项目任务"], ["versions", "版本与交付"], ["members", "成员"]], tab, "prism-project-tab")}
@@ -1357,40 +1367,13 @@ function renderCalendar(state: ManagerSnapshot): string {
   const firstDow = (new Date(year, month, 1).getDay() + 6) % 7; // 周一为首
   const days = new Date(year, month + 1, 0).getDate();
   const today = new Date();
-  const byDay = new Map<number, WorkOrder[]>();
-  for (const o of state.workOrders ?? []) {
-    const d = new Date(o.updatedAtMs);
-    if (d.getFullYear() === year && d.getMonth() === month) {
-      const arr = byDay.get(d.getDate()) ?? [];
-      arr.push(o);
-      byDay.set(d.getDate(), arr);
-    }
-  }
   const calEvents: CalendarEvent[] = Array.isArray(state.calendarEvents) ? state.calendarEvents : [];
-  const eventsByDay = new Map<number, CalendarEvent[]>();
-  for (const ev of calEvents) {
-    const d = new Date(ev.startAtMs);
-    if (d.getFullYear() === year && d.getMonth() === month) {
-      const arr = eventsByDay.get(d.getDate()) ?? [];
-      arr.push(ev);
-      eventsByDay.set(d.getDate(), arr);
-    }
-  }
-  const cells: string[] = [];
-  for (let i = 0; i < firstDow; i++) cells.push(`<div class="pr-cal-cell dim"></div>`);
-  for (let d = 1; d <= days; d++) {
-    const list = byDay.get(d) ?? [];
-    const isToday = today.getFullYear() === year && today.getMonth() === month && today.getDate() === d;
-    const evs = eventsByDay.get(d) ?? [];
-    cells.push(`<div class="pr-cal-cell ${isToday ? "today" : ""}"><span class="pr-cal-day">${d}</span>
-      ${evs.slice(0, 2).map((ev) => `<span class="pr-cal-event pr-cal-event-manual" title="${esc(ev.title)}">${esc(ev.title.slice(0, 10))}</span>`).join("")}
-      ${list.slice(0, Math.max(0, 2 - evs.length)).map((o) => `<span class="pr-cal-event">${esc((o.title || o.content).slice(0, 10))}</span>`).join("")}
-      ${list.length + evs.length > 2 ? `<small>+${list.length + evs.length - 2} 项</small>` : ""}</div>`);
-  }
-  const todayOrders = (state.workOrders ?? []).filter((o) => {
-    const d = new Date(o.updatedAtMs);
-    return d.toDateString() === today.toDateString();
-  });
+  const items=calendarItems(state,businessMilestones(state));
+  const day=prismPage.calendarDay || (today.getFullYear()===year && today.getMonth()===month ? today.getDate() : 1);
+  const focus=new Date(year,month,day,9);
+  const picked=items.filter(v=>dayIndex(v.atMs)===dayIndex(focus.getTime()));
+  const startAt=focus.toDateString()===today.toDateString()?Date.now():focus.getTime();
+  const grid=agendaGrid(items,year,month,day,firstDow,days);
   return `<div class="pr-page">
     ${pageHead("运营日历", `<button class="pr-btn ghost" data-desktop-tab="prism-projects" type="button">全部项目</button>
       ${perms.canWrite ? `<button class="pr-btn primary" data-pr-cal-add="1" type="button">＋ 新建日程</button>` : ""}`)}
@@ -1401,8 +1384,8 @@ function renderCalendar(state: ManagerSnapshot): string {
         <label class="pr-field"><span>日程标题</span>
           <input class="pr-input" data-cal-title="1" maxlength="80" placeholder="如：新品上架 / 活动开场" value="${esc(editing?.title ?? "")}" /></label>
         <div class="pr-form-grid">
-          <label class="pr-field"><span>开始</span><input class="pr-input" data-cal-start="1" type="datetime-local" value="${esc(toLocalInputValue(editing?.startAtMs ?? Date.now()))}" /></label>
-          <label class="pr-field"><span>结束</span><input class="pr-input" data-cal-end="1" type="datetime-local" value="${esc(toLocalInputValue(editing?.endAtMs ?? Date.now() + 3600_000))}" /></label>
+          <label class="pr-field"><span>开始</span><input class="pr-input" data-cal-start="1" type="datetime-local" value="${esc(toLocalInputValue(editing?.startAtMs ?? startAt))}" /></label>
+          <label class="pr-field"><span>结束</span><input class="pr-input" data-cal-end="1" type="datetime-local" value="${esc(toLocalInputValue(editing?.endAtMs ?? startAt + 3600_000))}" /></label>
           <label class="pr-field"><span>岗位</span><select class="pr-input" data-cal-position="1"><option value="">不指定</option>
             ${effectiveTeamPositions(state).map((pos) => `<option value="${esc(pos.id)}" ${editing?.positionId === pos.id ? "selected" : ""}>${esc(pos.name)}</option>`).join("")}</select></label>
           <label class="pr-field"><span>提前提醒（分钟）</span><input class="pr-input" data-cal-remind="1" type="number" min="0" max="10080" value="${editing?.remindBeforeMins ?? 30}" /></label>
@@ -1431,13 +1414,13 @@ function renderCalendar(state: ManagerSnapshot): string {
           <button class="pr-mini" data-prism-cal="0" type="button">今天</button>
           <span class="pr-spacer"></span><span class="pr-seg"><b>月</b></span></div>
         <div class="pr-cal-week">${["周一", "周二", "周三", "周四", "周五", "周六", "周日"].map((w) => `<span>${w}</span>`).join("")}</div>
-        <div class="pr-cal-grid">${cells.join("")}</div>
-        <p class="pr-muted">手动日程与工单日期合并显示；待办/日程到期进通知中心提醒。</p>
+        <div class="pr-cal-grid">${grid}</div>
+        <p class="pr-muted">按计划日期显示。无日期的任务在工作台「待排期」。</p>
       </section>
       <aside class="pr-card pr-cal-side">
-        <h3>${today.getMonth() + 1} 月 ${today.getDate()} 日 <span class="pr-tag">今天</span></h3>
-        <p class="pr-muted">共 ${todayOrders.length} 项日程</p>
-        ${todayOrders.length ? todayOrders.map((o) => `<div class="pr-cal-today"><small>${fmtTime(o.updatedAtMs)}</small><b>${esc(o.title || o.content.slice(0, 32))}</b><p>${esc(o.content.slice(0, 60))}</p></div>`).join("") : emptyBox("今天暂无工单日程。")}
+        <h3>${month+1} 月 ${day} 日 ${focus.toDateString()===today.toDateString()?'<span class="pr-tag">今天</span>':""}</h3>
+        <p class="pr-muted">共 ${picked.length} 项日程</p>
+        ${picked.length ? picked.map(v => `<div class="pr-cal-today"><small>${fmtTime(v.atMs)} · ${v.kind}</small><b>${esc(v.title)}</b></div>`).join("") : emptyBox("当天暂无安排")}
         ${perms.canWrite ? `<button class="pr-btn ghost full" data-pr-cal-add="1" type="button">＋ 添加当日日程</button>` : ""}
       </aside>
     </div>
@@ -1460,6 +1443,7 @@ function renderKnowledge(state: ManagerSnapshot): string {
       ${pageHead(categories[item.kind], '<button class="pr-btn ghost" data-prism-knowledge-back>返回知识库</button>')}
       <article class="pr-card pr-memory-detail">
         <h2>${esc(item.title)}</h2>
+        ${item.evidence||item.validity?`<p class="pr-tag">${esc(item.evidence||item.validity||"")}${item.excluded?" · 总控不再引用":""}</p>`:""}
         <p class="pr-muted">${esc(origin(item))} ${item.at?fmtDateTime(item.at):""}
           ${item.group ? `<button class="pr-link" data-prism-open-group="${esc(item.group)}">打开来源项目</button>` : ""}</p>
         <div class="pr-body-text">${esc(item.body)}</div>
@@ -1470,6 +1454,7 @@ function renderKnowledge(state: ManagerSnapshot): string {
   const rows = recall(state,query,tab,project,prismPage.knowledgeRole);
   return `<div class="pr-page">
     ${pageHead("知识库", perms.canAdmin ? '<button class="pr-btn primary" data-desktop-tab="notes">＋ 添加笔记</button>' : "")}
+    ${perms.canAdmin?'<details class="p2-guidance"><summary>管理知识有效期</summary>笔记可加标签「有效至：2027-12-31」「已废止」或「已替代」。过期和停用笔记保留在搜索结果中，总控不再自动引用。</details>':""}
     <div class="pr-memory-tools">
       <div class="pr-search-big">${I.search}<input id="pr-knowledge-search" type="search" placeholder="检索项目、复盘结论、笔记或方法" value="${esc(query)}" /></div>
       <select class="pr-input" data-knowledge-project aria-label="按项目检索"><option value="">全部可见资料</option>
@@ -1477,10 +1462,10 @@ function renderKnowledge(state: ManagerSnapshot): string {
     </div>
     ${subTabs([["all","全部"], ["review","项目复盘"], ["decision","决策记忆"], ["orders","已完成工单"], ...(!project ? [["methods","岗位方法"], ...(perms.canAdmin ? [["notes","学习笔记"]] : [])] as [string,string][] : [])],tab,"prism-knowledge-tab")}
     <div class="pr-memory-summary"><b>${query ? "检索结果" : "最近更新"} · ${rows.length}</b>
-      <span>本机索引 · 随来源更新</span></div>
+      <span>关键词与概念检索 · 本机更新</span></div>
     ${rows.slice(0,limit).map(r=>`<button class="pr-memory-row" data-prism-knowledge-detail="${esc(r.id)}">
       <span class="pr-agent-tag">${categories[r.kind]}</span>
-      <span><b>${esc(r.title)}</b><small>${esc(r.excerpt.slice(0,150))}</small></span>
+      <span><b>${esc(r.title)}</b><small>${esc([r.evidence,r.validity,r.excerpt.slice(0,150)].filter(Boolean).join(" · "))}</small></span>
       <span>${esc(origin(r))}</span><small>${r.at?relTime(r.at):"内置"}</small>
     </button>`).join("") || emptyBox(query ? "没有匹配的资料，请尝试其他关键词。" : "暂无资料。")}
     ${rows.length>limit?'<button class="pr-btn ghost" data-knowledge-more>查看更多</button>':""}
@@ -1643,6 +1628,7 @@ function renderAgentRegistry(state: ManagerSnapshot): string {
       <p class="pr-muted">${esc(sub)} ${renderExitBadge(state, key.uuid)}</p>
       <div class="pr-agent-quota">${quotaBar(quota)}${quotaText ? `<small>${esc(quotaText)}</small>` : ""}</div>
       <p class="pr-muted">${esc(occupancyText(state, key))}</p>
+      ${renderSeatEvidence(state, key)}
       ${canEdit ? `<div class="pr-head-actions">
         ${isDefault ? "" : `<button class="pr-mini primary" data-pr-agent-switch="${esc(accountKeyId(key))}" type="button">切换默认</button>`}
         <button class="pr-mini" data-desktop-tab="contacts" type="button">改名/代理</button>
@@ -1667,6 +1653,7 @@ function renderAgentRegistry(state: ManagerSnapshot): string {
         ${isDefault ? `<span class="pr-tag">当前默认</span>` : ""}</div>
       <p class="pr-muted">${e.kind === "openai_api" ? `API · ${esc(e.baseUrl)} · ${esc(e.model)}` : `CLI · ${esc(e.command)} ${esc(e.args.join(" "))}`}${e.providerPreset ? ` · 预置 ${esc(e.providerPreset)}` : ""}</p>
       <p class="pr-muted">${esc(occupancyText(state, key))}</p>
+      ${renderSeatEvidence(state, key)}
       ${canEdit ? `<div class="pr-head-actions">
         ${isDefault ? "" : `<button class="pr-mini primary" data-pr-agent-switch="${esc(accountKeyId(key))}" type="button">切换默认</button>`}
         ${e.kind === "openai_api" ? `<button class="pr-mini" data-pr-agent-test="${esc(e.id)}" type="button">测试连接</button>` : `<span class="pr-muted">CLI 保存后在成员派活时验证</span>`}
@@ -1791,17 +1778,21 @@ function renderSystemPage(state: ManagerSnapshot): string {
 
 
 // ---------------- P7/P17-22 运营中心 ----------------
+import { renderBusiness, bindBusiness } from "./prism-business";
+
 function renderOps(state: ManagerSnapshot): string {
   const perms = teamPerms(state);
-  const tab = prismPage.opsTab === "team" && !perms.canAdmin ? "overview" : prismPage.opsTab;
-  const orders = (state.workOrders ?? []).filter(managedOrder);
+  if (perms.teamMode && !perms.session) return emptyBox("请先登录团队账号。");
+  const adminPages=["team","quota","accounts","system","agents"];
+  const tab = adminPages.includes(prismPage.opsTab) && !perms.canAdmin ? "overview" : prismPage.opsTab;
   const accounts = state.accounts;
-  const head = `${pageHead("运营中心", `${perms.canAdmin ? `<button class="pr-btn ghost" data-desktop-tab="contacts" type="button">成员与账号</button>` : ""}
-    <button class="pr-btn ghost" data-prism-brain="tools" type="button">已接入工具</button>
-    ${perms.canAdmin ? `<button class="pr-btn primary" data-prism-brain="gateway" type="button">网关与自配模型</button>` : ""}`)}
-    ${renderDecisions(state,"prism-ops")}
-    ${subTabs([["overview", "运营概览"], ["agents", "智能体账号"], ["quota", "额度成本"], ["accounts", "账号总览"], ["schedule", "分发排期"], ["receipt", "发布回执"], ["inbox", "互动收件箱"], ["review", "作品复盘"], ["topics", "选题与对标"], ["system", "系统"],
-      ...(perms.canAdmin ? [["team", "团队成员"] as [string, string]] : [])], tab, "prism-ops-tab")}`;
+  const connections: Array<[string,string]> = [["connections","工具"],["agents","智能体账号"],["quota","额度成本"],["accounts","账号总览"],["system","系统"]];
+  if (perms.canAdmin) connections.push(["team","团队成员"]);
+  else connections.splice(1);
+  const isConnection=connections.some(([id])=>tab===id);
+  const head = `${pageHead("运营中心", `<button class="pr-btn ghost" data-prism-ops-tab="${isConnection?"overview":"connections"}" type="button">${isConnection?"返回经营":"团队与连接"}</button>`)}
+    ${isConnection?"":renderDecisions(state,"prism-ops")}
+    ${subTabs(isConnection?connections:[["overview","门店经营"],["schedule","内容排期"],["receipt","发布回执"],["review","作品复盘"],["topics","选题与对标"],["inbox","团队消息"],["reviews","顾客评价"],["ads","投放"]],tab,"prism-ops-tab")}`;
   let body = "";
   if (tab === "team") {
     body = renderTeamMembers(state);
@@ -1811,27 +1802,11 @@ function renderOps(state: ManagerSnapshot): string {
     body = renderQuotaCost(state);
   } else if (tab === "system") {
     body = renderSystemPage(state);
-  } else if (tab === "overview") {
-    const done = orders.filter((o) => o.status === "done").length;
-    const stats: Array<[string, string, string]> = [
-      ["团队成员", String(effectivePrismMembers(state).length), "AI 成员"],
-      ["项目群聊", String(state.groupChats.length), "真实群聊"],
-      ["工单总数", String(orders.length), `已完成 ${done}`],
-      ["绑定账号", String(accounts.length), "多账号隔离"],
-    ];
-    body = `<div class="pr-stat-row">${stats.map(([l, v, s]) => `<div class="pr-stat"><small>${l}</small><b>${v}</b><span>${s}</span></div>`).join("")}</div>
-      <div class="pr-two-cols">
-        <section class="pr-card"><h3>账号额度</h3>
-          ${accounts.length ? accounts.slice(0, 6).map((a) => `<div class="pr-todo-row"><span class="pr-todo-title">${esc(a.alias)}</span>
-            ${quotaBar(prismQuota(a))}</div>`).join("")
-            : emptyBox("暂无绑定账号。", perms.canAdmin ? `<button class="pr-btn primary" data-desktop-tab="contacts" type="button">去添加账号</button>` : "")}
-          ${perms.canAdmin ? `<button class="pr-btn ghost" data-desktop-tab="pools" type="button">代理池</button>
-          <button class="pr-btn ghost" data-desktop-tab="contacts" type="button">智能切号与账号管理</button>` : ""}
-        </section>
-        <section class="pr-card"><h3>待跟进</h3>
-          ${openOrders(state).slice(0, 5).map((o) => `<div class="pr-todo-row"><span class="pr-tag">${esc(orderStatusLabels[o.status] ?? "状态待确认")}</span><span class="pr-todo-title">${esc(o.title || o.content.slice(0, 32))}</span><small>${relTime(o.updatedAtMs)}</small></div>`).join("") || emptyBox("暂无待跟进工单。")}
-        </section>
-      </div>
+  } else if (tab === "connections") {
+    body = `<div class="pr-head-actions"><button class="pr-btn ghost" data-prism-brain="tools" type="button">已接入工具</button>
+      ${perms.canAdmin?`<button class="pr-btn ghost" data-desktop-tab="contacts" type="button">成员与账号</button>
+      <button class="pr-btn ghost" data-desktop-tab="pools" type="button">代理池</button>
+      <button class="pr-btn ghost" data-prism-brain="gateway" type="button">网关与自配模型</button>`:""}</div>
       <h2 class="pr-h2">工具与网关</h2>
       <div class="pr-two-cols"><section class="pr-card"><h3>工具注册表</h3>${renderToolRegistryTab(state)}</section>
       ${perms.canAdmin ? `<section class="pr-card"><h3>网关上游（自配模型）</h3>${renderGatewayUpstreams(state)}</section>` : ""}</div>`;
@@ -1840,30 +1815,23 @@ function renderOps(state: ManagerSnapshot): string {
       ${accounts.length ? `<div class="pr-project-grid">${accounts.map((a) => `
         <div class="pr-card"><b>${esc(a.alias)}</b><p class="pr-muted">${esc(agentAccountTag(state, a))} · ${a.authState === "authenticated" ? "已登录" : a.authState === "logged_out" ? "未登录" : "登录状态待确认"}</p>
         <div class="pr-stat-inline"><span>额度</span><b>${esc(prismQuota(a).label)}</b></div>
-        <small>${esc(a.quotaText ?? "平台指标未接入，不显示示例数据")}</small></div>`).join("")}</div>`
+        <small>${esc(a.quotaText ?? "额度待核对")}</small>${renderSeatEvidence(state, a)}</div>`).join("")}</div>`
         : emptyBox("暂无账号。平台运营指标尚未接入，接入后按原周期展示。", perms.canAdmin ? `<button class="pr-btn primary" data-desktop-tab="contacts" type="button">管理账号</button>` : "")}
       <p class="pr-muted">小红书/抖音/视频号等平台账号数据未接入本应用，不编造粉丝与播放指标。</p>`;
-  } else if (tab === "schedule") {
-    const upcoming = openOrders(state).sort((a, b) => a.updatedAtMs - b.updatedAtMs);
-    body = `<div class="pr-two-cols"><section class="pr-card"><h3>发布顺序（工单排期）</h3>
-      ${upcoming.length ? upcoming.map((o) => `<div class="pr-todo-row"><small>${fmtDate(o.updatedAtMs)} ${fmtTime(o.updatedAtMs)}</small><span class="pr-todo-title">${esc(o.title || o.content.slice(0, 32))}</span><span class="pr-tag">${esc(orderStatusLabels[o.status] ?? "状态待确认")}</span></div>`).join("") : emptyBox("暂无排期工单。")}
-      </section><aside class="pr-card"><h3>人工发布包</h3><p class="pr-muted">平台自动发布未接入：请在对应平台手动发布，再回登记原帖链接。</p>
-      <button class="pr-btn ghost full" data-desktop-tab="prism-calendar" type="button">运营日历</button></aside></div>`;
-  } else if (tab === "receipt") {
-    const done = orders.filter((o) => o.status === "done");
-    body = `<h2 class="pr-h2">核对发布记录</h2>${done.length ? `<div class="pr-card-list">${done.map((o) => `<div class="pr-card"><b>${esc(o.title || o.content.slice(0, 40))}</b><p>${esc(o.content.slice(0, 100))}</p><small>完成 ${fmtDate(o.updatedAtMs)} ${fmtTime(o.updatedAtMs)} · 原帖编号待人工登记</small></div>`).join("")}</div>`
-      : emptyBox("暂无已完成发布记录。原帖核验需人工登记，不自动抓取平台数据。")}`;
+  } else if (["overview","schedule","receipt","review"].includes(tab)) {
+    body=renderBusiness(state,tab);
+  } else if (tab==="reviews") {
+    body=emptyBox("顾客评价与私信未接入。请按门店和平台到原后台核对评价时间、回复状态及模板来源。");
+  } else if (tab==="ads") {
+    body=emptyBox("投放后台未接入。请在原平台核对门店、实际投放账号和周期。本机日报不读取财务数据。");
   } else if (tab === "inbox") {
-    const msgs = sortedGroups(state).flatMap((g) => g.messages.slice(-2).map((m) => ({ g, m }))).slice(0, 8);
-    body = `<div class="pr-two-cols"><section class="pr-card"><h3>待处理消息</h3>
+    const msgs = sortedGroups(state).filter(g=>perms.canAdmin||perms.session?.projectIds.includes(g.id)).flatMap(g=>g.messages.slice(-8).map(m=>({g,m}))).sort((a,b)=>b.m.createdAtMs-a.m.createdAtMs).slice(0,8);
+    body = `<div class="pr-two-cols"><section class="pr-card"><h3>最近团队消息</h3>
       ${msgs.length ? msgs.map(({ g, m }) => `<button class="pr-activity-row" data-prism-open-group="${esc(g.id)}" type="button">${avatar(m.senderName || "主", "sm")}<span class="pr-activity-text"><b>${esc(m.senderName || "主理人")}</b> ${esc(m.content.slice(0, 40))}<br><small>${esc(g.name)} · ${relTime(m.createdAtMs)}</small></span></button>`).join("") : emptyBox("暂无消息。平台评论/私信未接入。")}
-      </section><aside class="pr-card"><h3>说明</h3><p class="pr-muted">这里汇总团队群聊最新消息；小红书/抖音评论与私信尚未接入，不显示示例评论。</p></aside></div>`;
-  } else if (tab === "review") {
-    body = emptyBox("作品复盘数据（浏览/收藏/评论）尚未接入平台后台，不显示示例指标。接入后按原帖导出记录展示。")
-      + `<div class="pr-stat-row">${["笔记浏览", "收藏", "评论", "主页访问", "有效咨询"].map((l) => `<div class="pr-stat"><small>${l}</small><b>—</b><span>待接入</span></div>`).join("")}</div>`;
+      </section><aside class="pr-card"><h3>说明</h3><p class="pr-muted">这里只列出团队群聊中的消息。</p></aside></div>`;
   } else if (tab === "topics") {
-    const notes = state.notes ?? [];
-    body = `<h2 class="pr-h2">选题库</h2>${notes.length ? `<div class="pr-card-list">${notes.map((n) => `<div class="pr-card"><b>${esc(n.title || "未命名选题")}</b><p>${esc(n.content.slice(0, 100))}</p>${perms.canWrite ? `<button class="pr-mini primary" data-desktop-tab="prism-home" type="button">交团队起稿</button>` : ""}</div>`).join("")}</div>`
+    const notes = perms.canAdmin ? state.notes ?? [] : [];
+    body = `<h2 class="pr-h2">选题库</h2>${notes.length ? `<div class="pr-card-list">${notes.map((n) => `<div class="pr-card"><b>${esc(n.title || "未命名选题")}</b><p>${esc(n.content.slice(0, 100))}</p><details><summary>查看原笔记</summary><p class="pr-body-text">${esc(n.content)}</p></details></div>`).join("")}</div>`
       : emptyBox("选题库暂无笔记。来自原作、搜索和评论的选题先记到笔记本。", `<button class="pr-btn primary" data-desktop-tab="notes" type="button">打开笔记本</button>`)}`;
   } else {
     body = emptyBox("该运营子页不存在，已回到运营概览。", `<button class="pr-btn primary" data-prism-ops-tab="overview" type="button">运营概览</button>`);
@@ -1874,15 +1842,16 @@ function renderOps(state: ManagerSnapshot): string {
 // ---------------- P9 营销策划 ----------------
 function renderMarketing(state: ManagerSnapshot): string {
   const perms = teamPerms(state);
+  if (perms.teamMode && !perms.session) return emptyBox("请先登录团队账号。");
   const tpl = effectiveTeamTemplates(state).find((t) => t.name === "内容与增长");
-  const g = tpl ? groupForTemplate(state, tpl) : undefined;
-  const orders = (state.workOrders ?? []).filter((o) => managedOrder(o) && (!g || o.groupId === g.id)).slice(0, 5);
+  const candidate = tpl ? groupForTemplate(state, tpl) : undefined;
+  const g = candidate && (perms.canAdmin||perms.session?.projectIds.includes(candidate.id)) ? candidate : undefined;
+  const orders = g ? (state.workOrders ?? []).filter(o=>managedOrder(o)&&o.groupId===g.id).slice(0,5) : [];
   const tab = prismPage.marketingTab;
-  const channelRows = [["小红书", "图文笔记与收藏", memberForPosition(state, "xhs")?.name ?? "阿禾"], ["抖音", "短视频与主页访问", memberForPosition(state, "film")?.name ?? "江屿"], ["老客社群", "试吃/活动邀约", memberForPosition(state, "growth")?.name ?? "陆遥"]]
+  const channelRows = [["小红书", "图文笔记与收藏", memberForPosition(state, "xhs")?.name ?? "待分配"], ["抖音", "短视频与主页访问", memberForPosition(state, "film")?.name ?? "待分配"], ["老客社群", "试吃/活动邀约", memberForPosition(state, "growth")?.name ?? "待分配"]]
     .map(([c, d, who]) => `
           <div class="pr-todo-row"><span class="pr-tag">${esc(c)}</span><span class="pr-todo-title">${esc(d)}</span>${avatar(who, "sm")}<small>${esc(who)}</small></div>`).join("");
   const orderRows = orders.length ? orders.map((o) => `<div class="pr-todo-row"><span class="pr-tag">${esc(orderStatusLabels[o.status] ?? "状态待确认")}</span><span class="pr-todo-title">${esc(o.title || o.content.slice(0, 32))}</span><small>${relTime(o.updatedAtMs)}</small></div>`).join("") : emptyBox("暂无营销工单，去工作台派活。");
-  const notes = state.notes ?? [];
   let body = "";
   if (tab === "audience") {
     body = `<section class="pr-card"><h3>受众洞察</h3>
@@ -1891,30 +1860,15 @@ function renderMarketing(state: ManagerSnapshot): string {
   } else if (tab === "channels") {
     body = `<section class="pr-card"><h3>渠道计划</h3>${channelRows}
       <p class="pr-muted">渠道指标未接入平台后台，不显示示例数据。</p></section>`;
-  } else if (tab === "assets") {
-    body = `<h2 class="pr-h2">内容资产（素材笔记）</h2>
-      ${notes.length ? `<div class="pr-card-list">${notes.slice(0, 6).map((n) => `<div class="pr-card"><b>${esc(n.title || "未命名笔记")}</b><p>${esc(n.content.slice(0, 100))}</p><small>${relTime(n.updatedAtMs)}</small></div>`).join("")}</div>`
-        : emptyBox("暂无内容资产笔记。", `<button class="pr-btn primary" data-desktop-tab="notes" type="button">打开笔记本</button>`)}`;
-  } else if (tab === "review") {
-    const done = (state.workOrders ?? []).filter((o) => (!g || o.groupId === g.id) && o.status === "done");
-    body = `<section class="pr-card"><h3>效果复盘</h3>
-      <p class="pr-muted">平台效果数据（浏览/收藏/转化）未接入，不显示示例指标；已完成营销工单 ${done.length} 项。</p>
-      ${done.length ? done.slice(0, 5).map((o) => `<div class="pr-todo-row"><span class="pr-tag">已完成</span><span class="pr-todo-title">${esc(o.title || o.content.slice(0, 32))}</span><small>${relTime(o.updatedAtMs)}</small></div>`).join("") : emptyBox("暂无已完成营销工单。")}</section>`;
+  } else if (tab === "assets" || tab === "review") {
+    body=renderBusiness(state,tab);
   } else {
-    body = `<div class="pr-marketing-hero"><div><small>内容与增长 · 方案概览</small>
-      <h2>把方案交给团队，一起推进。</h2>
-      <p>核心人群与推广周期在群聊方案中确认后，这里汇总渠道分工与内容资产。</p>
-      ${g ? `<button class="pr-btn primary" data-prism-open-group="${esc(g.id)}" type="button">进入内容与增长群</button>` : ""}</div>
-      <div class="pr-marketing-cover"></div></div>
-    <div class="pr-two-cols">
-      <section class="pr-card"><h3>渠道分工</h3>${channelRows}
-        <p class="pr-muted">渠道指标未接入平台后台，不显示示例数据。</p></section>
-      <section class="pr-card"><h3>方案工单</h3>${orderRows}</section>
-    </div>`;
+    body=renderBusiness(state,"plan")+ `<div class="pr-two-cols"><section class="pr-card"><h3>渠道分工</h3>${channelRows}</section>
+      <section class="pr-card"><h3>内容与增长群工单</h3>${orderRows}</section></div>`;
   }
   return `<div class="pr-page">
-    ${pageHead("营销策划", `${g ? `<button class="pr-btn ghost" data-prism-open-group="${esc(g.id)}" type="button">编辑方案（群聊）</button>` : tpl && perms.canWrite ? `<button class="pr-btn ghost" data-prism-tpl-create="${esc(tpl.id)}" type="button">一键建内容与增长群</button>` : ""}
-      ${perms.canWrite ? `<button class="pr-btn primary" data-desktop-tab="prism-creative" type="button">创作笔记</button>` : ""}`)}
+    ${pageHead("营销策划", `${g ? `<button class="pr-btn ghost" data-prism-open-group="${esc(g.id)}" type="button">打开内容与增长群</button>` : tpl && perms.canWrite ? `<button class="pr-btn ghost" data-prism-tpl-create="${esc(tpl.id)}" type="button">一键建内容与增长群</button>` : ""}
+      ${perms.canWrite ? `<button class="pr-btn primary" data-desktop-tab="prism-creative" type="button">创作空间</button>` : ""}`)}
     ${renderDecisions(state,"prism-marketing")}
     ${subTabs([["plan", "方案概览"], ["audience", "受众洞察"], ["channels", "渠道计划"], ["assets", "内容资产"], ["review", "效果复盘"]], tab, "prism-marketing-tab")}
     ${body}
@@ -1924,13 +1878,14 @@ function renderMarketing(state: ManagerSnapshot): string {
 // ---------------- P11/P10 创作空间（剪辑走 MCP/CLI，无内置剪辑页） ----------------
 function renderCreative(state: ManagerSnapshot): string {
   const perms = teamPerms(state);
+  if (perms.teamMode && !perms.session) return emptyBox("请先登录团队账号。");
   const view = prismPage.creativeView;
   if (view === "share") {
     if (!perms.canWrite) {
       return `<div class="pr-page">${pageHead("分享到群聊", `<button class="pr-btn ghost" data-prism-creative-view="entry" type="button">返回创作空间</button>`)}
         ${emptyBox("只读账号仅可浏览，不能分享到群聊。")}</div>`;
     }
-    const groups = sortedGroups(state);
+    const groups = sortedGroups(state).filter(g=>perms.canAdmin||perms.session?.projectIds.includes(g.id));
     if (!groups.some(g => g.id === shareGroup)) {
       if (shareGroup) delete uploads.share;
       shareGroup = groups[0]?.id ?? "";
@@ -1948,11 +1903,11 @@ function renderCreative(state: ManagerSnapshot): string {
       </section></div>`;
   }
   if (view === "note") {
-    const notes = state.notes ?? [];
+    const notes = perms.canAdmin ? state.notes ?? [] : [];
     const note = notes.find((n) => n.id === prismPage.selectedNoteId) ?? notes[0];
     return `<div class="pr-page">
       ${pageHead("图文笔记", `<button class="pr-btn ghost" data-prism-creative-view="entry" type="button">返回创作空间</button>
-        ${perms.canWrite ? `<button class="pr-btn primary" data-prism-creative-view="share" type="button">分享私稿</button>` : ""}`)}
+        ${perms.canWrite ? `<button class="pr-btn primary" data-prism-creative-view="share" type="button">另写群聊消息</button>` : ""}`)}
       <div class="pr-two-cols pr-editor-cols">
         <section class="pr-card">
           ${note ? `<h2>${esc(note.title || "未命名笔记")}</h2><p class="pr-body-text">${esc(note.content)}</p>
@@ -1967,20 +1922,21 @@ function renderCreative(state: ManagerSnapshot): string {
       </div>
     </div>`;
   }
-  // 剪辑不做内置页：剪映 MCP / 即梦 CLI / LibTV 经工具注册表接入。
-  const entries: Array<[string, string, string]> = [
-    [`data-prism-creative-view="note"`, "图文笔记", "编排图片和正文，预览手机效果（脚本/分镜/视觉稿先记为笔记）"],
-    [`data-prism-brain="tools"`, "创作工具", "在工具注册表中测试或编辑剪映、即梦和 LibTV"],
-    [`data-prism-brain="tools"`, "动效演示", "用已接入的工具生成转场与演示片段"],
+  if (view==="versions") return `<div class="pr-page">${pageHead("内容版本",'<button class="pr-btn ghost" data-prism-creative-view="entry" type="button">返回创作空间</button>')}${renderBusiness(state,"assets")}</div>`;
+  const entries: Array<[string, string, string, string]> = [
+    [`data-prism-creative-view="versions"`, "脚本、分镜与素材", "保存版本、对照上版、核对文件摘要", I.folder],
+    [`data-prism-creative-view="note"`, "图文笔记", "查看笔记正文与手机文字预览", I.compose],
+    [`data-desktop-tab="prism-marketing" data-biz-target="plan"`, "营销策划", "在方案概览锁定版本，安排发布与复盘", I.mega],
   ];
-  const notes = state.notes ?? [];
+  if (perms.canAdmin) entries.push([`data-prism-brain="tools"`, "工具设置", "核对剪辑和生图工具连接", I.sliders]);
+  const notes = perms.canAdmin ? state.notes ?? [] : [];
   const shownEntries = entries; // 工具入口全员可见，条目按岗位过滤、编辑限管理员
   return `<div class="pr-page">
-    ${pageHead("创作空间", `<span class="pr-muted">新建内容默认仅自己可见</span>`)}
+    ${pageHead("创作空间", `<span class="pr-muted">内容版本仅保存在本机</span>`)}
     ${renderDecisions(state,"prism-creative")}
-    <div class="pr-creative-grid">${shownEntries.map(([v, t, d]) => `
+    <div class="pr-creative-grid">${shownEntries.map(([v, t, d, symbol]) => `
       <button class="pr-creative-entry" ${v} type="button">
-        <span class="pr-entry-icon">${I.pen}</span><span><b>${t}</b><small>${d}</small></span>${I.chev}</button>`).join("")}</div>
+        <span class="pr-entry-icon" aria-hidden="true">${symbol}</span><span><b>${t}</b><small>${d}</small></span>${I.chev}</button>`).join("")}</div>
     <div class="pr-section-head"><h2>最近编辑</h2><span class="pr-spacer"></span>
       <button class="pr-link" data-desktop-tab="notes" type="button">全部笔记 ${I.chev}</button></div>
     ${notes.length ? `<div class="pr-project-grid">${notes.slice(0, 3).map((n) => `
@@ -2119,6 +2075,7 @@ export function renderPrismPage(state: ManagerSnapshot, tab: string): string {
     </div>`;
   }
   state = businessView(state);
+  if (tab!=="prism-tasks") state=workingView(state);
   switch (tab) {
     case "prism-projects": return renderProjects(state);
     case "prism-tasks": return renderTasks(state);
@@ -2204,8 +2161,14 @@ export interface PrismNotification {
   groupId?: string;
   tsMs: number;
 }
+function snoozed(state: ManagerSnapshot, now:number):Map<string, number> {
+  try {
+    const saved = JSON.parse(localStorage.getItem(notifySeenKey(state)+":later") || "[]");
+    return new Map<string,number>(saved.filter(([id,until]:[string,number])=>typeof id==="string" && Number.isFinite(until) && until>now));
+  } catch {return new Map()}
+}
 export function prismNotifications(state: ManagerSnapshot): PrismNotification[] {
-  state = businessView(state);
+  state = workingView(businessView(state));
   const out: PrismNotification[] = [];
   const now = Date.now();
   if (teamPerms(state).canAdmin) {
@@ -2247,7 +2210,8 @@ export function prismNotifications(state: ManagerSnapshot): PrismNotification[] 
       out.push({ id: `cal:${ev.id}:${ev.startAtMs}`, kind: "calendar", title: "日程提醒", body: `${ev.title} · ${fmtTime(ev.startAtMs)}`, tsMs: ev.startAtMs });
     }
   }
-  return out.sort((a,b) => Number(b.kind==="decision") - Number(a.kind==="decision") || b.tsMs-a.tsMs).slice(0,30);
+  const muted = snoozed(state,now);
+  return out.filter(n=>!muted.has(n.id)).sort((a,b) => Number(b.kind==="decision") - Number(a.kind==="decision") || b.tsMs-a.tsMs).slice(0,30);
 }
 export function prismNotificationCount(state: ManagerSnapshot): number {
   if (!notifyPrefs().inApp) return 0;
@@ -2648,15 +2612,28 @@ function showNotificationPanel(ctx: PrismUiCtx): void {
     <label class="pr-check-row"><input type="checkbox" data-pr-notify-inapp="1" ${prefs.inApp ? "checked" : ""} /><span>应用内通知（角标）</span></label>
     <label class="pr-check-row"><input type="checkbox" data-pr-notify-system="1" ${prefs.system ? "checked" : ""} /><span>系统通知（新事件推送，去重）</span></label>
     ${items.length ? items.map((n) => `
-      <button class="pr-notify-item" data-pr-notify-go="${esc(n.groupId ?? "")}" data-pr-notify-kind="${esc(n.kind)}" type="button">
+      <div class="p2-reminder"><button class="pr-notify-item" data-pr-notify-go="${esc(n.groupId ?? "")}" data-pr-notify-kind="${esc(n.kind)}" type="button">
         <span class="pr-tag">${esc(n.title)}</span><span class="pr-notify-body">${esc(n.body)}</span>
-        <small>${relTime(n.tsMs)}</small></button>`).join("")
+        <small>${relTime(n.tsMs)}</small></button>
+      <button type="button" class="pr-link" data-p2-later="${esc(n.id)}">一小时后提醒</button></div>`).join("")
       : `<p class="pr-muted">暂无通知。</p>`}`;
   document.body.appendChild(el);
   ctx.syncOverlay();
   try {
     localStorage.setItem(notifySeenKey(state), JSON.stringify(items.map((n) => n.id)));
   } catch { /* ignore */ }
+  el.querySelectorAll<HTMLButtonElement>("[data-p2-later]").forEach(b=>b.onclick=()=>{
+    const active=ctx.getState();
+    if(!active || prismOwnerKey(active)!==prismOwnerKey(state))return closeFloatingPanel(ctx);
+    const id=b.dataset.p2Later!, now=Date.now(), muted=snoozed(state,now);
+    muted.set(id,now+3600000);
+    try {
+      localStorage.setItem(notifySeenKey(state),JSON.stringify(items.map(n=>n.id).filter(i=>!muted.has(i))));
+      localStorage.setItem(notifySeenKey(state)+":later",JSON.stringify([...muted]));
+    } catch { b.textContent="暂存失败"; return }
+    b.closest(".p2-reminder")?.remove();
+    if(!el.querySelector(".p2-reminder"))closeFloatingPanel(ctx);
+  });
   el.querySelector("[data-pr-notify-close]")?.addEventListener("click", () => closeFloatingPanel(ctx));
   const savePrefs = () => {
     const next = {
@@ -2688,6 +2665,8 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
   bindGlobalPrismListeners(ctx);
   const stateAtBind = ctx.getState();
   if (stateAtBind) {
+    bindPortfolio(ctx,businessView(stateAtBind));
+    bindFocus(ctx,prismPage);
     currentExitCheck(stateAtBind);
     document.querySelectorAll<HTMLButtonElement>("[data-pr-check-exits]").forEach(button => {
       button.onclick = () => { void checkAccountExits(ctx); };
@@ -3022,6 +3001,13 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
       });
     });
   };
+  bindBusiness(ctx);
+  document.querySelectorAll<HTMLButtonElement>("[data-biz-target]").forEach(el=>el.addEventListener("click",()=>{
+    if (el.dataset.bizTarget==="plan") prismPage.marketingTab="plan";
+    if (el.dataset.bizTarget==="receipt") prismPage.opsTab="receipt";
+  },true));
+  document.querySelectorAll<HTMLElement>(".pr-subtab.active:is([data-prism-ops-tab],[data-prism-marketing-tab])")
+    .forEach(el=>el.setAttribute("aria-current","page"));
   subtab("prism-ops-tab", (v) => { prismPage.opsTab = v; });
   subtab("prism-project-tab", (v) => { prismPage.projectTab = v; });
   subtab("prism-knowledge-tab", (v) => { prismPage.knowledgeTab = v; prismPage.knowledgeDetailId = ""; if (v !== "methods" && v !== "all") prismPage.knowledgeRole = ""; });
@@ -3107,6 +3093,7 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
   document.querySelectorAll<HTMLButtonElement>("[data-prism-cal]").forEach((el) => {
     el.addEventListener("click", () => {
       const v = Number(el.dataset.prismCal ?? "0");
+      prismPage.calendarDay = 0;
       prismPage.calendarOffset = v === 0 ? 0 : prismPage.calendarOffset + v;
       ctx.rerender();
     });

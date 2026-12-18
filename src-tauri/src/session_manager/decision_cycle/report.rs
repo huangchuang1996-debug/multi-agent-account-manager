@@ -101,6 +101,13 @@ impl SessionManager {
         true,
       );
       body += &paragraph(&r.brief.title, 36, "1C2752", true);
+      let evidence = match c.evidence {
+        Evidence::SampleChecked => "独立样例已复算，仅供验收",
+        Evidence::OperatorChecked => "原拍板人已确认核对原始凭证",
+        Evidence::Reported => "成员自述，未经原始凭证核实",
+      };
+      body += &paragraph(&format!("{evidence} · {} · 观察 {} 小时", c.plan.metric, c.plan.hours),
+        20, "216B71", true);
       let mut section = |title: &str, content: &str| {
         body += &paragraph(title, 24, "424EC0", true);
         body += &paragraph(content, 21, "27354E", false);

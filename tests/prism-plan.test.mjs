@@ -1,7 +1,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {build} from "esbuild";
-const bundle = await build({stdin:{contents:'export * from "./src/prism-plan"; export * from "./src/prism-ui";',resolveDir:process.cwd()},bundle:true,write:false,platform:"node",format:"esm"});
+const bundle = await build({stdin:{contents:'export {tracking} from "./src/prism-cycle"; export * from "./src/prism-plan"; export * from "./src/prism-ui";',resolveDir:process.cwd()},bundle:true,write:false,platform:"node",format:"esm"});
 const p = await import("data:text/javascript;base64,"+Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
 globalThis.window = {innerHeight:800,addEventListener(){}};
 globalThis.localStorage = {getItem:()=>null,setItem(){},removeItem(){}};
@@ -117,10 +117,30 @@ test("adoption requires a scoped route and submits once through the decision com
     plan:{groupId:"a",executor:key,reviewer:key,metric:"核销率",hours:24,analysisOnly:false,baseline:""}}]]);
   const r=s.decisions[0];
   r.history=[{result:"adopt",atMs:ms(17),note:"",by:"主理人"}];
-  r.cycle={plan:calls[0][1].plan,phase:"observing",executorLabel:"运营",reviewerLabel:"研究",receipt:"<报告>",dueMs:ms(18),updatedMs:ms(17)};
+  r.cycle={plan:calls[0][1].plan,phase:"observing",executorLabel:"运营",reviewerLabel:"研究",receipt:"<报告>",dueMs:Date.now()+86400000,updatedMs:ms(17)};
   s.workOrders.push({id:"cycle-ask",workflowMode:"decision",groupId:"a",schedule:{startAtMs:ms(17),dueAtMs:ms(18)},title:"观察",status:"in_progress",content:""});
   const html=p.renderPrismPage(s,"prism-home");
-  assert.ok(html.includes("执行跟踪") && html.includes("观察效果") && html.includes("&lt;报告&gt;") && html.includes("现在复盘"));
+  assert.ok(html.includes("执行跟踪") && html.includes("观察效果") && html.includes("&lt;报告&gt;") && html.includes("成员自述 · 待核实"));
+  assert.doesNotMatch(html,/data-cycle-action="review"|现在复盘/);
+  r.cycle.dueMs=Date.now()-60000;
+  const due=p.renderPrismPage(s,"prism-home");
+  assert.match(due,/data-cycle-action="review"/);
+  assert.match(due,/发起到期复盘/);
+  Object.assign(r.cycle,{phase:"needs_evidence",review:"来源：<报表>",events:[
+    {atMs:ms(17),action:"恢复原回执，未重发",replyId:"<r>",phase:"needs_evidence",problem:""}
+  ]});
+  const pending=p.renderPrismPage(s,"prism-home");
+  assert.match(pending,/data-cycle-action="confirm"/);
+  assert.match(pending,/来源：&lt;报表&gt;/);
+  assert.match(pending,/恢复原回执，未重发/);
+  assert.match(pending,/回执编号 &lt;r&gt;/);
+  assert.doesNotMatch(pending,/data-cycle-export|data-cycle-action="verify"/);
+  Object.assign(r.cycle,{phase:"reviewed",evidence:"operator_checked"});
+  const done=p.tracking(s,s.decisions,true,true);
+  assert.match(done,/原拍板人已核实/);
+  assert.match(done,/data-cycle-export/);
+  assert.doesNotMatch(done,/data-cycle-action="confirm"/);
+  Object.assign(r.cycle,{phase:"observing",review:"",evidence:"reported",dueMs:Date.now()+86400000});
   assert.equal(p.planRows(s,ms(17)).find(r=>r.id==="cycle-ask").owner,"运营");
   assert.ok(!p.prismNotifications(s).some(n=>n.id.includes("cycle-ask")));
   assert.ok(!html.includes('data-pr-wo-edit="cycle-ask"'));
@@ -158,4 +178,34 @@ test("独立验收单独建群，只有采纳后才按岗位发出一次只读�
   await Promise.all([btn.onclick(),btn.onclick()]);
   assert.equal(calls.length,2);
   assert.deepEqual(calls[1][1].plan,{groupId:"a",executor:pair[0],reviewer:pair[1],metric:"收藏率",baseline:"2.50%",hours:0,analysisOnly:true});
+});
+
+test("read-only grants count distinct manual adoptions and keep receipt completion separate from attestation",()=>{
+  const s=decisionState();
+  const make=(id,automatic=false)=>({...s.decisions[0],id,sourceId:"source-"+id,
+    history:[{result:"adopt",atMs:ms(16),note:"",by:"主理人"}],
+    cycle:{plan:{groupId:"a",metric:"转化率",hours:24,analysisOnly:true},automatic,
+      phase:"reviewed",executorLabel:"运营",reviewerLabel:"研究",receipt:"报表",review:"实测：3%",
+      dueMs:ms(17),updatedMs:ms(17),grantMs:0,reviewId:"review-"+id}});
+  const rows=[make("a"),make("b",true)];
+  const view=()=>p.tracking(s,rows,true,true);
+  assert.doesNotMatch(view(),/data-cycle-action="grant"/);
+  rows[1].cycle.automatic=false;
+  rows[1].sourceId=rows[0].sourceId;
+  assert.doesNotMatch(view(),/data-cycle-action="grant"/);
+  rows[1].sourceId="source-b";
+  assert.match(view(),/data-cycle-action="grant"/);
+  rows[0].cycle.grantMs=ms(17);
+  assert.match(view(),/data-cycle-action="revoke"/);
+  assert.doesNotMatch(view(),/免审规则暂停|原拍板人已核实|data-cycle-action="confirm"/);
+  const auto=make("c",true);
+  Object.assign(auto.cycle,{evidence:"reported",events:[
+    {atMs:ms(17),action:"发起复盘",replyId:"review-c",phase:"reviewing",problem:""}
+  ]});
+  rows.push(auto);
+  const html=view();
+  assert.match(html,/已收到复盘/);
+  assert.match(html,/成员自述 · 待核实/);
+  assert.match(html,/data-cycle-action="confirm" data-cycle-id="c"/);
+  assert.doesNotMatch(html,/data-cycle-action="review"|原拍板人已核实/);
 });

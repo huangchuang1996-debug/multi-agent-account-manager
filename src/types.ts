@@ -1091,6 +1091,8 @@ export interface DecisionPlan {
   analysisOnly: boolean;
 }
 export interface DecisionCycle {
+  events?: {atMs:number; action:string; replyId:string; phase:DecisionCycle["phase"]; problem:string}[];
+  evidence?: "reported" | "sample_checked" | "operator_checked";
   plan: DecisionPlan;
   actor: string;
   executorLabel: string;

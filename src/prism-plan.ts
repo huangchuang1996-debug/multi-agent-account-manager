@@ -1,3 +1,4 @@
+import { administrativeOrder, projectIndex } from "./prism-portfolio";
 import type { HomeTodo, ManagerSnapshot, TaskSchedule, WorkOrder, WorkOrderStatus } from "./types";
 import { effectiveHomeTodos, effectiveProjectCardPrefs, prismEsc as esc, teamPositionName } from "./prism-team";
 
@@ -7,6 +8,11 @@ export function chatHasAssignment(text: string): boolean {
   const body = text.trim();
   if (!body || /^PRISM-(CHECK\b|\d{4}-(?:M\d+|Dot)\b)/i.test(body)) return false;
   const brief = body.replace(/@[^\s，。]+\s*/g,"").trim();
+  // Questions and stop instructions must not become inferred assignments.
+  if (/^(?:请|麻烦|现在|这项任务|这个任务|先)*(?:先别|别|不要|不用|禁止|暂不|暂停|暂缓|取消|停止|等我确认|未经确认)/.test(brief)) return false;
+  if (/(?:等我确认|未经确认|先别|不要|不用|禁止|暂不|暂停|暂缓|取消|停止)/.test(brief.split(/[，。；,;]/,1)[0])) return false;
+  if (/^(?:这个|这份|那个|请问|想问|请解释|为什么|怎么|如何|能否|是否|需要|可以).*(?:为什么|怎么|吗|[?？]$)/.test(brief)) return false;
+  if (/^(?:请|帮我|麻烦)*(?:查询|查一下|核对|查看|查查|调取|拉取).+/.test(brief)) return true;
   if (/^(?:你好|在吗|谢谢|收到|进度如何|完成了吗|做完了吗|任务怎么样了|任务完成了吗|进展如何|可以发布了吗|什么时候完成)[?？!！。]*$/.test(brief)) return false;
   if (/^(?:请)?(?:只回复|只回答|直接回答)|(?:只回复|只回答).{0,35}\d+\s*(?:加|乘|减|除|[+*×÷-])/.test(body)
     && !/交付|排期|创建任务|派单/.test(body)) return false;
@@ -15,6 +21,7 @@ export function chatHasAssignment(text: string): boolean {
 
 export function managedOrder(o: WorkOrder) {
   if (o.schedule || o.position || o.orderType) return true;
+  if (administrativeOrder(o)) return false;
   // Legacy installation and upload probes were sometimes marked complete.
   // Only the known probe envelopes are excluded, never arbitrary QA work.
   if (/^PRISM-(?:CHECK\b|\d{4}-(?:M\d+|Dot)\b)/i.test(o.content.trim()) ||
@@ -54,24 +61,29 @@ export const statusName: Record<WorkOrderStatus,string> = {
   pending: "未开始", in_progress: "进行中", paused: "已暂停", done: "已完成", failed: "失败",
 };
 export type PlanRow = TaskSchedule & {
-  id: string; title: string; project: string; projectName: string; owner: string;
+  prerequisite?: string; id: string; title: string; project: string; projectName: string; owner: string;
   status: WorkOrderStatus; updated: number; manual: boolean; overdue: boolean;
 };
 
 export function planRows(state: ManagerSnapshot, now: number): PlanRow[] {
   const names = effectiveProjectCardPrefs(state).customNames;
   const groups = new Map(state.groupChats.map(g => [g.id, names[g.id] || g.name]));
+  const {byOrder,dependencies}=projectIndex(state);
+  const orderMap=new Map((state.workOrders??[]).map(o=>[o.id,o]));
   function row(t: WorkOrder | HomeTodo): PlanRow {
     const manual = "done" in t;
     const schedule = manual ? t : t.schedule;
     const dueAtMs = schedule?.dueAtMs || 0;
     const status = manual ? (t.done ? "done" : "pending") : t.status;
     const cycle = !manual && t.workflowMode==="decision" ? state.decisions?.find(r=>"cycle-"+r.id===t.id)?.cycle : undefined;
+    const project = manual ? undefined : byOrder.get(t.id);
+    const before=orderMap.get(dependencies.get(t.id)??"");
+    const prerequisite=project && before && byOrder.get(before.id)?.id===project.id && before.status!=="done" ? before.title || before.content.slice(0,36) : undefined;
     const pid = manual ? t.positionId : t.position;
     return {
       id: t.id, title: t.title || (manual ? "" : t.content.slice(0,60)), manual, status,
-      project: manual ? "personal" : t.groupId ? "g:"+t.groupId : "direct",
-      projectName: manual ? (state.settings.teamModeEnabled ? "工作台待办" : "个人待办") : t.groupId ? groups.get(t.groupId) || "原项目" : "单聊任务",
+      prerequisite, project: project ? "p:"+project.id : manual ? "personal" : t.groupId ? "g:"+t.groupId : "direct",
+      projectName: project ? project.title : manual ? (state.settings.teamModeEnabled ? "工作台待办" : "个人待办") : t.groupId ? groups.get(t.groupId) || "原项目" : "单聊任务",
       owner: cycle ? (cycle.phase==="reviewing" ? cycle.reviewerLabel : cycle.executorLabel) : pid ? teamPositionName(state,pid) : manual ? (state.settings.teamModeEnabled ? "共享待办" : "本人") : "未分配",
       startAtMs: schedule?.startAtMs || 0, dueAtMs, priority: schedule?.priority ?? null,
       overdue: status !== "done" && !!dueAtMs && dueAtMs < now, updated: t.updatedAtMs,
@@ -85,6 +97,7 @@ export function filterRows(rows: PlanRow[], f: PlanFilters) {
     && (!f.owner || r.owner === f.owner) && (!f.priority || String(r.priority) === f.priority));
 }
 export function metricMatch(r: PlanRow, key: string) {
+  if (key === "open") return !r.manual && r.status !== "done";
   if (key === "late") return r.overdue;
   if (key === "unscheduled") return !r.startAtMs && !r.dueAtMs && r.status !== "done";
   return !key || key === r.status;
@@ -123,7 +136,7 @@ export function renderPlan(state: ManagerSnapshot, rows: PlanRow[], f: PlanFilte
     choices("owner","全部负责人",f.owner,[...new Set(rows.map(r => r.owner))].map(o => [o,o])) +
     choices("status","全部状态",f.status,Object.entries(statusName)) +
     choices("priority","优先级",f.priority,[["0","P0 · 紧急"],["1","P1 · 重要"],["2","P2 · 一般"],["null","未设置"]]);
-  const metrics = [["","全部任务"],["in_progress","进行中"],["done","已完成"],["unscheduled","待排期"],["late","已逾期"]];
+  const metrics = [["","全部任务"],["open","团队未完成"],["in_progress","进行中"],["done","已完成"],["unscheduled","待排期"],["late","已逾期"]];
   const bars = list.slice(0,f.limit).map((r,i) => {
     const span = rangeFor(r.startAtMs,r.dueAtMs,from,f.days);
     const edit = write && !r.id.startsWith("cycle-") ? `data-pr-${r.manual ? "todo" : "wo"}-edit="${esc(r.id)}"` : "disabled";
@@ -135,7 +148,7 @@ export function renderPlan(state: ManagerSnapshot, rows: PlanRow[], f: PlanFilte
         : `<button ${edit} ${attr} class="pp-bar ${!r.startAtMs || !r.dueAtMs ? "point" : ""} ${span.clippedLeft?"cut-l":""} ${span.clippedRight?"cut-r":""}" style="grid-column:${span.left+1}/span ${span.width}">${span.width >= 3 && f.days===7 ? span.label : ""}</button>`;
     return `${i===0 || list[i-1].project!==r.project ? `<div class="pp-group">${esc(r.projectName)}</div>` : ""}
       <div class="pp-line ${r.overdue?"late":r.status}">
-        <button class="pp-meta" ${edit} ${attr}><b>${esc(r.title)}</b>
+        <button class="pp-meta" ${edit} ${attr}><b>${esc(r.title)}</b>${r.prerequisite&&r.status!=="done"?`<small class="p2-wait">等待 · ${esc(r.prerequisite)}</small>`:""}
           <small>${r.priority !== null ? `<em>P${r.priority}</em> ` : ""}${esc(r.owner)}${span?" · "+span.label:""}</small>
           <span>${r.overdue ? "已逾期" : statusName[r.status]}</span>
         </button>

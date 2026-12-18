@@ -87,14 +87,14 @@ function repeats(records:DecisionRecord[],r:DecisionRecord){
   const signature=(a:DecisionRecord)=>JSON.stringify([a.groupId,a.sourceMember,a.submittedBy,a.brief.area,a.brief.title,a.brief.proposal,
     a.brief.impact,a.brief.question,a.cycle?.plan,a.cycle?.actor,a.cycle?.executorLabel,a.cycle?.reviewerLabel]);
   if(!r.groupId || !r.sourceId || !c.plan.analysisOnly || c.automatic || r.history.at(-1)?.note)return false;
-  const match=records.filter(a=>a.cycle?.phase==="reviewed" && a.sourceId && !a.cycle.automatic && !a.history.at(-1)?.note && signature(a)===signature(r));
-  return match.length>=2 && !match.some(a=>a.cycle!.grantMs>0) && match[0].id===r.id;
+  const match=records.filter(a=>a.cycle?.phase==="reviewed" && a.history.at(-1)?.result==="adopt" && a.sourceId && !a.cycle.automatic && !a.history.at(-1)?.note && signature(a)===signature(r));
+  return new Set(match.map(a=>a.sourceId)).size>=2 && !match.some(a=>a.cycle!.grantMs>0) && match[0].id===r.id;
 }
 
 export function tracking(state:ManagerSnapshot,items:DecisionRecord[],admin:boolean,expanded:boolean){
   const all=items.filter(r=>r.cycle).sort((a,b)=>b.cycle!.updatedMs-a.cycle!.updatedMs);
   if(!all.length)return `<div class="pd-head pc-head"><h2>执行跟踪</h2><span class="pr-count-badge">0</span></div>
-    <p class="pr-muted">采纳派单 → 核对交付 → 观察效果 → 复盘建议。两次同类只读任务经人工采纳并完成复盘后，可开启免申请。</p>`;
+    <p class="pr-muted">采纳派单 → 核对交付 → 观察效果 → 复盘建议。两次同类只读任务经人工采纳并收到复盘后，可开启免申请。</p>`;
   const active=all.filter(r=>!["reviewed","stopped"].includes(r.cycle!.phase));
   const rest=all.filter(r=>!active.includes(r));
   const rows=(expanded?[...active,...rest]:[...active,...rest.filter(r=>r.cycle!.grantMs || repeats(all,r)),...rest.slice(0,2)]);
@@ -105,19 +105,34 @@ export function tracking(state:ManagerSnapshot,items:DecisionRecord[],admin:bool
       const action=(a:string,label:string)=>`<button class="pr-btn ghost" data-cycle-action="${a}" data-cycle-id="${esc(r.id)}" data-stamp="${c.updatedMs}">${label}</button>`;
       const stalled=c.phase==="blocked"||c.phase==="needs_evidence";
       const next=items.find(n=>n.id===c.nextId);
+      const needsConfirmation=c.phase==="needs_evidence" && !!c.review && p.hours>0;
+      const events=c.events??[];
+      const mayConfirm=needsConfirmation || (c.phase==="reviewed" && p.analysisOnly && p.hours>0 &&
+        c.evidence==="reported" && !!c.review && events.some(e=>e.replyId===c.reviewId && e.phase==="reviewing"));
+      const evidence=c.evidence==="sample_checked"?"虚构样例已复算":
+        c.evidence==="operator_checked"?"原拍板人已核实":c.receipt?"成员自述 · 待核实":"";
+      const due=c.dueMs>0 && Date.now()>=c.dueMs;
+      const observation=p.hours&&c.dueMs?` · ${time(c.dueMs-p.hours*3600000)} 至 ${time(c.dueMs)}${due&&c.phase==="observing"?" · 已到期，等待调度":""}`:"";
+      const status=needsConfirmation?"待核实原始凭证":phases[c.phase];
+      const review=(c.review||"").replace(/^窗口[：:]\s*(\d{13})\s*\/\s*(\d{13})$/m,(_line,start:string,end:string)=>"统计窗口："+time(Number(start))+" 至 "+time(Number(end))).replace(/^取数时间[：:]\s*(\d{13})$/m,(_line,value:string)=>"取数时间："+new Date(Number(value)).toLocaleString("zh-CN"));
       const group=state.groupChats.find(g=>g.id===p.groupId);
-      return `<article class="pd-item pc-entry"><div class="pd-info"><span class="pr-tag">${phases[c.phase]}</span>
+      return `<article class="pd-item pc-entry"><div class="pd-info"><span class="pr-tag">${status}</span>
         ${esc(group?.name||"原项目")} · ${c.automatic?"按规则派单":"人工拍板"} · ${time(c.updatedMs)}${p.analysisOnly?" · 只读分析":""}</div>
         <h3>${esc(r.brief.title)}</h3>
-        <div class="pc-path">${esc(c.executorLabel)} 执行 <span>→</span> ${esc(p.metric)} · ${p.hours?"观察 "+p.hours+" 小时":"即时复盘"} <span>→</span> ${esc(c.reviewerLabel)} 复盘 ${c.dueMs&&c.phase==="observing"?" · "+time(c.dueMs)+" 到期":""}</div>
+        <div class="pc-path">${esc(c.executorLabel)} 执行 <span>→</span> ${esc(p.metric)} · ${p.hours?"观察 "+p.hours+" 小时":"即时复盘"} <span>→</span> ${esc(c.reviewerLabel)} 复盘 ${observation}</div>
         ${c.problem?`<p class="pc-warning">${esc(c.problem)}</p>`:""}
-        <details><summary>方案与交付凭证</summary><p>${esc(r.brief.proposal)}</p><p>${esc(c.receipt||"等待成员提交凭证")}</p></details>
-        ${c.review?`<p class="pc-review">${esc(c.review)}</p>`:""}
+        <details><summary>方案与交付凭证</summary><p>${esc(r.brief.proposal)}</p><p style="white-space:pre-line">${esc(c.receipt||"等待成员提交凭证")}</p></details>
+        ${evidence?`<p class="pr-muted">${evidence}</p>`:""}
+        ${review?`<p class="pc-review" style="white-space:pre-line">${esc(review)}</p>`:""}
+        ${events.length?`<details><summary>调度记录（${events.length}）</summary>${events.map(e=>
+          `<p style="overflow-wrap:anywhere">${time(e.atMs)} · ${esc(e.action)} · ${esc(phases[e.phase])}${e.problem?" · "+esc(e.problem):""}<br>回执编号 ${esc(e.replyId)}</p>`).join("")}</details>`:""}
         ${next?`<p>下一轮方案 · ${esc(next.brief.title)} · ${!next.history.length?"待拍板":"已记录"}</p>`:""}
         ${admin?`<div class="pd-actions">
           ${c.phase==="reviewed"?`<button class="pr-link" data-cycle-export="${esc(r.id)}">导出复盘报告</button>`:""}
           ${stalled&&p.hours>0?action(c.receipt?"review":"verify",c.receipt?"只读补查复盘":"只读核对凭证"):""}
-          ${c.phase==="observing"?action("review","现在复盘"):""}
+          ${mayConfirm?action("confirm","我已核实原始凭证和实测"):""}
+          ${c.phase==="observing"&&due?action("review","发起到期复盘"):""}
+          ${c.phase==="observing"&&!due?"<small>观察期结束后由运行中的桌面端发起复盘，需保持原拍板身份登录。</small>":""}
           ${active.includes(r)?action("stop","停止后续调度"):""}
           ${c.grantMs?action("revoke","撤销只读免审"):repeats(all,r)?action("grant","启用同类只读免审"):""}
           ${c.grantMs||repeats(all,r)?'<small>限同项目、提报人、方案、岗位和指标。仅匹配一小时内新提报，自动复盘后间隔 24 小时，不含投放、改价、发布。</small>':""}

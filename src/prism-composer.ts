@@ -40,7 +40,8 @@ export function bindDesktopComposers() {
     const panel = row.closest(".group-composer");
     const editor = row.querySelector<HTMLTextAreaElement>("textarea");
     const toggle = row.querySelector<HTMLButtonElement>(".pr-write-expand");
-    const id = panel?.parentElement?.querySelector<HTMLElement>(".group-messages")?.dataset.chatScrollKey;
+    const history = panel?.parentElement?.querySelector<HTMLElement>(".group-messages");
+    const id = history?.dataset.chatTopic ?? history?.dataset.chatScrollKey;
     if (!editor || !id || !toggle || !panel) continue;
     const mode = row.querySelector<HTMLDetailsElement>(".pr-mode");
     const targets = panel.querySelector<HTMLElement>(".wx-target-popover");
@@ -85,6 +86,7 @@ export function bindDesktopComposers() {
     }, {signal});
     document.addEventListener("keydown", e => {
       if (e.key !== "Escape" || e.isComposing || e.defaultPrevented) return;
+      if (document.activeElement === editor && panel.querySelector(".group-mention-menu:not([hidden])")) return;
       if (mode?.open) {
         mode.open = false;
         openMode = "";

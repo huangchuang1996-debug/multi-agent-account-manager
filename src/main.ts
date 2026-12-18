@@ -26,6 +26,15 @@ import { autoResizeComposerTextarea, observeComposerWidths } from "./composer-si
 import "./styles.css";
 import "./prism-ui.css";
 import "./prism-desktop.css";
+import "./prism-chat.css";
+import { bindSeatEvidence } from "./prism-chat-seat";
+import { shelf as chatProjectShelf } from "./prism-portfolio";
+import {
+  beginChatSend, bindChatTools, canRetrySeat, clearChatTopic, directDraftKey, draftScope,
+  groupDraftKey, needsReceiptCheck, observeChat, recentRoot, resetEditors, roundHasReplies,
+} from "./prism-chat";
+import "./prism-business.css";
+import "./prism-glass.css";
 import { bindDesktopComposers, composerExpand, composerIcon, composerKeys, modeLabel } from "./prism-composer";
 import {
   attachLiquidLens,
@@ -942,57 +951,6 @@ function fetchCachedMediaPayload(cacheFile: string): Promise<CachedMediaPayload>
   });
   mediaLoadingPromises.set(cacheFile, p);
   return p;
-}
-
-async function rebuildAttachmentsFromMessageMedia(
-  media?: GroupChatMessage["media"]
-): Promise<DirectUploadAttachment[]> {
-  if (!media || media.length === 0) return [];
-  const out: DirectUploadAttachment[] = [];
-  for (const m of media) {
-    if (m.textPreview?.startsWith("本地大文件路径：")) {
-      const absPath = m.textPreview.slice("本地大文件路径：".length).trim();
-      if (absPath) {
-        out.push({
-          name: m.name?.trim() || "attachment",
-          mimeType: m.mimeType || "application/octet-stream",
-          dataBase64: "",
-          size: m.sizeBytes ?? 0,
-          localPath: absPath,
-        });
-        continue;
-      }
-    }
-    if (m.localPath) {
-      const payload = await fetchCachedMediaPayload(m.localPath);
-      if (payload.dataBase64) {
-        out.push({
-          name: m.name?.trim() || payload.filename || "attachment",
-          mimeType: payload.mimeType || m.mimeType || "application/octet-stream",
-          dataBase64: payload.dataBase64,
-          size: payload.sizeBytes || m.sizeBytes || Math.floor((payload.dataBase64.length * 3) / 4),
-        });
-      }
-      continue;
-    }
-    if (m.url.startsWith("data:")) {
-      const comma = m.url.indexOf(",");
-      if (comma > 5) {
-        const meta = m.url.slice(5, comma);
-        const mime = meta.split(";")[0]?.trim() || m.mimeType || "application/octet-stream";
-        const b64 = m.url.slice(comma + 1).trim();
-        if (b64) {
-          out.push({
-            name: m.name?.trim() || "attachment",
-            mimeType: mime,
-            dataBase64: b64,
-            size: m.sizeBytes ?? Math.floor((b64.length * 3) / 4),
-          });
-        }
-      }
-    }
-  }
-  return out;
 }
 
 function setMediaObjectUrlCached(cacheFile: string, blobUrl: string): void {
@@ -3375,7 +3333,12 @@ function syncDraftOwner(state: ManagerSnapshot): void {
   }
   if (draftOwnerKey === owner) return;
   draftOwnerKey = owner;
+  resetEditors();
+  forceChatScrollBottomKeys.clear();
+  cueStageError = "";
   for (const map of [
+    chatScrollStates,
+    groupApprovalInputDrafts,
     cueDirectDrafts,
     directAttachedFiles,
     groupDrafts,
@@ -6703,6 +6666,10 @@ function renderQuotaDetailPanel(
   `;
 }
 
+function scrollScope(el: HTMLElement, key: string) {
+  return el.dataset.chatTopic ?? key;
+}
+
 function setChatScrollTopProgrammatically(
   msgEl: HTMLElement,
   targetTop: number,
@@ -6713,7 +6680,7 @@ function setChatScrollTopProgrammatically(
   msgEl.scrollTop = targetTop;
   msgEl.dataset.progScrollExpected = String(msgEl.scrollTop);
   if (key && msgEl.clientHeight > 0) {
-    chatScrollStates[key] = {
+    chatScrollStates[scrollScope(msgEl, key)] = {
       scrollTop: atBottom ? msgEl.scrollTop : targetTop,
       atBottom,
     };
@@ -6725,7 +6692,7 @@ function reconcileChatScrollAfterMediaLoad(imgEl: HTMLElement): void {
   if (!msgEl || msgEl.clientHeight <= 0) return;
   const key = msgEl.dataset.chatScrollKey;
   if (!key) return;
-  const saved = chatScrollStates[key];
+  const saved = chatScrollStates[scrollScope(msgEl, key)];
   const forceBottom = forceChatScrollBottomKeys.has(key);
   if (forceBottom || !saved || saved.atBottom) {
     setChatScrollTopProgrammatically(msgEl, msgEl.scrollHeight, true);
@@ -6760,7 +6727,7 @@ function bindChatMessageScrollTracking(): void {
       }
       msgEl.dataset.userScrolled = "1";
       const atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight <= 96;
-      chatScrollStates[key] = {
+      chatScrollStates[scrollScope(msgEl, key)] = {
         scrollTop: msgEl.scrollTop,
         atBottom,
       };
@@ -6804,11 +6771,11 @@ function saveChatMessageScrollPositions(): void {
   document.querySelectorAll<HTMLElement>(".group-messages[data-chat-scroll-key]").forEach((msgEl) => {
     const key = msgEl.dataset.chatScrollKey;
     if (!key || msgEl.clientHeight <= 0) return;
-    if (chatScrollStates[key] && msgEl.dataset.userScrolled !== "1") {
+    if (chatScrollStates[scrollScope(msgEl, key)] && msgEl.dataset.userScrolled !== "1") {
       return;
     }
     const atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight <= 96;
-    chatScrollStates[key] = {
+    chatScrollStates[scrollScope(msgEl, key)] = {
       scrollTop: msgEl.scrollTop,
       atBottom,
     };
@@ -6819,7 +6786,7 @@ function restoreChatMessageScrollPositions(): void {
   document.querySelectorAll<HTMLElement>(".group-messages[data-chat-scroll-key]").forEach((msgEl) => {
     const key = msgEl.dataset.chatScrollKey;
     if (!key) return;
-    const saved = chatScrollStates[key];
+    const saved = chatScrollStates[scrollScope(msgEl, key)];
     const forceBottom = forceChatScrollBottomKeys.has(key);
     if (forceBottom || !saved || saved.atBottom) {
       setChatScrollTopProgrammatically(msgEl, msgEl.scrollHeight, true);
@@ -6831,7 +6798,7 @@ function restoreChatMessageScrollPositions(): void {
           if (
             msgEl.isConnected &&
             msgEl.dataset.userScrolled !== "1" &&
-            (chatScrollStates[key]?.atBottom ?? true) &&
+            (chatScrollStates[scrollScope(msgEl, key)]?.atBottom ?? true) &&
             msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight > 2
           ) {
             setChatScrollTopProgrammatically(msgEl, msgEl.scrollHeight, true);
@@ -7152,7 +7119,7 @@ async function setModal(
   }
   if (prevKind === "cue-auth" && next.kind !== "cue-auth") {
     cueStageBusy = false;
-    cueDirectSending = false;
+    // Only the outstanding send itself releases its lock in finally.
   }
   if (next.kind !== prevKind) {
     if (prevKind === "settings" && modal.kind === "settings" && next.kind !== "settings") {
@@ -7214,7 +7181,8 @@ async function callCommand(
   cmd: string,
   args: Record<string, unknown> = {},
   optimisticTarget: AccountKey | null = null,
-  localTeamText?: string
+  localTeamText?: string,
+  onAccepted?: (result: ManagerSnapshot) => void
 ): Promise<boolean> {
   const isNavCmd =
     cmd === "switch_account" || cmd === "select_group_chat" || cmd === "select_provider";
@@ -7252,15 +7220,20 @@ async function callCommand(
   if (isGroupSendCmd) {
     saveScrollPosition();
     const before = snapshot;
+    const navigation = navSwitchGen;
     try {
-      snapshot = await invoke<ManagerSnapshot>(cmd, args);
+      const result = await invoke<ManagerSnapshot>(cmd, args);
+      if (!before || !snapshot || prismOwnerKey(before) !== prismOwnerKey(snapshot) ||
+          prismOwnerKey(before) !== prismOwnerKey(result)) return false;
+      onAccepted?.(result);
+      if (snapshot.activeGroupId === before.activeGroupId && navSwitchGen === navigation) snapshot = result;
       if (before && localTeamText && localTeamText === args.content && typeof args.groupId === "string") {
-        recordLocalTeamRequest(before, snapshot, args.groupId, localTeamText);
+        recordLocalTeamRequest(before, result, args.groupId, localTeamText);
       }
       syncViewModeFromSnapshot(snapshot);
       return true;
     } catch (err) {
-      if (snapshot) {
+      if (snapshot && before && prismOwnerKey(before) === prismOwnerKey(snapshot)) {
         snapshot = { ...snapshot, notice: String(err) };
       }
       return false;
@@ -12679,8 +12652,8 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
   );
   const allMessages = directChat?.messages ?? [];
   const q = directSearchQuery.trim().toLowerCase();
-  const draftKey = `${cfg.providerId}:${cfg.uuid}`;
-  const owner = `direct:${draftKey}:${directChat?.activeTopicId ?? ""}`;
+  const draftKey = directDraftKey(state, cfg.providerId, cfg.uuid);
+  const owner = `direct:${cfg.providerId}:${cfg.uuid}:${directChat?.activeTopicId ?? ""}`;
   const page = chatPage(state, owner, allMessages, q);
   const draftVal = cueDirectDrafts[draftKey] ?? "";
   const attached = directAttachedFiles[draftKey] ?? [];
@@ -12723,7 +12696,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                         ${userMediaHtml}
                         ${msg.content.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, [])}</div>` : ""}
                       </div>
-                      ${msg.content.trim() || userMedia.length > 0 ? `<div class="chat-msg-actions user">${msg.content.trim() ? `<button class="mini-link-btn" data-copy-direct-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("复制")}</button><button class="mini-link-btn" data-save-note-direct-id="${escapeHtml(msg.id)}" type="button">${tHtml("存笔记")}</button>` : ""}<button class="mini-link-btn" data-resend-direct-msg-id="${escapeHtml(msg.id)}" type="button" ${cueDirectSending ? "disabled" : ""}>${tHtml("重发")}</button></div>` : ""}
+                      ${msg.content.trim() || userMedia.length > 0 ? `<div class="chat-msg-actions user">${msg.content.trim() ? `<button class="mini-link-btn" data-copy-direct-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("复制")}</button><button class="mini-link-btn" data-save-note-direct-id="${escapeHtml(msg.id)}" type="button">${tHtml("存笔记")}</button>` : ""}<button class="mini-link-btn" data-resend-direct-msg-id="${escapeHtml(msg.id)}" type="button" ${cueDirectSending ? "disabled" : ""}>复用文字</button></div>` : ""}
                     </div>
                     ${renderUserAvatarHtml()}
                   </div>
@@ -12739,7 +12712,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                       : msg.status === "needs_auth"
                         ? `<span class="group-status-pill warn">${tHtml("需重新授权")}</span>`
                         : msg.status === "error"
-                          ? `<span class="group-status-pill err">${tHtml("发送失败")}</span>`
+                          ? `<span class="group-status-pill err">${needsReceiptCheck(msg) ? "提交待确认" : tHtml("发送失败")}</span>`
                           : "";
               const mediaItems = msg.media ?? [];
               const mediaHtml = renderMessageMediaHtml(mediaItems);
@@ -12759,7 +12732,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                   : hasNoteActions
                     ? ""
                     : msg.status === "sending"
-                      ? `<div class="group-msg-pending">${tHtml("已建立连接，正在思考…")}</div>`
+                      ? `<div class="group-msg-pending">${tHtml("提交中，等待回复…")}</div>`
                       : msg.status === "streaming"
                         ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
                         : "";
@@ -12784,7 +12757,8 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                   ? `<div class="group-error-box">
                       ${msg.error ? `<span>${escapeHtml(tBackend(msg.error))}</span>` : ""}
                       <div class="direct-error-inline-actions">
-                        <button class="btn mini-test-btn" data-direct-retry-msg-id="${escapeHtml(msg.id)}" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重试")}</button>
+                        ${needsReceiptCheck(msg) ? "提交待确认，请先核对原会话" :
+                          `<button class="btn mini-test-btn" data-direct-retry-msg-id="${escapeHtml(msg.id)}" type="button" ${cueStageBusy ? "disabled" : ""}>重试本条</button>`}
                         ${cfg.canSwitchWebView ? `<button class="btn mini-test-btn direct-switch-webview-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("切回网页端处理")}</button>` : ""}
                       </div>
                     </div>`
@@ -12932,7 +12906,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       }
       ${cfg.drawerHtml ?? ""}
       ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
-      <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${renderHistory(page)}${msgsHtml}</div>
+      <div class="group-messages" data-chat-topic="${escapeHtml(draftKey)}" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${renderHistory(page)}${msgsHtml}</div>
       <div class="group-composer cue-direct-composer">
         <input id="direct-file-input" type="file" multiple hidden />
         <div id="direct-slash-menu" class="group-mention-menu slash-menu" hidden></div>
@@ -14425,8 +14399,11 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
     .map((m) => {
       const name = resolveGroupMessageSenderName(state, m);
       let cls = "done";
-      let badge = t("已说完");
-      if (m.status === "queued") {
+      let badge = t("已收到回复");
+      if (needsReceiptCheck(m) && (m.status === "error" || m.status === "needs_auth")) {
+        cls = "warn";
+        badge = t("提交待确认");
+      } else if (m.status === "queued") {
         cls = "active queued";
         badge = t("候场中");
       } else if (m.status === "sending") {
@@ -14557,7 +14534,7 @@ function renderGroupMessagesHtml(
                       ${userTextHtml}
                       ${userMediaHtml}
                       <div class="group-save-ctx-wrap">
-                        <button class="group-pin-icon-btn" data-resend-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("重发消息")}" aria-label="${tHtml("重发消息")}" type="button" ${groupSending ? "disabled" : ""}>${ICON_REFRESH}</button>
+                        <button class="group-pin-icon-btn" data-resend-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="将文字放回输入框，不发送" aria-label="复用文字" type="button" ${groupSending ? "disabled" : ""}>${ICON_REFRESH}</button>
                         ${quoteUserBtnHtml}
                         <button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("复制消息")}" aria-label="${tHtml("复制消息")}" type="button">${ICON_COPY}</button>
                         <button class="group-pin-icon-btn" data-save-note-group-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("存到笔记本")}" aria-label="${tHtml("存到笔记本")}" type="button">${ICON_NOTEBOOK_SM}</button>
@@ -14575,7 +14552,7 @@ function renderGroupMessagesHtml(
             const senderDisplayName = resolveGroupMessageSenderName(state, msg);
             const isRunning = (message: GroupChatMessage) =>
               message.status === "queued" || message.status === "sending" || message.status === "streaming";
-            const unconfirmed = Boolean(msg.task?.submissionUnconfirmed);
+            const unconfirmed = needsReceiptCheck(msg);
             const isDot = senderKey?.providerId === "dot";
             const waitingDispatch = msg.task?.awaitDispatch && isRunning(msg);
             const isCommanderSummary = msg.task?.kind === "commander_summary";
@@ -14643,7 +14620,7 @@ function renderGroupMessagesHtml(
               senderKey &&
                 !meta?.isExternal &&
                 !isRunning(msg) && msg.status !== "waiting_approval" &&
-                (isDot ? msg.task?.dotReceipt && unconfirmed
+                (isDot ? msg.task?.dotReceipt && msg.task.submissionUnconfirmed
                   : !isMobilePlatform(state.platform) && senderKey.providerId !== "cue")
             );
             const isSyncing = syncingMsgIds.has(msg.id);
@@ -14702,18 +14679,18 @@ function renderGroupMessagesHtml(
                   <div class="group-auth-card">
                     <span>${escapeHtml(msg.error ? tBackend(msg.error) : t("检测到安全授权弹窗，请切到该账号确认后重试"))}</span>
                     <div class="group-error-ops">
-                      ${!unconfirmed ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
+                      ${canRetrySeat(msg) ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">仅重试本席</button>` : "先核对原会话，不重复提交"}
                       ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
                       ${senderKey ? `<button class="mini-btn warn-btn" type="button" ${jumpAttrs}>${tHtml("前往该账号授权 →")}</button>` : ""}
                     </div>
                   </div>
                 `
-                : msg.status === "error" && msg.error
+                : msg.status === "error"
                   ? `
                     <div class="group-error-box">
-                      <span>${escapeHtml(tBackend(msg.error))}</span>
+                      <span>${escapeHtml(tBackend(msg.error || "本席回复受阻"))}</span>
                       <div class="group-error-ops">
-                        ${!unconfirmed ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
+                        ${canRetrySeat(msg) ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">仅重试本席</button>` : "先核对原会话，不重复提交"}
                         ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
                         ${senderKey ? `<button class="mini-btn" type="button" ${jumpAttrs}>${meta?.isExternal ? t("检查配置") : t("前往查看")}</button>` : ""}
                       </div>
@@ -15454,6 +15431,7 @@ function renderInner(): void {
     (preservedInputIds.has(focusedInput.id) || focusedInput.id.startsWith("group-approval-input-"))
       ? {
           id: focusedInput.id,
+          scope: focusedInput.dataset.draftScope,
           start: focusedInput.selectionStart,
           end: focusedInput.selectionEnd,
           direction: focusedInput.selectionDirection,
@@ -15692,9 +15670,10 @@ function renderInner(): void {
       | HTMLInputElement
       | HTMLTextAreaElement
       | null;
-    input?.focus({ preventScroll: true });
+    const sameScope = accountInputSelection.scope === input?.dataset.draftScope;
+    if (sameScope) input?.focus({ preventScroll: true });
     if (
-      input &&
+      sameScope && input &&
       (input instanceof HTMLTextAreaElement ||
         (input instanceof HTMLInputElement && input.type !== "number"))
     ) {
@@ -15735,6 +15714,28 @@ function renderInner(): void {
 }
 
 let suppressMobileRowClickUntilMs = 0;
+
+function bindGroupReuse(state: ManagerSnapshot, root: ParentNode) {
+  root.querySelectorAll<HTMLButtonElement>("[data-resend-group-msg-id]").forEach(btn => {
+    btn.onclick = () => {
+      const gid = state.activeGroupId;
+      if (!gid || !snapshot || snapshot.activeGroupId !== gid || groupSending ||
+          prismOwnerKey(state) !== prismOwnerKey(snapshot)) return;
+      const messages = snapshot.groupChats.find(g => g.id === gid)?.messages ?? [];
+      const msg = messages.find(m => m.id === btn.dataset.resendGroupMsgId && m.role === "user");
+      if (!msg) return;
+      if (roundHasReplies(messages,msg.id) && messages.some(m => m.task?.userMsgId === msg.id &&
+          (m.status !== "done" || m.task.submissionUnconfirmed))) {
+        showInlineNotice("请在受阻成员的回复下单独处理，提交待确认时先核对原消息");
+        return;
+      }
+      if (groupDrafts[gid] || groupAttachedFiles[gid]?.length || groupReplyToMsgId[gid]) return showInlineNotice("请先处理当前草稿");
+      groupDrafts[gid] = msg.content;
+      rerenderPreservingScroll();
+      showInlineNotice("仅复用文字，未发送。请核对收件人并重新选择所需附件");
+    };
+  });
+}
 
 function bindGroupLiveStatusEvents(): void {
   const gid = snapshot?.activeGroupId;
@@ -15832,7 +15833,12 @@ function bindGroupMessageRegionEvents(
     btn.addEventListener("click", async () => {
       if (modal.kind !== "none" || !state.activeGroupId) return;
       const msgId = btn.dataset.retryMsgId;
-      if (!msgId) return;
+      if (!msgId || !snapshot || snapshot.activeGroupId !== state.activeGroupId ||
+          prismOwnerKey(state) !== prismOwnerKey(snapshot) || btn.disabled) return;
+      const current = snapshot.groupChats.find(g => g.id === state.activeGroupId)?.messages.find(m => m.id === msgId);
+      if (!current || current.task?.submissionUnconfirmed || (!canRetrySeat(current) &&
+          !(current.status === "done" && (btn.hasAttribute("data-continue-commander") || current.task?.kind === "commander_summary")))) return;
+      btn.disabled = true;
       delete groupApprovalInputDrafts[msgId];
       await callCommand("retry_group_message", {
         groupId: state.activeGroupId,
@@ -16017,51 +16023,7 @@ function bindGroupMessageRegionEvents(
     });
   });
 
-  scopeRoot.querySelectorAll<HTMLButtonElement>("[data-resend-group-msg-id]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const gid = state.activeGroupId;
-      if (!gid || groupSending) return;
-      const mid = btn.dataset.resendGroupMsgId;
-      const activeGroup = state.groupChats.find((g) => g.id === gid);
-      const msg = activeGroup?.messages.find((m) => m.id === mid);
-      if (!activeGroup || !msg) return;
-      groupSending = true;
-      forceChatScrollBottomKeys.add(`group:${gid}`);
-      render();
-      restoreScrollPosition();
-      try {
-        const uploadAttachments = await rebuildAttachmentsFromMessageMedia(msg.media);
-        if (!msg.content.trim() && uploadAttachments.length === 0) return;
-        const resendGuard = new ScopeGuard();
-        resendGuard.capture({ kind: "group", groupId: gid });
-        if (!snapshot?.activeGroupId || !resendGuard.verify({ kind: "group", groupId: snapshot.activeGroupId })) {
-          if (snapshot) snapshot.notice = t("已切换群聊，为防串号已取消重发");
-          return;
-        }
-        const validTargets = (msg.targets ?? []).filter((t) =>
-          activeGroup.members.some((m) => sameAccountKey(m, t))
-        );
-        const targetMembers =
-          validTargets.length > 0 && validTargets.length < activeGroup.members.length
-            ? validTargets
-            : null;
-        await callCommand("send_group_message", {
-          groupId: gid,
-          content: msg.content,
-          targetMembers,
-          autoChannels: null,
-          attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
-          replyToId: msg.replyToId ?? null,
-        });
-      } catch (err) {
-        if (snapshot) snapshot.notice = String(err);
-      } finally {
-        groupSending = false;
-        render();
-        restoreScrollPosition();
-      }
-    });
-  });
+  bindGroupReuse(state, scopeRoot);
 
   scopeRoot.querySelectorAll<HTMLButtonElement>("[data-quote-group-msg-id]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -16235,6 +16197,7 @@ function bindGroupMessageRegionEvents(
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   bindPrismEvents(prismCtx());
+  bindSeatEvidence(() => snapshot);
   observeComposerWidths();
   if (!isMobilePlatform(state.platform)) bindDesktopComposers();
   bindPrismUiEvents({
@@ -17778,7 +17741,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", async () => {
       if (modal.kind !== "none" || !state.activeGroupId) return;
       const msgId = btn.dataset.retryMsgId;
-      if (!msgId) return;
+      if (!msgId || !snapshot || snapshot.activeGroupId !== state.activeGroupId ||
+          prismOwnerKey(state) !== prismOwnerKey(snapshot) || btn.disabled) return;
+      const current = snapshot.groupChats.find(g => g.id === state.activeGroupId)?.messages.find(m => m.id === msgId);
+      if (!current || current.task?.submissionUnconfirmed || (!canRetrySeat(current) &&
+          !(current.status === "done" && (btn.hasAttribute("data-continue-commander") || current.task?.kind === "commander_summary")))) return;
+      btn.disabled = true;
       delete groupApprovalInputDrafts[msgId];
       await callCommand("retry_group_message", {
         groupId: state.activeGroupId,
@@ -18023,51 +17991,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     );
   });
 
-  document.querySelectorAll<HTMLButtonElement>("[data-resend-group-msg-id]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const gid = state.activeGroupId;
-      if (!gid || groupSending) return;
-      const mid = btn.dataset.resendGroupMsgId;
-      const activeGroup = state.groupChats.find((g) => g.id === gid);
-      const msg = activeGroup?.messages.find((m) => m.id === mid);
-      if (!activeGroup || !msg) return;
-      groupSending = true;
-      forceChatScrollBottomKeys.add(`group:${gid}`);
-      render();
-      restoreScrollPosition();
-      try {
-        const uploadAttachments = await rebuildAttachmentsFromMessageMedia(msg.media);
-        if (!msg.content.trim() && uploadAttachments.length === 0) return;
-        const resendGuard = new ScopeGuard();
-        resendGuard.capture({ kind: "group", groupId: gid });
-        if (!snapshot?.activeGroupId || !resendGuard.verify({ kind: "group", groupId: snapshot.activeGroupId })) {
-          if (snapshot) snapshot.notice = t("已切换群聊，为防串号已取消重发");
-          return;
-        }
-        const validTargets = (msg.targets ?? []).filter((t) =>
-          activeGroup.members.some((m) => sameAccountKey(m, t))
-        );
-        const targetMembers =
-          validTargets.length > 0 && validTargets.length < activeGroup.members.length
-            ? validTargets
-            : null;
-        await callCommand("send_group_message", {
-          groupId: gid,
-          content: msg.content,
-          targetMembers,
-          autoChannels: null,
-          attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
-          replyToId: msg.replyToId ?? null,
-        });
-      } catch (err) {
-        if (snapshot) snapshot.notice = String(err);
-      } finally {
-        groupSending = false;
-        render();
-        restoreScrollPosition();
-      }
-    });
-  });
+  bindGroupReuse(state, document);
 
   document.querySelectorAll<HTMLButtonElement>("[data-quote-group-msg-id]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -18156,10 +18080,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const gid = state.activeGroupId;
     newTopicConfirmGroupId = null;
     if (!gid) return;
-    groupDrafts[gid] = "";
-    groupTargets[gid] = [];
-    groupAutoChannels[gid] = [];
-    await callCommand("start_group_new_topic", { groupId: gid, keepSharedContext });
+    if (groupSending || prismOwnerKey(state) !== draftOwnerKey) return;
+    const scope = draftScope(draftOwnerKey, "group", groupDraftKey(state,gid));
+    if (!await callCommand("start_group_new_topic", { groupId: gid, keepSharedContext })) return;
+    clearChatTopic(scope);
+    if (prismOwnerKey(state) !== draftOwnerKey) return;
+    for (const map of [groupDrafts,groupAttachedFiles,groupReplyToMsgId,groupTargets,groupAutoChannels,groupSelectedTemplateIds]) delete map[gid];
+    delete chatScrollStates[`group:${gid}`];
+    rerenderPreservingScroll();
   };
 
   document.querySelector("#group-new-topic-keep-btn")?.addEventListener("click", () => {
@@ -18562,7 +18490,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   const submitGroupMessage = async () => {
     const gid = state.activeGroupId;
-    if (!gid || groupSending) return;
+    if (!gid || groupSending || !snapshot || !teamPerms(snapshot).canWrite ||
+        !stillOwnsDraft() || !groupInputEl?.isConnected) return;
     // Dictation/accessibility edits can update the live field without a
     // corresponding input event. Only trust the currently bound composer.
     if (groupInputEl?.isConnected && snapshot?.activeGroupId === gid) {
@@ -18581,10 +18510,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     prismGuard.capture(prismScope);
     const prismReplyKey = prismReplyState.tryBegin(prismScopeKey(prismScope), raw);
     if (!prismReplyKey) return;
+    const scope = draftScope(currentActor,"group",groupDraftKey(state,gid));
+    const delivery = beginChatSend(scope);
+    if (!delivery) { prismReplyState.end(prismReplyKey); return; }
     groupSending = true;
     let replyToId: string | null = null;
     let ok = false;
-    let cleared = false;
+    let rootId = "";
     try {
       const textFiles = files.filter((f) => !f.isBinary && f.textContent != null);
       const binFiles = files.filter((f) => f.isBinary && (f.dataBase64 != null || Boolean(f.localPath)));
@@ -18599,6 +18531,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         return;
       }
       const group = state.groupChats.find((g) => g.id === gid);
+      const latestGroup = snapshot.groupChats.find(g => g.id === gid);
+      if (!group || !latestGroup || JSON.stringify(group.members) !== JSON.stringify(latestGroup.members) ||
+          group.workflowMode !== latestGroup.workflowMode || group.createdAtMs !== latestGroup.createdAtMs ||
+          (groupTargets[gid] ?? []).some(key => !latestGroup.members.some(m => sameAccountKey(m,key)))) {
+        showInlineNotice("成员或协作方式已变化，请核对收件人");
+        return;
+      }
       const chosen = (groupTargets[gid] ?? []).filter((t) =>
         group?.members.some((m) => sameAccountKey(m, t))
       );
@@ -18626,16 +18565,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       replyToId = groupReplyToMsgId[gid] ?? null;
       forceChatScrollBottomKeys.add(`group:${gid}`);
-      cleared = true;
-      groupDrafts[gid] = "";
-      groupAttachedFiles[gid] = [];
-      groupReplyToMsgId[gid] = null;
+      // Keep the original draft until IPC acknowledges it. New edits made
+      // during the round trip must never be overwritten by a late response.
+      const groupMessages = latestGroup.messages;
       render();
       restoreScrollPosition();
       if (!stillOwnsDraft() || !snapshot?.activeGroupId || !prismGuard.verify({ kind: "group", groupId: snapshot.activeGroupId })) {
         showInlineNotice(t("已切换群聊，为防串号已取消发送，草稿已恢复"));
         return;
       }
+      delivery.dispatch();
       ok = await callCommand("send_group_message", {
         groupId: gid,
         content: combinedContent,
@@ -18644,34 +18583,34 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
         replyToId,
         templateId: groupSelectedTemplateIds[gid] || null,
-      }, null, !files.length && !replyToId && !groupSelectedTemplateIds[gid] ? raw : undefined);
-      if (ok) {
+      }, null, !files.length && !replyToId && !groupSelectedTemplateIds[gid] ? raw : undefined, result => {
+        rootId = recentRoot(groupMessages,result.groupChats.find(g => g.id === gid)?.messages ?? []);
+        delivery.acknowledged(rootId);
+      });
+      if (ok && stillOwnsDraft()) {
+        if ((groupDrafts[gid] ?? "") === draft) groupDrafts[gid] = "";
+        groupAttachedFiles[gid] = (groupAttachedFiles[gid] ?? []).filter(f => !files.includes(f));
+        if (groupReplyToMsgId[gid] === replyToId) groupReplyToMsgId[gid] = null;
         lastGroupWarmTime = 0;
         forceChatScrollBottomKeys.add(`group:${gid}`);
         const sentGroup = snapshot?.groupChats.find((g) => g.id === gid);
-        const rootMsg = sentGroup ? [...sentGroup.messages].reverse().find((m) => m.role === "user") : undefined;
-        if (chatHasAssignment(raw)) prismCreateWorkOrder({
+
+        if (rootId && chatHasAssignment(raw)) prismCreateWorkOrder({
           title: (raw.split(/\r?\n/)[0] || t("群发工单")).slice(0, 60),
           content: combinedContent,
           sourceKind: "group",
           groupId: gid,
           account: null,
           workflowMode: sentGroup?.workflowMode ?? null,
-          rootMsgId: rootMsg?.id ?? null,
+          rootMsgId: rootId,
         });
       }
+    } catch (err) {
+      if (stillOwnsDraft()) showInlineNotice(String(err));
     } finally {
+      delivery.finish(ok,rootId,draft);
       prismReplyState.end(prismReplyKey);
       groupSending = false;
-      if (cleared && !ok && stillOwnsDraft()) {
-        if (!groupDrafts[gid] && raw) groupDrafts[gid] = raw;
-        if ((groupAttachedFiles[gid] ?? []).length === 0 && files.length > 0) {
-          groupAttachedFiles[gid] = files;
-        }
-        if (!groupReplyToMsgId[gid] && replyToId) {
-          groupReplyToMsgId[gid] = replyToId;
-        }
-      }
       render();
       restoreScrollPosition();
     }
@@ -18815,6 +18754,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   if (groupInputEl && state.activeGroupId) {
     const activeGid = state.activeGroupId;
     const activeGroup = state.groupChats.find((g) => g.id === activeGid);
+    bindChatTools({
+      input: groupInputEl, scope: draftScope(currentActor,"group",groupDraftKey(state,activeGid)),
+      enabled: teamPerms(state).canWrite, messages: activeGroup?.messages ?? [],
+      projects: chatProjectShelf(state).projects.filter(project => !project.archived && project.groups.includes(activeGid) &&
+        project.groups.every(id => state.groupChats.some(group => group.id === id))),
+      files: () => groupAttachedFiles[activeGid]?.length ?? 0,
+      quote: () => groupReplyToMsgId[activeGid] ?? null, notice: showInlineNotice,
+      restore: (text,quote) => {
+        if (!stillOwnsDraft() || snapshot?.activeGroupId !== activeGid) return;
+        groupDrafts[activeGid] = text;
+        groupReplyToMsgId[activeGid] = quote;
+        rerenderPreservingScroll();
+      }
+    });
     const mentionMenuEl = document.querySelector<HTMLElement>("#group-mention-menu");
     const targetHintEl = document.querySelector<HTMLElement>("#group-target-hint");
 
@@ -19182,6 +19135,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     });
     groupInputEl.addEventListener("keydown", (ev) => {
+      if (isImeComposingKeyEvent(ev)) return;
       if (mentionMenuEl && !mentionMenuEl.hidden && filteredMentions.length > 0) {
         if (ev.key === "ArrowDown") {
           ev.preventDefault();
@@ -21413,7 +21367,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   if (activeDirectTarget) {
     const activeCueUuid = activeDirectTarget.uuid;
     const activeDirectPid = activeDirectTarget.providerId;
-    const activeDraftKey = `${activeDirectPid}:${activeCueUuid}`;
+    const activeDraftKey = directDraftKey(state, activeDirectPid, activeCueUuid);
     const runCueStageAction = async (fn: () => Promise<void>) => {
       if (cueStageBusy) return;
       cueStageBusy = true;
@@ -21507,43 +21461,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
     document.querySelectorAll<HTMLButtonElement>("[data-resend-direct-msg-id]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        if (cueDirectSending) return;
-        const mid = btn.dataset.resendDirectMsgId;
-        const chat = (state.cueDirectChats ?? []).find(
-          (c) => (c.providerId ?? "cue") === activeDirectPid && c.accountUuid === activeCueUuid
-        );
-        const msg = chat?.messages.find((m) => m.id === mid);
+      btn.onclick = () => {
+        if (cueDirectSending || !snapshot || !stillOwnsDraft() ||
+            directDraftKey(snapshot,activeDirectPid,activeCueUuid) !== activeDraftKey) return;
+        const chat = snapshot.cueDirectChats?.find(c => (c.providerId ?? "cue") === activeDirectPid && c.accountUuid === activeCueUuid);
+        const msg = chat?.messages.find(m => m.id === btn.dataset.resendDirectMsgId && m.role === "user");
         if (!msg) return;
-        const directScrollKey = `direct:${activeDirectPid}:${activeCueUuid}`;
-        cueDirectSending = true;
-        cueStageError = "";
-        forceChatScrollBottomKeys.add(directScrollKey);
+        if (cueDirectDrafts[activeDraftKey] || directAttachedFiles[activeDraftKey]?.length) return showInlineNotice("请先处理当前草稿");
+        cueDirectDrafts[activeDraftKey] = msg.content;
         rerenderPreservingScroll();
-        try {
-          const uploadAttachments = await rebuildAttachmentsFromMessageMedia(msg.media);
-          if (!msg.content.trim() && uploadAttachments.length === 0) return;
-          const resendGuard = new ScopeGuard();
-          resendGuard.capture({ kind: "direct", providerId: activeDirectPid, uuid: activeCueUuid });
-          const curAcc = snapshot?.activeAccount;
-          if (!curAcc || !resendGuard.verify({ kind: "direct", providerId: curAcc.providerId, uuid: curAcc.uuid })) {
-            cueStageError = t("已切换账号，为防串号已取消重发");
-            return;
-          }
-          snapshot = await invoke<ManagerSnapshot>("send_direct_message", {
-            providerId: activeDirectPid,
-            uuid: activeCueUuid,
-            content: msg.content,
-            attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
-          });
-          forceChatScrollBottomKeys.add(directScrollKey);
-        } catch (err) {
-          cueStageError = String(err);
-        } finally {
-          cueDirectSending = false;
-          rerenderPreservingScroll();
-        }
-      });
+        showInlineNotice("仅复用文字，未发送。请重新选择所需附件");
+      };
     });
     document.querySelector("#ext-direct-edit-btn")?.addEventListener("click", async () => {
       const ext = activeDirectTarget.externalAgent;
@@ -21692,7 +21620,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelectorAll<HTMLButtonElement>("[data-direct-retry-msg-id]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const msgId = btn.dataset.directRetryMsgId ?? "";
-        if (!msgId) return;
+        if (!msgId || !snapshot || !stillOwnsDraft() || directDraftKey(snapshot,activeDirectPid,activeCueUuid) !== activeDraftKey) return;
+        const current = snapshot.cueDirectChats?.find(c => (c.providerId ?? "cue") === activeDirectPid &&
+          c.accountUuid === activeCueUuid)?.messages.find(m => m.id === msgId);
+        if (!current || needsReceiptCheck(current) ||
+            !["error","needs_auth"].includes(current.status)) return;
         void runCueStageAction(async () => {
           snapshot = await invoke<ManagerSnapshot>("retry_direct_message", {
             providerId: activeDirectPid,
@@ -21977,10 +21909,24 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
 
     const cueDirectInput = document.querySelector<HTMLTextAreaElement>("#cue-direct-input");
+    const directScope = draftScope(currentActor,"direct",activeDraftKey);
+    const directMessages = (s: ManagerSnapshot) => s.cueDirectChats?.find(c =>
+      (c.providerId ?? "cue") === activeDirectPid && c.accountUuid === activeCueUuid)?.messages ?? [];
+    bindChatTools({
+      input: cueDirectInput, scope: directScope, enabled: teamPerms(state).canWrite,
+      messages: directMessages(state), files: () => directAttachedFiles[activeDraftKey]?.length ?? 0,
+      notice: showInlineNotice, restore: (text) => {
+        if (!snapshot || !stillOwnsDraft() || directDraftKey(snapshot,activeDirectPid,activeCueUuid) !== activeDraftKey) return;
+        cueDirectDrafts[activeDraftKey] = text;
+        rerenderPreservingScroll();
+      }
+    });
     const submitCueDirect = async () => {
       if (cueDirectSending || document.querySelector("#cue-direct-stop-btn")) return;
-      const baseText = (cueDirectDrafts[activeDraftKey] ?? cueDirectInput?.value ?? "").trim();
-      const files = directAttachedFiles[activeDraftKey] ?? [];
+      if (!snapshot || !teamPerms(snapshot).canWrite || !stillOwnsDraft() || !cueDirectInput?.isConnected) return;
+      const draft = cueDirectDrafts[activeDraftKey] = cueDirectInput.value;
+      const baseText = draft.trim();
+      const files = [...(directAttachedFiles[activeDraftKey] ?? [])];
       if (!baseText && files.length === 0) return;
       const uploadAllAsBinary = activeDirectPid === "muse";
       const textFiles = uploadAllAsBinary ? [] : files.filter((f) => !f.isBinary && f.textContent != null);
@@ -21994,6 +21940,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       prismGuard.capture(prismScope);
       const prismReplyKey = prismReplyState.tryBegin(prismScopeKey(prismScope), text);
       if (!prismReplyKey) return;
+      const delivery = beginChatSend(directScope);
+      if (!delivery) { prismReplyState.end(prismReplyKey); return; }
+      let ok = false;
+      let rootId = "";
       const directScrollKey = `direct:${activeDirectPid}:${activeCueUuid}`;
       cueDirectSending = true;
       cueStageError = "";
@@ -22003,11 +21953,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const uploadAttachments = await buildUploadAttachmentsWithPdfText(binFiles);
         const curAcc = snapshot?.activeAccount;
         const target = modal.kind === "cue-auth" ? { providerId: modal.providerId ?? "cue", uuid: modal.uuid } : curAcc;
-        if (!stillOwnsDraft() || !target || !prismGuard.verify({ kind: "direct", providerId: target.providerId, uuid: target.uuid })) {
-          cueStageError = t("已切换账号，为防串号已取消发送，草稿已保留");
+        const currentFiles = directAttachedFiles[activeDraftKey] ?? [];
+        if (!snapshot || !stillOwnsDraft()) return;
+        if (!target || !prismGuard.verify({ kind: "direct", providerId: target.providerId, uuid: target.uuid }) ||
+            directDraftKey(snapshot, activeDirectPid, activeCueUuid) !== activeDraftKey ||
+            cueDirectDrafts[activeDraftKey] !== draft || currentFiles.length !== files.length ||
+            currentFiles.some((f,index) => files[index] !== f)) {
+          cueStageError = t("账号、话题或草稿已更改，已取消发送，草稿已保留");
           return;
         }
-        snapshot = await invoke<ManagerSnapshot>("send_direct_message", {
+        const prior = directMessages(snapshot);
+        delivery.dispatch();
+        const result = await invoke<ManagerSnapshot>("send_direct_message", {
           providerId: activeDirectPid,
           uuid: activeCueUuid,
           content: text,
@@ -22015,9 +21972,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             directorAccount(snapshot)?.uuid === activeCueUuid ? memoryContext(snapshot, baseText) : undefined,
           attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
         });
-        forceChatScrollBottomKeys.add(directScrollKey);
-        cueDirectDrafts[activeDraftKey] = "";
-        directAttachedFiles[activeDraftKey] = [];
+        if (!stillOwnsDraft() || currentActor !== prismOwnerKey(result)) return;
+        ok = true;
+        rootId = recentRoot(prior,directMessages(result));
+        delivery.acknowledged(rootId);
+        if (directDraftKey(snapshot,activeDirectPid,activeCueUuid) === activeDraftKey &&
+            (modal.kind === "cue-auth" ? modal.uuid === activeCueUuid :
+              snapshot.activeAccount && sameAccountKey(snapshot.activeAccount,target))) {
+          snapshot = result;
+          forceChatScrollBottomKeys.add(directScrollKey);
+        }
+        if (cueDirectDrafts[activeDraftKey] === draft) cueDirectDrafts[activeDraftKey] = "";
+        directAttachedFiles[activeDraftKey] = (directAttachedFiles[activeDraftKey] ?? []).filter(f => !files.includes(f));
         if (chatHasAssignment(baseText)) prismCreateWorkOrder({
           title: (baseText.split(/\r?\n/)[0] || t("单发工单")).slice(0, 60),
           content: text,
@@ -22028,8 +21994,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           rootMsgId: null,
         });
       } catch (err) {
-        cueStageError = String(err);
+        if (stillOwnsDraft()) cueStageError = String(err);
       } finally {
+        delivery.finish(ok,rootId,draft);
         prismReplyState.end(prismReplyKey);
         cueDirectSending = false;
         rerenderPreservingScroll();
@@ -22066,6 +22033,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     );
     cueDirectInput?.addEventListener("keydown", (e) => {
+      if (isImeComposingKeyEvent(e)) return;
       if (cueSlashCtrl.handleKeyDown(e)) {
         return;
       }
@@ -25445,7 +25413,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const cur = groupDrafts[state.activeGroupId] ?? "";
         groupDrafts[state.activeGroupId] = cur.trim() ? `${cur}\n\n${snippet}` : snippet;
       } else if (state.activeAccount) {
-        const key = `${state.activeAccount.providerId}:${state.activeAccount.uuid}`;
+        const key = directDraftKey(state, state.activeAccount.providerId, state.activeAccount.uuid);
         const cur = cueDirectDrafts[key] ?? "";
         cueDirectDrafts[key] = cur.trim() ? `${cur}\n\n${snippet}` : snippet;
       }
@@ -25602,7 +25570,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const cur = groupDrafts[state.activeGroupId] ?? "";
       groupDrafts[state.activeGroupId] = cur.trim() ? `${cur}\n\n${snippet}` : snippet;
     } else if (state.activeAccount) {
-      const key = `${state.activeAccount.providerId}:${state.activeAccount.uuid}`;
+      const key = directDraftKey(state, state.activeAccount.providerId, state.activeAccount.uuid);
       const cur = cueDirectDrafts[key] ?? "";
       cueDirectDrafts[key] = cur.trim() ? `${cur}\n\n${snippet}` : snippet;
     }
@@ -26348,6 +26316,9 @@ async function bootstrap(): Promise<void> {
       ?? chat?.archivedTopics?.flatMap((topic) => topic.messages).find((entry) => entry.id === id);
     if (!message || message.status !== "streaming") return;
     message.content = content;
+    if (group) observeChat(draftScope(prismOwnerKey(snapshot),"group",groupDraftKey(snapshot,group.id)), group.messages);
+    else if (chat) observeChat(draftScope(prismOwnerKey(snapshot),"direct",
+      directDraftKey(snapshot,chat.providerId ?? "cue",chat.accountUuid)), chat.messages);
     const container = document.querySelector<HTMLElement>(`.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`);
     if (!container) return;
     const body = container.querySelector<HTMLElement>(`.group-msg[data-msg-id="${CSS.escape(id)}"] .group-msg-text`);
@@ -26356,7 +26327,7 @@ async function bootstrap(): Promise<void> {
       else rerenderPreservingScroll();
       return;
     }
-    const atBottom = chatScrollStates[key]?.atBottom ?? true;
+    const atBottom = chatScrollStates[scrollScope(container, key)]?.atBottom ?? true;
     body.innerHTML = renderMessageTextWithMentions(content, group ? computeGroupMemberAliasesForRender(snapshot, group) : []);
     if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
   }, { target: "manager" });
@@ -26365,6 +26336,13 @@ async function bootstrap(): Promise<void> {
     snapshotEventSeq += 1;
     const prevSnapshot = snapshot;
     const nextSnapshot = event.payload;
+    if (prevSnapshot && prismOwnerKey(prevSnapshot) !== prismOwnerKey(nextSnapshot)) {
+      imeComposing = pendingRenderAfterComposition = pendingFullRenderAfterBlur = false;
+      snapshot = nextSnapshot;
+      syncViewModeFromSnapshot(snapshot);
+      render();
+      return;
+    }
     if (imeComposing) {
       const ae = document.activeElement;
       if (!ae || (ae.tagName !== "INPUT" && ae.tagName !== "TEXTAREA")) {
@@ -26420,6 +26398,7 @@ async function bootstrap(): Promise<void> {
           optimisticSwitching = null;
         }
         const memberAliases = computeGroupMemberAliasesForRender(snapshot, nextGroup);
+        observeChat(draftScope(prismOwnerKey(snapshot),"group",groupDraftKey(snapshot,nextGroup.id)),nextGroup.messages);
         msgContainer.innerHTML = renderGroupMessagesHtml(snapshot, nextGroup, memberAliases);
         bindGroupMessageRegionEvents(snapshot, msgContainer);
         const liveSlot = document.querySelector<HTMLElement>("#group-live-status-slot");

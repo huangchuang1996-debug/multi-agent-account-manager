@@ -65,3 +65,60 @@ export function createTimingView() {
     }
   };
 }
+
+// Same monotonic clock and milestones for both editors. The command reply
+// acknowledges a local snapshot only. Never infer upstream submit/accept time.
+type ObservedMessage = {
+  role: string; id: string; status: string; content: string;
+  task?: {userMsgId: string};
+};
+
+export function createChatMeter(clock = () => performance.now()) {
+  const frames: number[] = [];
+  let start = 0;
+  let rootId = "";
+  let accepted: number | undefined;
+  let first: number | undefined;
+  let end: number | undefined;
+  let feedback: number | undefined;
+  const elapsed = () => Math.max(0, Math.round(clock() - start));
+  const display = (n?: number) => n == null ? "—" : n + " ms";
+  return {
+    input(ms: number) {
+      if (!Number.isFinite(ms) || ms < 0) return;
+      frames.push(Math.round(ms));
+      if (frames.length > 120) frames.shift();
+    },
+    begin() {
+      start = clock();
+      rootId = "";
+      accepted = first = end = feedback = undefined;
+    },
+    feedback() { feedback ??= elapsed(); },
+    accept(id: string) { rootId ||= id; accepted ??= elapsed(); },
+    observe(messages: ObservedMessage[]) {
+      if (!rootId || end !== undefined) return;
+      const root = messages.findIndex(m => m.id === rootId && m.role === "user");
+      if (root < 0) return;
+      let next = false, replies = 0, done = 0;
+      for (let i = root + 1; i < messages.length; i++) {
+        const m = messages[i];
+        if (m.role === "user") next = true;
+        if (m.role !== "assistant" || (m.task?.userMsgId ? m.task.userMsgId !== rootId : next)) continue;
+        replies++;
+        if (m.status === "streaming" && m.content.trim()) first ??= elapsed();
+        if (m.status === "done") done++;
+      }
+      if (replies && replies === done) end = elapsed();
+    },
+    text() {
+      const sorted = frames.slice().sort((a,b) => a-b);
+      const input = sorted.length < 20
+        ? frames.map(n => String(n)).join(" / ") + " ms"
+        : "P95 " + display(sorted[Math.ceil(.95 * sorted.length) - 1]);
+      return "输入至下一帧（" + frames.length + " 次）" + (frames.length ? input : "—") +
+        " · 发送反馈 " + display(feedback) + " · 本机回执 " + display(accepted) +
+        " · 首段流式 " + display(first) + " · 已见回复全部结束 " + display(end);
+    },
+  };
+}

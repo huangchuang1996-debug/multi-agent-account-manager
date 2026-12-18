@@ -1164,6 +1164,12 @@ impl SessionManager {
     drop(member_guard);
 
     if let Some(ref reply_text) = reply_opt {
+      {
+        let locked = self.inner.lock().await;
+        if decision_cycle::receipt_only(&locked, group_id, msg_id) {
+          return reply_opt;
+        }
+      }
       if let Some(followup_prompt) = self
         .process_ai_note_actions_for_group(
           app,

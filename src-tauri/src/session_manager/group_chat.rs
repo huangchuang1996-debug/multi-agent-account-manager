@@ -2905,6 +2905,9 @@ impl SessionManager {
     }
     let action = {
       let locked = self.inner.lock().await;
+      if decision_cycle::owns_reply(&locked, group_id, msg_id) {
+        return;
+      }
       locked
         .store
         .group_chats
@@ -3130,6 +3133,10 @@ impl SessionManager {
           .ok_or_else(|| "未找到可重试的回复消息".to_string())?;
 
         let target_msg = &locked.store.group_chats[g_idx].messages[msg_idx];
+        // Recovery above may read an existing receipt. Never replay a decision via chat retry.
+        if decision_cycle::owns_reply(&locked, &group_id, &msg_id) {
+          return Err("决策任务不可直接重发，请在执行跟踪中只读核对原结果".into());
+        }
         let summarize_again = target_msg.status == GroupReplyStatus::Done
           && target_msg.task.as_ref().is_some_and(|task| task.kind == GroupTaskKind::CommanderSummary);
         if !summarize_again && !matches!(
@@ -3619,8 +3626,7 @@ impl SessionManager {
       };
       if persist {
         // Cycle proposals are committed with the validated review, never from raw replies.
-        let proposal = proposal.filter(|_| !locked.store.decisions.iter().filter_map(|r| r.cycle.as_ref())
-          .any(|c| c.plan.group_id == group_id && (c.review_id == msg_id || c.execution_id == msg_id)));
+        let proposal = proposal.filter(|_| !decision_cycle::owns_reply(&locked, group_id, msg_id));
         let captured = decisions::capture(&mut locked, proposal);
         if let Err(error) = locked.persist_message(msg_id) {
           if captured { locked.store.decisions.pop(); }

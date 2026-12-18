@@ -2194,9 +2194,32 @@ pub struct DecisionPlan {
 #[serde(rename_all = "snake_case")]
 pub enum CyclePhase { Executing, Observing, Reviewing, NeedsEvidence, Blocked, Reviewed, Stopped }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CycleEvidence {
+  #[default]
+  Reported,
+  SampleChecked,
+  OperatorChecked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CycleEvent {
+  pub at_ms: u64,
+  pub action: String,
+  pub reply_id: String,
+  pub phase: CyclePhase,
+  pub problem: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DecisionCycle {
+  #[serde(default)]
+  pub evidence: CycleEvidence,
+  #[serde(default)]
+  pub events: Vec<CycleEvent>,
   pub plan: DecisionPlan,
   pub actor: String,
   pub executor_label: String,
