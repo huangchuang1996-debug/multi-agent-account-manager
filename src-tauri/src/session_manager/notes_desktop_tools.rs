@@ -1477,10 +1477,9 @@ impl SessionManager {
       let risk = classify_tool_risk(&act.tool, &act.args);
       let summary = summarize_tool_call(&act.tool, &act.args);
       let target_risk_allowed = is_chat_desktop_session_target_allowed(chat_key, &target_scope, risk);
-      let remote_needs_task_grant = remote_dest.is_some() && !target_risk_allowed;
       let global_auto = self.auto_approve.load(Ordering::SeqCst)
         && !Self::is_catastrophic_desktop_command(&act.tool, &act.args);
-      let policy_needs_approval = if force_member_approval
+      let need_approval = if force_member_approval
         && risk != DesktopToolRisk::ReadOnly
       {
         true
@@ -1496,7 +1495,6 @@ impl SessionManager {
           (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => !target_risk_allowed,
         }
       };
-      let need_approval = remote_needs_task_grant || policy_needs_approval;
 
       let _ = app.emit(
         "desktop-control-progress",
@@ -2125,18 +2123,13 @@ impl SessionManager {
             cu_settings.enabled,
             Some(local_dev_id.as_str()),
           );
-          let remote_exact_target = target_plan
-            .as_ref()
-            .ok()
-            .and_then(|plan| plan.0.as_ref())
-            .is_some();
           let target_label = target_plan
             .map(|plan| plan.2)
             .unwrap_or_else(|err| err);
           let auto_pass = !force_member_approval
             && global_auto_enabled
             && !Self::is_catastrophic_desktop_command(&act.tool, &act.args);
-          let policy_must_ask = !auto_pass
+          let must_ask = !auto_pass
             && (force_member_approval && risk != DesktopToolRisk::ReadOnly
               || match (cu_settings.approval_mode, risk) {
               (_, DesktopToolRisk::ReadOnly) => false,
@@ -2146,8 +2139,7 @@ impl SessionManager {
               (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::Gui) => true,
               (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => true,
               });
-          let device_must_ask = remote_exact_target && !approved_by_user;
-          if device_must_ask || policy_must_ask {
+          if must_ask {
             need_confirm_labels.push(format!(
               "{}（设备：{}）",
               summarize_tool_call(&act.tool, &act.args),
