@@ -208,6 +208,48 @@ test("重复事件只出一张卡，跨授权重建仍按同一审批合并", ()
   assert.equal(rowCount(approvalInboxTodoRows(s, NOW)), 1);
 });
 
+test("同一 actionKey 的跨设备重复 approvalId 也只出一张卡", () => {
+  const {approvalInboxItems, approvalInboxTodoRows} = api();
+  const firstDevice = approvalEvent({
+    id: "ev-device-a-held",
+    approvalId: "appr-device-a",
+    actionKey: "same-business-action-key",
+    atMs: NOW - 3000,
+  });
+  const secondDevice = approvalEvent({
+    id: "ev-device-b-duplicate",
+    approvalId: "appr-device-b",
+    actionKey: "same-business-action-key",
+    kind: "duplicate_held",
+    outcome: "held",
+    reason: "同一业务请求已有审批动作，先回查平台结果，不重复送出",
+    deviceId: "dev-b",
+    atMs: NOW - 1000,
+  });
+  const s = snapshot({events: [firstDevice, secondDevice]});
+  const items = approvalInboxItems(s, NOW);
+  assert.equal(items.length, 1, "actionKey 已证明同一业务审批时，不同设备弹窗 id 不得拆卡");
+  assert.equal(items[0].occurrences, 2);
+  assert.equal(items[0].status, "pending", "重复弹窗被拦截不能抹掉原始人工审批的待处理状态");
+  assert.equal(items[0].actionable, true);
+  assert.equal(rowCount(approvalInboxTodoRows(s, NOW)), 1);
+});
+
+test("仅有重复拦截事件时标为重复已拦截，不产生第二张卡", () => {
+  const {approvalInboxItems, approvalInboxTodoRows} = api();
+  const s = snapshot({events: [approvalEvent({
+    id: "ev-duplicate-only",
+    kind: "duplicate_held",
+    outcome: "held",
+    reason: "同一业务请求已有审批动作，先回查平台结果，不重复送出",
+  })]});
+  const items = approvalInboxItems(s, NOW);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].status, "duplicate");
+  assert.equal(items[0].actionable, false);
+  assert.equal(rowCount(approvalInboxTodoRows(s, NOW)), 1);
+});
+
 test("同一 approvalId 从缺工单上下文回填到正式工单，也只出一张卡", () => {
   const {approvalInboxItems, approvalInboxTodoRows} = api();
   const unattributed = approvalEvent({
@@ -232,6 +274,45 @@ test("同一 approvalId 从缺工单上下文回填到正式工单，也只出�
   assert.equal(items[0].workOrderId, "wo-1");
   assert.equal(items[0].status, "supplement");
   assert.equal(rowCount(approvalInboxTodoRows(s, NOW)), 1);
+});
+
+test("跨授权重建时最新事件的新授权优先于旧动作回执授权", () => {
+  const {approvalInboxItems} = api();
+  const s = snapshot({
+    events: [
+      approvalEvent({
+        id: "ev-old-grant-manual",
+        grantId: "grant-old",
+        actionKey: "key-old",
+        atMs: NOW - 3000,
+      }),
+      approvalEvent({
+        id: "ev-new-grant-supplement",
+        kind: "supplement_required",
+        grantId: "grant-new",
+        actionKey: "key-new",
+        supplementDelta: ["时间窗"],
+        atMs: NOW - 1000,
+      }),
+    ],
+    grants: [
+      approvalGrant({id: "grant-old", status: "revoked", revokedAtMs: NOW - 2500, updatedAtMs: NOW - 2500, revokeReason: "旧授权已撤回"}),
+      approvalGrant({id: "grant-new", status: "active", updatedAtMs: NOW - 900}),
+    ],
+    actions: [approvalAction({
+      actionKey: "key-old",
+      grantId: "grant-old",
+      status: "failed",
+      resultNote: "旧提交失败",
+      firstSeenMs: NOW - 2400,
+      lastSeenMs: NOW - 2000,
+    })],
+  });
+  const items = approvalInboxItems(s, NOW);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].status, "supplement", "最新事件已指向新授权时，旧授权撤回不得误回填当前请求");
+  assert.equal(items[0].grantId, "grant-new");
+  assert.equal(items[0].actionable, true);
 });
 
 test("拒绝回填同一张卡，不新增第二张卡", () => {
@@ -317,6 +398,31 @@ test("结果不明和提交失败仍留在统一待办，提示人工核查", ()
   })]}), NOW);
   assert.equal(failed[0].status, "failed");
   assert.equal(failed[0].actionable, true);
+});
+
+test("同一 approvalId 的跨上下文动作回执也回填原卡", () => {
+  const {approvalInboxItems} = api();
+  const s = snapshot({
+    events: [approvalEvent({
+      id: "ev-unattributed-before-receipt",
+      workOrderId: "",
+      actionKey: "unattributed-key",
+      grantId: "",
+      atMs: NOW - 2000,
+    })],
+    actions: [approvalAction({
+      actionKey: "grant-specific-key",
+      approvalId: "appr-1",
+      workOrderId: "wo-1",
+      status: "decision_sent",
+      resultNote: "单次许可已送出",
+      lastSeenMs: NOW,
+    })],
+  });
+  const items = approvalInboxItems(s, NOW);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].status, "sent", "approvalId 已证明同一请求时，回执不得因工单上下文补全而失联");
+  assert.equal(items[0].actionable, false);
 });
 
 test("反例：例行创建授权和自动单次放行本身不制造统一待办", () => {
