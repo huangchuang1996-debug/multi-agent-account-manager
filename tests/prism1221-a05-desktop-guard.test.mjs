@@ -60,9 +60,10 @@ test("A05 过期回执在附件写回和模型续写前重核",()=>{
   assert.ok(summary>post,"model receipt is only formed after final stale check");
 
   const groupFn=notes.indexOf("pub(super) async fn append_group_desktop_followup_message");
-  const parentLive=notes.indexOf("let parent_live = active_turn(",groupFn);
+  const parentLive=notes.indexOf("let parent_live = live_turn(",groupFn);
   const groupPush=notes.indexOf("messages.push(GroupChatMessage",parentLive);
   assert.ok(groupFn>=0&&parentLive>groupFn&&groupPush>parentLive,"group follow-up creation validates the live parent before writing");
+  assert.ok(notes.includes("&locked.store,\n        Some(group_id),\n        member_key,"),"group follow-up stays bound to the same group target and member");
 
   const prepEmit=notes.indexOf("self.emit_snapshot(app, &prep.4);");
   const directLive=notes.indexOf("active_turn(&chat.messages, key, &prep.0, false).is_some()",prepEmit);
