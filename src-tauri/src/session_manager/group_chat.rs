@@ -205,10 +205,10 @@ pub(super) fn classify_group_desktop_route_intent(
   }
 
   let own_vm = [
-    "各自vm", "各自的vm", "自己vm", "自己的vm", "本人vm", "你的vm", "你们vm", "成员vm", "每台vm",
-    "各自虚拟机", "各自的虚拟机", "自己的虚拟机", "本人虚拟机", "你的虚拟机", "你们自己的虚拟机",
-    "各自云机", "各自的云机", "自己云机", "自己的云机", "本人云机", "你的云机",
-    "各自电脑", "各自的电脑", "自己电脑", "自己的电脑", "本人电脑", "你的电脑", "你们自己的电脑",
+    "各自vm", "各自的vm", "自己vm", "自己的vm", "本人vm", "本席vm", "本席的vm", "本席位vm", "你的vm", "你们vm", "成员vm", "每台vm",
+    "各自虚拟机", "各自的虚拟机", "自己的虚拟机", "本人虚拟机", "本席虚拟机", "你的虚拟机", "你们自己的虚拟机",
+    "各自云机", "各自的云机", "自己云机", "自己的云机", "本人云机", "本席云机", "你的云机",
+    "各自电脑", "各自的电脑", "自己电脑", "自己的电脑", "本人电脑", "本席电脑", "你的电脑", "你们自己的电脑",
     "用自己电脑", "用各自电脑", "用自己的电脑", "使用自己的电脑",
   ]
     .iter()
@@ -5197,6 +5197,10 @@ mod group_desktop_route_tests {
     );
     assert_eq!(
       classify_group_desktop_route_intent("各自 VM 查云 02", &remote_hosts),
+      GroupDesktopRouteIntent::OwnVm
+    );
+    assert_eq!(
+      classify_group_desktop_route_intent("用本席 VM 查云 02", &remote_hosts),
       GroupDesktopRouteIntent::OwnVm
     );
     assert_eq!(

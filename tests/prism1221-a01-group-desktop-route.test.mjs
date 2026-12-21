@@ -18,6 +18,7 @@ test("PRISM1221-A01 正向：路由意图覆盖讨论、本人 VM、指定设备
   for (const token of [
     'classify_group_desktop_route_intent("今天谁值班"',
     'classify_group_desktop_route_intent("各自 VM 查云 02"',
+    'classify_group_desktop_route_intent("用本席 VM 查云 02"',
     'classify_group_desktop_route_intent("用五店机查云 02"',
     'classify_group_desktop_route_intent("查一下云 02"',
     'classify_group_desktop_route_intent("打开桌面上的文件"',
