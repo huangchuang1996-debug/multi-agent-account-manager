@@ -1544,7 +1544,7 @@ pub fn activate_standby(record: &mut TakeoverRecord, now: u64, lease_ms: u64) ->
     return Err("备用执行端不在七云或五店机识别范围");
   };
   let primary = return_executor(record).to_string();
-  if target == primary {
+  if target == primary.as_str() {
     return Err("备用执行端不能与回切持有端相同");
   }
   record.executor = target.to_string();
@@ -1632,7 +1632,7 @@ pub fn apply_probe_report(record: &mut TakeoverRecord, report: &ProbeReport, now
   }
 
   let primary = return_executor(record).to_string();
-  let is_primary = target == primary;
+  let is_primary = target == primary.as_str();
   if !is_primary {
     let current = executor_id_or_self(&record.executor);
     let nominated = if !record.standby_executor.trim().is_empty() {
