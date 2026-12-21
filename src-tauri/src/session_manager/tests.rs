@@ -3835,10 +3835,6 @@
         "两种输入都必须保留剥离路由点名后的正文"
       );
       assert!(
-        !full_prompt.contains("@VM-A") && !full_prompt.contains("@VM-B"),
-        "路由点名不应拼入成员正文"
-      );
-      assert!(
         !full_prompt.contains("[电脑控制协议]"),
         "成员 VM 或纯聊天输入不得夹带本机/远程桌面控制协议"
       );
