@@ -140,7 +140,6 @@ async function resolveTransport() {
       liveConfig,
       approval,
       purpose: action === "rollback" ? "seven-cloud-rollback" : "seven-cloud-deploy",
-      now,
       transport: mgmt.createHttpsManagementTransport(),
     });
     return adapter.createLiveTransport({

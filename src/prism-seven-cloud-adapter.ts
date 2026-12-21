@@ -57,7 +57,7 @@ export type BackupManifest = {
   hosts: VmSnapshot[];
 };
 
-export type VersionProbe = {hostId: SevenCloudId; version: string};
+export type VersionProbe = {hostId: SevenCloudId; version: string; processRunning: boolean};
 export type AppEgressProbe = {
   hostId: SevenCloudId;
   appId: string;
@@ -246,7 +246,9 @@ export function evaluateHealthProbes(
       continue;
     }
     if (probe.version.version !== host.desiredVersion) reasons.push(`${id} 版本不匹配: ${probe.version.version}`);
+    if (probe.version.processRunning !== true) reasons.push(`${id} 版本探针显示进程未运行`);
     if (probe.app.appId !== host.appId || !probe.app.appRunning) reasons.push(`${id} 应用不匹配`);
+    if (probe.version.processRunning !== probe.app.appRunning) reasons.push(`${id} 版本与出口进程状态不一致`);
     if (probe.app.usedDirect || probe.app.egress === "direct") reasons.push(`${id} 检测到直连`);
     if (probe.app.egress !== host.expectedEgress) reasons.push(`${id} 出口不匹配: ${probe.app.egress}`);
   }
@@ -311,7 +313,7 @@ export function createOfflineTransport(
     },
     async probeVersion(hostId) {
       if (!vms[hostId].managementReachable) throw new Error(`${hostId} 管理通道不可达，禁止直连回落`);
-      return {hostId, version: vms[hostId].version};
+      return {hostId, version: vms[hostId].version, processRunning: vms[hostId].appRunning};
     },
     async probeAppEgress(hostId) {
       if (!vms[hostId].managementReachable) throw new Error(`${hostId} 管理通道不可达，禁止直连回落`);
@@ -359,7 +361,9 @@ function probeFailure(
   app: AppEgressProbe,
 ): string | undefined {
   if (version.version !== desiredVersion) return `${hostId} 版本探针失败: ${version.version}`;
+  if (version.processRunning !== true) return `${hostId} 版本探针显示进程未运行`;
   if (app.appId !== expectedApp || !app.appRunning) return `${hostId} 应用探针失败`;
+  if (version.processRunning !== app.appRunning) return `${hostId} 版本与出口进程状态不一致`;
   if (app.usedDirect || app.egress === "direct") return `${hostId} 检测到直连，禁止回落`;
   if (app.egress !== expectedEgress) return `${hostId} 出口探针失败: ${app.egress}`;
   return undefined;
@@ -369,7 +373,9 @@ async function verifyRestored(transport: SevenCloudTransport, snapshot: VmSnapsh
   const version = await transport.probeVersion(snapshot.hostId);
   const app = await transport.probeAppEgress(snapshot.hostId);
   if (version.version !== snapshot.version) return `${snapshot.hostId} 回滚后版本未恢复`;
+  if (version.processRunning !== snapshot.appRunning) return `${snapshot.hostId} 回滚后版本进程状态未恢复`;
   if (app.appId !== snapshot.appId || app.appRunning !== snapshot.appRunning) return `${snapshot.hostId} 回滚后应用未恢复`;
+  if (version.processRunning !== app.appRunning) return `${snapshot.hostId} 回滚后进程状态不一致`;
   if (app.egress !== snapshot.egress) return `${snapshot.hostId} 回滚后出口未恢复`;
   return undefined;
 }

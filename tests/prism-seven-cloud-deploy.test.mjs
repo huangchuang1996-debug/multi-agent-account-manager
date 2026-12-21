@@ -280,7 +280,7 @@ function createInjectedTransport(hooks = {}) {
       }
       if (url.endsWith("/v1/egress")) {
         if (hooks.noEvidence) return {status: 200, body: {appId: vm.appId, processRunning: true, egress: vm.egress}};
-        return {status: 200, body: {appId: vm.appId, processRunning: true, egress: vm.egress, evidenceId: `ev-${hostId}`, observedAt: now, usedDirect: vm.egress === "direct"}};
+        return {status: 200, body: {appId: vm.appId, processRunning: true, egress: vm.egress, evidenceId: `ev-${hostId}`, observedAt: Date.now() - 1_000, usedDirect: vm.egress === "direct"}};
       }
       if (url.endsWith("/v1/restore")) {
         Object.assign(vm, body);
@@ -534,4 +534,63 @@ test("CLI live 在停机备份上可精确恢复，进程中断后备份仍可�
   const interrupted = JSON.parse(readFileSync(interruptBackup, "utf8"));
   assert.equal(interrupted.schema, "prism-seven-cloud-backup-v1");
   assert.equal(interrupted.hosts.length >= 1, true);
+});
+
+test("CLI live 拒绝版本停机但出口仍报运行的不一致证据", () => {
+  const dir = mkdtempSync(join(tmpdir(), "e04-qa07-mismatch-"));
+  const mgmt = join(dir, "mgmt.json");
+  const approvalPath = writeLiveApproval(dir);
+  writeFileSync(mgmt, JSON.stringify(liveConfig()));
+  const health = runCliWithFetchMock([
+    "--live", "--approval", approvalPath, "--action", "health",
+    "--management-config", mgmt,
+  ], "mismatch", false);
+  assert.notEqual(health.status, 0, health.stdout);
+  assert.match(health.stdout, /进程|不一致|停机|运行/);
+});
+
+test("CLI live 停机回滚要求版本与出口都报告停机", () => {
+  const dir = mkdtempSync(join(tmpdir(), "e04-qa07-stop-"));
+  const mgmt = join(dir, "mgmt.json");
+  const approvalPath = writeLiveApproval(dir);
+  const backup = join(dir, "backups.json");
+  writeFileSync(mgmt, JSON.stringify(liveConfig()));
+  const deployed = runCliWithFetchMock([
+    "--live", "--apply", "--approval", approvalPath, "--action", "deploy",
+    "--management-config", mgmt, "--backup-out", backup,
+  ], "stopped", false);
+  assert.equal(deployed.status, 0, deployed.stderr + deployed.stdout);
+  const rollbackApproval = writeLiveApproval(dir, "seven-cloud-rollback");
+  const rolled = runCliWithFetchMock([
+    "--live", "--apply", "--approval", rollbackApproval, "--action", "rollback",
+    "--management-config", mgmt, "--backups", backup,
+  ], "stopped", false);
+  assert.equal(rolled.status, 0, rolled.stderr + rolled.stdout);
+  assert.equal(JSON.parse(rolled.stdout).rollbackVerified, true);
+});
+
+test("CLI live 延迟探针按当前观察时钟接受新鲜证据", () => {
+  const dir = mkdtempSync(join(tmpdir(), "e04-qa07-delay-"));
+  const mgmt = join(dir, "mgmt.json");
+  const approvalPath = writeLiveApproval(dir);
+  writeFileSync(mgmt, JSON.stringify(liveConfig()));
+  const health = runCliWithFetchMock([
+    "--live", "--approval", approvalPath, "--action", "health",
+    "--management-config", mgmt,
+  ], "delay-probe", false);
+  assert.equal(health.status, 0, health.stderr + health.stdout);
+  assert.equal(JSON.parse(health.stdout).ok, true, health.stdout);
+});
+
+test("CLI live 拒绝相对当前观察时钟已过期的出口证据", () => {
+  const dir = mkdtempSync(join(tmpdir(), "e04-qa07-stale-"));
+  const mgmt = join(dir, "mgmt.json");
+  const approvalPath = writeLiveApproval(dir);
+  writeFileSync(mgmt, JSON.stringify(liveConfig()));
+  const health = runCliWithFetchMock([
+    "--live", "--approval", approvalPath, "--action", "health",
+    "--management-config", mgmt,
+  ], "stale", false);
+  assert.notEqual(health.status, 0, health.stdout);
+  assert.match(health.stdout, /过期/);
 });

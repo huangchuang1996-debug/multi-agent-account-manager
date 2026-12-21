@@ -196,7 +196,7 @@ export function createLiveManagementClient(input: {
   const config = validated.config;
   const transport = input.transport ?? createBlockedRealManagementTransport();
   const timeoutMs = input.timeoutMs ?? 3_000;
-  const observedNow = input.now ?? Date.now();
+  const observeNow = () => Date.now();
 
   const call = async (hostId: SevenCloudId, path: string, method: "GET" | "POST", body?: unknown) => {
     const endpoint = config.hosts[hostId].managementEndpoint;
@@ -272,7 +272,7 @@ export function createLiveManagementClient(input: {
       if (probe.version === config.artifact.version && probe.sha256 !== config.artifact.sha256) {
         throw new Error(`${hostId} 已安装制品摘要不匹配`);
       }
-      return {hostId, version: probe.version};
+      return {hostId, version: probe.version, processRunning: probe.processRunning === true};
     },
     async probeAppEgress(hostId): Promise<AppEgressProbe> {
       await assertIdentity(hostId);
@@ -280,6 +280,7 @@ export function createLiveManagementClient(input: {
       if (typeof probe.evidenceId !== "string" || !probe.evidenceId.trim() || typeof probe.observedAt !== "number") {
         throw new Error(`${hostId} 缺少独立出口证据`);
       }
+      const observedNow = observeNow();
       if (probe.observedAt > observedNow + 5_000 || observedNow - probe.observedAt > EGRESS_EVIDENCE_MAX_AGE_MS) {
         throw new Error(`${hostId} 出口证据过期`);
       }
@@ -298,7 +299,7 @@ export function createLiveManagementClient(input: {
       if (restored.restored !== true) throw new Error(`${snapshot.hostId} 恢复响应畸形`);
       const version = await this.probeVersion(snapshot.hostId);
       const app = await this.probeAppEgress(snapshot.hostId);
-      if (version.version !== snapshot.version || app.appRunning !== snapshot.appRunning || app.egress !== snapshot.egress) {
+      if (version.version !== snapshot.version || version.processRunning !== snapshot.appRunning || app.appRunning !== snapshot.appRunning || app.egress !== snapshot.egress) {
         throw new Error(`${snapshot.hostId} 恢复后复核失败`);
       }
     },
@@ -370,8 +371,8 @@ export function createSimulationManagementClient(input: {
     },
     async probeVersion(hostId): Promise<VersionProbe> {
       const result = await rpc({op: "probeVersion", hostId});
-      if (result.processRunning !== true) throw new Error(`${hostId} 独立进程未运行`);
-      return {hostId, version: String(result.version ?? "")};
+      if (typeof result.processRunning !== "boolean") throw new Error(`${hostId} 独立进程证据不足`);
+      return {hostId, version: String(result.version ?? ""), processRunning: result.processRunning === true};
     },
     async probeAppEgress(hostId): Promise<AppEgressProbe> {
       const result = await rpc({op: "probeEgress", hostId});
@@ -388,7 +389,7 @@ export function createSimulationManagementClient(input: {
       await rpc({op: "restore", snapshot});
       const version = await this.probeVersion(snapshot.hostId);
       const app = await this.probeAppEgress(snapshot.hostId);
-      if (version.version !== snapshot.version || app.appRunning !== snapshot.appRunning || app.egress !== snapshot.egress) {
+      if (version.version !== snapshot.version || version.processRunning !== snapshot.appRunning || app.appRunning !== snapshot.appRunning || app.egress !== snapshot.egress) {
         throw new Error(`${snapshot.hostId} 恢复后复核失败`);
       }
     },

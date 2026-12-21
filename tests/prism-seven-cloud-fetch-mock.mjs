@@ -2,6 +2,7 @@
 const scenario = process.env.PRISM_QA05_FETCH ?? "ok";
 const digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const startOld = scenario === "apply" || scenario === "delay-install" || scenario === "stopped" || scenario === "fail-after-apply";
+const mismatch = scenario === "mismatch";
 
 const vms = {};
 for (const id of ["01", "02", "03", "04", "05", "10", "11"]) {
@@ -93,18 +94,24 @@ globalThis.fetch = async (url, init = {}) => {
   if (href.endsWith("/v1/version")) {
     return jsonResponse(200, {
       version: vm.version,
-      processRunning: vm.processRunning,
-      processId: vm.processId,
+      processRunning: mismatch ? false : vm.processRunning,
+      processId: mismatch ? "" : vm.processId,
       sha256: vm.sha256,
     });
   }
   if (href.endsWith("/v1/egress")) {
+    if (scenario === "delay-probe" && hostId === "01") {
+      await new Promise(resolve => setTimeout(resolve, 6_000));
+    }
+    const observedAt = scenario === "stale"
+      ? Date.now() - 6 * 60_000
+      : (process.env.PRISM_QA05_NOW && process.env.PRISM_QA05_NOW !== "" ? Number(process.env.PRISM_QA05_NOW) : Date.now() - 1_000);
     return jsonResponse(200, {
       appId: vm.appId,
-      processRunning: vm.processRunning,
+      processRunning: mismatch ? true : vm.processRunning,
       egress: vm.egress,
       evidenceId: `ev-${hostId}`,
-      observedAt: process.env.PRISM_QA05_NOW && process.env.PRISM_QA05_NOW !== "" ? Number(process.env.PRISM_QA05_NOW) : Date.now() - 1_000,
+      observedAt: scenario === "delay-probe" ? Date.now() : observedAt,
       usedDirect: vm.egress === "direct",
     });
   }

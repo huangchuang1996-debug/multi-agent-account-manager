@@ -246,7 +246,7 @@ function qa04Transport(hooks = {}) {
           return {status: 200, body: {appId: vm.appId, processRunning: true, egress: vm.egress}};
         }
         const egress = hooks.mismatchEgress ? "vultr" : vm.egress;
-        const observedAt = hooks.staleEgress ? now - 10 * 60_000 : now;
+        const observedAt = hooks.staleEgress ? Date.now() - 10 * 60_000 : Date.now() - 1_000;
         return {status: 200, body: {appId: vm.appId, processRunning: true, egress, evidenceId: `ev-${hostId}`, observedAt}};
       }
       if (url.endsWith("/v1/restore")) {
@@ -327,7 +327,7 @@ test("备份为停机时恢复不得因 probeVersion 要求运行而失败", asy
       const vm = injected.vms[hostId];
       return {status: 200, body: {
         appId: vm.appId, processRunning: vm.processRunning, egress: vm.egress,
-        evidenceId: `ev-${hostId}`, observedAt: now,
+        evidenceId: `ev-${hostId}`, observedAt: Date.now() - 1_000,
       }};
     }
     if (url.endsWith("/v1/restore")) {
