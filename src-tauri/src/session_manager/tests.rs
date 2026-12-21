@@ -1,4 +1,4 @@
-  use super::*;
+use super::*;
   use crate::storage::{
     save_store_atomic, ApprovalGrantInput, DecisionBrief, DecisionEntry, DecisionRecord,
     DecisionResult, WorkOrder, WorkOrderSourceKind, WorkOrderStatus,
@@ -348,6 +348,29 @@
     );
   }
 
+  #[test]
+  fn group_user_wire_prompt_preserves_user_text_and_filters_generated_system_boundary() {
+    let user_text = "  用户原文第一行\n第二行保持原样  ";
+    assert_eq!(
+      super::group_execution::compose_group_user_wire_prompt(user_text, &[]),
+      user_text
+    );
+
+    let doc_block = format!(
+      "{}\n{}",
+      crate::context_guard::BOUNDARY,
+      crate::context_guard::reference("附件文档内容", "table.csv\n甲,乙")
+    );
+    let notes = "[用户附件: image.png (image/png, 10 bytes)]".to_string();
+    let wire = super::group_execution::compose_group_user_wire_prompt(
+      "请总结附件",
+      &[doc_block, notes],
+    );
+    assert!(wire.starts_with("请总结附件\n\n【只读资料 · 附件文档内容】"));
+    assert!(wire.contains("[用户附件: image.png"));
+    assert!(!wire.contains(crate::context_guard::BOUNDARY));
+  }
+
   #[cfg(desktop)]
   #[tokio::test]
   async fn group_turn_prompt_differential_sync_relay_and_rename() {
@@ -537,7 +560,7 @@
 
     let mgr = SessionManager::new(temp_dir.clone());
 
-    let (_, _, p1, fp1, delivered_ids) = mgr
+    let (sys1, user1, p1, fp1, delivered_ids) = mgr
       .build_turn_prompt_for_member(
         &group_id,
         &k2,
@@ -555,7 +578,13 @@
     assert!(p1.contains("回答要求：\n- 《简洁输出》：只输出结论与风险"));
     assert!(!p1.contains("不应注入此条技能"));
     assert!(!p1.contains("[上文纪要]"));
-    assert!(p1.contains("问题：\n请评审"));
+    assert!(user1.ends_with("请评审"));
+    assert!(!user1.contains("问题：\n请评审"));
+    assert!(!user1.contains("[当前问题]"));
+    assert!(!user1.contains("请侧重从「审查并发与边界条件」视角回答。"));
+    assert!(!user1.contains("回答要求："));
+    assert!(sys1.contains("请侧重从「审查并发与边界条件」视角回答。"));
+    assert!(sys1.contains("回答要求："));
     assert!(!p1.contains("@架构师-小明"));
     assert!(!p1.contains("协同"));
     assert!(!p1.contains("分工"));
@@ -630,7 +659,7 @@
       let mut locked = mgr.inner.lock().await;
       locked.store.accounts[0].alias = "资深架构-大明".to_string();
     }
-    let (_, _, p5, _, _) = mgr
+    let (sys5, user5, p5, _, _) = mgr
       .build_turn_prompt_for_member(
         &group_id,
         &k2,
@@ -645,6 +674,10 @@
       .unwrap();
     assert!(p5.contains("[阶段要求]\n请做交叉评审"));
     assert!(p5.contains("【只读资料 · 背景资料】\n新上下文：已通过压力测试"));
+    assert!(user5.ends_with("复核备注同步"));
+    assert!(!user5.contains("[当前问题]"));
+    assert!(!user5.contains("不要复述上方方括号标题"));
+    assert!(sys5.contains(crate::context_guard::BOUNDARY));
     assert!(p5.contains("- 资深架构-大明: 建议保持上限 2 并发以控制内存"));
     assert!(!p5.contains("历史保留正文内容"));
 
@@ -2909,14 +2942,16 @@
       locked.group_context_synced.clear();
       locked.group_member_context_ids.clear();
     }
-    let (_, _, p_first_round, _, _) = mgr
+    let (_, user_first_round, p_first_round, _, _) = mgr
       .build_turn_prompt_for_member(&group_id, &k_muse, 1, "a1-first", "u1-first", "首轮提问正文", None, 0)
       .await
       .unwrap();
     assert!(p_first_round.contains("[多方讨论背景] 讨论主题：并行互看测试群"));
     assert!(p_first_round.contains("同组其他参与方：alice、Hark1"));
     assert!(!p_first_round.contains("@example.com"));
-    assert!(p_first_round.contains("问题：\n首轮提问正文"));
+    assert!(user_first_round.ends_with("首轮提问正文"));
+    assert!(!user_first_round.contains("问题：\n首轮提问正文"));
+    assert!(!user_first_round.contains("[当前问题]"));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
