@@ -103,17 +103,19 @@ export function approvalInboxStatusLabel(status: ApprovalInboxStatus): string {
 }
 
 /**
- * Stable logical identity of one approval request. `approvalId` deliberately
- * precedes `actionKey`: scoped action keys contain the grant id, so a re-approved grant
- * after revocation would otherwise split one platform request into two cards.
- * The work order remains part of the key because connector ids are only
- * treated as unique within one business dispatch.
+ * Stable logical identity of one approval request. A platform `approvalId` is
+ * the strongest identity and intentionally ignores work-order/context fill-in:
+ * the same popup may first be seen without trusted work context and later be
+ * attributed to a work order. Scoped action keys contain the grant id, so they
+ * are only a fallback; using them first would split one request after补批/重批.
  */
 export function approvalInboxKey(event: Pick<ApprovalEvent, "id" | "workOrderId" | "approvalId" | "actionKey" | "tool" | "action" | "targetAlias" | "storeId">): string {
+  const approvalId = clean(event.approvalId);
+  if (approvalId) return JSON.stringify(["approval", approvalId]);
   const workOrderId = clean(event.workOrderId) || "no-work-order";
   const fallback = [clean(event.tool), clean(event.action), clean(event.targetAlias), clean(event.storeId)].filter(Boolean).join(":");
-  const requestId = clean(event.approvalId) || clean(event.actionKey) || clean(event.id) || fallback || "unknown-approval";
-  return JSON.stringify([workOrderId, requestId]);
+  const requestId = clean(event.actionKey) || clean(event.id) || fallback || "unknown-approval";
+  return JSON.stringify(["request", workOrderId, requestId]);
 }
 
 function statusFromEvent(kind: ApprovalEventKind): ApprovalInboxStatus {
