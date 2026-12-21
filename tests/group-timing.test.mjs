@@ -4,6 +4,11 @@ import { readFileSync } from "node:fs";
 import { build } from "esbuild";
 const bundle = await build({ entryPoints: ["src/group-timing.ts"], write: false, bundle: true, format: "esm", platform: "node" });
 globalThis.document = { documentElement: {} };
+globalThis.localStorage = {
+  getItem: () => null,
+  setItem: () => {},
+  removeItem: () => {},
+};
 const { describeTiming, createTimingView, describeGroupTiming } = await import("data:text/javascript;base64," + Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
 test("each stage is a duration and first text is cumulative, not the queue time", () => {
   const summary = describeTiming([["context",20],["connecting",100],["thread",1900],["response",2000],["first",3100],["end",4050]]);
