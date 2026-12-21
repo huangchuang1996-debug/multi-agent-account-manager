@@ -4756,7 +4756,7 @@ impl SessionManager {
         ));
       }
 
-      user_sections.push(format!("问题：\n{clean_question}"));
+      user_sections.push(clean_question.clone());
       sys_sections.push(crate::context_guard::BOUNDARY.to_string());
       let system_section = sys_sections.join("\n\n");
       let user_section = user_sections.join("\n\n");
@@ -4961,10 +4961,7 @@ impl SessionManager {
         ));
       }
 
-      user_sections.push(format!(
-        "[当前问题]\n{}\n（请直接回答「当前问题」，不要复述上方方括号标题）",
-        clean_question
-      ));
+      user_sections.push(clean_question.clone());
     }
 
     sys_sections.push(crate::context_guard::BOUNDARY.to_string());

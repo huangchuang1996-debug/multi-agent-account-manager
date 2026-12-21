@@ -1,5 +1,26 @@
 use super::*;
 
+pub(super) fn compose_group_user_wire_prompt(user_section: &str, extra_sections: &[String]) -> String {
+  let mut parts: Vec<String> = Vec::new();
+  if !user_section.trim().is_empty() {
+    parts.push(user_section.to_string());
+  }
+  for section in extra_sections {
+    let trimmed = section.trim();
+    if trimmed.is_empty() {
+      continue;
+    }
+    let without_generated_boundary = trimmed
+      .strip_prefix(crate::context_guard::BOUNDARY)
+      .map(|rest| rest.trim_start())
+      .unwrap_or(trimmed);
+    if !without_generated_boundary.is_empty() {
+      parts.push(without_generated_boundary.to_string());
+    }
+  }
+  parts.join("\n\n")
+}
+
 impl SessionManager {
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn try_protocol_member_turn(
@@ -136,7 +157,7 @@ impl SessionManager {
       None => stage_instruction.map(ToString::to_string),
     };
 
-    let Some((_, _, base_prompt, fingerprint, context_ids)) = self
+    let Some((_, user_section, _, fingerprint, context_ids)) = self
       .build_turn_prompt_for_member(
         group_id,
         member_key,
@@ -175,12 +196,9 @@ impl SessionManager {
     } else {
       None
     };
-    let mut prompt_parts: Vec<String> = Vec::new();
-    if !base_prompt.trim().is_empty() {
-      prompt_parts.push(base_prompt.trim().to_string());
-    }
+    let mut extra_sections: Vec<String> = Vec::new();
     if let Some(ref doc_block) = doc_block_opt {
-      prompt_parts.push(doc_block.clone());
+      extra_sections.push(doc_block.clone());
     }
     if !user_uploads.is_empty()
       && !member_key.provider_id.is_hark()
@@ -198,10 +216,10 @@ impl SessionManager {
         .map(|u| format!("[用户附件: {} ({}, {} bytes)]", u.name, u.mime_type, u.size))
         .collect();
       if !notes.is_empty() {
-        prompt_parts.push(notes.join("\n"));
+        extra_sections.push(notes.join("\n"));
       }
     }
-    let prompt = prompt_parts.join("\n\n");
+    let prompt = compose_group_user_wire_prompt(&user_section, &extra_sections);
     if prompt.trim().is_empty() && user_uploads.is_empty() {
       #[cfg(not(desktop))]
       {
@@ -1328,7 +1346,7 @@ impl SessionManager {
       return None;
     }
 
-    let Some((system_section, user_section, full_prompt, _, _)) = self
+    let Some((system_section, user_section, _, _, _)) = self
       .build_turn_prompt_for_member(
         group_id,
         member_key,
@@ -1505,10 +1523,10 @@ impl SessionManager {
       ExternalAgentKind::LocalCli => {
         #[cfg(desktop)]
         {
-          let cli_prompt = if user_uploads_with_paths.is_empty() {
-            full_prompt
+          let extra_sections: Vec<String> = if user_uploads_with_paths.is_empty() {
+            Vec::new()
           } else {
-            let file_notes = user_uploads_with_paths
+            vec![user_uploads_with_paths
               .iter()
               .map(|(att, path)| {
                 format!(
@@ -1519,9 +1537,9 @@ impl SessionManager {
                 )
               })
               .collect::<Vec<_>>()
-              .join("\n");
-            format!("{full_prompt}\n\n{file_notes}")
+              .join("\n")]
           };
+          let cli_prompt = compose_group_user_wire_prompt(&user_section, &extra_sections);
           group_transport::execute_local_cli_turn(agent, &cli_prompt, |partial| {
             let _ = prog_tx.send(partial);
           })
@@ -1529,7 +1547,7 @@ impl SessionManager {
         }
         #[cfg(not(desktop))]
         {
-          let _ = (&full_prompt, &user_uploads_with_paths);
+          let _ = &user_uploads_with_paths;
           Err("移动端暂不支持本地 CLI 成员".to_string())
         }
       }
@@ -1872,7 +1890,7 @@ impl SessionManager {
     {
       Self::wake_and_settle_group_webview(&wv).await;
 
-      let Some((_, _, prompt_text, mut fingerprint, mut context_ids)) = self
+      let Some((_, user_section, _, mut fingerprint, mut context_ids)) = self
         .build_turn_prompt_for_member(
           group_id,
           member_key,
@@ -1904,12 +1922,12 @@ impl SessionManager {
         )
       };
 
-      let mut effective_prompt_text = prompt_text;
+      let mut effective_prompt_text = compose_group_user_wire_prompt(&user_section, &[]);
       if let Some(att) = attachment {
         let attached_ok = Self::try_attach_file_in_webview(&wv, &adapter, att).await;
         if !attached_ok {
           if let Some(fb_stage) = fallback_stage_instruction {
-            if let Some((_, _, fb_prompt, fb_fingerprint, fb_context_ids)) = self
+            if let Some((_, fb_user_section, _, fb_fingerprint, fb_context_ids)) = self
               .build_turn_prompt_for_member(
                 group_id,
                 member_key,
@@ -1922,7 +1940,7 @@ impl SessionManager {
               )
               .await
             {
-              effective_prompt_text = fb_prompt;
+              effective_prompt_text = compose_group_user_wire_prompt(&fb_user_section, &[]);
               fingerprint = fb_fingerprint;
               context_ids = fb_context_ids;
             }
