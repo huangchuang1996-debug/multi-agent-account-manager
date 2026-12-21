@@ -62,6 +62,15 @@ test("A06 正向：plain 通道普通聊天与必要角色上下文都有明确�
 
 test("A06 正向：明确设备操作、普通聊天和角色上下文都有回归覆盖", () => {
   assert.match(groupExecution, /pub\(super\) fn group_user_text_requests_desktop_control\(/);
+  assert.ok(
+    groupChat.includes("let desktop_requested = super::group_execution::group_user_text_requests_desktop_control(raw_user_content)"),
+    "构造桌面协议前必须先识别本轮明确设备请求",
+  );
+  assert.match(
+    groupChat,
+    /let desktop_section = if desktop_requested\s*&& !member_key\.provider_id\.is_external\(\)/,
+    "普通聊天不得预置桌面控制协议",
+  );
   assert.ok(groupExecution.includes("本轮明确请求电脑/设备操作"), "缺少 scoped 桌面能力时必须给出显式 unsupported");
   assert.ok(groupExecution.includes("已停止发送"), "unsupported 文案必须明确任务未发送");
   assert.ok(
