@@ -129,7 +129,7 @@ function grantCard(state: ManagerSnapshot, grant: ApprovalGrant, admin: boolean)
       .filter((e) => e.kind === "supplement_required")
       .flatMap((e) => e.supplementDelta),
   ));
-  const taskEventLine = hiveTaskProjectionSummary(grant.workOrderId);
+  const taskEventLine = hiveTaskProjectionSummary(grant.workOrderId, "real", state);
   const remaining = Math.max(0, grant.maxActions - grant.usedActions);
   const expired = grant.expiresAtMs <= Date.now();
   const handoffs = admin && grant.status === "active" ? handoffCandidates(state, grant) : [];

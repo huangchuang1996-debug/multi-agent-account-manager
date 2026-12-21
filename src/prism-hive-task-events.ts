@@ -39,9 +39,31 @@ export interface HiveTaskSyncTarget {
   tableId: string;
 }
 
+export interface HiveTaskOwnerState {
+  localDeviceId?: string;
+  settings?: {
+    webdav?: { syncDeviceId?: string };
+    teamModeEnabled?: boolean;
+    teamServerUrl?: string;
+  };
+  teamSession?: { username?: string; serverTeamId?: string } | null;
+  teamUsers?: readonly { id?: string; username?: string }[];
+  cloudAccount?: {
+    loggedIn?: boolean;
+    serverUrl?: string;
+    userId?: string;
+    username?: string;
+  };
+}
+
+export interface HiveTaskEventScope extends HiveTaskSyncTarget {
+  ownerKey: string;
+}
+
 export type HiveTaskInvoke = <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 export interface HiveTaskEventHost {
   invoke: HiveTaskInvoke;
+  getState?(): HiveTaskOwnerState | null;
   notice?(msg: string): void;
   rerender?(): void;
 }
@@ -55,16 +77,22 @@ export interface HiveTaskSyncResult {
 }
 
 interface HiveTaskEventShelf {
-  schema: "hive-task-event-ledger-v1";
+  schema: "hive-task-event-ledger-v1" | "hive-task-event-ledger-v2";
   events: HiveTaskEvent[];
   updatedAtMs: number;
+  ownerKey?: string;
+  baseToken?: string;
+  tableId?: string;
   lastSyncAtMs?: number;
   lastError?: string;
 }
 
 interface HiveTaskProjectionCache {
-  schema: "hive-task-event-projection-v1";
+  schema: "hive-task-event-projection-v2";
   updatedAtMs: number;
+  ownerKey: string;
+  baseToken: string;
+  tableId: string;
   projections: HiveTaskProjection[];
 }
 
@@ -76,8 +104,9 @@ interface HiveTaskListMeta {
   conflictCount: number;
 }
 
-const SHELF_KEY = "prism.hiveTaskEventLedger.v1";
-const PROJECTION_KEY = "prism.hiveTaskEventProjection.v1";
+const LEGACY_SHELF_KEY = "prism.hiveTaskEventLedger.v1";
+const SCOPED_SHELF_PREFIX = "prism.hiveTaskEventLedger.v2";
+const SCOPED_PROJECTION_PREFIX = "prism.hiveTaskEventProjection.v2";
 const ENABLED_KEY = "prism.hiveTaskEvents.enabled";
 const BASE_KEY = "prism.hiveBaseToken";
 const TABLE_KEY = "prism.hiveTableId";
@@ -173,46 +202,107 @@ export function canonicalHiveTaskEventJson(event: HiveTaskEvent): string {
   return JSON.stringify(out);
 }
 
-function emptyShelf(): HiveTaskEventShelf {
-  return { schema: "hive-task-event-ledger-v1", events: [], updatedAtMs: 0 };
+function scopeId(scope: HiveTaskEventScope): string {
+  return `${scope.ownerKey}|${scope.baseToken}|${scope.tableId}`;
 }
 
-function readShelf(): HiveTaskEventShelf {
+function sameScope(left: HiveTaskEventScope | null, right: HiveTaskEventScope | null): boolean {
+  return !!left && !!right
+    && left.ownerKey === right.ownerKey
+    && left.baseToken === right.baseToken
+    && left.tableId === right.tableId;
+}
+
+function scopedShelfKey(scope: HiveTaskEventScope): string {
+  return `${SCOPED_SHELF_PREFIX}.${hiveStableHash16(scopeId(scope))}`;
+}
+
+function scopedProjectionKey(scope: HiveTaskEventScope): string {
+  return `${SCOPED_PROJECTION_PREFIX}.${hiveStableHash16(scopeId(scope))}`;
+}
+
+function emptyShelf(scope?: HiveTaskEventScope): HiveTaskEventShelf {
+  if (!scope) return { schema: "hive-task-event-ledger-v1", events: [], updatedAtMs: 0 };
+  return {
+    schema: "hive-task-event-ledger-v2",
+    events: [],
+    updatedAtMs: 0,
+    ownerKey: scope.ownerKey,
+    baseToken: scope.baseToken,
+    tableId: scope.tableId,
+  };
+}
+
+function validEventList(value: unknown): HiveTaskEvent[] {
+  return Array.isArray(value)
+    ? value.filter((event): event is HiveTaskEvent => !!event && typeof event === "object" && validEvent(event as HiveTaskEvent))
+    : [];
+}
+
+function readShelf(scope?: HiveTaskEventScope): HiveTaskEventShelf {
   const store = storage();
-  if (!store) return emptyShelf();
-  try {
-    const raw = store.getItem(SHELF_KEY);
-    if (!raw) return emptyShelf();
-    const parsed = JSON.parse(raw) as Partial<HiveTaskEventShelf>;
-    if (parsed.schema !== "hive-task-event-ledger-v1" || !Array.isArray(parsed.events)) return emptyShelf();
-    const events = parsed.events.filter((event): event is HiveTaskEvent => !!event && typeof event === "object" && validEvent(event as HiveTaskEvent));
-    return {
-      schema: "hive-task-event-ledger-v1",
-      events,
-      updatedAtMs: positiveMs(parsed.updatedAtMs, 0),
-      lastSyncAtMs: parsed.lastSyncAtMs ? positiveMs(parsed.lastSyncAtMs, 0) : undefined,
-      lastError: typeof parsed.lastError === "string" ? parsed.lastError.slice(0, 300) : undefined,
-    };
-  } catch {
-    return emptyShelf();
+  if (!store) return emptyShelf(scope);
+  if (!scope) {
+    try {
+      const raw = store.getItem(LEGACY_SHELF_KEY);
+      if (!raw) return emptyShelf();
+      const parsed = JSON.parse(raw) as Partial<HiveTaskEventShelf>;
+      if (parsed.schema !== "hive-task-event-ledger-v1" || !Array.isArray(parsed.events)) return emptyShelf();
+      return {
+        schema: "hive-task-event-ledger-v1",
+        events: validEventList(parsed.events),
+        updatedAtMs: positiveMs(parsed.updatedAtMs, 0),
+        lastSyncAtMs: parsed.lastSyncAtMs ? positiveMs(parsed.lastSyncAtMs, 0) : undefined,
+        lastError: typeof parsed.lastError === "string" ? parsed.lastError.slice(0, 300) : undefined,
+      };
+    } catch {
+      return emptyShelf();
+    }
   }
+  const raw = store.getItem(scopedShelfKey(scope));
+  if (!raw) return emptyShelf(scope);
+  let parsed: Partial<HiveTaskEventShelf>;
+  try {
+    parsed = JSON.parse(raw) as Partial<HiveTaskEventShelf>;
+  } catch {
+    throw new Error("任务事件队列损坏，停止本轮同步且不向任何目标补写");
+  }
+  if (
+    parsed.schema !== "hive-task-event-ledger-v2"
+    || parsed.ownerKey !== scope.ownerKey
+    || parsed.baseToken !== scope.baseToken
+    || parsed.tableId !== scope.tableId
+    || !Array.isArray(parsed.events)
+  ) {
+    throw new Error("任务事件队列owner/destination绑定不符，停止本轮同步且不向任何目标补写");
+  }
+  return {
+    schema: "hive-task-event-ledger-v2",
+    events: validEventList(parsed.events),
+    updatedAtMs: positiveMs(parsed.updatedAtMs, 0),
+    ownerKey: scope.ownerKey,
+    baseToken: scope.baseToken,
+    tableId: scope.tableId,
+    lastSyncAtMs: parsed.lastSyncAtMs ? positiveMs(parsed.lastSyncAtMs, 0) : undefined,
+    lastError: typeof parsed.lastError === "string" ? parsed.lastError.slice(0, 300) : undefined,
+  };
 }
 
-function writeShelf(shelf: HiveTaskEventShelf): void {
+function writeShelf(shelf: HiveTaskEventShelf, scope?: HiveTaskEventScope): void {
   const store = storage();
   if (!store) return;
   const clean: HiveTaskEventShelf = { ...shelf, events: shelf.events.slice(-MAX_LOCAL_EVENTS) };
   if (!clean.lastError) delete clean.lastError;
-  store.setItem(SHELF_KEY, JSON.stringify(clean));
+  store.setItem(scope ? scopedShelfKey(scope) : LEGACY_SHELF_KEY, JSON.stringify(clean));
 }
 
-export function readHiveTaskEventLedger(): HiveTaskEvent[] {
-  return readShelf().events.map((event) => ({ ...event }));
+export function readHiveTaskEventLedger(scope?: HiveTaskEventScope): HiveTaskEvent[] {
+  return readShelf(scope).events.map((event) => ({ ...event }));
 }
 
 /** 精确内容重放只入队一次；同 eventId 的异内容不会合并或覆盖，留给后端冲突投影。 */
-export function queueHiveTaskEvents(events: readonly HiveTaskEvent[]): { added: number; total: number } {
-  const shelf = readShelf();
+export function queueHiveTaskEvents(events: readonly HiveTaskEvent[], scope?: HiveTaskEventScope): { added: number; total: number } {
+  const shelf = readShelf(scope);
   const seen = new Set(shelf.events.map((event) => canonicalHiveTaskEventJson(event)));
   let added = 0;
   for (const event of events) {
@@ -225,8 +315,8 @@ export function queueHiveTaskEvents(events: readonly HiveTaskEvent[]): { added: 
   }
   if (added) {
     shelf.updatedAtMs = Date.now();
-    writeShelf(shelf);
-    ledgerVersion += 1;
+    writeShelf(shelf, scope);
+    if (scope) ledgerVersionByScope.set(scopeId(scope), (ledgerVersionByScope.get(scopeId(scope)) ?? 0) + 1);
   }
   return { added, total: shelf.events.length };
 }
@@ -390,6 +480,38 @@ export function hiveTaskEventSyncTarget(): HiveTaskSyncTarget | null {
   return { baseToken, tableId };
 }
 
+function normalizedServerUrl(value: unknown): string {
+  return typeof value === "string" ? value.trim().replace(/\/+$/, "") : "";
+}
+
+export function hiveTaskEventOwnerKey(state?: HiveTaskOwnerState | null): string {
+  const teamServer = normalizedServerUrl(state?.settings?.teamServerUrl) || "local-team";
+  if (state?.settings?.teamModeEnabled === true) {
+    const username = state.teamSession?.username?.trim().toLowerCase() || "";
+    if (username) {
+      const teamUser = state.teamUsers?.find((user) => user.username?.trim().toLowerCase() === username);
+      const teamUserId = teamUser?.id?.trim() || username;
+      const serverTeamId = state.teamSession?.serverTeamId?.trim() || "no-server-team";
+      return safeToken(`team:${teamServer}:${serverTeamId}:${teamUserId}:${username}`, "team-owner");
+    }
+    return safeToken(`team-anonymous:${teamServer}`, "team-owner");
+  }
+  const cloud = state?.cloudAccount;
+  const cloudUser = cloud?.userId?.trim() || cloud?.username?.trim().toLowerCase() || "";
+  if (cloud?.loggedIn === true && cloudUser) {
+    const server = normalizedServerUrl(cloud.serverUrl) || "cloud-local";
+    return safeToken(`cloud:${server}:${cloudUser}`, "cloud-owner");
+  }
+  const device = state?.settings?.webdav?.syncDeviceId || state?.localDeviceId || "device-unknown";
+  return safeToken(`local:${device}`, "local-owner");
+}
+
+export function hiveTaskEventScopeForState(state?: HiveTaskOwnerState | null): HiveTaskEventScope | null {
+  const target = hiveTaskEventSyncTarget();
+  if (!target) return null;
+  return { ...target, ownerKey: hiveTaskEventOwnerKey(state) };
+}
+
 async function sha256Hex(text: string): Promise<string> {
   const subtle = globalThis.crypto?.subtle;
   if (!subtle) throw new Error("当前宿主缺 WebCrypto SHA-256，任务事件暂停同步且不重发");
@@ -483,37 +605,49 @@ function tryStorageSet(store: Storage, key: string, value: string): boolean {
   }
 }
 
-function tryWriteShelf(shelf: HiveTaskEventShelf): boolean {
+function tryWriteShelf(shelf: HiveTaskEventShelf, scope?: HiveTaskEventScope): boolean {
   try {
-    writeShelf(shelf);
+    writeShelf(shelf, scope);
     return true;
   } catch {
     return false;
   }
 }
 
-function writeProjectionCache(projection: readonly HiveTaskProjection[]): void {
+function writeProjectionCache(scope: HiveTaskEventScope, projection: readonly HiveTaskProjection[]): void {
   const store = storage();
   if (!store) return;
   const cache: HiveTaskProjectionCache = {
-    schema: "hive-task-event-projection-v1",
+    schema: "hive-task-event-projection-v2",
     updatedAtMs: Date.now(),
+    ownerKey: scope.ownerKey,
+    baseToken: scope.baseToken,
+    tableId: scope.tableId,
     projections: projection.map((item) => ({ ...item, devices: [...(item.devices ?? [])] })),
   };
-  tryStorageSet(store, PROJECTION_KEY, JSON.stringify(cache));
+  tryStorageSet(store, scopedProjectionKey(scope), JSON.stringify(cache));
 }
 
-function readProjectionCache(): HiveTaskProjectionCache | null {
+function readProjectionCache(scope: HiveTaskEventScope): HiveTaskProjectionCache | null {
   const store = storage();
   if (!store) return null;
   try {
-    const raw = store.getItem(PROJECTION_KEY);
+    const raw = store.getItem(scopedProjectionKey(scope));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<HiveTaskProjectionCache>;
-    if (parsed.schema !== "hive-task-event-projection-v1" || !Array.isArray(parsed.projections)) return null;
+    if (
+      parsed.schema !== "hive-task-event-projection-v2"
+      || parsed.ownerKey !== scope.ownerKey
+      || parsed.baseToken !== scope.baseToken
+      || parsed.tableId !== scope.tableId
+      || !Array.isArray(parsed.projections)
+    ) return null;
     return {
-      schema: "hive-task-event-projection-v1",
+      schema: "hive-task-event-projection-v2",
       updatedAtMs: positiveMs(parsed.updatedAtMs, 0),
+      ownerKey: scope.ownerKey,
+      baseToken: scope.baseToken,
+      tableId: scope.tableId,
       projections: parsed.projections.filter((item): item is HiveTaskProjection =>
         !!item && typeof item === "object" && typeof item.taskId === "string" && typeof item.lane === "string" && Array.isArray(item.devices)
       ),
@@ -523,13 +657,15 @@ function readProjectionCache(): HiveTaskProjectionCache | null {
   }
 }
 
-export function cachedHiveTaskProjection(workOrderId: string, lane: HiveTaskLane = "real"): HiveTaskProjection | null {
+export function cachedHiveTaskProjection(workOrderId: string, lane: HiveTaskLane = "real", state?: HiveTaskOwnerState | null): HiveTaskProjection | null {
+  const scope = hiveTaskEventScopeForState(state);
+  if (!scope) return null;
   const taskId = hiveTaskIdForWorkOrder(workOrderId);
-  return readProjectionCache()?.projections.find((item) => item.taskId === taskId && item.lane === lane) ?? null;
+  return readProjectionCache(scope)?.projections.find((item) => item.taskId === taskId && item.lane === lane) ?? null;
 }
 
-export function hiveTaskProjectionSummary(workOrderId: string, lane: HiveTaskLane = "real"): string {
-  const projection = cachedHiveTaskProjection(workOrderId, lane);
+export function hiveTaskProjectionSummary(workOrderId: string, lane: HiveTaskLane = "real", state?: HiveTaskOwnerState | null): string {
+  const projection = cachedHiveTaskProjection(workOrderId, lane, state);
   if (!projection) return "";
   const lifecycle = projection.lifecycle === "revoked" ? "已撤销"
     : projection.lifecycle === "paused" ? "已暂停"
@@ -542,41 +678,56 @@ export function hiveTaskProjectionSummary(workOrderId: string, lane: HiveTaskLan
   return `跨端任务事件：${lifecycle} · ${receipt} · 设备 ${projection.devices.length} · 事件 ${projection.appliedEventCount}${stale} · 账本 ${String(projection.ledgerFingerprint || "").slice(0, 10)}`;
 }
 
-async function listWithLocalEvents(invoke: HiveTaskInvoke, target: HiveTaskSyncTarget, events: readonly HiveTaskEvent[]): Promise<HiveTaskListMeta> {
+async function listWithLocalEvents(invoke: HiveTaskInvoke, scope: HiveTaskEventScope, events: readonly HiveTaskEvent[]): Promise<HiveTaskListMeta> {
   const raw = await invoke("hive_lark_list", {
-    baseToken: target.baseToken,
-    tableId: target.tableId,
+    baseToken: scope.baseToken,
+    tableId: scope.tableId,
     filterJson: TASK_EVENT_FILTER,
     localTaskEventsJson: JSON.stringify(events),
   });
   return readTaskEventMeta(raw);
 }
 
-function markSyncError(error: unknown): string {
+function markSyncError(error: unknown, scope?: HiveTaskEventScope): string {
   const message = `跨端任务事件同步待核：${String((error as Error)?.message ?? error).slice(0, 220)}；已保留本地队列，不盲目重发`;
-  const shelf = readShelf();
+  let shelf: HiveTaskEventShelf;
+  try {
+    shelf = readShelf(scope);
+  } catch {
+    return message;
+  }
   const previous = shelf.lastError;
   shelf.lastError = message;
-  tryWriteShelf(shelf);
+  tryWriteShelf(shelf, scope);
   return previous === message ? "" : message;
 }
 
-async function doSyncHiveTaskEventsOnce(invoke: HiveTaskInvoke): Promise<HiveTaskSyncResult> {
-  const shelf = readShelf();
-  const target = hiveTaskEventSyncTarget();
-  if (!target) return { status: "disabled", uploaded: 0, queued: shelf.events.length, remoteEvents: 0, conflicts: 0 };
+function assertScopeCurrent(scope: HiveTaskEventScope, currentScope: () => HiveTaskEventScope | null): void {
+  if (!sameScope(scope, currentScope())) {
+    throw new Error("任务事件同步owner/destination已切换，停止本轮写入且不向新目标补写");
+  }
+}
+
+async function doSyncHiveTaskEventsOnce(
+  invoke: HiveTaskInvoke,
+  scope: HiveTaskEventScope,
+  currentScope: () => HiveTaskEventScope | null,
+): Promise<HiveTaskSyncResult> {
+  const shelf = readShelf(scope);
+  assertScopeCurrent(scope, currentScope);
   const localEvents = shelf.events;
-  const before = await listWithLocalEvents(invoke, target, localEvents);
+  const before = await listWithLocalEvents(invoke, scope, localEvents);
   const beforeFingerprints = new Set(before.remoteEventFingerprints);
   const uploadCandidates = await uniqueUploadEvents(localEvents);
   const missing = uploadCandidates.filter(({ fingerprint }) => !beforeFingerprints.has(fingerprint));
   let uploaded = 0;
   for (const { event } of missing) {
     const fields = await encodeHiveTaskEventRow(event);
+    assertScopeCurrent(scope, currentScope);
     try {
       const raw = await invoke("hive_lark_write", {
-        baseToken: target.baseToken,
-        tableId: target.tableId,
+        baseToken: scope.baseToken,
+        tableId: scope.tableId,
         fieldsJson: JSON.stringify(fields),
       });
       assertWriteAccepted(raw, event.eventId);
@@ -585,17 +736,19 @@ async function doSyncHiveTaskEventsOnce(invoke: HiveTaskInvoke): Promise<HiveTas
     }
     uploaded += 1;
   }
-  const after = await listWithLocalEvents(invoke, target, localEvents);
+  assertScopeCurrent(scope, currentScope);
+  const after = await listWithLocalEvents(invoke, scope, localEvents);
+  assertScopeCurrent(scope, currentScope);
   const afterFingerprints = new Set(after.remoteEventFingerprints);
   const missingAfter = uploadCandidates.filter(({ fingerprint }) => !afterFingerprints.has(fingerprint)).map(({ event }) => event.eventId);
   if (missingAfter.length) {
     throw new Error(`任务事件写入后回读缺事件${missingAfter.join(",")}，状态待核且不得重发`);
   }
-  writeProjectionCache(after.projection);
-  const nextShelf = readShelf();
+  writeProjectionCache(scope, after.projection);
+  const nextShelf = readShelf(scope);
   nextShelf.lastSyncAtMs = Date.now();
   nextShelf.lastError = undefined;
-  writeShelf(nextShelf);
+  writeShelf(nextShelf, scope);
   const conflicts = after.conflictCount;
   return {
     status: conflicts ? "conflict" : "synced",
@@ -606,25 +759,38 @@ async function doSyncHiveTaskEventsOnce(invoke: HiveTaskInvoke): Promise<HiveTas
   };
 }
 
-let syncInFlight: Promise<HiveTaskSyncResult> | null = null;
-let lastSyncAttemptAt = 0;
-let ledgerVersion = 0;
+const syncInFlightByScope = new Map<string, Promise<HiveTaskSyncResult>>();
+const lastSyncAttemptByScope = new Map<string, number>();
+const ledgerVersionByScope = new Map<string, number>();
 
-export function syncHiveTaskEvents(invoke: HiveTaskInvoke): Promise<HiveTaskSyncResult> {
-  if (syncInFlight) return syncInFlight;
-  syncInFlight = (async () => {
-    let version = ledgerVersion;
-    let result = await doSyncHiveTaskEventsOnce(invoke);
-    while (hiveTaskEventSyncTarget() && ledgerVersion !== version) {
-      version = ledgerVersion;
-      result = await doSyncHiveTaskEventsOnce(invoke);
+export interface HiveTaskSyncOptions {
+  scope?: HiveTaskEventScope;
+  currentScope?: () => HiveTaskEventScope | null;
+}
+
+export function syncHiveTaskEvents(invoke: HiveTaskInvoke, options: HiveTaskSyncOptions = {}): Promise<HiveTaskSyncResult> {
+  const scope = options.scope ?? hiveTaskEventScopeForState(null);
+  if (!scope) {
+    return Promise.resolve({ status: "disabled", uploaded: 0, queued: readShelf().events.length, remoteEvents: 0, conflicts: 0 });
+  }
+  const key = scopeId(scope);
+  const existing = syncInFlightByScope.get(key);
+  if (existing) return existing;
+  const currentScope = options.currentScope ?? (() => hiveTaskEventScopeForState(null));
+  const promise = (async () => {
+    let version = ledgerVersionByScope.get(key) ?? 0;
+    let result = await doSyncHiveTaskEventsOnce(invoke, scope, currentScope);
+    while (sameScope(scope, currentScope()) && (ledgerVersionByScope.get(key) ?? 0) !== version) {
+      version = ledgerVersionByScope.get(key) ?? 0;
+      result = await doSyncHiveTaskEventsOnce(invoke, scope, currentScope);
     }
     return result;
   })().finally(() => {
-    syncInFlight = null;
-    lastSyncAttemptAt = Date.now();
+    syncInFlightByScope.delete(key);
+    lastSyncAttemptByScope.set(key, Date.now());
   });
-  return syncInFlight;
+  syncInFlightByScope.set(key, promise);
+  return promise;
 }
 
 /** 生产调用方入口：先入本地离线队列；只有显式配置目标后才经既有授权命令同步。 */
@@ -633,30 +799,37 @@ export function queueHiveTaskEventsAndSync(
   events: readonly HiveTaskEvent[],
   options: { force?: boolean } = {},
 ): number {
+  const state = host.getState?.() ?? null;
+  const scope = hiveTaskEventScopeForState(state);
   let added = 0;
   try {
-    added = queueHiveTaskEvents(events).added;
+    added = queueHiveTaskEvents(events, scope ?? undefined).added;
   } catch (error) {
-    const message = markSyncError(error);
+    const message = markSyncError(error, scope ?? undefined);
     if (message) host.notice?.(message);
     return 0;
   }
-  if (!hiveTaskEventSyncTarget()) return added;
+  if (!scope) return added;
+  const key = scopeId(scope);
   const now = Date.now();
-  const due = options.force === true || added > 0 || now - lastSyncAttemptAt >= RETRY_IDLE_MS;
+  const lastAttempt = lastSyncAttemptByScope.get(key) ?? 0;
+  const due = options.force === true || added > 0 || now - lastAttempt >= RETRY_IDLE_MS;
   if (!due) return added;
-  lastSyncAttemptAt = now;
-  void syncHiveTaskEvents(host.invoke)
+  lastSyncAttemptByScope.set(key, now);
+  void syncHiveTaskEvents(host.invoke, {
+    scope,
+    currentScope: () => hiveTaskEventScopeForState(host.getState?.() ?? null),
+  })
     .then((result) => {
       if (result.status !== "disabled") host.rerender?.();
     })
     .catch((error) => {
-      const message = markSyncError(error);
+      const message = markSyncError(error, scope);
       if (message) host.notice?.(message);
     });
   return added;
 }
 
 export function resetHiveTaskEventSyncStateForTest(): void {
-  lastSyncAttemptAt = 0;
+  lastSyncAttemptByScope.clear();
 }

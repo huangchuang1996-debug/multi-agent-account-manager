@@ -939,6 +939,7 @@ export interface TeamSession {
   role: TeamRole;
   projectIds: string[];
   positions: string[];
+  serverTeamId?: string;
 }
 
 /** 岗位（权限第二维）：tools/orderTypes 为空=不限；canApprove=可审结，canDispatch=可派活。 */

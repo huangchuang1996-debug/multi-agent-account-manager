@@ -1646,7 +1646,7 @@ export function renderWorkOrderBoard(state: ManagerSnapshot): string {
     .join("");
   const rows = shown
     .map((o) => {
-      const taskEventLine = hiveTaskProjectionSummary(o.id);
+      const taskEventLine = hiveTaskProjectionSummary(o.id, "real", state);
       const ops: string[] = [];
       if (gate.canWrite) {
         ops.push(`<button class="mini-btn" data-prism-wo-edit="${prismEsc(o.id)}" type="button">编辑</button>`);
