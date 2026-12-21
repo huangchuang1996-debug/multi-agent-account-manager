@@ -1933,6 +1933,7 @@ pub struct ApprovalActionRecord {
     pub last_seen_ms: u64,
     pub device_id: String,
     pub protocol_status: u32,
+    pub unknown_rechecks: u32,
     pub result_note: String,
 }
 

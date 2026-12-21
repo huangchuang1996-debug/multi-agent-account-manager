@@ -1276,6 +1276,7 @@ export interface ApprovalActionRecord {
   lastSeenMs: number;
   deviceId: string;
   protocolStatus: number;
+  unknownRechecks?: number;
   resultNote: string;
 }
 

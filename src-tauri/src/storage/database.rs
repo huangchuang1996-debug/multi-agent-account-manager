@@ -222,7 +222,7 @@ impl Writer<'_> {
             g.id.clone()
         })?;
         self.collection("approval_actions", "", &store.approval_actions, |a| {
-            a.action_key.clone()
+            format!("{}:{}", a.action_key, a.first_seen_ms)
         })?;
         self.collection("approval_events", "", &store.approval_events, |e| {
             e.id.clone()
@@ -963,6 +963,42 @@ mod tests {
     assert_eq!(restored.approval_grants, store.approval_grants);
     assert_eq!(restored.approval_actions, store.approval_actions);
     assert_eq!(restored.approval_events, store.approval_events);
+  }
+
+  #[test]
+  fn repeated_attempt_rows_with_same_action_key_survive_sqlite_restart() {
+    let dir = TempDir::new("approval-retry-roundtrip");
+    let legacy = dir.0.join("accounts.json");
+    let (mut db, mut store, _) = AccountStorage::open(&legacy);
+    store.approval_actions.push(ApprovalActionRecord {
+      action_key: "action-db-retry".into(),
+      approval_id: "approval-1".into(),
+      grant_id: "grant-db-1".into(),
+      work_order_id: "wo-1".into(),
+      tool: "web".into(),
+      action: "read".into(),
+      status: ApprovalActionStatus::Cancelled,
+      first_seen_ms: 1_800_000_000_100,
+      last_seen_ms: 1_800_000_000_100,
+      ..Default::default()
+    });
+    let mut fresh = store.approval_actions[0].clone();
+    fresh.status = ApprovalActionStatus::ResultUnknown;
+    fresh.unknown_rechecks = 2;
+    fresh.first_seen_ms = 1_800_000_000_200;
+    fresh.last_seen_ms = 1_800_000_000_200;
+    store.approval_actions.push(fresh);
+    db.save(&mut store, MessageWrites::All).unwrap();
+    drop(db);
+
+    let (reopened, restored, notice) = AccountStorage::open(&legacy);
+    assert!(notice.is_none());
+    assert!(reopened.error().is_none());
+    assert_eq!(restored.approval_actions, store.approval_actions);
+    assert_eq!(restored.approval_actions.len(), 2);
+    assert_eq!(restored.approval_actions[0].status, ApprovalActionStatus::Cancelled);
+    assert_eq!(restored.approval_actions[1].status, ApprovalActionStatus::ResultUnknown);
+    assert_eq!(restored.approval_actions[1].unknown_rechecks, 2);
   }
 
   #[test]
