@@ -2358,6 +2358,7 @@ fn takeover_status(state: Option<&OpsState>, now: u64) -> Vec<Value> {
         "leaseUntilMs": record.lease_until_ms,
         "inFlightTask": record.in_flight_task,
         "submissionUnknown": record.submission_unknown,
+        "updatedAtMs": record.updated_at_ms,
         "healthProbeStreak": record.health_probe_streak,
         "readonlyVerified": record.readonly_verified,
         "primaryProbeStreak": record.primary_probe_streak,

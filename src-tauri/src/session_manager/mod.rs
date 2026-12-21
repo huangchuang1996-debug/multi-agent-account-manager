@@ -71,6 +71,7 @@ mod auth_providers;
 mod bridges_im;
 mod cloud_sync;
 pub(crate) mod project_sync;
+pub(crate) mod ops_status_sync;
 mod direct_chat;
 mod business_report;
 mod ops_report;

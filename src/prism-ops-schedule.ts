@@ -1,5 +1,6 @@
 import type { PrismUiCtx } from "./prism-ui";
 import { ledgerKey } from "./prism-business-data";
+import { opsStatusSyncConfigured, recordOpsStatusProjection, syncStoredOpsStatus } from "./prism-ops-status-sync";
 import { teamGate } from "./prism-team";
 
 type OpsStatus={
@@ -15,7 +16,7 @@ type OpsStatus={
   expiredTasks?:number;
   parkedTasks?:number;
   parkedBlocking?:string[];
-  takeovers?:{storeId:string;platform?:string;capability:string;loginGroup?:string;executor:string;generation:number;status:string;submissionUnknown?:boolean;inFlightTask?:string}[];
+  takeovers?:{storeId:string;platform?:string;capability:string;loginGroup?:string;executor:string;generation:number;status:string;submissionUnknown?:boolean;inFlightTask?:string;updatedAtMs?:number}[];
   eveningReport?:{generatedAt:number;revisedAt:number;revisions:number;missingStores:number;text:string};
   actualParallelism?:number;
   coverage?:string;
@@ -49,6 +50,16 @@ export function bindOpsSchedule(ctx:PrismUiCtx) {
     try{
       const r=await ctx.invoke<OpsStatus>("prism_ops_report",{action});
       if(!current())return;
+      const live=ctx.getState();
+      if(!live)return;
+      if(action==="status"){
+        try{
+          recordOpsStatusProjection(live,r.takeovers??[]);
+          if(opsStatusSyncConfigured(live))void syncStoredOpsStatus(ctx,live,true);
+        }catch(error){
+          ctx.notice(error instanceof Error?error.message:typeof error==="string"?error:"采集状态本机记录未更新");
+        }
+      }
       const counts=[
         typeof r.activeTasks==="number"?`在途 ${r.activeTasks}`:"",
         typeof r.queuedTasks==="number"?`排队 ${r.queuedTasks}`:"",

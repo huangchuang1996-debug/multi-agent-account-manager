@@ -4431,6 +4431,18 @@ async fn sync_prism_projects(
 }
 
 #[tauri::command]
+async fn sync_prism_ops_status(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  owner: String,
+  upload: Option<session_manager::ops_status_sync::Upload>,
+) -> Result<serde_json::Value, String> {
+  require_manager_webview(&webview)?;
+  mgr.require_team_admin("sync_prism_ops_status").await?;
+  mgr.sync_prism_ops_status(&owner, upload).await
+}
+
+#[tauri::command]
 async fn save_project_card_prefs(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -5181,6 +5193,7 @@ pub fn run() {
       delete_work_order,
       save_activity_prefs,
       sync_prism_projects,
+      sync_prism_ops_status,
       save_project_card_prefs,
       update_group_task_card_status,
       save_tool_registry_entry,

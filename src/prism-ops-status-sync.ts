@@ -143,6 +143,93 @@ export function opsStatusPending(s:StatusShelf){
   try{return !s.synced||!same(s,s.synced.data)}catch{return true}
 }
 
+
+// ops_report 的 takeovers 是后端持久化执行权的只读投影。只有带 updatedAtMs
+// 的行能转成事实：该时间是状态本身最近一次真实更新，不用查看时间伪造新事实。
+export type OpsTakeoverProjectionRow={
+  storeId:string;
+  platform?:string;
+  capability:string;
+  executor?:string;
+  generation:number;
+  status:string;
+  submissionUnknown?:boolean;
+  inFlightTask?:string;
+  updatedAtMs?:number;
+};
+export function opsFactsFromTakeoverProjection(rows:unknown):StatusFact[] {
+  if(!Array.isArray(rows))return[];
+  const out:StatusFact[]=[];
+  for(const raw of rows){
+    if(!raw||typeof raw!=="object"||Array.isArray(raw))continue;
+    const r=raw as Record<string,unknown>;
+    const at=r.updatedAtMs;
+    if(!text(r.storeId)||!text(r.platform)||!text(r.capability)||!count(r.generation)||!text(r.status)||
+       typeof at!=="number"||!Number.isFinite(at)||at<=0)continue;
+    const e:StatusFact={key:r.storeId+"|"+r.platform+"|"+r.capability,
+      generation:r.generation,state:r.status,at};
+    if(optionalText(r.executor)&&r.executor.trim())e.executor=r.executor;
+    if(typeof r.submissionUnknown==="boolean")e.submissionUnknown=r.submissionUnknown;
+    if(optionalText(r.inFlightTask)&&r.inFlightTask.trim())e.inFlight=r.inFlightTask;
+    out.push(e);
+  }
+  return normalizeStatus({entries:out,receipts:[]}).entries;
+}
+
+export function opsStatusStorageKey(s:ManagerSnapshot){
+  const gate=teamGate(s);
+  const username=s.teamSession?.username;
+  const actor=gate.teamMode?(typeof username==="string"&&username.trim()?username:null):null;
+  if(gate.teamMode&&!actor)return "";
+  return JSON.stringify(["prism.ops-status.v1",s.localDeviceId||"local",actor]);
+}
+export function readOpsStatusShelf(s:ManagerSnapshot):StatusShelf {
+  if(!teamGate(s).canAdmin)return {entries:[],receipts:[]};
+  const id=opsStatusStorageKey(s);
+  if(!id)return {entries:[],receipts:[]};
+  const raw=localStorage.getItem(id);
+  if(raw===null)return {entries:[],receipts:[]};
+  let v:unknown;
+  try{v=JSON.parse(raw)}catch{throw Error("本机采集状态记录异常，请检查存储或恢复副本")}
+  if(!v||typeof v!=="object"||Array.isArray(v))throw Error("本机采集状态记录异常，请检查存储或恢复副本");
+  const r=v as Record<string,unknown>;
+  return {
+    entries:Array.isArray(r.entries)?r.entries as StatusFact[]:[],
+    receipts:Array.isArray(r.receipts)?r.receipts as ReceiptFact[]:[],
+    synced:r.synced as StatusShelf["synced"],
+  };
+}
+
+// 摄入只读投影是事实追加，不把“本次没查到”解释成删除。重复查看凭同槽事实去重；
+// loginGroup、租约、探测 streak、资源持有等后端控制字段不入脱敏事实板。
+export function recordOpsStatusProjection(s:ManagerSnapshot,rows:unknown){
+  const facts=opsFactsFromTakeoverProjection(rows);
+  if(!facts.length)return {facts:0,changed:false};
+  const id=opsStatusStorageKey(s);
+  if(!id||!teamGate(s).canAdmin)return {facts:facts.length,changed:false};
+  const before=localStorage.getItem(id);
+  const stored=readOpsStatusShelf(s);
+  const local:StatusBoard={entries:stored.entries??[],receipts:stored.receipts??[]};
+  const merged=mergeOpsStatus(empty(),local,{entries:facts,receipts:[]});
+  if(same(local,merged))return {facts:facts.length,changed:false};
+  const next:StatusShelf={...stored,entries:merged.entries,receipts:merged.receipts};
+  const raw=JSON.stringify(next);
+  if(localStorage.getItem(id)!==before)throw Error("本机采集状态已变化，请重新核对后再同步");
+  localStorage.setItem(id,raw);
+  if(localStorage.getItem(id)!==raw)throw Error("本机采集状态保存回读不一致，未覆盖");
+  return {facts:facts.length,changed:true};
+}
+
+export function opsStatusSyncConfigured(s:ManagerSnapshot){
+  const w=s.settings?.webdav;
+  return !!w&&w.provider==="self_hosted"&&!!w.url?.trim()&&!!w.authToken?.trim()&&!!w.syncPassphrase?.trim();
+}
+export function syncStoredOpsStatus(ctx:PrismUiCtx,s:ManagerSnapshot,automatic:boolean,
+  retryDelayMs=4000,retriesLeft=2){
+  return syncOpsStatus(ctx,s,opsStatusStorageKey,()=>readOpsStatusShelf(s),automatic,
+    OPS_STATUS_SYNC_COMMAND,retryDelayMs,retriesLeft);
+}
+
 // 投影: 每单元取最高代次、同代次取最新观测;缺版本/缺字段如实呈现,不补零。
 export function projectOpsStatus(board:StatusBoard){
   const latest=new Map<string,StatusFact>();
@@ -167,10 +254,11 @@ export function opsStatusView(s:StatusShelf){
 
 const busy=new Set<string>();
 const rerun=new Map<string,()=>void>();
-// 默认传输契约与 sync_prism_projects 同构:{owner,upload}→{revision,channel[,data]};
-// 主线接入时换成实际命令名与服务端 profile——本模块不感知具体通道实现。
+export const OPS_STATUS_SYNC_COMMAND="sync_prism_ops_status";
+// 传输契约与 sync_prism_projects 同构:{owner,upload}→{revision,channel[,data]}。
+// 该命令由 src-tauri 注册；服务端只保存脱敏事实板的加密 CAS 文档。
 export async function syncOpsStatus(ctx:PrismUiCtx,s:ManagerSnapshot,key:(s:ManagerSnapshot)=>string,
-  read:()=>StatusShelf,automatic:boolean,invokeCmd="sync_prism_ops_status",
+  read:()=>StatusShelf,automatic:boolean,invokeCmd=OPS_STATUS_SYNC_COMMAND,
   retryDelayMs=4000,retriesLeft=2,persist?:(key:string,raw:string)=>boolean) {
   const id=key(s);
   if(busy.has(id)){
