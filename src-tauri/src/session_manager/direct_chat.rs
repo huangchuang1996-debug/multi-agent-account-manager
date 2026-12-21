@@ -137,6 +137,122 @@ fn cached_dot_image(dir: &Path, file: &GroupMediaAttachment) -> bool {
   }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirectDesktopDecision {
+  include_tools: bool,
+  reset_session: bool,
+}
+
+fn normalize_direct_desktop_text(raw: &str) -> String {
+  raw
+    .chars()
+    .filter(|c| !c.is_whitespace())
+    .flat_map(|c| c.to_lowercase())
+    .collect()
+}
+
+fn direct_desktop_term_present(text: &str, term: &str) -> bool {
+  if term.is_empty() {
+    return false;
+  }
+  if !term.chars().all(|c| c.is_ascii_alphanumeric()) {
+    return text.contains(term);
+  }
+  text.match_indices(term).any(|(idx, _)| {
+    let before = text[..idx].chars().last();
+    let after = text[idx + term.len()..].chars().next();
+    before.is_none_or(|c| !c.is_ascii_alphanumeric())
+      && after.is_none_or(|c| !c.is_ascii_alphanumeric())
+  })
+}
+
+fn any_direct_desktop_term(text: &str, terms: &[&str]) -> bool {
+  terms.iter().any(|term| direct_desktop_term_present(text, term))
+}
+
+fn direct_desktop_host_mentioned(text: &str, hosts: &[(String, String, String)]) -> bool {
+  hosts.iter().any(|(device_id, device_name, _)| {
+    [device_id, device_name].iter().any(|raw| {
+      let normalized = normalize_direct_desktop_text((*raw).as_str());
+      normalized.chars().count() >= 2 && direct_desktop_term_present(text, &normalized)
+    })
+  })
+}
+
+fn direct_desktop_text_intent(raw: &str, hosts: &[(String, String, String)]) -> bool {
+  let text = normalize_direct_desktop_text(raw);
+  if text.is_empty() {
+    return false;
+  }
+  if any_direct_desktop_term(&text, &[
+    "怎么", "如何", "什么是", "为什么", "教程", "教我", "介绍", "解释", "讲讲", "说说",
+    "科普", "原理", "区别", "哪个好", "哪个更",
+  ]) {
+    return false;
+  }
+  if any_direct_desktop_term(&text, &[
+    "电脑控制", "控制电脑", "操作电脑", "电脑操控", "操控电脑", "远程控制", "控制远程电脑",
+    "操作远程电脑", "远程桌面控制", "桌面控制", "控制桌面", "操作桌面", "操作本机", "控制本机",
+    "本机操作", "操作主机", "控制主机", "操作虚拟机", "控制虚拟机", "操作云机", "控制云机",
+  ]) {
+    return true;
+  }
+  let device = any_direct_desktop_term(&text, &[
+    "电脑", "计算机", "本机", "桌面", "屏幕", "主机", "虚拟机", "vm", "云机", "云电脑",
+    "mac", "macbook", "macos", "windows", "win", "linux", "设备",
+  ]);
+  let action = any_direct_desktop_term(&text, &[
+    "查", "打开", "启动", "关闭", "退出", "点击", "输入", "粘贴", "复制", "读取", "查看", "检查",
+    "列出", "新建", "创建", "保存", "写入", "修改", "删除", "移动", "下载", "上传", "发送",
+    "发到", "运行", "执行", "安装", "搜索", "浏览", "访问", "登录", "切换", "拖动", "滚动",
+    "回传", "控制", "操作", "截图", "截屏", "录屏", "抓屏", "截取", "拍摄", "排查", "抓取",
+  ]);
+  if device && action {
+    return true;
+  }
+  let gui_object = any_direct_desktop_term(&text, &[
+    "微信", "浏览器", "应用", "app", "终端", "命令行", "shell", "窗口", "剪贴板", "鼠标",
+    "键盘", "文件管理器", "访达", "资源管理器", "网页", "chrome", "safari", "edge",
+  ]);
+  let gui_action = any_direct_desktop_term(&text, &[
+    "打开", "启动", "点击", "输入", "粘贴", "复制", "运行", "执行", "拖动", "滚动", "切换",
+    "关闭", "登录", "查看", "检查", "搜索", "浏览", "访问", "发送", "发到",
+  ]);
+  if gui_object && gui_action {
+    return true;
+  }
+  if direct_desktop_host_mentioned(&text, hosts) && any_direct_desktop_term(&text, &[
+    "查", "查看", "查询", "操作", "控制", "登录", "打开", "检查", "连接", "进入", "访问",
+    "执行", "运行", "截图", "截屏", "部署",
+  ]) {
+    return true;
+  }
+  let capture = any_direct_desktop_term(&text, &["截图", "截屏", "录屏", "抓屏"]);
+  let explicit_request = any_direct_desktop_term(&text, &[
+    "帮我", "替我", "帮忙", "请帮", "请你", "麻烦", "直接", "现在", "马上", "立即", "给我",
+  ]);
+  let capture_imperative = text.starts_with("截图") || text.starts_with("截屏")
+    || text.starts_with("录屏") || text.starts_with("抓屏")
+    || text.starts_with("请截图") || text.starts_with("请截屏")
+    || text.starts_with("请录屏") || text.starts_with("请抓屏");
+  capture && (explicit_request || capture_imperative)
+}
+
+fn direct_desktop_tool_followup(prompt: &str) -> bool {
+  prompt.contains("[本机桌面控制执行结果]") || prompt.contains("[远程电脑执行结果]")
+}
+
+fn direct_desktop_turn_decision(
+  user_text: &str,
+  remote_hosts: &[(String, String, String)],
+  tool_followup: bool,
+) -> DirectDesktopDecision {
+  DirectDesktopDecision {
+    include_tools: tool_followup || direct_desktop_text_intent(user_text, remote_hosts),
+    reset_session: !tool_followup,
+  }
+}
+
 impl SessionManager {
   fn is_local_usable_external_agent(store: &AccountsStoreFile, ext: &ExternalAgentRecord) -> bool {
     if cfg!(not(desktop)) && ext.kind == ExternalAgentKind::LocalCli {
@@ -611,6 +727,15 @@ impl SessionManager {
           || (path.starts_with("/c/") && path.len() > 3));
     }
     false
+  }
+
+  fn decide_direct_desktop_turn(
+    locked: &InnerState,
+    user_text: &str,
+    tool_followup: bool,
+  ) -> DirectDesktopDecision {
+    let remote_hosts = Self::collect_online_remote_control_hosts(locked);
+    direct_desktop_turn_decision(user_text, &remote_hosts, tool_followup)
   }
 
   pub(super) fn build_muse_direct_prompt(messages: &[GroupChatMessage], latest_user_content: &str) -> Option<String> {
@@ -1790,17 +1915,22 @@ impl SessionManager {
         ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
       }
       if !key.provider_id.is_external() && key.provider_id.allows_desktop_control() {
-        if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked, &assistant_id) {
-          let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
+        let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
+        let desktop_decision = Self::decide_direct_desktop_turn(&locked, &content, false);
+        if desktop_decision.reset_session {
           crate::desktop_tools::reset_chat_desktop_session(&chat_key);
-          let base_user = ctx_prompt.take().unwrap_or_else(|| {
-            if content.is_empty() && !atts.is_empty() {
-              "请查看并处理我上传的附件。".to_string()
-            } else {
-              content.clone()
-            }
-          });
-          ctx_prompt = Some(format!("{cu_prefix}\n\n{base_user}"));
+        }
+        if desktop_decision.include_tools {
+          if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked, &assistant_id) {
+            let base_user = ctx_prompt.take().unwrap_or_else(|| {
+              if content.is_empty() && !atts.is_empty() {
+                "请查看并处理我上传的附件。".to_string()
+              } else {
+                content.clone()
+              }
+            });
+            ctx_prompt = Some(format!("{cu_prefix}\n\n{base_user}"));
+          }
         }
       }
       #[cfg(desktop)]
@@ -2387,11 +2517,21 @@ impl SessionManager {
         });
 
         let base_prompt = context_prompt.clone().unwrap_or_else(|| content.clone());
-        let cu_prefix_for_proto = {
+        let tool_followup = user_msg_id.is_none() && direct_desktop_tool_followup(&base_prompt);
+        let (desktop_decision, cu_prefix_for_proto) = {
           let locked = mgr.inner.lock().await;
-          Self::build_context_desktop_prompt(&locked, &assistant_msg_id)
+          let decision = Self::decide_direct_desktop_turn(&locked, &content, tool_followup);
+          let prefix = if decision.include_tools {
+            Self::build_context_desktop_prompt(&locked, &assistant_msg_id)
+          } else {
+            None
+          };
+          (decision, prefix)
         };
         let brain_chat_key = format!("direct:{}:{}", key.provider_id.as_str(), key.uuid);
+        if desktop_decision.reset_session {
+          crate::desktop_tools::reset_chat_desktop_session(&brain_chat_key);
+        }
         let mut final_data: Option<DirectOutcomeData> = None;
         let total_targets = resolved_targets.len();
         let outcome_opt = tokio::select! {
@@ -2432,10 +2572,6 @@ impl SessionManager {
                   let proto_prompt = if let Some(prefix) = cu_prefix_for_proto.as_ref()
                     .filter(|_| t_key.provider_id.allows_desktop_control())
                   {
-                    let is_desktop_followup = base_prompt.contains("[本机桌面控制执行结果]");
-                    if !is_desktop_followup {
-                      crate::desktop_tools::reset_chat_desktop_session(&brain_chat_key);
-                    }
                     if base_prompt.contains(prefix.as_str()) {
                       base_prompt.clone()
                     } else {
@@ -3913,17 +4049,22 @@ impl SessionManager {
         ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
       }
       if !key.provider_id.is_external() && key.provider_id.allows_desktop_control() {
-        if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked, msg_id) {
-          let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
+        let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
+        let desktop_decision = Self::decide_direct_desktop_turn(&locked, &prompt, false);
+        if desktop_decision.reset_session {
           crate::desktop_tools::reset_chat_desktop_session(&chat_key);
-          let base_user = ctx_prompt.take().unwrap_or_else(|| {
-            if prompt.is_empty() && !retry_atts.is_empty() {
-              "请查看并处理我上传的附件。".to_string()
-            } else {
-              prompt.clone()
-            }
-          });
-          ctx_prompt = Some(format!("{cu_prefix}\n\n{base_user}"));
+        }
+        if desktop_decision.include_tools {
+          if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked, msg_id) {
+            let base_user = ctx_prompt.take().unwrap_or_else(|| {
+              if prompt.is_empty() && !retry_atts.is_empty() {
+                "请查看并处理我上传的附件。".to_string()
+              } else {
+                prompt.clone()
+              }
+            });
+            ctx_prompt = Some(format!("{cu_prefix}\n\n{base_user}"));
+          }
         }
       }
       #[cfg(desktop)]
@@ -5488,6 +5629,64 @@ impl SessionManager {
     };
     self.emit_snapshot(app, &snap);
     Ok(snap)
+  }
+}
+
+#[cfg(test)]
+mod direct_desktop_decision_tests {
+  use super::*;
+
+  fn hosts() -> Vec<(String, String, String)> {
+    vec![("cloud-02-id".to_string(), "云 02".to_string(), "Windows".to_string())]
+  }
+
+  #[test]
+  fn explicit_desktop_request_includes_tools_and_resets_turn() {
+    let decision = direct_desktop_turn_decision("请打开电脑上的微信并截图", &hosts(), false);
+    assert!(decision.include_tools);
+    assert!(decision.reset_session);
+  }
+
+  #[test]
+  fn vm_or_named_host_request_includes_tools() {
+    for text in ["各自 VM 查云 02", "请在云 02 上截图", "把这张图发到微信"] {
+      let decision = direct_desktop_turn_decision(text, &hosts(), false);
+      assert!(decision.include_tools, "{text}");
+      assert!(decision.reset_session, "{text}");
+    }
+  }
+
+  #[test]
+  fn casual_chat_and_desktop_discussion_do_not_include_tools_but_reset() {
+    for text in [
+      "今天谁值班",
+      "给我讲个笑话",
+      "帮我写一篇微信软文",
+      "怎么在电脑上截图",
+      "Mac 和 Windows 哪个更适合办公",
+      "远程电脑多少钱",
+    ] {
+      let decision = direct_desktop_turn_decision(text, &hosts(), false);
+      assert!(!decision.include_tools, "{text}");
+      assert!(decision.reset_session, "{text}");
+    }
+  }
+
+  #[test]
+  fn capture_request_needs_imperative_context() {
+    assert!(direct_desktop_turn_decision("帮我截图", &hosts(), false).include_tools);
+    assert!(direct_desktop_turn_decision("请截图", &hosts(), false).include_tools);
+    assert!(!direct_desktop_turn_decision("这张截图很好看", &hosts(), false).include_tools);
+  }
+
+  #[test]
+  fn desktop_tool_followup_keeps_tools_and_preserves_scoped_session() {
+    assert!(direct_desktop_tool_followup("前缀\n[本机桌面控制执行结果]\n工具输出"));
+    assert!(direct_desktop_tool_followup("[远程电脑执行结果]\n工具输出"));
+    assert!(!direct_desktop_tool_followup("普通回复"));
+    let decision = direct_desktop_turn_decision("现在闲聊", &hosts(), true);
+    assert!(decision.include_tools);
+    assert!(!decision.reset_session);
   }
 }
 
