@@ -1004,6 +1004,15 @@ pub fn evaluate_review_reply_batch(
             });
             continue;
         }
+        if review.review_id.trim().is_empty() {
+            result.items.push(ReviewReplyItemOutcome::Held {
+                dedupe_key,
+                review_id: review.review_id.clone(),
+                code: "missing_id".into(),
+                reason: "缺评价 ID，停止拟稿".into(),
+            });
+            continue;
+        }
         if let Some(outcome) = review_state_gate(review) {
             result.items.push(outcome);
             continue;
@@ -1038,11 +1047,60 @@ pub fn evaluate_review_reply_batch(
             });
             continue;
         }
+        let submit_state = match review.state {
+            ReviewReplyState::Unknown => "unknown",
+            ReviewReplyState::AlreadyRepliedByWorkflow | ReviewReplyState::ManuallyReplied => "submitted",
+            _ => "none",
+        };
+        match draft_review_with_platform_template(
+            Some(review.review_id.as_str()),
+            &review.platform,
+            job.templates,
+            submit_state,
+        ) {
+            ReviewDraftBranch::MissingId { reason } => {
+                result.items.push(ReviewReplyItemOutcome::Held {
+                    dedupe_key,
+                    review_id: review.review_id.clone(),
+                    code: "missing_id".into(),
+                    reason,
+                });
+                continue;
+            }
+            ReviewDraftBranch::UnknownSubmit { reason } => {
+                result.items.push(ReviewReplyItemOutcome::Recheck {
+                    dedupe_key,
+                    review_id: review.review_id.clone(),
+                    code: "unknown_submit".into(),
+                    reason,
+                });
+                continue;
+            }
+            ReviewDraftBranch::EmptyTemplate { reason } => {
+                result.items.push(ReviewReplyItemOutcome::Held {
+                    dedupe_key,
+                    review_id: review.review_id.clone(),
+                    code: "empty_template".into(),
+                    reason,
+                });
+                continue;
+            }
+            ReviewDraftBranch::AlreadySubmitted { reason } => {
+                result.items.push(ReviewReplyItemOutcome::Skipped {
+                    dedupe_key,
+                    review_id: review.review_id.clone(),
+                    code: "already_submitted".into(),
+                    reason,
+                });
+                continue;
+            }
+            ReviewDraftBranch::Draft { .. } => {}
+        }
         let Some(template) = select_template(job.templates, review) else {
             result.items.push(ReviewReplyItemOutcome::Held {
                 dedupe_key,
                 review_id: review.review_id.clone(),
-                code: "template_missing".into(),
+                code: "empty_template".into(),
                 reason: "没有命中平台原模板或本店已核准兜底话术".into(),
             });
             continue;
@@ -1543,6 +1601,29 @@ pub fn reconcile_legacy_review_reply(
     entry: &LegacyReviewReplyEntry,
     draft: &ReviewReplyDraft,
 ) -> LegacyReviewReconcile {
+    match writeoff_review_business_object(
+        ReviewWriteoffKind::UnresolvedReview,
+        Some(entry.review.review_id.as_str()),
+        if entry.review.review_id.trim().is_empty() {
+            "none"
+        } else {
+            "submitted"
+        },
+    ) {
+        ReviewWriteoffBranch::MissingId { reason } => {
+            return LegacyReviewReconcile::RecheckOnly {
+                code: "missing_id".into(),
+                reason,
+            };
+        }
+        ReviewWriteoffBranch::UnknownSubmit { reason } => {
+            return LegacyReviewReconcile::RecheckOnly {
+                code: "unknown_submit".into(),
+                reason,
+            };
+        }
+        ReviewWriteoffBranch::Writeoff { .. } => {}
+    }
     if entry.key.trim().is_empty()
         || entry.review.platform.trim().is_empty()
         || entry.review.merchant_subject.trim().is_empty()
