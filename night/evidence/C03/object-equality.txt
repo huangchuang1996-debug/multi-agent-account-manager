@@ -1,0 +1,14 @@
+MATCH src/prism-h49-orchestrator.ts
+MATCH src/prism-takeover-audit.ts
+MATCH src-tauri/src/lib.rs
+MATCH src-tauri/src/session_manager/ops_schedule.rs
+MATCH src-tauri/src/session_manager/ops_report.rs
+MATCH scripts/prism-executor-authority.mjs
+MATCH scripts/prism-executor-precheck.mjs
+MATCH scripts/prism-release-lib.mjs
+MATCH scripts/prism-release-precheck.mjs
+MATCH tests/prism-h49-orchestrator.test.mjs
+MATCH tests/prism-takeover-audit-fleet.test.mjs
+MATCH tests/prism-executor-authority.test.mjs
+MATCH tests/prism-executor-authority-contract.test.mjs
+MATCH tests/prism-release-precheck.test.mjs

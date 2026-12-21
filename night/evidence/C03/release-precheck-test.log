@@ -1,0 +1,20 @@
+✔ clean manifest passes with no errors (4.916583ms)
+✔ manifest version disagreeing with sources fails (1.561041ms)
+✔ bad platform asset fields fail the updater contract (0.141584ms)
+✔ artifact checksum is re-hashed when path exists under root (1.094791ms)
+✔ rollback ordering rejects a non-newer version (0.114917ms)
+✔ missing previousVersion downgrades ordering to a warning (0.206083ms)
+✔ data-dir switch: keep requires the legacy identifier (0.177083ms)
+✔ data-dir switch: fresh allows a new identifier and warns about migration (0.094125ms)
+✔ unrecognized artifact never leaks into updater platforms (0.192792ms)
+✔ executor authority snapshot: clean latest-generation holder passes manifest validation (1.071166ms)
+✔ executor authority snapshot: dual latest-generation holder fails deployment validation (11.235666ms)
+✔ release precheck CLI consumes --executor-authority and exits nonzero on denied authority (106.131916ms)
+ℹ tests 12
+ℹ suites 0
+ℹ pass 12
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 192.252417

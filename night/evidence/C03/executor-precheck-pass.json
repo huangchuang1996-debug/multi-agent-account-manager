@@ -1,0 +1,124 @@
+{
+  "schema": "prism-executor-precheck-v1",
+  "ok": true,
+  "offlineOnly": true,
+  "input": "/tmp/prism-c03-work/evidence/executor-authority-input.json",
+  "requireFleet": false,
+  "errors": [],
+  "warnings": [],
+  "checks": [
+    {
+      "id": "authority.singleHolder.store-fiction-a|douyin-fiction|collection",
+      "ok": true,
+      "detail": "store-fiction-a|douyin-fiction|collection: sole writable holder 03 g2"
+    },
+    {
+      "id": "authority.storeMachineExclusive",
+      "ok": true,
+      "detail": "store machine holds at most one key (0)"
+    },
+    {
+      "id": "authority.sharedLoginStandbyMutex",
+      "ok": true,
+      "detail": "standby-held keys are exclusive per login group"
+    },
+    {
+      "id": "fleet.inventory",
+      "ok": true,
+      "detail": "endpoint inventory not provided"
+    }
+  ],
+  "keys": {
+    "store-fiction-a|douyin-fiction|collection": {
+      "key": "store-fiction-a|douyin-fiction|collection",
+      "storeId": "store-fiction-a",
+      "platform": "douyin-fiction",
+      "capability": "collection",
+      "loginGroup": "lg-fiction-a",
+      "generation": 2,
+      "currentExecutor": "03",
+      "status": "active",
+      "leaseUntilMs": 1797865800000,
+      "writable": true,
+      "reason": "granted",
+      "sources": [
+        "input"
+      ]
+    }
+  },
+  "writeClaims": [
+    {
+      "index": 0,
+      "label": "current-cloud03",
+      "status": "granted",
+      "granted": true,
+      "reason": "",
+      "key": "store-fiction-a|douyin-fiction|collection",
+      "executor": "03",
+      "generation": 2,
+      "atMs": 1797865200000,
+      "record": {
+        "key": "store-fiction-a|douyin-fiction|collection",
+        "storeId": "store-fiction-a",
+        "platform": "douyin-fiction",
+        "capability": "collection",
+        "loginGroup": "lg-fiction-a",
+        "executor": "03",
+        "rawExecutor": "03",
+        "primaryExecutor": "02",
+        "generation": 2,
+        "leaseUntilMs": 1797865800000,
+        "status": "active",
+        "inFlightTask": "",
+        "submissionUnknown": false,
+        "handoverStartedMs": 0,
+        "standbyStopRequestedMs": 0,
+        "standbyStoppedConfirmedMs": 0,
+        "updatedAtMs": 1797865200000,
+        "source": "input",
+        "raw": {
+          "storeId": "store-fiction-a",
+          "platform": "douyin-fiction",
+          "capability": "collection",
+          "loginGroup": "lg-fiction-a",
+          "executor": "03",
+          "primaryExecutor": "02",
+          "standbyExecutor": "03",
+          "generation": 2,
+          "leaseUntilMs": 1797865800000,
+          "status": "active",
+          "inFlightTask": "",
+          "submissionUnknown": false,
+          "updatedAtMs": 1797865200000
+        }
+      }
+    }
+  ],
+  "fleet": {
+    "clouds": [
+      "01",
+      "02",
+      "03",
+      "04",
+      "05",
+      "10",
+      "11"
+    ],
+    "storeMachine": "windows",
+    "executors": [
+      "01",
+      "02",
+      "03",
+      "04",
+      "05",
+      "10",
+      "11",
+      "windows"
+    ]
+  },
+  "stats": {
+    "rows": 1,
+    "keys": 1,
+    "writableKeys": 1
+  }
+}

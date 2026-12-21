@@ -1,0 +1,6 @@
+commit=3460e9e6d547beed5496392277e265dce0dc77a0
+checked_at=2026-12-21T19:07:08Z
+node=v26.7.0
+rustfmt=rustfmt 1.9.0-stable (31fca3adb2 2026-06-26)
+constraint=no checkout; no build; no live device/network account operations; offline fictional inputs only
+object equality: git show <commit>:<path> compared with cmp against the exact staged file bytes
