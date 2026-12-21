@@ -189,3 +189,102 @@ test("live 传输拒绝模拟执行器", () => {
 test("live 客户端在真实接口未知时失败关闭", () => {
   assert.throws(() => createLiveManagementClient({approval, now}), /缺少/);
 });
+
+function liveConfig() {
+  const hosts = {};
+  for (const id of ["01", "02", "03", "04", "05", "10", "11"]) {
+    hosts[id] = {managementEndpoint: `https://mgmt.example.invalid/cloud-${id}`};
+  }
+  return {
+    schema: "prism-seven-cloud-mgmt-v1",
+    interface: "prism-mgmt-v1",
+    artifact: {
+      version: "pkg-e04-2",
+      sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      source: "https://artifacts.example.invalid/prism-cloud-agent",
+    },
+    hosts,
+  };
+}
+
+function createInjectedTransport(hooks = {}) {
+  const vms = {};
+  for (const id of ["01", "02", "03", "04", "05", "10", "11"]) {
+    vms[id] = {
+      hostId: id,
+      version: "pkg-e04-0",
+      appId: "prism-cloud-agent",
+      appRunning: true,
+      processRunning: true,
+      processId: `pid-${id}`,
+      egress: id === "10" || id === "11" ? "vultr" : "five-store",
+      managementReachable: true,
+    };
+  }
+  return {
+    async request({url, method, body}) {
+      if (hooks.timeout) throw new Error("管理请求超时");
+      if (url === "https://artifacts.example.invalid/prism-cloud-agent") {
+        if (hooks.badDigest) return {status: 200, body: {version: "pkg-e04-2", sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}};
+        return {status: 200, body: {version: "pkg-e04-2", sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}};
+      }
+      const hostId = url.split("/cloud-")[1]?.slice(0, 2);
+      const vm = vms[hostId];
+      if (!vm) return {status: 404, body: {error: "missing"}};
+      if (hooks.malformed) return {status: 200, body: "not-json-object"};
+      if (hooks.redirect) return {status: 200, body: {}, redirected: true};
+      if (url.endsWith("/v1/identity")) {
+        return {status: 200, body: {hostId, alias: `cloud-${hostId}`, interface: hooks.unsupported ? "other" : "prism-mgmt-v1"}};
+      }
+      if (url.endsWith("/v1/backup")) return {status: 200, body: {...vm}};
+      if (url.endsWith("/v1/stage-install")) {
+        vm.version = hooks.badVersion === hostId ? "pkg-mismatch" : body.version;
+        vm.appId = body.appId;
+        if (hooks.direct === hostId) vm.egress = "direct";
+        return {status: 200, body: {staged: true, version: vm.version}};
+      }
+      if (url.endsWith("/v1/version")) {
+        return {status: 200, body: {version: vm.version, processRunning: true, processId: vm.processId}};
+      }
+      if (url.endsWith("/v1/egress")) {
+        if (hooks.noEvidence) return {status: 200, body: {appId: vm.appId, processRunning: true, egress: vm.egress}};
+        return {status: 200, body: {appId: vm.appId, processRunning: true, egress: vm.egress, evidenceId: `ev-${hostId}`, observedAt: now, usedDirect: vm.egress === "direct"}};
+      }
+      if (url.endsWith("/v1/restore")) {
+        Object.assign(vm, body);
+        return {status: 200, body: {restored: true}};
+      }
+      return {status: 404, body: {error: method}};
+    },
+    snapshot(hostId) {
+      return vms[hostId];
+    },
+  };
+}
+
+test("注入离线传输后 live 客户端可校验身份、版本、摘要和独立出口证据", async () => {
+  const transport = createInjectedTransport();
+  const client = createLiveManagementClient({
+    liveConfig: liveConfig(), approval, now, transport,
+  });
+  const applied = await runApprovedDeploy({
+    config: defaultNonsecretConfig(), transport: client, approval, dryRun: false, now,
+  });
+  assert.equal(applied.ok, true, applied.reasons.join(";"));
+  assert.equal(transport.snapshot("10").version, "pkg-e04-2");
+  const rolled = await runApprovedRollback({
+    config: defaultNonsecretConfig(),
+    transport: client,
+    backups: applied.backups ?? [],
+    approval: {...approval, purpose: "seven-cloud-rollback"},
+    dryRun: false,
+    now,
+  });
+  assert.equal(rolled.ok, true, rolled.reasons.join(";"));
+  assert.equal(transport.snapshot("01").version, "pkg-e04-0");
+});
+
+test("合法配置默认仍阻断真实服务器", async () => {
+  const client = createLiveManagementClient({liveConfig: liveConfig(), approval, now});
+  await assert.rejects(() => client.probeVersion("01"), /真实服务器可用性已显式阻断/);
+});

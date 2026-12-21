@@ -1,5 +1,5 @@
-// Approved management client. Live fails closed without a real interface.
-// File fixtures and the independent simulation process are simulation-only.
+// prism-mgmt-v1 client. HTTPS endpoints come only from external config.
+// Real server availability stays blocked unless an offline transport is injected.
 import {createHash} from "node:crypto";
 import {spawn, type ChildProcessWithoutNullStreams} from "node:child_process";
 import {existsSync, readFileSync} from "node:fs";
@@ -28,6 +28,8 @@ export const MISSING_MANAGEMENT_DEPENDENCY = [
   "缺少不含凭据的 live 管理配置",
 ].join("；");
 
+export const REAL_SERVER_BLOCKED = "真实服务器可用性已显式阻断，禁止直连回落";
+
 export type ManagementClientKind = "live-client" | "simulation";
 
 export type LiveManagementConfig = {
@@ -42,10 +44,41 @@ export type ArtifactEvidence = {
   sha256: string;
 };
 
+export type ManagementHttpRequest = {
+  url: string;
+  method: "GET" | "POST";
+  body?: unknown;
+  timeoutMs: number;
+  redirect: "error";
+};
+
+export type ManagementHttpResponse = {
+  status: number;
+  body: unknown;
+  redirected?: boolean;
+};
+
+export type ManagementHttpTransport = {
+  request(input: ManagementHttpRequest): Promise<ManagementHttpResponse>;
+};
+
 type Rpc = (payload: Record<string, unknown>) => Promise<Record<string, unknown>>;
 
 function sha256File(path: string) {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+function isHttpsUrl(value: string) {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" && !parsed.username && !parsed.password && !parsed.search && !parsed.hash;
+  } catch {
+    return false;
+  }
+}
+
+function joinEndpoint(base: string, path: string) {
+  return `${base.replace(/\/+$/, "")}${path}`;
 }
 
 export function isFileFixtureRoot(value: string | undefined) {
@@ -60,22 +93,72 @@ export function validateLiveManagementConfig(value: unknown): {ok: boolean; conf
   }
   const raw = value as Partial<LiveManagementConfig>;
   if (raw.schema !== "prism-seven-cloud-mgmt-v1") reasons.push("管理配置 schema 必须是 prism-seven-cloud-mgmt-v1");
-  if (raw.interface !== "prism-mgmt-v1") reasons.push(MISSING_MANAGEMENT_DEPENDENCY);
+  if (raw.interface !== "prism-mgmt-v1") reasons.push("服务器接口不受支持");
   if (!raw.artifact?.version?.trim() || !raw.artifact.sha256?.trim() || !raw.artifact.source?.trim()) {
     reasons.push("缺少远端制品版本、校验和或来源");
   }
-  if (raw.artifact?.source && (/^ref:|placeholder|file:|\.json$/i.test(raw.artifact.source) || raw.artifact.source.startsWith("/"))) {
-    reasons.push("制品来源不能是文件夹具或占位引用");
-  }
+  if (raw.artifact?.sha256 && !/^[a-f0-9]{64}$/i.test(raw.artifact.sha256)) reasons.push("制品摘要格式无效");
+  if (raw.artifact?.source && !isHttpsUrl(raw.artifact.source)) reasons.push("制品来源必须是不含凭据的 HTTPS 地址");
   for (const id of SEVEN_CLOUD_IDS) {
     const endpoint = raw.hosts?.[id]?.managementEndpoint?.trim() ?? "";
     if (!endpoint) reasons.push(`缺少云机 ${id} 管理端点`);
-    if (endpoint.startsWith("/") || endpoint.startsWith("file:") || endpoint.endsWith(".json")) {
-      reasons.push(`云机 ${id} 管理端点不能是文件夹具`);
-    }
+    else if (!isHttpsUrl(endpoint)) reasons.push(`云机 ${id} 管理端点必须是不含凭据的 HTTPS 地址`);
   }
   if (reasons.length) return {ok: false, reasons};
   return {ok: true, config: raw as LiveManagementConfig, reasons: []};
+}
+
+export function createBlockedRealManagementTransport(): ManagementHttpTransport {
+  return {
+    async request() {
+      throw new Error(REAL_SERVER_BLOCKED);
+    },
+  };
+}
+
+export function createHttpsManagementTransport(): ManagementHttpTransport {
+  return {
+    async request(input) {
+      const parsed = new URL(input.url);
+      if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+        throw new Error("管理请求必须使用不含凭据的 HTTPS，禁止直连回落");
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), input.timeoutMs);
+      try {
+        const response = await fetch(input.url, {
+          method: input.method,
+          redirect: "error",
+          signal: controller.signal,
+          headers: input.body ? {"content-type": "application/json"} : undefined,
+          body: input.body ? JSON.stringify(input.body) : undefined,
+        });
+        const text = await response.text();
+        let body: unknown = text;
+        try {
+          body = text ? JSON.parse(text) : {};
+        } catch {
+          body = {raw: text};
+        }
+        return {status: response.status, body, redirected: response.redirected};
+      } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") throw new Error("管理请求超时");
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  };
+}
+
+function asRecord(value: unknown, label: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} 响应畸形`);
+  return value as Record<string, unknown>;
+}
+
+function observedEgress(value: unknown): ObservedEgress {
+  if (value === "vultr" || value === "five-store" || value === "direct" || value === "unknown") return value;
+  return "unknown";
 }
 
 export function createLiveManagementClient(input: {
@@ -83,12 +166,105 @@ export function createLiveManagementClient(input: {
   approval?: OperatorApproval;
   purpose?: OperatorApproval["purpose"];
   now?: number;
-}): ManagementExecutor {
+  timeoutMs?: number;
+  transport?: ManagementHttpTransport;
+}): ManagementExecutor & {kind: ManagementClientKind} {
   const checked = validateOperatorApproval(input.approval, input.purpose ?? "seven-cloud-deploy", input.now ?? Date.now());
   if (!checked.ok) throw new Error(checked.reasons.join("；"));
   const validated = validateLiveManagementConfig(input.liveConfig);
-  if (!validated.ok) throw new Error(validated.reasons.join("；"));
-  throw new Error(`${MISSING_MANAGEMENT_DEPENDENCY}。真实管理接口尚未接入，live 失败关闭，禁止直连回落`);
+  if (!validated.ok || !validated.config) throw new Error(validated.reasons.join("；"));
+  const config = validated.config;
+  const transport = input.transport ?? createBlockedRealManagementTransport();
+  const timeoutMs = input.timeoutMs ?? 3_000;
+
+  const call = async (hostId: SevenCloudId, path: string, method: "GET" | "POST", body?: unknown) => {
+    const endpoint = config.hosts[hostId].managementEndpoint;
+    const response = await transport.request({
+      url: joinEndpoint(endpoint, path),
+      method,
+      body,
+      timeoutMs,
+      redirect: "error",
+    });
+    if (response.redirected) throw new Error(`${hostId} 管理通道发生重定向，已拒绝`);
+    if (response.status < 200 || response.status >= 300) throw new Error(`${hostId} 管理通道状态 ${response.status}`);
+    return asRecord(response.body, hostId);
+  };
+
+  const assertIdentity = async (hostId: SevenCloudId) => {
+    const identity = await call(hostId, "/v1/identity", "GET");
+    if (identity.interface !== "prism-mgmt-v1") throw new Error(`${hostId} 服务器接口不受支持`);
+    if (identity.hostId !== hostId) throw new Error(`${hostId} 身份不匹配`);
+    if (identity.alias !== `cloud-${hostId}`) throw new Error(`${hostId} 别名不匹配`);
+  };
+
+  return {
+    kind: "live-client",
+    async verifyArtifact(version: string) {
+      if (version !== config.artifact.version) return {ok: false, reason: "制品版本与配置不一致"};
+      const artifact = await transport.request({
+        url: config.artifact.source,
+        method: "GET",
+        timeoutMs,
+        redirect: "error",
+      });
+      if (artifact.redirected) return {ok: false, reason: "制品源发生重定向"};
+      if (artifact.status < 200 || artifact.status >= 300) return {ok: false, reason: `制品源状态 ${artifact.status}`};
+      const body = asRecord(artifact.body, "artifact");
+      if (body.version !== version || body.sha256 !== config.artifact.sha256) {
+        return {ok: false, reason: "远端制品摘要或版本不匹配"};
+      }
+      return {ok: true, sha256: String(body.sha256)};
+    },
+    async backup(hostId) {
+      await assertIdentity(hostId);
+      const snapshot = await call(hostId, "/v1/backup", "POST", {hostId});
+      if (snapshot.hostId !== hostId || typeof snapshot.version !== "string") throw new Error(`${hostId} 备份响应畸形`);
+      return snapshot as unknown as VmSnapshot;
+    },
+    async apply(hostId, version, appId) {
+      await assertIdentity(hostId);
+      const verified = await this.verifyArtifact?.(version);
+      if (!verified?.ok) throw new Error(verified?.reason ?? "制品未通过校验");
+      const staged = await call(hostId, "/v1/stage-install", "POST", {
+        hostId, version, appId, sha256: config.artifact.sha256,
+      });
+      if (staged.staged !== true || staged.version !== version) throw new Error(`${hostId} 分阶段安装响应畸形`);
+    },
+    async probeVersion(hostId): Promise<VersionProbe> {
+      await assertIdentity(hostId);
+      const probe = await call(hostId, "/v1/version", "GET");
+      if (probe.processRunning !== true || typeof probe.version !== "string" || typeof probe.processId !== "string") {
+        throw new Error(`${hostId} 独立进程证据不足`);
+      }
+      return {hostId, version: probe.version};
+    },
+    async probeAppEgress(hostId): Promise<AppEgressProbe> {
+      await assertIdentity(hostId);
+      const probe = await call(hostId, "/v1/egress", "GET");
+      if (typeof probe.evidenceId !== "string" || !probe.evidenceId.trim() || typeof probe.observedAt !== "number") {
+        throw new Error(`${hostId} 缺少独立出口证据`);
+      }
+      const egress = observedEgress(probe.egress);
+      return {
+        hostId,
+        appId: String(probe.appId ?? ""),
+        appRunning: probe.processRunning === true,
+        egress,
+        usedDirect: egress === "direct" || probe.usedDirect === true,
+      };
+    },
+    async restore(snapshot) {
+      await assertIdentity(snapshot.hostId);
+      const restored = await call(snapshot.hostId, "/v1/restore", "POST", snapshot);
+      if (restored.restored !== true) throw new Error(`${snapshot.hostId} 恢复响应畸形`);
+      const version = await this.probeVersion(snapshot.hostId);
+      const app = await this.probeAppEgress(snapshot.hostId);
+      if (version.version !== snapshot.version || app.appRunning !== snapshot.appRunning || app.egress !== snapshot.egress) {
+        throw new Error(`${snapshot.hostId} 恢复后复核失败`);
+      }
+    },
+  };
 }
 
 function attachSimulationProcess(child: ChildProcessWithoutNullStreams): Rpc {
@@ -134,11 +310,6 @@ export function createSimulationManagementClient(input: {
     env: {...process.env, ...input.env, PRISM_SIM_ARTIFACT_SHA256: input.artifact.sha256},
   });
   const rpc = attachSimulationProcess(child);
-
-  const observedEgress = (value: unknown): ObservedEgress => {
-    if (value === "vultr" || value === "five-store" || value === "direct" || value === "unknown") return value;
-    return "unknown";
-  };
 
   return {
     kind: "simulation",

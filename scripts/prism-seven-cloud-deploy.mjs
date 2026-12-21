@@ -105,6 +105,7 @@ async function resolveTransport() {
       approval,
       purpose: action === "rollback" ? "seven-cloud-rollback" : "seven-cloud-deploy",
       now,
+      transport: mgmt.createBlockedRealManagementTransport(),
     });
     return adapter.createLiveTransport({
       approval,

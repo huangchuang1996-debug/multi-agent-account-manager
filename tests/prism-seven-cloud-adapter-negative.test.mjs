@@ -15,7 +15,11 @@ import {
   validateNonsecretConfig,
   validateOperatorApproval,
 } from "../src/prism-seven-cloud-adapter.ts";
-import {createSimulationManagementClient} from "../src/prism-seven-cloud-mgmt.ts";
+import {
+  createLiveManagementClient,
+  createSimulationManagementClient,
+  validateLiveManagementConfig,
+} from "../src/prism-seven-cloud-mgmt.ts";
 
 const now = 1_766_300_000_000;
 const approval = {
@@ -180,4 +184,100 @@ test("CLI：种子 JSON 不能通过 live，合成健康拒绝不匹配，回滚
     "--artifact", makeArtifact().path, "--now", String(now),
   ]);
   assert.notEqual(liveSim.status, 0);
+});
+
+function qa04LiveConfig() {
+  const hosts = {};
+  for (const id of ["01", "02", "03", "04", "05", "10", "11"]) {
+    hosts[id] = {managementEndpoint: `https://mgmt.example.invalid/cloud-${id}`};
+  }
+  return {
+    schema: "prism-seven-cloud-mgmt-v1",
+    interface: "prism-mgmt-v1",
+    artifact: {
+      version: "pkg-e04-2",
+      sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      source: "https://artifacts.example.invalid/prism-cloud-agent",
+    },
+    hosts,
+  };
+}
+
+function qa04Transport(hooks = {}) {
+  const vms = {};
+  for (const id of ["01", "02", "03", "04", "05", "10", "11"]) {
+    vms[id] = {
+      hostId: id, version: "pkg-e04-0", appId: "prism-cloud-agent", appRunning: true,
+      processRunning: true, processId: `pid-${id}`,
+      egress: id === "10" || id === "11" ? "vultr" : "five-store", managementReachable: true,
+    };
+  }
+  return {
+    vms,
+    async request({url, body}) {
+      if (hooks.timeout) throw new Error("管理请求超时");
+      if (url.includes("artifacts.example.invalid")) {
+        return {status: 200, body: {version: "pkg-e04-2", sha256: hooks.badDigest ? "b".repeat(64) : "a".repeat(64)}};
+      }
+      const hostId = url.split("/cloud-")[1]?.slice(0, 2);
+      const vm = vms[hostId];
+      if (hooks.malformed) return {status: 200, body: ["bad"]};
+      if (url.endsWith("/v1/identity")) {
+        return {status: 200, body: {hostId: hooks.wrongIdentity ? "99" : hostId, alias: `cloud-${hostId}`, interface: hooks.unsupported ? "legacy" : "prism-mgmt-v1"}};
+      }
+      if (url.endsWith("/v1/backup")) return {status: 200, body: {...vm}};
+      if (url.endsWith("/v1/stage-install")) {
+        vm.version = body.version;
+        if (hooks.direct === hostId) vm.egress = "direct";
+        return {status: 200, body: {staged: true, version: vm.version}};
+      }
+      if (url.endsWith("/v1/version")) return {status: 200, body: {version: vm.version, processRunning: true, processId: vm.processId}};
+      if (url.endsWith("/v1/egress")) {
+        if (hooks.noEvidence && vm.version !== "pkg-e04-0") {
+          return {status: 200, body: {appId: vm.appId, processRunning: true, egress: vm.egress}};
+        }
+        return {status: 200, body: {appId: vm.appId, processRunning: true, egress: vm.egress, evidenceId: `ev-${hostId}`, observedAt: now}};
+      }
+      if (url.endsWith("/v1/restore")) {
+        Object.assign(vm, body);
+        return {status: 200, body: {restored: true}};
+      }
+      return {status: 500, body: {error: "unexpected"}};
+    },
+  };
+}
+
+test("缺少配置、非 HTTPS 端点或不受支持接口必须拒绝", () => {
+  assert.equal(validateLiveManagementConfig(undefined).ok, false);
+  assert.equal(validateLiveManagementConfig({
+    ...qa04LiveConfig(),
+    hosts: {...qa04LiveConfig().hosts, "01": {managementEndpoint: "http://mgmt.example.invalid/cloud-01"}},
+  }).ok, false);
+  assert.equal(validateLiveManagementConfig({...qa04LiveConfig(), interface: "unknown"}).ok, false);
+});
+
+test("畸形响应、超时、缺独立出口证据或摘要不匹配必须失败并回滚", async () => {
+  const config = defaultNonsecretConfig();
+  for (const hooks of [{malformed: true}, {timeout: true}, {noEvidence: true}, {badDigest: true}, {unsupported: true}, {wrongIdentity: true}, {direct: "10"}]) {
+    const injected = qa04Transport(hooks);
+    const client = createLiveManagementClient({liveConfig: qa04LiveConfig(), approval, now, transport: injected});
+    const result = await runApprovedDeploy({config, transport: client, approval, dryRun: false, now});
+    assert.equal(result.ok, false, JSON.stringify(hooks));
+    if (!hooks.timeout && !hooks.malformed && !hooks.unsupported && !hooks.wrongIdentity) {
+      assert.equal(result.rollbackVerified, true, JSON.stringify(hooks) + result.reasons.join(";"));
+      assert.equal(injected.vms["01"].version, "pkg-e04-0");
+    }
+  }
+});
+
+test("CLI live 在合法管理配置下仍显式阻断真实服务器", () => {
+  const dir = mkdtempSync(join(tmpdir(), "e04-livecfg-"));
+  const path = join(dir, "mgmt.json");
+  writeFileSync(path, JSON.stringify(qa04LiveConfig()));
+  const live = runCli([
+    "--live", "--apply", "--operator-approved", "--action", "health",
+    "--management-config", path, "--now", String(now),
+  ]);
+  assert.notEqual(live.status, 0);
+  assert.match(live.stdout, /真实服务器可用性已显式阻断/);
 });
