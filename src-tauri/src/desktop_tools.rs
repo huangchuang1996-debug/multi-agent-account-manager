@@ -3188,6 +3188,49 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
     }
   }
 
+  fn classify_chromium_dialog(title: &str) -> &'static str {
+    let text = title.to_lowercase();
+    if text.contains("xdg-open") || text.contains("外部") || text.contains("external") {
+      "chromium_external"
+    } else if text.contains("升级") || text.contains("upgrade") {
+      "in_site_upgrade"
+    } else if text.contains("授权") || text.contains("authorize") {
+      "authorization"
+    } else if text.contains("整改") || text.contains("rectify") {
+      "business_rectify"
+    } else {
+      "unknown"
+    }
+  }
+
+  fn gate_chromium_dialog_action(args: &Value) -> Result<(), String> {
+    let Some(title) = args.get("dialogTitle").and_then(|v| v.as_str()) else {
+      return Ok(());
+    };
+    if args.get("latestFrame").and_then(|v| v.as_bool()) != Some(true) {
+      return Err("无最新画面，停止".into());
+    }
+    if args.get("humanTakeover").and_then(|v| v.as_bool()) == Some(true) {
+      return Err("已被人接管，停止".into());
+    }
+    let kind = classify_chromium_dialog(title);
+    if kind != "chromium_external" {
+      return Err("未知或非取消类别，停止".into());
+    }
+    if args.get("sensitive").and_then(|v| v.as_bool()) == Some(true)
+      || args.get("identityCheck").and_then(|v| v.as_bool()) == Some(true)
+      || args.get("privilegeExpand").and_then(|v| v.as_bool()) == Some(true)
+    {
+      return Err("敏感、身份验证或扩权必须停".into());
+    }
+    let buttons = args.get("dialogButtons").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let has_cancel = buttons.iter().any(|b| b.as_str() == Some("取消") || b.as_str() == Some("Cancel"));
+    if !has_cancel {
+      return Err("取消按钮不确定，停止".into());
+    }
+    Ok(())
+  }
+
   pub async fn execute_desktop_tool(
     name: &str,
     args: &Value,
@@ -3195,6 +3238,9 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
   ) -> Result<DesktopToolOutput, String> {
     if is_emergency_stopped() {
       return Err("已触发急停，中止执行".to_string());
+    }
+    if name == "desktop_mouse" {
+      gate_chromium_dialog_action(args)?;
     }
     if name == "desktop_browser" {
       return execute_browser_tool(args).await;

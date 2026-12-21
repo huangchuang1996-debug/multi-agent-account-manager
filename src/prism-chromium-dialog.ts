@@ -35,6 +35,33 @@ export function classifyChromiumDialog(raw: { title?: string; buttons?: string[]
   return "unknown";
 }
 
+export function gateDesktopDialogAction(args: {
+  dialogTitle?: string;
+  dialogButtons?: string[];
+  latestFrame?: boolean;
+  humanTakeover?: boolean;
+  authorizedWindow?: boolean;
+  sensitive?: boolean;
+  identityCheck?: boolean;
+  privilegeExpand?: boolean;
+}): DialogDecision | { action: "pass"; reason: string; candidate: false; bypassApproval: false } {
+  if (!args.dialogTitle) {
+    return { action: "pass", reason: "无对话框元数据，不拦截普通点击", candidate: false, bypassApproval: false };
+  }
+  const kind = classifyChromiumDialog({ title: args.dialogTitle, buttons: args.dialogButtons });
+  return decideDialogAction({
+    kind,
+    title: args.dialogTitle,
+    buttons: args.dialogButtons ?? [],
+    latestFrame: args.latestFrame === true,
+    humanTakeover: args.humanTakeover === true,
+    authorizedWindow: args.authorizedWindow === true,
+    sensitive: args.sensitive === true,
+    identityCheck: args.identityCheck === true,
+    privilegeExpand: args.privilegeExpand === true,
+  });
+}
+
 export function decideDialogAction(view: DialogView): DialogDecision {
   if (!view.latestFrame) {
     return { action: "stop", reason: "无最新画面，停止", candidate: false, bypassApproval: false };
