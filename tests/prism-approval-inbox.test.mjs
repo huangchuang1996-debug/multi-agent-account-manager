@@ -208,6 +208,32 @@ test("重复事件只出一张卡，跨授权重建仍按同一审批合并", ()
   assert.equal(rowCount(approvalInboxTodoRows(s, NOW)), 1);
 });
 
+test("同一 approvalId 从缺工单上下文回填到正式工单，也只出一张卡", () => {
+  const {approvalInboxItems, approvalInboxTodoRows} = api();
+  const unattributed = approvalEvent({
+    id: "ev-no-work-order",
+    workOrderId: "",
+    actionKey: "unattributed-key",
+    grantId: "",
+    atMs: NOW - 3000,
+  });
+  const attributed = approvalEvent({
+    id: "ev-with-work-order",
+    workOrderId: "wo-1",
+    actionKey: "grant-specific-key",
+    grantId: "grant-1",
+    kind: "supplement_required",
+    supplementDelta: ["时间窗"],
+    atMs: NOW - 1000,
+  });
+  const s = snapshot({events: [unattributed, attributed]});
+  const items = approvalInboxItems(s, NOW);
+  assert.equal(items.length, 1, "approvalId 是平台请求的稳定身份，上下文补全不得拆卡");
+  assert.equal(items[0].workOrderId, "wo-1");
+  assert.equal(items[0].status, "supplement");
+  assert.equal(rowCount(approvalInboxTodoRows(s, NOW)), 1);
+});
+
 test("拒绝回填同一张卡，不新增第二张卡", () => {
   const {approvalInboxItems, approvalInboxTodoRows} = api();
   const s = snapshot({events: [
