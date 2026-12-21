@@ -1,0 +1,3471 @@
+use crate::providers::ProviderId;
+use crate::storage::ComputerUseSettings;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use tokio::sync::oneshot;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopPermissionStatus {
+  pub screen_recording: bool,
+  pub accessibility: bool,
+  pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopControlProgress {
+  pub active: bool,
+  pub step: u8,
+  pub max_steps: u8,
+  pub action: String,
+  pub target_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopToolRisk {
+  ReadOnly,
+  Gui,
+  HighRisk,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct DesktopToolOutput {
+  pub text: String,
+  pub screenshot_jpeg_b64: Option<String>,
+  pub outbound_file: Option<(String, Option<String>)>,
+}
+
+static DESKTOP_STOP_FLAG: AtomicBool = AtomicBool::new(false);
+static DESKTOP_APPROVAL_WAITERS: OnceLock<Mutex<HashMap<String, oneshot::Sender<String>>>> =
+  OnceLock::new();
+
+fn approval_waiters() -> &'static Mutex<HashMap<String, oneshot::Sender<String>>> {
+  DESKTOP_APPROVAL_WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn reset_emergency_stop() {
+  DESKTOP_STOP_FLAG.store(false, Ordering::SeqCst);
+}
+
+pub fn trigger_emergency_stop() {
+  DESKTOP_STOP_FLAG.store(true, Ordering::SeqCst);
+  cancel_all_pending_desktop_approvals();
+}
+
+pub fn is_emergency_stopped() -> bool {
+  DESKTOP_STOP_FLAG.load(Ordering::SeqCst)
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn register_approval_waiter(approval_id: String) -> oneshot::Receiver<String> {
+  let (tx, rx) = oneshot::channel();
+  if let Ok(mut map) = approval_waiters().lock() {
+    map.insert(approval_id, tx);
+  }
+  rx
+}
+
+pub fn resolve_pending_desktop_approval(approval_id: &str, decision: &str) -> bool {
+  let sender = approval_waiters()
+    .lock()
+    .ok()
+    .and_then(|mut map| map.remove(approval_id));
+  if let Some(tx) = sender {
+    let _ = tx.send(decision.to_string());
+    true
+  } else {
+    false
+  }
+}
+
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(not(desktop), allow(dead_code))]
+struct DesktopChatSession {
+  step: u8,
+  allow_gui: bool,
+  allow_high_risk: bool,
+}
+
+static CHAT_DESKTOP_SESSIONS: OnceLock<Mutex<HashMap<String, DesktopChatSession>>> =
+  OnceLock::new();
+static GROUP_DESKTOP_FOLLOWUP_ATTACHMENTS: OnceLock<
+  Mutex<HashMap<String, Vec<crate::protocol_client::DirectUploadAttachment>>>,
+> = OnceLock::new();
+
+fn chat_sessions() -> &'static Mutex<HashMap<String, DesktopChatSession>> {
+  CHAT_DESKTOP_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn group_followup_attachments(
+) -> &'static Mutex<HashMap<String, Vec<crate::protocol_client::DirectUploadAttachment>>> {
+  GROUP_DESKTOP_FOLLOWUP_ATTACHMENTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn reset_chat_desktop_session(chat_key: &str) {
+  reset_emergency_stop();
+  if let Ok(mut map) = chat_sessions().lock() {
+    let scope = format!("{chat_key}#");
+    map.retain(|k,_| !k.starts_with(&scope));
+    map.insert(chat_key.to_string(), DesktopChatSession::default());
+  }
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn next_chat_desktop_step(chat_key: &str, max_steps: u8) -> Option<u8> {
+  let mut map = chat_sessions().lock().ok()?;
+  let entry = map.entry(chat_key.to_string()).or_default();
+  if max_steps == 0 {
+    entry.step = entry.step.saturating_add(1);
+    return Some(entry.step);
+  }
+  let cap = max_steps.clamp(1, 100);
+  if entry.step >= cap {
+    return None;
+  }
+  entry.step += 1;
+  Some(entry.step)
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn get_chat_desktop_session_allows(chat_key: &str) -> (bool, bool) {
+  chat_sessions()
+    .lock()
+    .ok()
+    .and_then(|map| map.get(chat_key).map(|s| (s.allow_gui, s.allow_high_risk)))
+    .unwrap_or((false, false))
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn set_chat_desktop_session_allow(chat_key: &str, high_risk: bool) {
+  if let Ok(mut map) = chat_sessions().lock() {
+    let entry = map.entry(chat_key.to_string()).or_default();
+    if high_risk {
+      entry.allow_high_risk = true;
+    } else {
+      entry.allow_gui = true;
+    }
+  }
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn push_group_followup_attachments(
+  msg_id: String,
+  atts: Vec<crate::protocol_client::DirectUploadAttachment>,
+) {
+  if atts.is_empty() {
+    return;
+  }
+  if let Ok(mut map) = group_followup_attachments().lock() {
+    if map.len() > 64 {
+      map.clear();
+    }
+    map.insert(msg_id, atts);
+  }
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn take_group_followup_attachments(
+  msg_id: &str,
+) -> Vec<crate::protocol_client::DirectUploadAttachment> {
+  group_followup_attachments()
+    .lock()
+    .ok()
+    .and_then(|mut map| map.remove(msg_id))
+    .unwrap_or_default()
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub struct ParsedDesktopAction {
+  pub tool: String,
+  pub args: Value,
+  pub target: Option<String>,
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn build_desktop_control_prompt_with_hosts(
+  local_os: Option<&str>,
+  remote_hosts: &[(String, String, String)],
+) -> String {
+  let host_os_label = local_os.or_else(|| {
+    remote_hosts
+      .first()
+      .map(|(_, _, p)| p.as_str())
+  }).unwrap_or("macOS / Windows");
+  let mut host_lines: Vec<String> = Vec::new();
+  if let Some(os) = local_os {
+    host_lines.push(format!("- 本机（{os}）：默认不传 target 即控制本机"));
+  }
+  for (dev_id, dev_name, plat) in remote_hosts {
+    host_lines.push(format!("- {dev_name}（{plat}，target=\"{dev_id}\"）"));
+  }
+  let host_section = if host_lines.is_empty() {
+    format!("当前可用电脑：{host_os_label}。")
+  } else {
+    format!(
+      "当前可操控的在线电脑设备：\n{}\n\
+      说明：跨设备操作时在 JSON 中传入 \"target\"（可填设备 ID、设备名或 macOS/Windows）；仅有一台可用电脑时可省略 \"target\"。",
+      host_lines.join("\n")
+    )
+  };
+  format!(
+    "[电脑控制协议]\n\
+{host_section}\n\
+重要：严禁只口头回复「我来看看/我来查一下」就结束！只要用户要求查看或操作电脑，必须在本次回复中直接输出 ```diehao-desktop 代码块，否则叠号不会执行任何工具。\n\
+查看目录或读写文件优先使用 desktop_file，仅在必要时使用与目标系统匹配的 desktop_shell。\n\
+你已连接用户授权的「叠号桌面控制器」，仅当用户明确要求查看或操作电脑时使用。如需调用工具，请在回复中输出一个或多个 ```diehao-desktop 代码块（每块内为 JSON，支持对象或对象数组），系统会自动执行并把结果/截图回传给你继续完成任务；普通问答请勿输出该代码块。\n\
+非侵入优先原则：\n\
+- 能用后台工具（desktop_file、desktop_shell / CLI / AppleScript、desktop_clipboard、desktop_send_file）完成时，优先后台完成，尽量不抢占用户当前窗口焦点、鼠标和键盘。\n\
+- 严禁通过截屏、鼠标或键盘去操作「叠号」自身聊天窗口！需要将电脑文件/图片发回当前对话（或手机端）时，直接调用 desktop_send_file(path=\"...\")。\n\
+- 仅在目标应用无后台/CLI 接口时才调用 desktop_open / desktop_mouse / desktop_keyboard，尽量用最少的快捷键步骤完成操作。\n\
+发送附件/图片说明：\n\
+- 用户的当前消息即明确指令（无需因截图中出现叠号聊天窗口而二次索要确认）。若消息附带 [本地附件文件路径]，表示用户发送的图片/文件已保存在这些绝对路径。\n\
+- 向微信/聊天软件发送图片时：先调用 desktop_clipboard(action=\"write_image\", path=\"本地图片路径\") 将图片写入系统剪贴板，再用 desktop_open 打开应用并用快捷键（如 cmd+f 搜索联系人并回车）进入目标会话，最后粘贴（cmd+v / ctrl+v）并回车发送。\n\
+格式：\n\
+```diehao-desktop\n\
+{{\"tool\":\"工具名\",\"target\":\"可选目标设备名或ID\",\"args\":{{参数}}}}\n\
+```\n\
+可用工具（屏幕坐标统一使用 0..1000 归一化坐标）：\n\
+- desktop_ui_tree: {{\"max_nodes\":60}} — 读取前台窗口控件树与精确坐标（定位按钮前优先用它）\n\
+- desktop_screenshot: {{\"display_index\":0}} — 截取当前屏幕画面\n\
+- desktop_mouse: {{\"action\":\"move|click|double_click|right_click|drag|scroll\",\"x\":500,\"y\":500,\"to_x\":0,\"to_y\":0,\"delta\":3}}\n\
+- desktop_keyboard: {{\"action\":\"type|hotkey\",\"text\":\"...\",\"keys\":[\"cmd\",\"c\"]}}\n\
+- desktop_clipboard: {{\"action\":\"read|write|write_image\",\"text\":\"...\",\"path\":\"/abs/image.png\"}}\n\
+- desktop_open: {{\"target\":\"应用名、文件路径或 https:// 链接\"}}\n\
+- desktop_file: {{\"action\":\"list|read|write\",\"path\":\"~/Desktop\",\"content\":\"...\"}}\n\
+- desktop_send_file: {{\"path\":\"/abs/file.zip\",\"name\":\"可选显示名\"}} — 将目标电脑上的本地文件/图片直接回传到当前聊天（远程时自动加密同步至手机）\n\
+- desktop_shell: {{\"command\":\"...\",\"workdir\":\"...\",\"timeout_secs\":30}}\n\
+- desktop_browser: {{\"action\":\"fetch|search\",\"url\":\"https://...\",\"query\":\"...\",\"render_js\":false}} — 后台检索网页或抓取页面正文，不抢占用户前台浏览器焦点（查网页优先使用此工具）"
+  )
+}
+
+#[allow(dead_code)]
+pub fn build_desktop_control_prompt() -> String {
+  let os_label = if cfg!(target_os = "macos") {
+    "macOS"
+  } else if cfg!(target_os = "windows") {
+    "Windows"
+  } else {
+    "Linux"
+  };
+  build_desktop_control_prompt_with_hosts(Some(os_label), &[])
+}
+
+pub fn build_webview_desktop_bridge_js(
+  provider: &ProviderId,
+  local_os: Option<&str>,
+  remote_hosts: &[(String, String, String)],
+  is_desktop: bool,
+) -> String {
+  if !provider.allows_desktop_control() {
+    return String::new();
+  }
+  let mut host_items: Vec<Value> = Vec::new();
+  if let Some(os) = local_os {
+    host_items.push(json!({ "id": "__local__", "name": "本机", "platform": os }));
+  }
+  for (id, name, plat) in remote_hosts {
+    host_items.push(json!({ "id": id, "name": name, "platform": plat }));
+  }
+  let hosts_json = serde_json::to_string(&host_items).unwrap_or_else(|_| "[]".to_string());
+  let protocol_hint = build_desktop_control_prompt_with_hosts(local_os, remote_hosts);
+  let protocol_json = serde_json::to_string(&protocol_hint).unwrap_or_else(|_| "\"\"".to_string());
+  let desktop_flag = if is_desktop { "true" } else { "false" };
+  format!(
+    r#"(function() {{
+  try {{
+    var hosts = {hosts_json};
+    var protocolHint = {protocol_json};
+    var isDesktop = {desktop_flag};
+    window.__diehaoDesktopHosts = hosts;
+    window.__diehaoDesktopProtocolHint = protocolHint;
+    if (window.__diehaoUpdateHosts) {{
+      window.__diehaoUpdateHosts(hosts, protocolHint);
+      return;
+    }}
+
+    var TOOL_RE = /^desktop_(ui_tree|screenshot|mouse|keyboard|clipboard|open|file|send_file|shell|browser)$/i;
+    var READ_ONLY_TOOLS = new Set(['desktop_ui_tree', 'desktop_screenshot', 'desktop_browser']);
+    var RESULT_MARKERS = ['[本机桌面控制执行结果]', '[远程电脑执行结果]'];
+    var pendingRequests = new Map();
+    var processedEls = new WeakSet();
+    var baselineEls = new WeakSet();
+    var blockTimers = new WeakMap();
+    var executedFingerprints = new Set();
+    var inFlightJson = new Set();
+    var lastExecAtByJson = new Map();
+    var lastHref = String(window.location && window.location.href || '');
+    var baselineUntil = Date.now() + 2500;
+    var loadedStorageKey = '';
+    var reqSeq = 0;
+
+    function getStorageKey() {{
+      var p = '';
+      try {{ p = String(window.location && window.location.pathname || ''); }} catch (_) {{}}
+      return '__dh_desktop_exec_v1:' + p;
+    }}
+
+    function loadPersistedFingerprints() {{
+      var key = getStorageKey();
+      if (key === loadedStorageKey) return;
+      loadedStorageKey = key;
+      try {{
+        var raw = window.sessionStorage && window.sessionStorage.getItem(key);
+        if (!raw) return;
+        var list = JSON.parse(raw);
+        if (Array.isArray(list)) {{
+          for (var i = 0; i < list.length; i++) {{
+            if (typeof list[i] === 'string' && list[i]) executedFingerprints.add(list[i]);
+          }}
+        }}
+      }} catch (_) {{}}
+    }}
+
+    function persistFingerprints() {{
+      var key = getStorageKey();
+      try {{
+        if (!window.sessionStorage) return;
+        var arr = Array.from(executedFingerprints);
+        if (arr.length > 200) arr = arr.slice(arr.length - 200);
+        window.sessionStorage.setItem(key, JSON.stringify(arr));
+      }} catch (_) {{}}
+    }}
+
+    function markFingerprintExecuted(fp) {{
+      if (!fp) return;
+      loadPersistedFingerprints();
+      executedFingerprints.add(fp);
+      persistFingerprints();
+    }}
+
+    function syncRouteBaseline() {{
+      var curHref = '';
+      try {{ curHref = String(window.location && window.location.href || ''); }} catch (_) {{}}
+      if (curHref && curHref !== lastHref) {{
+        lastHref = curHref;
+        baselineUntil = Date.now() + 2500;
+      }}
+      loadPersistedFingerprints();
+    }}
+
+    function findMessageAnchor(el) {{
+      var cur = el ? el.parentElement : null;
+      var msgBox = null;
+      while (cur && cur !== document.body && cur !== document.documentElement) {{
+        var mid = (cur.getAttribute && (
+          cur.getAttribute('data-message-id') ||
+          cur.getAttribute('data-msg-id') ||
+          cur.getAttribute('data-turn-id') ||
+          cur.getAttribute('data-id')
+        )) || '';
+        if (mid) return 'id:' + mid;
+        if (!msgBox && cur.id && !/^dh_/.test(cur.id)) return 'domid:' + cur.id;
+        var cls = typeof cur.className === 'string' ? cur.className : '';
+        if (!msgBox && (/message|turn|chat-item|bubble|assistant|prose|markdown/i.test(cls) || cur.tagName === 'ARTICLE')) {{
+          msgBox = cur;
+        }}
+        cur = cur.parentElement;
+      }}
+      var scope = msgBox || (el ? el.parentElement : null);
+      if (scope) {{
+        try {{
+          var clone = scope.cloneNode(true);
+          var rm = clone.querySelectorAll('pre, code, [data-dh-desktop-card], [data-dh-pill], button');
+          for (var i = 0; i < rm.length; i++) rm[i].remove();
+          var txt = (clone.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+          if (txt) return 'txt:' + txt;
+        }} catch (_) {{}}
+      }}
+      return 'root';
+    }}
+
+    function computeFingerprint(el, rawJson) {{
+      var path = '';
+      try {{ path = String(window.location && window.location.pathname || ''); }} catch (_) {{}}
+      return path + '|' + findMessageAnchor(el) + '|' + rawJson;
+    }}
+
+    function hasBridgeResultAfter(el) {{
+      if (!el || !document.body || typeof document.createTreeWalker !== 'function') return false;
+      try {{
+        var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+        var node;
+        while ((node = walker.nextNode())) {{
+          var val = node.nodeValue;
+          if (!val) continue;
+          var hit = false;
+          for (var i = 0; i < RESULT_MARKERS.length; i++) {{
+            if (val.indexOf(RESULT_MARKERS[i]) !== -1) {{ hit = true; break; }}
+          }}
+          if (!hit) continue;
+          var parentEl = node.parentElement;
+          if (!parentEl || isEditable(parentEl)) continue;
+          if (parentEl.closest && parentEl.closest('[data-dh-desktop-card], [data-dh-pill]')) continue;
+          if (el.compareDocumentPosition(parentEl) & Node.DOCUMENT_POSITION_FOLLOWING) {{
+            return true;
+          }}
+        }}
+      }} catch (_) {{}}
+      return false;
+    }}
+
+    loadPersistedFingerprints();
+
+    function isEditable(el) {{
+      return !!(el && el.closest && el.closest('textarea, input, [contenteditable="true"]'));
+    }}
+
+    function extractPayload(el) {{
+      if (!el || isEditable(el)) return null;
+      if (el.closest('blockquote, [data-message-author-role="user"], [data-role="user"], [data-dh-desktop-card]')) return null;
+      var code = el.matches('pre') ? el.querySelector('code') : el;
+      var lang = [el, code].filter(Boolean).map(function(n) {{
+        return [n.className, n.getAttribute('data-language'), n.getAttribute('lang')].join(' ');
+      }}).join(' ');
+      var txt = (el.innerText || el.textContent || '').trim();
+      if (!/(?:^|\s)(?:language-)?diehao[-_]desktop(?:\s|$)/i.test(lang) &&
+          !/^diehao[-_]desktop\s*\n/i.test(txt)) return null;
+      if (!txt || txt.length > 20000) return null;
+      txt = txt.replace(/^(diehao[-_]desktop|jsonc?|javascript|txt)\s*\n+/i, '').trim();
+      var startIdx = -1;
+      for (var i = 0; i < txt.length; i++) {{
+        var ch = txt[i];
+        if (ch === '{{' || ch === '[') {{
+          startIdx = i;
+          break;
+        }}
+      }}
+      if (startIdx < 0) return null;
+      var candidate = txt.slice(startIdx).trim();
+      try {{
+        var parsed = JSON.parse(candidate);
+        var arr = Array.isArray(parsed) ? parsed : [parsed];
+        if (!arr.length || arr.length > 6) return null;
+        for (var j = 0; j < arr.length; j++) {{
+          var item = arr[j];
+          if (!item || typeof item !== 'object') return null;
+          var tool = String(item.tool || item.name || '').trim();
+          if (!TOOL_RE.test(tool)) return null;
+        }}
+        return {{ rawJson: candidate, items: arr }};
+      }} catch (_) {{
+        return null;
+      }}
+    }}
+
+    function isReadOnlyBatch(items) {{
+      for (var i = 0; i < items.length; i++) {{
+        var tool = String(items[i].tool || items[i].name || '').trim().toLowerCase();
+        var args = items[i].args || items[i].arguments || {{}};
+        if (READ_ONLY_TOOLS.has(tool)) continue;
+        if (tool === 'desktop_file' && String(args.action || 'read').toLowerCase() !== 'write') continue;
+        if (tool === 'desktop_clipboard' && String(args.action || 'read').toLowerCase() === 'read') continue;
+        return false;
+      }}
+      return true;
+    }}
+
+    function formatBatchSummary(items) {{
+      return items.map(function(it) {{
+        var t = String(it.tool || it.name || '').trim();
+        var a = (it.args && typeof it.args === 'object')
+          ? it.args
+          : ((it.arguments && typeof it.arguments === 'object') ? it.arguments : it);
+        var tgt = it.target || it.device || it.host ? (' @ ' + (it.target || it.device || it.host)) : '';
+        if (t === 'desktop_shell') return t + tgt + ': ' + String(a.command || '').slice(0, 60);
+        if (t === 'desktop_file' || t === 'desktop_send_file') return t + tgt + ': ' + String(a.path || '');
+        return t + tgt;
+      }}).join('；');
+    }}
+
+    function toUrlSafeB64(str) {{
+      var utf8 = unescape(encodeURIComponent(str));
+      return btoa(utf8).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }}
+
+    function postToNative(requestId, rawJson, approved) {{
+      if (isDesktop) {{
+        try {{
+          var url = 'diehao-desktop://action?id=' + encodeURIComponent(requestId)
+            + '&approved=' + (approved ? '1' : '0')
+            + '&payload=' + encodeURIComponent(toUrlSafeB64(rawJson));
+          window.location.href = url;
+          return true;
+        }} catch (_) {{}}
+      }}
+      var payloadStr = JSON.stringify({{
+        requestId: requestId,
+        rawJson: rawJson,
+        approved: !!approved
+      }});
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.diehaoDesktop) {{
+        window.webkit.messageHandlers.diehaoDesktop.postMessage(payloadStr);
+        return true;
+      }}
+      if (window.__diehaoDesktop && typeof window.__diehaoDesktop.postAction === 'function') {{
+        window.__diehaoDesktop.postAction(requestId, rawJson, !!approved);
+        return true;
+      }}
+      return false;
+    }}
+
+    function ensureCardHost(anchorEl) {{
+      var wrap = anchorEl.closest('pre') || anchorEl;
+      if (wrap._dhCard && wrap._dhCard.isConnected) return wrap._dhCard;
+      var card = document.createElement('div');
+      card.setAttribute('data-dh-desktop-card', '1');
+      card.style.cssText = 'margin:6px 0 8px 0;padding:8px 10px;border-radius:10px;border:1px solid rgba(59,130,246,0.35);background:rgba(239,246,255,0.92);color:#1e293b;font-size:12px;line-height:1.45;font-family:-apple-system,BlinkMacSystemFont,sans-serif;';
+      if (wrap.parentNode) {{
+        wrap.parentNode.insertBefore(card, wrap.nextSibling);
+      }}
+      wrap._dhCard = card;
+      return card;
+    }}
+
+    function triggerExecute(el, info, approved, isManual) {{
+      var fp = computeFingerprint(el, info.rawJson);
+      if (!isManual) {{
+        if (hasBridgeResultAfter(el) || executedFingerprints.has(fp) || inFlightJson.has(info.rawJson)) {{
+          renderManualOrApproval(el, info, true);
+          return;
+        }}
+        var prevAt = lastExecAtByJson.get(info.rawJson) || 0;
+        if (prevAt > 0 && Date.now() - prevAt < 15000) {{
+          renderManualOrApproval(el, info, true);
+          return;
+        }}
+      }}
+      markFingerprintExecuted(fp);
+      inFlightJson.add(info.rawJson);
+      lastExecAtByJson.set(info.rawJson, Date.now());
+      var reqId = 'dh_' + Date.now() + '_' + (++reqSeq);
+      var card = ensureCardHost(el);
+      card.innerHTML = '';
+      var span = document.createElement('span');
+      span.textContent = (isDesktop ? '💻 正在本机执行：' : '💻 正在远程电脑执行：') + formatBatchSummary(info.items) + ' …';
+      card.appendChild(span);
+      pendingRequests.set(reqId, {{ el: el, card: card, info: info, fp: fp, href: String(location.href) }});
+      if (!postToNative(reqId, info.rawJson, approved)) {{
+        pendingRequests.delete(reqId);
+        inFlightJson.delete(info.rawJson);
+        card.textContent = '❌ 无法连接叠号原生控制桥';
+      }}
+    }}
+
+    function renderManualOrApproval(el, info, isBaseline) {{
+      var card = ensureCardHost(el);
+      card.innerHTML = '';
+      var label = document.createElement('div');
+      label.style.cssText = 'font-weight:600;margin-bottom:6px;word-break:break-word;';
+      label.textContent = (isBaseline ? '💻 电脑操作指令：' : '⚠️ 需确认在电脑执行：') + formatBatchSummary(info.items);
+      card.appendChild(label);
+      var row = document.createElement('div');
+      row.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;';
+      var btnOk = document.createElement('button');
+      btnOk.type = 'button';
+      btnOk.textContent = isBaseline ? '在电脑上执行' : '允许执行';
+      btnOk.style.cssText = 'padding:5px 10px;border:none;border-radius:7px;background:#2563eb;color:#fff;font-size:12px;font-weight:600;cursor:pointer;';
+      btnOk.onclick = function(event) {{
+        if (!event.isTrusted) return;
+        triggerExecute(el, info, true, true);
+      }};
+      var btnCancel = document.createElement('button');
+      btnCancel.type = 'button';
+      btnCancel.textContent = '忽略';
+      btnCancel.style.cssText = 'padding:5px 10px;border:1px solid #cbd5e1;border-radius:7px;background:#fff;color:#475569;font-size:12px;cursor:pointer;';
+      btnCancel.onclick = function() {{
+        card.textContent = '已忽略该电脑指令';
+      }};
+      row.appendChild(btnOk);
+      row.appendChild(btnCancel);
+      card.appendChild(row);
+    }}
+
+    function handleBlock(el, isInitialScan) {{
+      if (!window.__diehaoDesktopHosts || !window.__diehaoDesktopHosts.length) return;
+      syncRouteBaseline();
+      if (processedEls.has(el)) return;
+      var info = extractPayload(el);
+      if (!info) return;
+      var fp = computeFingerprint(el, info.rawJson);
+      if (isInitialScan || baselineEls.has(el) || Date.now() < baselineUntil || hasBridgeResultAfter(el) || executedFingerprints.has(fp)) {{
+        baselineEls.add(el);
+        processedEls.add(el);
+        markFingerprintExecuted(fp);
+        renderManualOrApproval(el, info, true);
+        return;
+      }}
+      if (blockTimers.has(el)) {{
+        clearTimeout(blockTimers.get(el));
+      }}
+      var timer = setTimeout(function() {{
+        blockTimers.delete(el);
+        if (processedEls.has(el) || !el.isConnected) return;
+        syncRouteBaseline();
+        var latest = extractPayload(el);
+        if (!latest) return;
+        var latestFp = computeFingerprint(el, latest.rawJson);
+        if (Date.now() < baselineUntil || hasBridgeResultAfter(el) || executedFingerprints.has(latestFp)) {{
+          baselineEls.add(el);
+          processedEls.add(el);
+          markFingerprintExecuted(latestFp);
+          renderManualOrApproval(el, latest, true);
+          return;
+        }}
+        processedEls.add(el);
+        var assistant = el.closest('[data-message-author-role="assistant"], [data-role="assistant"]');
+        if (assistant && (isDesktop || isReadOnlyBatch(latest.items))) {{
+          triggerExecute(el, latest, false, false);
+        }} else {{
+          renderManualOrApproval(el, latest, false);
+        }}
+      }}, isDesktop ? 650 : 900);
+      blockTimers.set(el, timer);
+    }}
+
+    function scanAll(isInitial) {{
+      var nodes = document.querySelectorAll('pre, code');
+      for (var i = 0; i < nodes.length; i++) {{
+        var n = nodes[i];
+        if (n.tagName === 'CODE' && n.closest('pre')) continue;
+        handleBlock(n, isInitial);
+      }}
+    }}
+
+    function findChatInput() {{
+      var cands = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], input[type="text"], input:not([type])'));
+      var best = null;
+      var bestTop = -1;
+      for (var i = 0; i < cands.length; i++) {{
+        var el = cands[i];
+        if (el.disabled || el.readOnly) continue;
+        var rect = el.getBoundingClientRect();
+        if (rect.width < 80 || rect.height < 18 || rect.bottom <= 0) continue;
+        if (rect.top >= bestTop) {{
+          bestTop = rect.top;
+          best = el;
+        }}
+      }}
+      return best;
+    }}
+
+    function fillInputElement(el, text) {{
+      if (!el) return false;
+      try {{
+        el.focus();
+        if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {{
+          var proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+          var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+          if (setter && setter.set) {{
+            setter.set.call(el, text);
+          }} else {{
+            el.value = text;
+          }}
+          el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+          el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+          return true;
+        }}
+        if (el.isContentEditable) {{
+          el.textContent = '';
+          try {{
+            document.execCommand('insertText', false, text);
+          }} catch (_) {{
+            el.textContent = text;
+          }}
+          el.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: text, inputType: 'insertText' }}));
+          return true;
+        }}
+      }} catch (_) {{}}
+      return false;
+    }}
+
+    function findSendButton(inputEl) {{
+      var root = (inputEl && inputEl.closest('form')) || (inputEl && inputEl.parentElement && inputEl.parentElement.parentElement) || document.body;
+      var btns = Array.from(root.querySelectorAll('button, [role="button"]'));
+      for (var i = btns.length - 1; i >= 0; i--) {{
+        var b = btns[i];
+        if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+        if (b.closest('[data-dh-desktop-card]') || b.closest('[data-dh-pill]')) continue;
+        var rect = b.getBoundingClientRect();
+        if (rect.width < 16 || rect.height < 16) continue;
+        var hint = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.textContent || '')).toLowerCase();
+        if (b.type === 'submit' || /send|submit|发送|确认/.test(hint)) return b;
+      }}
+      var inRect = inputEl ? inputEl.getBoundingClientRect() : null;
+      if (inRect) {{
+        for (var j = btns.length - 1; j >= 0; j--) {{
+          var c = btns[j];
+          if (c.disabled || c.closest('[data-dh-desktop-card]') || c.closest('[data-dh-pill]')) continue;
+          var r = c.getBoundingClientRect();
+          if (r.width >= 20 && r.height >= 20 && r.left >= inRect.left && Math.abs(r.top - inRect.top) < 100 && c.querySelector('svg')) {{
+            return c;
+          }}
+        }}
+      }}
+      return null;
+    }}
+
+    function fillAndSubmitReply(text) {{
+      var inp = findChatInput();
+      if (!inp || !fillInputElement(inp, text)) return false;
+      setTimeout(function() {{
+        var btn = findSendButton(inp);
+        if (btn && !btn.disabled) {{
+          btn.click();
+        }} else {{
+          inp.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }}));
+        }}
+      }}, 180);
+      return true;
+    }}
+
+    window.__diehaoOnDesktopResult = function(requestId, res) {{
+      var entry = pendingRequests.get(requestId);
+      pendingRequests.delete(requestId);
+      if (entry && entry.info && entry.info.rawJson) {{
+        inFlightJson.delete(entry.info.rawJson);
+        lastExecAtByJson.set(entry.info.rawJson, Date.now());
+      }}
+      if (!entry || !entry.el.isConnected || entry.href !== String(location.href)) return;
+      if (res && res.needsApproval && entry && entry.el && entry.info) {{
+        renderManualOrApproval(entry.el, entry.info, false);
+        return;
+      }}
+      var summary = (res && res.summaryText) ? String(res.summaryText) : '已执行完成';
+      var ok = !!(res && res.ok);
+      var hostName = (res && res.hostName) ? String(res.hostName) : (isDesktop ? '本机' : '远程电脑');
+      if (entry && entry.card) {{
+        var card = entry.card;
+        card.innerHTML = '';
+        card.style.borderColor = ok ? 'rgba(22,163,74,0.45)' : 'rgba(220,38,38,0.45)';
+        card.style.background = ok ? 'rgba(240,253,244,0.95)' : 'rgba(254,242,242,0.95)';
+        var head = document.createElement('div');
+        head.style.cssText = 'font-weight:600;margin-bottom:4px;';
+        head.textContent = ok ? ('✓ 已在 ' + hostName + ' 执行') : ('✗ ' + hostName + ' 执行失败');
+        card.appendChild(head);
+        var pre = document.createElement('pre');
+        pre.style.cssText = 'margin:4px 0;padding:6px;border-radius:6px;background:rgba(15,23,42,0.06);white-space:pre-wrap;word-break:break-word;max-height:140px;overflow:auto;font-size:11px;';
+        pre.textContent = summary;
+        card.appendChild(pre);
+        var autoFilled = fillAndSubmitReply(summary);
+        var tip = document.createElement('div');
+        tip.style.cssText = 'display:flex;gap:8px;align-items:center;margin-top:4px;';
+        var statusTxt = document.createElement('span');
+        statusTxt.style.cssText = 'font-size:11px;color:#475569;flex:1;';
+        statusTxt.textContent = autoFilled ? '已回传给当前对话继续分析' : '未识别到发送按钮，请点右侧按钮填入';
+        var fillBtn = document.createElement('button');
+        fillBtn.type = 'button';
+        fillBtn.textContent = '填入输入框';
+        fillBtn.style.cssText = 'padding:3px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;font-size:11px;cursor:pointer;';
+        fillBtn.onclick = function() {{ fillInputElement(findChatInput(), summary); }};
+        tip.appendChild(statusTxt);
+        tip.appendChild(fillBtn);
+        card.appendChild(tip);
+      }}
+    }};
+
+    function ensureBadge() {{
+      if (!document.body) return;
+      var old = document.querySelector('[data-dh-pill]');
+      if (old) {{ if (old.disposeBadge) old.disposeBadge(); old.remove(); }}
+      if (!window.__diehaoDesktopHosts || !window.__diehaoDesktopHosts.length) return;
+      var pill = document.createElement('div');
+      pill.setAttribute('data-dh-pill', '1');
+      pill.style.cssText = 'position:fixed;top:10px;right:10px;z-index:99999;font-family:-apple-system,BlinkMacSystemFont,sans-serif;';
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = isDesktop && window.__diehaoDesktopHosts.length === 1
+        ? '💻 控电脑已开启'
+        : ('💻 ' + window.__diehaoDesktopHosts.length + '台电脑在线');
+      btn.style.cssText = 'padding:4px 9px;border-radius:999px;border:1px solid rgba(37,99,235,0.35);background:rgba(255,255,255,0.92);backdrop-filter:blur(8px);color:#1d4ed8;font-size:11px;font-weight:600;box-shadow:0 2px 8px rgba(0,0,0,0.08);cursor:pointer;';
+      var pop = document.createElement('div');
+      pop.style.cssText = 'display:none;margin-top:6px;width:248px;padding:10px;border-radius:12px;border:1px solid #e2e8f0;background:#fff;box-shadow:0 8px 24px rgba(15,23,42,0.16);color:#0f172a;font-size:12px;';
+      var popTitle = document.createElement('div');
+      popTitle.style.cssText = 'font-weight:600;margin-bottom:4px;';
+      popTitle.textContent = '可操控电脑设备';
+      pop.appendChild(popTitle);
+      window.__diehaoDesktopHosts.forEach(function(h) {{
+        var row = document.createElement('div');
+        row.style.cssText = 'padding:3px 0;border-bottom:1px solid #f1f5f9;';
+        row.textContent = '• ' + String(h.name || '') + ' (' + String(h.platform || '') + ')';
+        pop.appendChild(row);
+      }});
+      var tipRow = document.createElement('div');
+      tipRow.style.cssText = 'margin-top:6px;font-size:11px;color:#64748b;line-height:1.4;';
+      tipRow.textContent = '网页 AI 输出 ```diehao-desktop 代码块后，叠号将自动截获执行并回传结果。';
+      pop.appendChild(tipRow);
+      var injectBtn = document.createElement('button');
+      injectBtn.type = 'button';
+      injectBtn.textContent = '注入控电脑协议到当前输入框';
+      injectBtn.style.cssText = 'margin-top:8px;width:100%;padding:6px;border:none;border-radius:8px;background:#2563eb;color:#fff;font-size:12px;font-weight:600;cursor:pointer;';
+      injectBtn.onclick = function() {{
+        var inp = findChatInput();
+        var curVal = inp ? (inp.value || inp.textContent || '').trim() : '';
+        var combined = window.__diehaoDesktopProtocolHint + (curVal ? ('\n\n我的指令：' + curVal) : '\n\n请先等待我描述具体要电脑做的事。');
+        fillInputElement(inp, combined);
+        pop.style.display = 'none';
+      }};
+      pop.appendChild(injectBtn);
+      pill.appendChild(btn);
+      pill.appendChild(pop);
+      document.body.appendChild(pill);
+      {badge_drag}
+    }}
+
+    window.__diehaoUpdateHosts = function(newHosts, newHint) {{
+      window.__diehaoDesktopHosts = newHosts || [];
+      if (typeof newHint === 'string') window.__diehaoDesktopProtocolHint = newHint;
+      ensureBadge();
+      scanAll(true);
+    }};
+
+    function start() {{
+      ensureBadge();
+      scanAll(true);
+      var pendingBlocks = new Set();
+      var flushTimer = null;
+      var scheduleBlock = function(el) {{
+        if (!el || !el.isConnected) return;
+        pendingBlocks.add(el);
+        if (flushTimer) return;
+        flushTimer = setTimeout(function() {{
+          flushTimer = null;
+          var list = Array.from(pendingBlocks);
+          pendingBlocks.clear();
+          for (var i = 0; i < list.length; i++) {{
+            if (list[i] && list[i].isConnected) {{
+              handleBlock(list[i], false);
+            }}
+          }}
+        }}, 150);
+      }};
+      var observer = new MutationObserver(function(mutations) {{
+        if (!window.__diehaoDesktopHosts || !window.__diehaoDesktopHosts.length) return;
+        for (var i = 0; i < mutations.length; i++) {{
+          var m = mutations[i];
+          if (m.type === 'characterData') {{
+            var p = m.target && m.target.parentElement;
+            var block = p && p.closest ? p.closest('pre, code') : null;
+            if (block) scheduleBlock(block.closest('pre') || block);
+          }} else if (m.addedNodes && m.addedNodes.length) {{
+            for (var j = 0; j < m.addedNodes.length; j++) {{
+              var node = m.addedNodes[j];
+              if (node.nodeType !== 1) continue;
+              if (node.matches && node.matches('pre, code')) {{
+                scheduleBlock(node.closest('pre') || node);
+              }}
+              var inner = node.querySelectorAll ? node.querySelectorAll('pre, code') : [];
+              for (var k = 0; k < inner.length; k++) {{
+                if (inner[k].tagName === 'CODE' && inner[k].closest('pre')) continue;
+                scheduleBlock(inner[k]);
+              }}
+            }}
+          }}
+        }}
+      }});
+      if (document.body) {{
+        observer.observe(document.body, {{ childList: true, subtree: true, characterData: true }});
+      }}
+    }}
+
+    window.__diehaoDesktopInstalled = true;
+    if (document.readyState === 'loading') {{
+      document.addEventListener('DOMContentLoaded', start, {{ once: true }});
+    }} else {{
+      start();
+    }}
+  }} catch (_) {{}}
+}})();"#,
+    badge_drag = include_str!("desktop_badge.js"),
+  )
+}
+
+#[cfg_attr(desktop, allow(dead_code))]
+pub fn build_mobile_webview_desktop_bridge_js(
+  provider: &ProviderId,
+  remote_hosts: &[(String, String, String)],
+) -> String {
+  build_webview_desktop_bridge_js(provider, None, remote_hosts, false)
+}
+
+fn is_known_desktop_tool(name: &str) -> bool {
+  matches!(
+    name,
+    "desktop_ui_tree"
+      | "desktop_screenshot"
+      | "desktop_mouse"
+      | "desktop_keyboard"
+      | "desktop_clipboard"
+      | "desktop_open"
+      | "desktop_file"
+      | "desktop_send_file"
+      | "desktop_shell"
+      | "desktop_browser"
+  )
+}
+
+fn push_parsed_desktop_value(val: Value, out: &mut Vec<ParsedDesktopAction>) {
+  let items: Vec<Value> = match val {
+    Value::Array(arr) => arr,
+    other => vec![other],
+  };
+  for item in items {
+    let tool = item
+      .get("tool")
+      .or_else(|| item.get("name"))
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .unwrap_or("")
+      .to_string();
+    if tool.is_empty() {
+      continue;
+    }
+    let args = match item
+      .get("args")
+      .or_else(|| item.get("arguments"))
+      .filter(|v| v.is_object())
+      .cloned()
+    {
+      Some(obj) => obj,
+      None => {
+        let mut flat = serde_json::Map::new();
+        if let Some(obj) = item.as_object() {
+          for (k, v) in obj {
+            if !matches!(
+              k.as_str(),
+              "tool" | "name" | "target" | "device" | "host" | "args" | "arguments"
+            ) {
+              flat.insert(k.clone(), v.clone());
+            }
+          }
+        }
+        Value::Object(flat)
+      }
+    };
+    let target = item
+      .get("target")
+      .or_else(|| item.get("device"))
+      .or_else(|| item.get("host"))
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(str::to_string);
+    out.push(ParsedDesktopAction { tool, args, target });
+    if out.len() >= 6 {
+      break;
+    }
+  }
+}
+
+pub fn parse_desktop_action_json(provider: &ProviderId, raw_json: &str) -> Vec<ParsedDesktopAction> {
+  if !provider.allows_desktop_control() {
+    return Vec::new();
+  }
+  parse_desktop_json(raw_json)
+}
+
+fn parse_desktop_json(raw_json: &str) -> Vec<ParsedDesktopAction> {
+  let trimmed = raw_json.trim();
+  if trimmed.is_empty() {
+    return Vec::new();
+  }
+  let mut out = Vec::new();
+  if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+    push_parsed_desktop_value(val, &mut out);
+    return out;
+  }
+  for val in serde_json::Deserializer::from_str(trimmed)
+    .into_iter::<Value>()
+    .flatten()
+  {
+    push_parsed_desktop_value(val, &mut out);
+    if out.len() >= 6 {
+      break;
+    }
+  }
+  out
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn parse_desktop_action_blocks(provider: &ProviderId, reply: &str) -> Vec<ParsedDesktopAction> {
+  desktop_blocks(provider, reply, None)
+}
+
+// A model can quote an old answer or show JSON as an example. Only a complete
+// explicit fence bearing this assistant message's id can reach the executor.
+pub(crate) fn parse_turn_desktop_actions(provider: &ProviderId, reply: &str, turn: &str) -> Vec<ParsedDesktopAction> {
+  if turn.is_empty() { return Vec::new(); }
+  desktop_blocks(provider, reply, Some(turn))
+}
+
+fn desktop_blocks(provider: &ProviderId, reply: &str, turn: Option<&str>) -> Vec<ParsedDesktopAction> {
+  if !provider.allows_desktop_control() { return Vec::new(); }
+  let mut out = Vec::new();
+  let mut lines = reply.lines();
+  while let Some(line) = lines.next() {
+    let Some(header) = line.strip_prefix("```") else {continue};
+    let mut words = header.split_whitespace();
+    let tag = words.next().unwrap_or_default();
+    let label = words.next();
+    let matched = (tag.eq_ignore_ascii_case("diehao-desktop") || tag.eq_ignore_ascii_case("diehao_desktop"))
+      && words.next().is_none() && turn.is_none_or(|id|label==Some(id));
+    let mut body=String::new();
+    let mut closed=false;
+    for content in lines.by_ref() {
+      if content.trim()=="```" {closed=true; break;}
+      if matched {body.push_str(content);body.push('\n');}
+    }
+    if !matched || !closed {continue;}
+    let batch=parse_desktop_json(body.trim());
+    if batch.is_empty() || batch.iter().any(|a| !is_known_desktop_tool(&a.tool)) {return Vec::new();}
+    out.extend(batch);
+    if out.len()>=6 {out.truncate(6); break;}
+  }
+  out
+}
+
+pub fn cancel_all_pending_desktop_approvals() {
+  if let Ok(mut map) = approval_waiters().lock() {
+    for (_, tx) in map.drain() {
+      let _ = tx.send("deny".to_string());
+    }
+  }
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn desktop_tool_schemas() -> Vec<Value> {
+  vec![
+    json!({
+      "type": "function",
+      "function": {
+        "name": "desktop_ui_tree",
+        "description": "Read the foreground application's native UI accessibility tree (window name, buttons, inputs, labels, and normalized 0..1000 bounding boxes). Prefer calling this before desktop_screenshot to locate controls accurately.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "max_nodes": { "type": "integer", "description": "Maximum UI elements to return (10-120, default 60)." }
+          }
+        }
+      }
+    }),
+    json!({
+      "type": "function",
+      "function": {
+        "name": "desktop_screenshot",
+        "description": "Capture the current screen as a JPEG image along with screen bounds and foreground app info.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "display_index": { "type": "integer", "description": "0-based display index (default 0 / primary display)." }
+          }
+        }
+      }
+    }),
+    json!({
+      "type": "function",
+      "function": {
+        "name": "desktop_mouse",
+        "description": "Control mouse cursor and clicks using normalized 0..1000 coordinates relative to the target display.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": { "type": "string", "enum": ["move", "click", "double_click", "right_click", "drag", "scroll"] },
+            "x": { "type": "number", "description": "Normalized X coordinate (0..1000)." },
+            "y": { "type": "number", "description": "Normalized Y coordinate (0..1000)." },
+            "to_x": { "type": "number", "description": "Target normalized X coordinate for drag (0..1000)." },
+            "to_y": { "type": "number", "description": "Target normalized Y coordinate for drag (0..1000)." },
+            "delta": { "type": "integer", "description": "Scroll wheel ticks (positive=down/right, negative=up/left)." },
+            "display_index": { "type": "integer", "description": "0-based display index matching desktop_screenshot (default 0)." }
+          },
+          "required": ["action", "x", "y"]
+        }
+      }
+    }),
+    json!({
+      "type": "function",
+      "function": {
+        "name": "desktop_keyboard",
+        "description": "Type text or trigger keyboard shortcuts (e.g. [\"cmd\", \"c\"], [\"ctrl\", \"v\"], [\"enter\"]).",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": { "type": "string", "enum": ["type", "hotkey"] },
+            "text": { "type": "string", "description": "Text to type when action is 'type'." },
+            "keys": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Key sequence for 'hotkey', e.g. [\"cmd\", \"space\"] or [\"enter\"]."
+            }
+          },
+          "required": ["action"]
+        }
+      }
+    }),
+    json!({
+      "type": "function",
+      "function": {
+        "name": "desktop_clipboard",
+        "description": "Read text or write text/image to the system clipboard.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": { "type": "string", "enum": ["read", "write", "write_image"] },
+            "text": { "type": "string", "description": "Text to write when action is 'write'." },
+            "path": { "type": "string", "description": "Local image file path to copy to clipboard when action is 'write_image'." }
+          },
+          "required": ["action"]
+        }
+      }
+    }),
+    json!({
+      "type": "function",
+      "function": {
+        "name": "desktop_open",
+        "description": "Open an application, file path, or URL using the OS launcher.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "target": { "type": "string", "description": "Application path/name, file path, or https:// URL." }
+          },
+          "required": ["target"]
+        }
+      }
+    }),
+    json!({
+      "type": "function",
+      "function": {
+        "name": "desktop_file",
+        "description": "List directory contents, read text files, or write text files on the local machine.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": { "type": "string", "enum": ["list", "read", "write"] },
+            "path": { "type": "string", "description": "Absolute or ~/ file/directory path." },
+            "content": { "type": "string", "description": "File content when action is 'write'." }
+          },
+          "required": ["action", "path"]
+        }
+      }
+    }),
+    json!({
+      "type": "function",
+      "function": {
+        "name": "desktop_shell",
+        "description": "Execute a local shell command with timeout and output capture.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "description": "Shell command to execute." },
+            "workdir": { "type": "string", "description": "Optional working directory." },
+            "timeout_secs": { "type": "integer", "description": "Timeout in seconds (1-120, default 30)." }
+          },
+          "required": ["command"]
+        }
+      }
+    }),
+    json!({
+      "type": "function",
+      "function": {
+        "name": "desktop_browser",
+        "description": "Silently fetch a web page (optionally rendering JS headlessly) or run a web search in the background without stealing the user's foreground focus. Prefer this over desktop_open for reading web docs, links, or searching.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": { "type": "string", "enum": ["fetch", "search"] },
+            "url": { "type": "string", "description": "HTTP/HTTPS URL to fetch when action is 'fetch'." },
+            "query": { "type": "string", "description": "Search query keywords when action is 'search'." },
+            "render_js": { "type": "boolean", "description": "Optional: render dynamic SPA/JS pages using local headless Chromium when true (default false)." }
+          },
+          "required": ["action"]
+        }
+      }
+    }),
+    json!({
+      "type": "function",
+      "function": {
+        "name": "desktop_send_file",
+        "description": "Send a local file or image from this computer directly back into the current Diehao chat (automatically synced encrypted to mobile during remote control). NEVER use screenshot/mouse/keyboard to operate Diehao's own window.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": { "type": "string", "description": "Local file path to send back (<= 50MB; <= 14MB for remote mobile sync)." },
+            "name": { "type": "string", "description": "Optional display filename override." }
+          },
+          "required": ["path"]
+        }
+      }
+    }),
+  ]
+}
+
+/// R3-03: the app's own media_cache root, registered by
+/// SessionManager at startup. Files the app itself generated/cached
+/// there (AI outputs, upload cache) must be attachable/sendable, but
+/// the app-data component (`com.ldjx.accountmanager`) is on the
+/// sensitive list, which made the media_cache auto-attach root dead.
+/// The exemption is a precise canonical-prefix match against this
+/// registered root only — a lookalike `media_cache` directory
+/// elsewhere, or any other subtree of app data, stays sensitive, and
+/// the filename/credential checks below still apply inside the cache.
+static OWN_MEDIA_CACHE_ROOT: std::sync::RwLock<Option<std::path::PathBuf>> =
+  std::sync::RwLock::new(None);
+
+pub fn register_own_media_cache_root(app_data_dir: &std::path::Path) {
+  if let Ok(mut guard) = OWN_MEDIA_CACHE_ROOT.write() {
+    *guard = Some(app_data_dir.join("media_cache"));
+  }
+}
+
+/// Canonicalize as much as exists: the path itself, else its parent
+/// plus the final component (write targets that do not exist yet).
+fn canonicalize_best_effort(path: &std::path::Path) -> Option<std::path::PathBuf> {
+  if let Ok(canonical) = std::fs::canonicalize(path) {
+    return Some(canonical);
+  }
+  let parent = path.parent()?;
+  let name = path.file_name()?;
+  std::fs::canonicalize(parent).ok().map(|p| p.join(name))
+}
+
+fn is_own_media_cache_path(path: &std::path::Path) -> bool {
+  let root = match OWN_MEDIA_CACHE_ROOT.read() {
+    Ok(guard) => match guard.as_ref() {
+      Some(root) => root.clone(),
+      None => return false,
+    },
+    Err(_) => return false,
+  };
+  let (Some(canonical_root), Some(canonical_path)) = (
+    canonicalize_best_effort(&root),
+    canonicalize_best_effort(path),
+  ) else {
+    return false;
+  };
+  canonical_path.starts_with(&canonical_root)
+}
+
+pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str> {
+  // R3-03: inside our own media_cache the app-data component alone is
+  // not sensitive; every other rule (credential dirs nested inside,
+  // sensitive filenames, .env, key material) still applies.
+  let in_own_media_cache = is_own_media_cache_path(path);
+  let components: Vec<String> = path
+    .components()
+    .filter_map(|c| c.as_os_str().to_str())
+    .map(|s| s.to_ascii_lowercase())
+    .collect();
+
+  for seg in &components {
+    match seg.as_str() {
+      ".ssh" => return Some("SSH 密钥目录"),
+      ".gnupg" => return Some("GPG 密钥目录"),
+      ".aws" => return Some("AWS 凭据目录"),
+      ".kube" => return Some("Kubernetes 配置目录"),
+      ".azure" => return Some("Azure 凭据目录"),
+      ".docker" => return Some("Docker 凭据目录"),
+      "keychains" | "keyrings" => return Some("系统钥匙串目录"),
+      ".password-store" => return Some("密码库目录"),
+      "gcloud" => return Some("云凭据目录"),
+      // R2-07: AI CLI / dev-tool credential stores.
+      ".codex" => return Some("Codex 凭据目录"),
+      ".claude" => return Some("Claude 配置/凭据目录"),
+      ".config" => {
+        // Only known credential subtrees under .config are handled
+        // by the joined-marker checks below (gh, google-chrome...).
+      }
+      // This app's own data directory (accounts/settings/cookies),
+      // except the registered media_cache subtree (R3-03).
+      "com.ldjx.accountmanager" if !in_own_media_cache => {
+        return Some("叠号应用数据目录")
+      }
+      _ => {}
+    }
+  }
+  // Browser profile credential stores.
+  let joined = components.join("/");
+  for marker in [
+    "google/chrome",
+    // R2-07: Linux profile dirs use hyphens, not spaces/slashes.
+    "google-chrome",
+    "chromium",
+    "mozilla/firefox",
+    ".mozilla",
+    "bravesoftware",
+    "brave-browser",
+    "microsoft edge",
+    "microsoft-edge",
+    "arc/user data",
+    "library/safari",
+    "library/cookies",
+    // R2-07: gh CLI hosts.yml, git config with token URLs.
+    ".config/gh",
+    "application support/code/user",
+    ".config/op",
+    ".local/share/keyrings",
+  ] {
+    if joined.contains(marker) {
+      return Some("浏览器凭据目录");
+    }
+  }
+
+  let normalized = components.join("/");
+  if normalized.ends_with("etc/shadow")
+    || normalized.ends_with("etc/gshadow")
+    || normalized.ends_with("etc/sudoers")
+  {
+    return Some("系统敏感权限文件");
+  }
+  // R2-07: procfs/sysfs/dev special files (environ, mem, zero...).
+  if matches!(
+    components.first().map(String::as_str),
+    Some("proc") | Some("sys") | Some("dev")
+  ) {
+    return Some("系统特殊文件");
+  }
+  // R2-07: ~/.git/config may embed token URLs; hooks are persistence.
+  if normalized.contains("/.git/config")
+    || normalized.ends_with(".git/config")
+    || normalized.contains("/.git/hooks/")
+    || normalized.contains("/.git/credentials")
+  {
+    return Some("Git 凭据/钩子");
+  }
+  if normalized.contains("/.config/gh/")
+    || normalized.ends_with("hosts.yml") && normalized.contains("gh/")
+  {
+    return Some("GitHub CLI 凭据");
+  }
+
+  if let Some(fname) = path
+    .file_name()
+    .and_then(|s| s.to_str())
+    .map(|s| s.to_ascii_lowercase())
+  {
+    if matches!(
+      fname.as_str(),
+      "id_rsa"
+        | "id_ed25519"
+        | "id_ecdsa"
+        | "id_dsa"
+        | "authorized_keys"
+        | ".netrc"
+        | ".npmrc"
+        | ".pypirc"
+        | ".git-credentials"
+        | "credentials"
+        | "credentials.json"
+        | "login data"
+        | "cookies"
+        | "web data"
+        | "key4.db"
+        | "cert9.db"
+        | "logins.json"
+        | "wallet.dat"
+        | "accounts.db"
+        | "accounts.json"
+        | "accounts.json.bak"
+        // R2-07: shell history + browser/CLI credential files.
+        | ".bash_history"
+        | ".zsh_history"
+        | ".sh_history"
+        | ".python_history"
+        | ".node_repl_history"
+        | ".psql_history"
+        | ".mysql_history"
+        | "local state"
+        | "auth.json"
+        | "hosts.yml"
+        | "shadow"
+        | "gshadow"
+    ) {
+      return Some("敏感凭据或密钥文件");
+    }
+    if [".pem", ".key", ".p12", ".pfx", ".keystore", ".kdbx"]
+      .iter()
+      .any(|ext| fname.ends_with(ext))
+    {
+      return Some("密钥/证书文件");
+    }
+    if fname == ".env"
+      || (fname.starts_with(".env.")
+        && !matches!(
+          fname.as_str(),
+          ".env.example" | ".env.sample" | ".env.template"
+        ))
+    {
+      return Some("环境变量密钥文件 (.env)");
+    }
+  }
+  None
+}
+
+/// R2-07: a hard link under an innocent name canonicalizes to
+/// itself, so name-based sensitive checks cannot see the source.
+/// Files with multiple hard links are refused by read/send/attach
+/// paths (legitimate user documents are almost never hard-linked).
+pub fn file_has_multiple_hardlinks(path: &std::path::Path) -> bool {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::MetadataExt as _;
+    return std::fs::metadata(path).map(|m| m.nlink() > 1).unwrap_or(false);
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = path;
+    false
+  }
+}
+
+fn expand_home_for_risk(raw: &str) -> std::path::PathBuf {
+  let trimmed = raw.trim();
+  if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+      let rest = trimmed.trim_start_matches('~').trim_start_matches(['/', '\\']);
+      return std::path::PathBuf::from(home).join(rest);
+    }
+  }
+  std::path::PathBuf::from(trimmed)
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn classify_tool_risk(name: &str, args: &Value) -> DesktopToolRisk {
+  match name {
+    "desktop_ui_tree"
+    | "desktop_screenshot"
+    | "desktop_browser" => DesktopToolRisk::ReadOnly,
+    "desktop_send_file" => DesktopToolRisk::HighRisk,
+    "desktop_clipboard" => {
+      let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("read");
+      if matches!(action, "write" | "write_image") {
+        DesktopToolRisk::Gui
+      } else {
+        DesktopToolRisk::ReadOnly
+      }
+    }
+    "desktop_file" => {
+      let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("read");
+      if action == "write" {
+        DesktopToolRisk::HighRisk
+      } else if args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .is_some_and(|raw| {
+          detect_sensitive_file_path(&expand_home_for_risk(raw)).is_some()
+        })
+      {
+        // Reading/list­ing a sensitive path is not a harmless read.
+        DesktopToolRisk::HighRisk
+      } else if action == "list"
+        && args.get("path").and_then(|v| v.as_str()).is_some_and(|raw| {
+          // R2-08: enumerating the user's document folders feeds
+          // prompt-injection exfiltration; Gui-level approval instead
+          // of a free read.
+          let p = expand_home_for_risk(raw);
+          let lower = p.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+          ["/documents", "/desktop", "/downloads"]
+            .iter()
+            .any(|suffix| lower.ends_with(suffix) || lower.contains(&format!("{suffix}/")))
+        })
+      {
+        DesktopToolRisk::Gui
+      } else {
+        DesktopToolRisk::ReadOnly
+      }
+    }
+    "desktop_shell" => DesktopToolRisk::HighRisk,
+    "desktop_mouse" | "desktop_keyboard" | "desktop_open" => DesktopToolRisk::Gui,
+    _ => DesktopToolRisk::HighRisk,
+  }
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn summarize_tool_call(name: &str, args: &Value) -> String {
+  match name {
+    "desktop_mouse" => {
+      let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("click");
+      let x = args.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+      let y = args.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+      format!("鼠标操作 {action} ({x:.0}, {y:.0})")
+    }
+    "desktop_keyboard" => {
+      let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("type");
+      if action == "hotkey" {
+        let keys: Vec<&str> = args
+          .get("keys")
+          .and_then(|v| v.as_array())
+          .map(|arr| arr.iter().filter_map(|k| k.as_str()).collect())
+          .unwrap_or_default();
+        format!("快捷键 {}", keys.join(" + "))
+      } else {
+        let text: String = args
+          .get("text")
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .chars()
+          .take(40)
+          .collect();
+        format!("键盘输入「{text}」")
+      }
+    }
+    "desktop_clipboard" => {
+      let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("read");
+      if action == "write_image" {
+        let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        format!("写入图片到剪贴板：{path}")
+      } else if action == "write" {
+        let text: String = args
+          .get("text")
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .chars()
+          .take(40)
+          .collect();
+        format!("写入剪贴板「{text}」")
+      } else {
+        "读取剪贴板".to_string()
+      }
+    }
+    "desktop_open" => {
+      let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+      format!("打开应用/链接：{target}")
+    }
+    "desktop_file" => {
+      let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("read");
+      let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+      format!("文件操作 {action}：{path}")
+    }
+    "desktop_browser" => {
+      let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("fetch");
+      let detail = if action == "search" {
+        args.get("query").and_then(|v| v.as_str()).unwrap_or("")
+      } else {
+        args.get("url").and_then(|v| v.as_str()).unwrap_or("")
+      };
+      format!("后台浏览 {action}：{detail}")
+    }
+    "desktop_shell" => {
+      let cmd: String = args
+        .get("command")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(120)
+        .collect();
+      format!("执行终端命令：\n{cmd}")
+    }
+    "desktop_ui_tree" => "读取前台控件树".to_string(),
+    "desktop_screenshot" => "截取屏幕".to_string(),
+    "desktop_send_file" => {
+      let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+      format!("发送文件到当前聊天：{path}")
+    }
+    _ => format!("桌面工具 {name}"),
+  }
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn normalized_to_screen_coord(norm: f64, origin: i32, size: u32) -> i32 {
+  let clamped = norm.clamp(0.0, 1000.0) / 1000.0;
+  let span = size.saturating_sub(1) as f64;
+  origin.saturating_add((clamped * span).round() as i32)
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn evaluate_app_guard(
+  app_name: &str,
+  app_id: &str,
+  settings: &ComputerUseSettings,
+) -> Result<(), String> {
+  let name_l = app_name.trim().to_ascii_lowercase();
+  let id_l = app_id.trim().to_ascii_lowercase();
+  if name_l.is_empty() && id_l.is_empty() {
+    return Ok(());
+  }
+  for blocked in &settings.app_blocklist {
+    let b = blocked.trim().to_ascii_lowercase();
+    if b.is_empty() {
+      continue;
+    }
+    if (!name_l.is_empty() && name_l.contains(&b)) || (!id_l.is_empty() && id_l.contains(&b)) {
+      return Err(format!(
+        "前台应用「{app_name}」({app_id}) 命中安全黑名单「{blocked}」，已阻止操控"
+      ));
+    }
+  }
+  let non_empty_allows: Vec<String> = settings
+    .app_allowlist
+    .iter()
+    .map(|s| s.trim().to_ascii_lowercase())
+    .filter(|s| !s.is_empty())
+    .collect();
+  if !non_empty_allows.is_empty() {
+    let matched = non_empty_allows.iter().any(|a| {
+      (!name_l.is_empty() && name_l.contains(a)) || (!id_l.is_empty() && id_l.contains(a))
+    });
+    if !matched {
+      return Err(format!(
+        "前台应用「{app_name}」({app_id}) 不在允许操控白名单内，已阻止操控"
+      ));
+    }
+  }
+  Ok(())
+}
+
+#[cfg(not(desktop))]
+pub fn check_permissions() -> DesktopPermissionStatus {
+  DesktopPermissionStatus {
+    screen_recording: false,
+    accessibility: false,
+    platform: std::env::consts::OS.to_string(),
+  }
+}
+
+#[cfg(not(desktop))]
+pub fn open_permission_settings(_kind: &str) -> Result<(), String> {
+  Err("移动端不支持桌面控制权限设置".to_string())
+}
+
+#[cfg(desktop)]
+mod desktop_impl {
+  use super::*;
+  use base64::Engine as _;
+  use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+  use image::codecs::jpeg::JpegEncoder;
+  use image::imageops::FilterType;
+  use image::DynamicImage;
+  use std::path::{Path, PathBuf};
+  use std::process::Stdio;
+  use std::time::Duration;
+
+  #[cfg(target_os = "macos")]
+  #[link(name = "CoreGraphics", kind = "framework")]
+  extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+  }
+
+  #[cfg(target_os = "macos")]
+  #[link(name = "ApplicationServices", kind = "framework")]
+  extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+  }
+
+  pub fn check_permissions() -> DesktopPermissionStatus {
+    #[cfg(target_os = "macos")]
+    {
+      let screen_recording = unsafe { CGPreflightScreenCaptureAccess() };
+      let accessibility = unsafe { AXIsProcessTrusted() };
+      DesktopPermissionStatus {
+        screen_recording,
+        accessibility,
+        platform: "macos".to_string(),
+      }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+      DesktopPermissionStatus {
+        screen_recording: true,
+        accessibility: true,
+        platform: std::env::consts::OS.to_string(),
+      }
+    }
+  }
+
+  pub fn open_permission_settings(kind: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+      let url = match kind {
+        "screen" | "screen_recording" => {
+          "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        }
+        _ => "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+      };
+      open::that(url).map_err(|e| format!("打开系统设置失败: {e}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+      let _ = kind;
+      Ok(())
+    }
+  }
+
+  pub fn get_foreground_app_info() -> Option<(String, String)> {
+    #[cfg(target_os = "macos")]
+    {
+      let script = r#"tell application "System Events"
+        set fp to first application process whose frontmost is true
+        set appName to name of fp
+        set bundleId to ""
+        try
+          set bundleId to bundle identifier of fp
+        end try
+        return appName & "\n" & bundleId
+      end tell"#;
+      let out = std::process::Command::new("osascript")
+        .args(["-e", script])
+        .output()
+        .ok()?;
+      if !out.status.success() {
+        return None;
+      }
+      let txt = String::from_utf8_lossy(&out.stdout);
+      let mut lines = txt.lines();
+      let name = lines.next().unwrap_or("").trim().to_string();
+      let bid = lines.next().unwrap_or("").trim().to_string();
+      if name.is_empty() && bid.is_empty() {
+        None
+      } else {
+        Some((name, bid))
+      }
+    }
+    #[cfg(windows)]
+    {
+      use std::os::windows::process::CommandExt;
+      let ps = r#"Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public class WinFG{[DllImport("user32.dll")]public static extern IntPtr GetForegroundWindow();[DllImport("user32.dll")]public static extern uint GetWindowThreadProcessId(IntPtr hWnd,out uint pid);}';$h=[WinFG]::GetForegroundWindow();[uint32]$p=0;[void][WinFG]::GetWindowThreadProcessId($h,[ref]$p);$proc=Get-Process -Id $p -ErrorAction SilentlyContinue;if($proc){Write-Output $proc.ProcessName;Write-Output ($proc.MainWindowTitle)}"#;
+      let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", ps])
+        .creation_flags(0x08000000)
+        .output()
+        .ok()?;
+      if !out.status.success() {
+        return None;
+      }
+      let txt = String::from_utf8_lossy(&out.stdout);
+      let mut lines = txt.lines();
+      let proc_name = lines.next().unwrap_or("").trim().to_string();
+      let title = lines.next().unwrap_or("").trim().to_string();
+      if proc_name.is_empty() {
+        None
+      } else {
+        Some((title, proc_name))
+      }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+      None
+    }
+  }
+
+  fn check_app_guard(settings: &ComputerUseSettings) -> Result<(), String> {
+    if let Some((name, app_id)) = get_foreground_app_info() {
+      evaluate_app_guard(&name, &app_id, settings)?;
+    } else if !settings.app_allowlist.is_empty() {
+      return Err("无法识别当前前台应用，基于应用白名单已阻止本次操作".to_string());
+    }
+    Ok(())
+  }
+
+  fn primary_monitor_bounds(display_index: usize) -> Result<xcap::Monitor, String> {
+    let monitors = xcap::Monitor::all().map_err(|e| format!("枚举显示器失败: {e}"))?;
+    if monitors.is_empty() {
+      return Err("未检测到可用显示器".to_string());
+    }
+    if let Some(m) = monitors.get(display_index) {
+      return Ok(m.clone());
+    }
+    for m in &monitors {
+      if m.is_primary().unwrap_or(false) {
+        return Ok(m.clone());
+      }
+    }
+    Ok(monitors[0].clone())
+  }
+
+  fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+      .or_else(|| std::env::var_os("USERPROFILE"))
+      .map(PathBuf::from)
+  }
+
+  fn expand_user_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+      if let Some(home) = user_home_dir() {
+        return home.join(rest);
+      }
+    } else if trimmed == "~" {
+      if let Some(home) = user_home_dir() {
+        return home;
+      }
+    }
+    PathBuf::from(trimmed)
+  }
+
+  fn capture_ui_tree(max_nodes: usize) -> Result<String, String> {
+    let limit = max_nodes.clamp(10, 120);
+    let monitor = primary_monitor_bounds(0)?;
+    let mon_x = monitor.x().unwrap_or(0) as f64;
+    let mon_y = monitor.y().unwrap_or(0) as f64;
+    let mon_w = monitor.width().unwrap_or(1440).max(1) as f64;
+    let mon_h = monitor.height().unwrap_or(900).max(1) as f64;
+
+    #[cfg(target_os = "macos")]
+    {
+      let jxa = format!(
+        r#"const se = Application('System Events');
+const procs = se.applicationProcesses.whose({{ frontmost: true }})();
+if (!procs || procs.length === 0) {{ JSON.stringify({{ error: 'no frontmost app' }}); }} else {{
+  const p = procs[0];
+  let appName = ''; let bundleId = '';
+  try {{ appName = String(p.name() || ''); }} catch(e) {{}}
+  try {{ bundleId = String(p.bundleIdentifier() || ''); }} catch(e) {{}}
+  const wins = p.windows();
+  let winTitle = '';
+  const nodes = [];
+  const limit = {limit};
+  const mx = {mon_x}; const my = {mon_y}; const mw = {mon_w}; const mh = {mon_h};
+  function walk(el, depth) {{
+    if (nodes.length >= limit || depth > 6) return;
+    try {{
+      const role = String(el.role() || '');
+      let title = '';
+      try {{ title = String(el.title() || ''); }} catch(e) {{}}
+      if (!title) {{ try {{ title = String(el.description() || ''); }} catch(e) {{}} }}
+      let val = '';
+      try {{
+        const rv = el.value();
+        if (rv !== null && rv !== undefined) val = String(rv).slice(0, 48);
+      }} catch(e) {{}}
+      let pos = null; let sz = null;
+      try {{ pos = el.position(); sz = el.size(); }} catch(e) {{}}
+      const keepRole = /Button|TextField|TextArea|PopUpButton|CheckBox|RadioButton|Tab|MenuItem|Link|StaticText|ComboBox|Slider|Row|Cell/.test(role);
+      if (pos && sz && sz[0] > 2 && sz[1] > 2 && (keepRole || title || val)) {{
+        const cx = Math.round(((pos[0] + sz[0] / 2 - mx) / mw) * 1000);
+        const cy = Math.round(((pos[1] + sz[1] / 2 - my) / mh) * 1000);
+        if (cx >= 0 && cx <= 1000 && cy >= 0 && cy <= 1000) {{
+          const item = {{ r: role.replace(/^AX/, ''), x: cx, y: cy, w: Math.round((sz[0]/mw)*1000), h: Math.round((sz[1]/mh)*1000) }};
+          if (title) item.t = title.slice(0, 60);
+          if (val && val !== title) item.v = val;
+          nodes.push(item);
+        }}
+      }}
+      const ch = el.uiElements();
+      for (let i = 0; i < ch.length && nodes.length < limit; i++) {{
+        walk(ch[i], depth + 1);
+      }}
+    }} catch(e) {{}}
+  }}
+  if (wins && wins.length > 0) {{
+    try {{ winTitle = String(wins[0].title() || ''); }} catch(e) {{}}
+    walk(wins[0], 0);
+  }}
+  JSON.stringify({{ app: appName, bundleId, window: winTitle, coordScale: 1000, elements: nodes }});
+}}"#
+      );
+      let out = std::process::Command::new("osascript")
+        .args(["-l", "JavaScript", "-e", &jxa])
+        .output()
+        .map_err(|e| format!("读取 macOS 控件树失败: {e}"))?;
+      if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+          "读取控件树失败（请确认已授予辅助功能权限）: {}",
+          err.trim()
+        ));
+      }
+      Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    #[cfg(windows)]
+    {
+      let ps = format!(
+        r#"Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+$root = [System.Windows.Automation.AutomationElement]::FocusedElement
+if (-not $root) {{ $root = [System.Windows.Automation.AutomationElement]::RootElement }}
+$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$win = $root
+while ($win -and $win.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window) {{
+  $p = $walker.GetParent($win)
+  if (-not $p -or $p -eq [System.Windows.Automation.AutomationElement]::RootElement) {{ break }}
+  $win = $p
+}}
+$limit = {limit}; $mx = {mon_x}; $my = {mon_y}; $mw = {mon_w}; $mh = {mon_h}
+$nodes = New-Object System.Collections.ArrayList
+$queue = New-Object System.Collections.Queue
+if ($win) {{ $queue.Enqueue(@($win, 0)) }}
+while ($queue.Count -gt 0 -and $nodes.Count -lt $limit) {{
+  $pair = $queue.Dequeue()
+  $el = $pair[0]; $depth = $pair[1]
+  if ($depth -gt 5) {{ continue }}
+  try {{
+    $rect = $el.Current.BoundingRectangle
+    if (-not $rect.IsEmpty -and $rect.Width -gt 2 -and $rect.Height -gt 2) {{
+      $cx = [int][Math]::Round((($rect.X + $rect.Width/2 - $mx) / $mw) * 1000)
+      $cy = [int][Math]::Round((($rect.Y + $rect.Height/2 - $my) / $mh) * 1000)
+      if ($cx -ge 0 -and $cx -le 1000 -and $cy -ge 0 -and $cy -le 1000) {{
+        $role = $el.Current.ControlType.ProgrammaticName -replace '^ControlType\.',''
+        $name = [string]$el.Current.Name
+        if ($name -or $role -match 'Button|Edit|ComboBox|CheckBox|TabItem|MenuItem|Hyperlink') {{
+          [void]$nodes.Add(@{{ r=$role; t=($name.Substring(0,[Math]::Min($name.Length,60))); x=$cx; y=$cy }})
+        }}
+      }}
+    }}
+    $child = $walker.GetFirstChild($el)
+    while ($child -and $nodes.Count -lt $limit) {{
+      $queue.Enqueue(@($child, $depth + 1))
+      $child = $walker.GetNextSibling($child)
+    }}
+  }} catch {{}}
+}}
+$title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
+@{{ window=$title; coordScale=1000; elements=$nodes }} | ConvertTo-Json -Compress -Depth 4"#
+      );
+      use std::os::windows::process::CommandExt;
+      let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &ps])
+        .creation_flags(0x08000000)
+        .output()
+        .map_err(|e| format!("读取 Windows 控件树失败: {e}"))?;
+      if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("读取 Windows 控件树失败: {}", err.trim()));
+      }
+      Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+      let _ = (limit, mon_x, mon_y, mon_w, mon_h);
+      Ok(json!({ "note": "ui tree unavailable on this OS, use desktop_screenshot" }).to_string())
+    }
+  }
+
+  fn parse_key(raw: &str) -> Result<Key, String> {
+    let k = raw.trim().to_ascii_lowercase();
+    match k.as_str() {
+      "cmd" | "command" | "meta" | "win" | "super" => Ok(Key::Meta),
+      "ctrl" | "control" => Ok(Key::Control),
+      "alt" | "option" | "opt" => Ok(Key::Alt),
+      "shift" => Ok(Key::Shift),
+      "enter" | "return" => Ok(Key::Return),
+      "esc" | "escape" => Ok(Key::Escape),
+      "tab" => Ok(Key::Tab),
+      "backspace" => Ok(Key::Backspace),
+      "delete" | "del" => Ok(Key::Delete),
+      "space" => Ok(Key::Space),
+      "up" | "arrowup" => Ok(Key::UpArrow),
+      "down" | "arrowdown" => Ok(Key::DownArrow),
+      "left" | "arrowleft" => Ok(Key::LeftArrow),
+      "right" | "arrowright" => Ok(Key::RightArrow),
+      "home" => Ok(Key::Home),
+      "end" => Ok(Key::End),
+      "pageup" => Ok(Key::PageUp),
+      "pagedown" => Ok(Key::PageDown),
+      "f1" => Ok(Key::F1),
+      "f2" => Ok(Key::F2),
+      "f3" => Ok(Key::F3),
+      "f4" => Ok(Key::F4),
+      "f5" => Ok(Key::F5),
+      "f6" => Ok(Key::F6),
+      "f7" => Ok(Key::F7),
+      "f8" => Ok(Key::F8),
+      "f9" => Ok(Key::F9),
+      "f10" => Ok(Key::F10),
+      "f11" => Ok(Key::F11),
+      "f12" => Ok(Key::F12),
+      _ => {
+        let mut chars = k.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+          Ok(Key::Unicode(ch))
+        } else {
+          Err(format!("不支持的按键名称: {raw}"))
+        }
+      }
+    }
+  }
+
+  #[cfg(target_os = "macos")]
+  fn run_on_macos_main_thread<T, F>(f: F) -> Result<T, String>
+  where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+  {
+    use std::ffi::{c_int, c_void};
+    extern "C" {
+      static _dispatch_main_q: c_void;
+      fn dispatch_async_f(
+        queue: *const c_void,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+      );
+      fn pthread_main_np() -> c_int;
+    }
+    if unsafe { pthread_main_np() } != 0 {
+      return Ok(f());
+    }
+    struct Payload<T, F> {
+      func: F,
+      tx: std::sync::mpsc::SyncSender<Result<T, String>>,
+    }
+    extern "C" fn trampoline<T, F>(ctx: *mut c_void)
+    where
+      T: Send + 'static,
+      F: FnOnce() -> T + Send + 'static,
+    {
+      let payload = unsafe { Box::from_raw(ctx.cast::<Payload<T, F>>()) };
+      let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(payload.func))
+        .map_err(|_| "macOS 主线程执行输入控制发生异常".to_string());
+      let _ = payload.tx.send(res);
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let raw = Box::into_raw(Box::new(Payload { func: f, tx }));
+    unsafe {
+      dispatch_async_f(
+        std::ptr::addr_of!(_dispatch_main_q),
+        raw.cast::<c_void>(),
+        trampoline::<T, F>,
+      );
+    }
+    rx.recv_timeout(Duration::from_secs(10))
+      .map_err(|_| "等待 macOS 主线程执行键鼠控制超时".to_string())?
+  }
+
+  #[cfg(not(target_os = "macos"))]
+  fn run_on_macos_main_thread<T, F>(f: F) -> Result<T, String>
+  where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+  {
+    Ok(f())
+  }
+
+  fn execute_blocking_tool(
+    name: &str,
+    args: &Value,
+    settings: &ComputerUseSettings,
+  ) -> Result<DesktopToolOutput, String> {
+    match name {
+      "desktop_ui_tree" => {
+        let max_nodes = args
+          .get("max_nodes")
+          .and_then(|v| v.as_u64())
+          .unwrap_or(60) as usize;
+        let tree_json = capture_ui_tree(max_nodes)?;
+        Ok(DesktopToolOutput {
+          text: tree_json,
+          screenshot_jpeg_b64: None,
+          outbound_file: None,
+        })
+      }
+      "desktop_screenshot" => {
+        let display_idx = args
+          .get("display_index")
+          .and_then(|v| v.as_u64())
+          .unwrap_or(0) as usize;
+        let monitor = primary_monitor_bounds(display_idx)?;
+        let rgba = monitor
+          .capture_image()
+          .map_err(|e| format!("屏幕截图失败（请检查屏幕录制权限）: {e}"))?;
+        let orig_w = rgba.width();
+        let orig_h = rgba.height();
+        let dyn_img = DynamicImage::ImageRgba8(rgba);
+        let resized = if orig_w > 1280 {
+          let new_h = ((orig_h as f64) * (1280.0 / orig_w as f64)).round().max(1.0) as u32;
+          dyn_img.resize_exact(1280, new_h, FilterType::Triangle)
+        } else {
+          dyn_img
+        };
+        let rgb = resized.to_rgb8();
+        let mut jpeg_buf = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_buf, 72);
+        encoder
+          .encode_image(&rgb)
+          .map_err(|e| format!("压缩截图失败: {e}"))?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_buf);
+        let fg = get_foreground_app_info()
+          .map(|(n, id)| format!("{n} ({id})"))
+          .unwrap_or_else(|| "unknown".to_string());
+        let display_count = xcap::Monitor::all().map(|v| v.len()).unwrap_or(1);
+        Ok(DesktopToolOutput {
+          text: json!({
+            "foregroundApp": fg,
+            "displayIndex": display_idx,
+            "displayCount": display_count,
+            "logicalWidth": monitor.width().unwrap_or(orig_w),
+            "logicalHeight": monitor.height().unwrap_or(orig_h),
+            "coordScale": 1000,
+            "jpegBytes": jpeg_buf.len(),
+          })
+          .to_string(),
+          screenshot_jpeg_b64: Some(b64),
+          outbound_file: None,
+        })
+      }
+      "desktop_mouse" => {
+        check_app_guard(settings)?;
+        let display_idx = args
+          .get("display_index")
+          .and_then(|v| v.as_u64())
+          .unwrap_or(0) as usize;
+        let monitor = primary_monitor_bounds(display_idx)?;
+        let ox = monitor.x().unwrap_or(0);
+        let oy = monitor.y().unwrap_or(0);
+        let w = monitor.width().unwrap_or(1440).max(1);
+        let h = monitor.height().unwrap_or(900).max(1);
+        let action = args
+          .get("action")
+          .and_then(|v| v.as_str())
+          .unwrap_or("click")
+          .to_string();
+        let x = args.get("x").and_then(|v| v.as_f64()).unwrap_or(500.0);
+        let y = args.get("y").and_then(|v| v.as_f64()).unwrap_or(500.0);
+        let abs_x = normalized_to_screen_coord(x, ox, w);
+        let abs_y = normalized_to_screen_coord(y, oy, h);
+        let to_x = args.get("to_x").and_then(|v| v.as_f64()).unwrap_or(x);
+        let to_y = args.get("to_y").and_then(|v| v.as_f64()).unwrap_or(y);
+        let dst_x = normalized_to_screen_coord(to_x, ox, w);
+        let dst_y = normalized_to_screen_coord(to_y, oy, h);
+        let delta = args.get("delta").and_then(|v| v.as_i64()).unwrap_or(3) as i32;
+        run_on_macos_main_thread(move || -> Result<DesktopToolOutput, String> {
+          let mut enigo =
+            Enigo::new(&Settings::default()).map_err(|e| format!("初始化键鼠控制器失败: {e}"))?;
+          enigo
+            .move_mouse(abs_x, abs_y, Coordinate::Abs)
+            .map_err(|e| format!("移动鼠标失败: {e}"))?;
+          match action.as_str() {
+            "move" => {}
+            "click" => {
+              enigo
+                .button(Button::Left, Direction::Click)
+                .map_err(|e| format!("鼠标点击失败: {e}"))?;
+            }
+            "double_click" => {
+              enigo
+                .button(Button::Left, Direction::Click)
+                .map_err(|e| format!("鼠标双击失败: {e}"))?;
+              std::thread::sleep(Duration::from_millis(60));
+              enigo
+                .button(Button::Left, Direction::Click)
+                .map_err(|e| format!("鼠标双击失败: {e}"))?;
+            }
+            "right_click" => {
+              enigo
+                .button(Button::Right, Direction::Click)
+                .map_err(|e| format!("鼠标右键失败: {e}"))?;
+            }
+            "drag" => {
+              enigo
+                .button(Button::Left, Direction::Press)
+                .map_err(|e| format!("拖拽按下失败: {e}"))?;
+              let drag_res: Result<(), String> = (|| {
+                std::thread::sleep(Duration::from_millis(40));
+                enigo
+                  .move_mouse(dst_x, dst_y, Coordinate::Abs)
+                  .map_err(|e| format!("拖拽移动失败: {e}"))?;
+                std::thread::sleep(Duration::from_millis(40));
+                Ok(())
+              })();
+              let rel_res = enigo
+                .button(Button::Left, Direction::Release)
+                .map_err(|e| format!("拖拽释放失败: {e}"));
+              drag_res?;
+              rel_res?;
+            }
+            "scroll" => {
+              enigo
+                .scroll(delta, Axis::Vertical)
+                .map_err(|e| format!("滚轮操作失败: {e}"))?;
+            }
+            other => return Err(format!("未知鼠标动作: {other}")),
+          }
+          Ok(DesktopToolOutput {
+            text: format!("ok: mouse {action} at ({abs_x}, {abs_y})"),
+            screenshot_jpeg_b64: None,
+            outbound_file: None,
+          })
+        })?
+      }
+      "desktop_keyboard" => {
+        check_app_guard(settings)?;
+        let action = args
+          .get("action")
+          .and_then(|v| v.as_str())
+          .unwrap_or("type")
+          .to_string();
+        match action.as_str() {
+          "type" => {
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if text.is_empty() {
+              return Err("输入文本不能为空".to_string());
+            }
+            let char_count = text.chars().count();
+            run_on_macos_main_thread(move || -> Result<DesktopToolOutput, String> {
+              let mut enigo =
+                Enigo::new(&Settings::default()).map_err(|e| format!("初始化键鼠控制器失败: {e}"))?;
+              enigo
+                .text(&text)
+                .map_err(|e| format!("键盘输入文本失败: {e}"))?;
+              Ok(DesktopToolOutput {
+                text: format!("ok: typed {char_count} chars"),
+                screenshot_jpeg_b64: None,
+                outbound_file: None,
+              })
+            })?
+          }
+          "hotkey" => {
+            let raw_keys: Vec<String> = args
+              .get("keys")
+              .and_then(|v| v.as_array())
+              .map(|arr| {
+                arr
+                  .iter()
+                  .filter_map(|v| v.as_str().map(ToString::to_string))
+                  .collect()
+              })
+              .unwrap_or_default();
+            if raw_keys.is_empty() {
+              return Err("快捷键列表不能为空".to_string());
+            }
+            let mut parsed = Vec::with_capacity(raw_keys.len());
+            for rk in &raw_keys {
+              parsed.push(parse_key(rk)?);
+            }
+            run_on_macos_main_thread(move || -> Result<DesktopToolOutput, String> {
+              let mut enigo =
+                Enigo::new(&Settings::default()).map_err(|e| format!("初始化键鼠控制器失败: {e}"))?;
+              if parsed.len() == 1 {
+                enigo
+                  .key(parsed[0], Direction::Click)
+                  .map_err(|e| format!("按键失败: {e}"))?;
+              } else {
+                let mut pressed = Vec::with_capacity(parsed.len().saturating_sub(1));
+                for k in &parsed[..parsed.len() - 1] {
+                  if let Err(e) = enigo.key(*k, Direction::Press) {
+                    for pk in pressed.iter().rev() {
+                      let _ = enigo.key(*pk, Direction::Release);
+                    }
+                    return Err(format!("按下修饰键失败: {e}"));
+                  }
+                  pressed.push(*k);
+                }
+                std::thread::sleep(Duration::from_millis(25));
+                let click_res = enigo
+                  .key(parsed[parsed.len() - 1], Direction::Click)
+                  .map_err(|e| format!("触发主键失败: {e}"));
+                std::thread::sleep(Duration::from_millis(25));
+                for k in pressed.iter().rev() {
+                  let _ = enigo.key(*k, Direction::Release);
+                }
+                click_res?;
+              }
+              Ok(DesktopToolOutput {
+                text: format!("ok: hotkey {}", raw_keys.join("+")),
+                screenshot_jpeg_b64: None,
+                outbound_file: None,
+              })
+            })?
+          }
+          other => Err(format!("未知键盘动作: {other}")),
+        }
+      }
+      "desktop_clipboard" => {
+        let action = args
+          .get("action")
+          .and_then(|v| v.as_str())
+          .unwrap_or("read");
+        let mut cb =
+          arboard::Clipboard::new().map_err(|e| format!("访问系统剪贴板失败: {e}"))?;
+        match action {
+          "read" => {
+            let txt = cb.get_text().unwrap_or_default();
+            let clipped: String = txt.chars().take(16_384).collect();
+            Ok(DesktopToolOutput {
+              text: clipped,
+              screenshot_jpeg_b64: None,
+              outbound_file: None,
+            })
+          }
+          "write" => {
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            cb.set_text(text.to_string())
+              .map_err(|e| format!("写入剪贴板失败: {e}"))?;
+            Ok(DesktopToolOutput {
+              text: format!("ok: copied {} chars", text.chars().count()),
+              screenshot_jpeg_b64: None,
+              outbound_file: None,
+            })
+          }
+          "write_image" => {
+            let raw_path = args
+              .get("path")
+              .and_then(|v| v.as_str())
+              .map(str::trim)
+              .filter(|s| !s.is_empty())
+              .ok_or_else(|| "write_image 需要提供本地图片路径 path".to_string())?;
+            let path = expand_user_path(raw_path);
+            let dyn_img = image::open(&path)
+              .map_err(|e| format!("读取图片 {} 失败: {e}", path.display()))?;
+            let rgba = dyn_img.to_rgba8();
+            let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+            cb.set_image(arboard::ImageData {
+              width,
+              height,
+              bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+            })
+            .map_err(|e| format!("写入图片到剪贴板失败: {e}"))?;
+            Ok(DesktopToolOutput {
+              text: format!("ok: copied image {}x{} ({}) to clipboard", width, height, path.display()),
+              screenshot_jpeg_b64: None,
+              outbound_file: None,
+            })
+          }
+          other => Err(format!("未知剪贴板动作: {other}")),
+        }
+      }
+      "desktop_open" => {
+        let target = args
+          .get("target")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .ok_or_else(|| "打开目标不能为空".to_string())?;
+        #[cfg(target_os = "macos")]
+        {
+          if !target.contains("://") && !target.starts_with('/') && !target.starts_with('~') {
+            let mut candidates = vec![target];
+            match target {
+              "微信" => candidates.push("WeChat"),
+              "企业微信" => candidates.push("WeCom"),
+              "钉钉" => candidates.push("DingTalk"),
+              "飞书" => {
+                candidates.push("Feishu");
+                candidates.push("Lark");
+              }
+              "备忘录" => candidates.push("Notes"),
+              "访达" => candidates.push("Finder"),
+              "终端" => candidates.push("Terminal"),
+              _ => {}
+            }
+            for candidate in candidates {
+              if let Ok(status) = std::process::Command::new("open")
+                .args(["-a", candidate])
+                .status()
+              {
+                if status.success() {
+                  std::thread::sleep(std::time::Duration::from_millis(600));
+                  return Ok(DesktopToolOutput {
+                    text: format!("ok: opened app {candidate}"),
+                    screenshot_jpeg_b64: None,
+                    outbound_file: None,
+                  });
+                }
+              }
+            }
+          }
+        }
+        let expanded = if target.contains("://") {
+          target.to_string()
+        } else {
+          expand_user_path(target).to_string_lossy().to_string()
+        };
+        open::that(&expanded).map_err(|e| format!("打开目标失败: {e}"))?;
+        Ok(DesktopToolOutput {
+          text: format!("ok: opened {expanded}"),
+          screenshot_jpeg_b64: None,
+          outbound_file: None,
+        })
+      }
+      "desktop_file" => {
+        let action = args
+          .get("action")
+          .and_then(|v| v.as_str())
+          .unwrap_or("read");
+        let raw_path = args
+          .get("path")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .ok_or_else(|| "文件路径不能为空".to_string())?;
+        let path = expand_user_path(raw_path);
+        // Hard deny sensitive paths for every action (read/list/write),
+        // resolving symlinks where the target exists so a link into
+        // ~/.ssh etc. cannot slip past the name check.
+        // Canonicalize the deepest existing ancestor, then re-append
+        // the nonexistent tail: a symlinked parent with several new
+        // levels (link/newdir/x.plist) must still resolve into the
+        // real target tree for the sensitive/persistence checks.
+        let check_path = std::fs::canonicalize(&path).unwrap_or_else(|_| {
+          let mut ancestor = path.as_path();
+          let mut tail: Vec<std::ffi::OsString> = Vec::new();
+          loop {
+            match std::fs::canonicalize(ancestor) {
+              Ok(mut resolved) => {
+                for part in tail.iter().rev() {
+                  resolved.push(part);
+                }
+                break resolved;
+              }
+              Err(_) => match ancestor.file_name() {
+                Some(name) => {
+                  tail.push(name.to_os_string());
+                  match ancestor.parent() {
+                    Some(parent) => ancestor = parent,
+                    None => break path.clone(),
+                  }
+                }
+                None => break path.clone(),
+              },
+            }
+          }
+        });
+        if let Some(reason) = detect_sensitive_file_path(&check_path) {
+          return Err(format!(
+            "安全策略拒绝访问敏感路径（{reason}）：{}",
+            check_path.display()
+          ));
+        }
+        if action == "write" {
+          let lower = check_path.to_string_lossy().to_ascii_lowercase();
+          let fname = check_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+          if lower.contains("/launchagents/")
+            || lower.contains("/launchdaemons/")
+            || lower.contains("/.config/autostart/")
+            || lower.contains("/.config/systemd/user/")
+            || lower.contains("/.config/fish/")
+            || lower.contains("/.git/hooks/")
+            || lower.contains("/.claude/")
+            || lower.contains("/.codex/")
+            || lower.contains("/.local/bin/")
+            || lower.contains("/appdata/roaming/microsoft/windows/start menu/programs/startup/")
+            || matches!(
+              fname.as_str(),
+              ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" | ".zprofile"
+                | ".zshenv" | ".zlogin" | ".bash_login" | ".bash_logout"
+                | "config.fish" | "microsoft.powershell_profile.ps1"
+                | "profile.ps1" | ".claude.json"
+            )
+          {
+            return Err(format!(
+              "安全策略拒绝写入自启/ shell 配置位置：{}",
+              check_path.display()
+            ));
+          }
+        }
+        // R2-07: refuse special files (device/fifo/socket) and
+        // hard-linked files for read/list; write must not follow a
+        // hard link into a sensitive target either.
+        if action != "write" {
+          if let Ok(meta) = std::fs::metadata(&check_path) {
+            if !meta.is_file() && !meta.is_dir() {
+              return Err(format!(
+                "安全策略拒绝访问特殊文件：{}",
+                check_path.display()
+              ));
+            }
+          }
+          if file_has_multiple_hardlinks(&check_path) {
+            return Err(format!(
+              "安全策略拒绝访问多硬链接文件（可能指向敏感源）：{}",
+              check_path.display()
+            ));
+          }
+        } else if file_has_multiple_hardlinks(&check_path) {
+          return Err(format!(
+            "安全策略拒绝写入多硬链接文件：{}",
+            check_path.display()
+          ));
+        }
+        match action {
+          "list" => {
+            let rd = std::fs::read_dir(&path)
+              .map_err(|e| format!("读取目录 {} 失败: {e}", path.display()))?;
+            let mut entries = Vec::new();
+            for entry in rd.take(100).flatten() {
+              let name = entry.file_name().to_string_lossy().to_string();
+              let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+              entries.push(if is_dir { format!("{name}/") } else { name });
+            }
+            entries.sort();
+            Ok(DesktopToolOutput {
+              text: entries.join("\n"),
+              screenshot_jpeg_b64: None,
+              outbound_file: None,
+            })
+          }
+          "read" => {
+            // R2-07: bounded streaming read — never fs::read a huge
+            // or special file into memory just to show 32KiB.
+            use std::io::Read as _;
+            let meta = std::fs::metadata(&check_path)
+              .map_err(|e| format!("读取文件 {} 失败: {e}", path.display()))?;
+            if !meta.is_file() {
+              return Err(format!("目标不是普通文件：{}", path.display()));
+            }
+            let mut file = std::fs::File::open(&check_path)
+              .map_err(|e| format!("读取文件 {} 失败: {e}", path.display()))?;
+            let mut bytes = Vec::new();
+            file
+              .by_ref()
+              .take(32 * 1024 + 1)
+              .read_to_end(&mut bytes)
+              .map_err(|e| format!("读取文件 {} 失败: {e}", path.display()))?;
+            let truncated = bytes.len() > 32 * 1024;
+            bytes.truncate(32 * 1024);
+            let mut content = String::from_utf8_lossy(&bytes).to_string();
+            if truncated {
+              content.push_str("\n...[已截断，仅展示前 32KB]");
+            }
+            Ok(DesktopToolOutput {
+              text: content,
+              screenshot_jpeg_b64: None,
+              outbound_file: None,
+            })
+          }
+          "write" => {
+            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            if content.len() > 5 * 1024 * 1024 {
+              return Err("写入内容超过 5MB 上限".to_string());
+            }
+            if let Some(parent) = check_path.parent().filter(|p| p != &Path::new("")) {
+              let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&check_path, content.as_bytes())
+              .map_err(|e| format!("写入文件 {} 失败: {e}", path.display()))?;
+            Ok(DesktopToolOutput {
+              text: format!("ok: wrote {} bytes to {}", content.len(), path.display()),
+              screenshot_jpeg_b64: None,
+              outbound_file: None,
+            })
+          }
+          other => Err(format!("未知文件动作: {other}")),
+        }
+      }
+      "desktop_send_file" => {
+        const MAX_SEND_FILE_BYTES: u64 = 50 * 1024 * 1024;
+        let raw_path = args
+          .get("path")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .ok_or_else(|| "desktop_send_file 需要提供文件路径 path".to_string())?;
+        let path = expand_user_path(raw_path);
+        let meta = std::fs::metadata(&path)
+          .map_err(|e| format!("无法访问文件 {}: {e}", path.display()))?;
+        if !meta.is_file() {
+          return Err(format!("目标不是普通文件：{}", path.display()));
+        }
+        let size = meta.len();
+        if size > MAX_SEND_FILE_BYTES {
+          return Err(format!(
+            "文件体积 ({} MB) 超过单次发送 50MB 上限",
+            (size / (1024 * 1024)).max(1)
+          ));
+        }
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if let Some(reason) = detect_sensitive_file_path(&canonical) {
+          return Err(format!(
+            "安全策略拒绝发送敏感凭据文件（{reason}）：{}",
+            canonical.display()
+          ));
+        }
+        if file_has_multiple_hardlinks(&canonical) {
+          return Err(format!(
+            "安全策略拒绝发送多硬链接文件（可能指向敏感源）：{}",
+            canonical.display()
+          ));
+        }
+        let raw_abs = canonical.to_string_lossy().to_string();
+        #[cfg(windows)]
+        let abs_str = raw_abs
+          .strip_prefix(r"\\?\")
+          .filter(|s| !s.starts_with("UNC\\"))
+          .map(str::to_string)
+          .unwrap_or(raw_abs);
+        #[cfg(not(windows))]
+        let abs_str = raw_abs;
+        let custom_name = args
+          .get("name")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(str::to_string);
+        let display_name = custom_name.clone().unwrap_or_else(|| {
+          canonical
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file.bin".to_string())
+        });
+        let mut payload = json!({
+          "sent": true,
+          "path": abs_str,
+          "name": display_name,
+          "size_bytes": size,
+        });
+        if size > 14 * 1024 * 1024 {
+          payload["remote_sync_warning"] = json!("文件超过 14MB 手机远程加密同步上限，仅桌面端本地对话可直接查看");
+        }
+        Ok(DesktopToolOutput {
+          text: payload.to_string(),
+          screenshot_jpeg_b64: None,
+          outbound_file: Some((abs_str, custom_name)),
+        })
+      }
+      _ => Err(format!("未知桌面工具: {name}")),
+    }
+  }
+
+  fn execute_shell_blocking(args: &Value) -> Result<DesktopToolOutput, String> {
+    use std::io::Read;
+
+    let command = args
+      .get("command")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .ok_or_else(|| "Shell 命令不能为空".to_string())?;
+    let timeout_secs = args
+      .get("timeout_secs")
+      .and_then(|v| v.as_u64())
+      .unwrap_or(30)
+      .clamp(1, 120);
+    let workdir = args
+      .get("workdir")
+      .and_then(|v| v.as_str())
+      .map(expand_user_path)
+      .filter(|p| p.is_dir());
+
+    #[cfg(windows)]
+    let mut cmd = {
+      use std::os::windows::process::CommandExt;
+      let mut c = std::process::Command::new("powershell");
+      c.args(["-NoProfile", "-Command", command]);
+      c.creation_flags(0x08000000);
+      c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+      let mut c = std::process::Command::new("sh");
+      c.args(["-lc", command]);
+      c
+    };
+    if let Some(dir) = workdir {
+      cmd.current_dir(dir);
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd
+      .spawn()
+      .map_err(|e| format!("启动终端命令失败: {e}"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+      let mut buf = Vec::new();
+      if let Some(r) = stdout_pipe {
+        let _ = r.take(512 * 1024).read_to_end(&mut buf);
+      }
+      buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+      let mut buf = Vec::new();
+      if let Some(r) = stderr_pipe {
+        let _ = r.take(512 * 1024).read_to_end(&mut buf);
+      }
+      buf
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let status = loop {
+      if is_emergency_stopped() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("已触发急停，终端命令已终止".to_string());
+      }
+      if let Ok(Some(st)) = child.try_wait() {
+        break st;
+      }
+      if std::time::Instant::now() >= deadline {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("命令执行超时（{timeout_secs} 秒）"));
+      }
+      std::thread::sleep(Duration::from_millis(80));
+    };
+
+    let stdout_bytes = stdout_thread.join().unwrap_or_default();
+    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+    let stdout_str = String::from_utf8_lossy(&stdout_bytes);
+    let stderr_str = String::from_utf8_lossy(&stderr_bytes);
+    let mut combined = format!(
+      "exit_code={}\n{}{}",
+      status.code().unwrap_or(-1),
+      if stdout_str.trim().is_empty() {
+        String::new()
+      } else {
+        format!("STDOUT:\n{stdout_str}\n")
+      },
+      if stderr_str.trim().is_empty() {
+        String::new()
+      } else {
+        format!("STDERR:\n{stderr_str}")
+      }
+    );
+    if combined.chars().count() > 16_384 {
+      combined = combined.chars().take(16_384).collect::<String>() + "\n...[输出已截断]";
+    }
+    Ok(DesktopToolOutput {
+      text: combined,
+      screenshot_jpeg_b64: None,
+      outbound_file: None,
+    })
+  }
+
+  fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+      std::net::IpAddr::V4(v4) => {
+        v4.is_loopback()
+          || v4.is_private()
+          || v4.is_link_local()
+          || v4.is_unspecified()
+          || v4.is_broadcast()
+          || v4.is_multicast()
+          || v4.is_documentation()
+      }
+      std::net::IpAddr::V6(v6) => {
+        if let Some(v4) = v6.to_ipv4_mapped() {
+          return is_blocked_ip(std::net::IpAddr::V4(v4));
+        }
+        v6.is_loopback()
+          || v6.is_unspecified()
+          || v6.is_unique_local()
+          || v6.is_unicast_link_local()
+          || v6.is_multicast()
+      }
+    }
+  }
+
+  fn validate_public_http_url(raw: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("无效链接: {e}"))?;
+    match parsed.scheme() {
+      "http" | "https" => {}
+      other => return Err(format!("仅支持 http/https 链接（不支持 {other}）")),
+    }
+    let Some(host) = parsed.host_str() else {
+      return Err("链接缺少主机名".to_string());
+    };
+    let lower_host = host.to_ascii_lowercase();
+    if lower_host == "localhost"
+      || lower_host.ends_with(".localhost")
+      || lower_host.ends_with(".local")
+      || lower_host.ends_with(".internal")
+    {
+      return Err("安全限制：不支持访问本机或内网域名".to_string());
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+      if is_blocked_ip(ip) {
+        return Err("安全限制：不支持访问内网或回环地址".to_string());
+      }
+    }
+    Ok(parsed)
+  }
+
+  async fn resolve_and_verify_public_addrs(url: &url::Url) -> Result<Vec<std::net::SocketAddr>, String> {
+    let host = url
+      .host_str()
+      .ok_or_else(|| "链接缺少主机名".to_string())?
+      .trim_matches(['[', ']'])
+      .to_string();
+    let port = url.port_or_known_default().unwrap_or(80);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+      if is_blocked_ip(ip) {
+        return Err("安全限制：不支持访问内网或回环地址".to_string());
+      }
+      return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+      .await
+      .map_err(|e| format!("域名解析失败: {e}"))?
+      .collect();
+    if addrs.is_empty() {
+      return Err("域名解析无可用地址".to_string());
+    }
+    for addr in &addrs {
+      if is_blocked_ip(addr.ip()) {
+        return Err("安全限制：目标域名解析到内网或回环地址".to_string());
+      }
+    }
+    Ok(addrs)
+  }
+
+  fn decode_basic_html_entities(input: &str) -> String {
+    input
+      .replace("&nbsp;", " ")
+      .replace("&amp;", "&")
+      .replace("&lt;", "<")
+      .replace("&gt;", ">")
+      .replace("&quot;", "\"")
+      .replace("&#39;", "'")
+  }
+
+  fn strip_tag_block(html: &str, tag: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let open_pat = format!("<{tag}");
+    let close_pat = format!("</{tag}>");
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+    while cursor < html.len() {
+      if let Some(rel_start) = lower[cursor..].find(&open_pat) {
+        let abs_start = cursor + rel_start;
+        out.push_str(&html[cursor..abs_start]);
+        if let Some(rel_end) = lower[abs_start..].find(&close_pat) {
+          cursor = abs_start + rel_end + close_pat.len();
+        } else {
+          break;
+        }
+      } else {
+        out.push_str(&html[cursor..]);
+        break;
+      }
+    }
+    out
+  }
+
+  fn extract_html_readable_summary(html: &str, final_url: &str) -> Value {
+    let lower = html.to_ascii_lowercase();
+    let title = if let (Some(s), Some(e)) = (lower.find("<title"), lower.find("</title>")) {
+      if let Some(gt) = lower[s..].find('>') {
+        let body_start = s + gt + 1;
+        if body_start <= e {
+          decode_basic_html_entities(html[body_start..e].trim())
+        } else {
+          String::new()
+        }
+      } else {
+        String::new()
+      }
+    } else {
+      String::new()
+    };
+
+    let no_script = strip_tag_block(html, "script");
+    let no_style = strip_tag_block(&no_script, "style");
+    let no_svg = strip_tag_block(&no_style, "svg");
+
+    let mut plain = String::with_capacity(no_svg.len().min(32_768));
+    let mut in_tag = false;
+    let mut last_ws = true;
+    for ch in no_svg.chars() {
+      if ch == '<' {
+        in_tag = true;
+        if !last_ws {
+          plain.push('\n');
+          last_ws = true;
+        }
+        continue;
+      }
+      if ch == '>' {
+        in_tag = false;
+        continue;
+      }
+      if in_tag {
+        continue;
+      }
+      if ch.is_whitespace() {
+        if !last_ws {
+          plain.push(if ch == '\n' { '\n' } else { ' ' });
+          last_ws = true;
+        }
+      } else {
+        plain.push(ch);
+        last_ws = false;
+        if plain.chars().count() >= 14_000 {
+          break;
+        }
+      }
+    }
+    let clean_text = decode_basic_html_entities(plain.trim());
+    let clipped: String = clean_text.chars().take(12_000).collect();
+
+    let mut links: Vec<Value> = Vec::new();
+    let mut scan = 0usize;
+    let lower_orig = html.to_ascii_lowercase();
+    while links.len() < 15 {
+      let Some(pos) = lower_orig[scan..].find("href=\"") else {
+        break;
+      };
+      let val_start = scan + pos + 6;
+      let Some(end_q) = html[val_start..].find('"') else {
+        break;
+      };
+      let href = html[val_start..val_start + end_q].trim();
+      scan = val_start + end_q + 1;
+      if href.starts_with("http://") || href.starts_with("https://") {
+        links.push(json!(href));
+      }
+    }
+
+    json!({
+      "url": final_url,
+      "title": title,
+      "text": clipped,
+      "links": links,
+    })
+  }
+
+  fn try_headless_dump_dom(url: &str) -> Option<String> {
+    let candidates: &[&str] = if cfg!(target_os = "macos") {
+      &[
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+      ]
+    } else if cfg!(windows) {
+      &[
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+      ]
+    } else {
+      &["google-chrome", "chromium", "chromium-browser"]
+    };
+    for bin in candidates {
+      use std::io::Read;
+      use std::process::Stdio;
+      let mut cmd = std::process::Command::new(bin);
+      cmd.args([
+        "--headless=new",
+        "--disable-gpu",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--dump-dom",
+        url,
+      ]);
+      cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+      #[cfg(windows)]
+      {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+      }
+      let Ok(mut child) = cmd.spawn() else {
+        continue;
+      };
+      let stdout_pipe = child.stdout.take();
+      let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(r) = stdout_pipe {
+          let _ = r.take(2 * 1024 * 1024).read_to_end(&mut buf);
+        }
+        buf
+      });
+      let deadline = std::time::Instant::now() + Duration::from_secs(15);
+      let status = loop {
+        if is_emergency_stopped() || std::time::Instant::now() >= deadline {
+          let _ = child.kill();
+          let _ = child.wait();
+          return None;
+        }
+        if let Ok(Some(st)) = child.try_wait() {
+          break st;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+      };
+      let buf = reader.join().unwrap_or_default();
+      if status.success() && !buf.is_empty() {
+        return Some(String::from_utf8_lossy(&buf).to_string());
+      }
+    }
+    None
+  }
+
+  fn parse_duckduckgo_results(html: &str) -> Vec<Value> {
+    let mut items = Vec::new();
+    let mut scan = 0usize;
+    while items.len() < 8 {
+      let Some(rel) = html[scan..].find("result__a") else {
+        break;
+      };
+      let anchor_pos = scan + rel;
+      let mut seg_end = (anchor_pos + 1200).min(html.len());
+      while seg_end > anchor_pos && !html.is_char_boundary(seg_end) {
+        seg_end -= 1;
+      }
+      let seg = &html[anchor_pos..seg_end];
+      let href = seg
+        .find("href=\"")
+        .and_then(|hs| {
+          let s = &seg[hs + 6..];
+          s.find('"').map(|he| &s[..he])
+        })
+        .unwrap_or("")
+        .to_string();
+      let clean_href = if let Some(uddg_pos) = href.find("uddg=") {
+        let enc = href[uddg_pos + 5..].split('&').next().unwrap_or("");
+        url::form_urlencoded::parse(enc.as_bytes())
+          .next()
+          .map(|(k, _)| k.to_string())
+          .filter(|s| !s.is_empty())
+          .unwrap_or_else(|| href.clone())
+      } else {
+        href
+      };
+      let title = seg
+        .find('>')
+        .and_then(|gt| {
+          let after = &seg[gt + 1..];
+          after.find("</a>").map(|end| {
+            decode_basic_html_entities(
+              strip_tag_block(&format!("<x>{}</x>", &after[..end]), "y")
+                .replace("<x>", "")
+                .replace("</x>", "")
+                .trim(),
+            )
+          })
+        })
+        .unwrap_or_default();
+      if !title.is_empty() && !clean_href.is_empty() {
+        items.push(json!({
+          "title": title,
+          "url": clean_href,
+        }));
+      }
+      scan = anchor_pos + 16;
+    }
+    items
+  }
+
+  async fn execute_browser_tool(args: &Value) -> Result<DesktopToolOutput, String> {
+    let action = args
+      .get("action")
+      .and_then(|v| v.as_str())
+      .unwrap_or("fetch");
+    let client = crate::platform::new_reqwest_client_builder()
+      .connect_timeout(Duration::from_secs(10))
+      .timeout(Duration::from_secs(18))
+      .build()
+      .map_err(|e| format!("初始化后台浏览器客户端失败: {e}"))?;
+
+    match action {
+      "fetch" => {
+        let raw_url = args
+          .get("url")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .ok_or_else(|| "fetch 需要提供 url".to_string())?;
+        let mut current_url = validate_public_http_url(raw_url)?;
+        let render_js = args.get("render_js").and_then(|v| v.as_bool()).unwrap_or(false);
+        if render_js {
+          let _ = resolve_and_verify_public_addrs(&current_url).await?;
+          let url_str = current_url.to_string();
+          if let Ok(Some(dom)) =
+            tokio::task::spawn_blocking(move || try_headless_dump_dom(&url_str)).await
+          {
+            let summary = extract_html_readable_summary(&dom, current_url.as_str());
+            return Ok(DesktopToolOutput {
+              text: summary.to_string(),
+              screenshot_jpeg_b64: None,
+              outbound_file: None,
+            });
+          }
+        }
+        let mut resp_opt = None;
+        for _hop in 0..5 {
+          let addrs = resolve_and_verify_public_addrs(&current_url).await?;
+          let mut hop_builder = crate::platform::new_reqwest_client_builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(18))
+            .redirect(reqwest::redirect::Policy::none());
+          if let Some(host) = current_url.host_str() {
+            let clean_host = host.trim_matches(['[', ']']);
+            if clean_host.parse::<std::net::IpAddr>().is_err() {
+              hop_builder = hop_builder.resolve_to_addrs(clean_host, &addrs);
+            }
+          }
+          let hop_client = hop_builder
+            .build()
+            .map_err(|e| format!("初始化后台浏览器客户端失败: {e}"))?;
+          let r = hop_client
+            .get(current_url.clone())
+            .header(
+              reqwest::header::USER_AGENT,
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+            )
+            .send()
+            .await
+            .map_err(|e| format!("后台访问网页失败: {e}"))?;
+          if r.status().is_redirection() {
+            let Some(loc) = r.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+              resp_opt = Some(r);
+              break;
+            };
+            let next_url = current_url
+              .join(loc)
+              .map_err(|e| format!("重定向链接无效: {e}"))?;
+            current_url = validate_public_http_url(next_url.as_str())?;
+            continue;
+          }
+          resp_opt = Some(r);
+          break;
+        }
+        let mut resp = resp_opt.ok_or_else(|| "网页重定向次数过多".to_string())?;
+        let final_url = resp.url().to_string();
+        let status = resp.status();
+        let ctype = resp
+          .headers()
+          .get(reqwest::header::CONTENT_TYPE)
+          .and_then(|v| v.to_str().ok())
+          .unwrap_or("")
+          .to_ascii_lowercase();
+        // Bounded read (2 MiB): hostile pages cannot exhaust memory.
+        let mut body_bytes: Vec<u8> = Vec::new();
+        loop {
+          match resp.chunk().await {
+            Ok(Some(chunk)) => {
+              let room = 2 * 1024 * 1024usize.saturating_sub(body_bytes.len());
+              if room == 0 {
+                break;
+              }
+              body_bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            Ok(None) => break,
+            Err(e) => return Err(format!("读取网页内容失败: {e}")),
+          }
+        }
+        let body = String::from_utf8_lossy(&body_bytes).into_owned();
+        if !status.is_success() {
+          return Err(format!("网页返回 HTTP {status}"));
+        }
+        let out_json = if ctype.contains("json") || ctype.starts_with("text/plain") {
+          let clipped: String = body.chars().take(12_000).collect();
+          json!({ "url": final_url, "text": clipped })
+        } else {
+          extract_html_readable_summary(&body, &final_url)
+        };
+        Ok(DesktopToolOutput {
+          text: out_json.to_string(),
+          screenshot_jpeg_b64: None,
+          outbound_file: None,
+        })
+      }
+      "search" => {
+        let query = args
+          .get("query")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .ok_or_else(|| "search 需要提供 query".to_string())?;
+        let mut search_url = url::Url::parse("https://html.duckduckgo.com/html/")
+          .map_err(|e| e.to_string())?;
+        search_url.query_pairs_mut().append_pair("q", query);
+        let mut resp = client
+          .get(search_url)
+          .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+          )
+          .send()
+          .await
+          .map_err(|e| format!("后台搜索失败: {e}"))?;
+        let mut body_bytes: Vec<u8> = Vec::new();
+        loop {
+          match resp.chunk().await {
+            Ok(Some(chunk)) => {
+              let room = 2 * 1024 * 1024usize.saturating_sub(body_bytes.len());
+              if room == 0 {
+                break;
+              }
+              body_bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            Ok(None) => break,
+            Err(e) => return Err(format!("读取搜索结果失败: {e}")),
+          }
+        }
+        let body = String::from_utf8_lossy(&body_bytes).into_owned();
+        let results = parse_duckduckgo_results(&body);
+        Ok(DesktopToolOutput {
+          text: json!({ "query": query, "results": results }).to_string(),
+          screenshot_jpeg_b64: None,
+          outbound_file: None,
+        })
+      }
+      other => Err(format!("未知 desktop_browser 动作: {other}")),
+    }
+  }
+
+  pub async fn execute_desktop_tool(
+    name: &str,
+    args: &Value,
+    settings: &ComputerUseSettings,
+  ) -> Result<DesktopToolOutput, String> {
+    if is_emergency_stopped() {
+      return Err("已触发急停，中止执行".to_string());
+    }
+    if name == "desktop_browser" {
+      return execute_browser_tool(args).await;
+    }
+    let name_owned = name.to_string();
+    let args_owned = args.clone();
+    let settings_owned = settings.clone();
+    tokio::task::spawn_blocking(move || {
+      if name_owned == "desktop_shell" {
+        return execute_shell_blocking(&args_owned);
+      }
+      execute_blocking_tool(&name_owned, &args_owned, &settings_owned)
+    })
+    .await
+    .map_err(|e| format!("桌面工具执行异常: {e}"))?
+  }
+}
+
+#[cfg(desktop)]
+pub use desktop_impl::{check_permissions, execute_desktop_tool, open_permission_settings};
+
+#[cfg(not(desktop))]
+#[allow(dead_code)]
+pub async fn execute_desktop_tool(
+  _name: &str,
+  _args: &Value,
+  _settings: &ComputerUseSettings,
+) -> Result<DesktopToolOutput, String> {
+  Err("移动端不支持控制电脑".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn desktop_schemas_cover_all_eight_tools() {
+    let schemas = desktop_tool_schemas();
+    let names: Vec<&str> = schemas
+      .iter()
+      .filter_map(|s| s["function"]["name"].as_str())
+      .collect();
+    assert_eq!(
+      names,
+      vec![
+        "desktop_ui_tree",
+        "desktop_screenshot",
+        "desktop_mouse",
+        "desktop_keyboard",
+        "desktop_clipboard",
+        "desktop_open",
+        "desktop_file",
+        "desktop_shell",
+        "desktop_browser",
+        "desktop_send_file",
+      ]
+    );
+  }
+
+  #[test]
+  fn classify_risk_matches_safety_policy() {
+    assert_eq!(
+      classify_tool_risk("desktop_browser", &json!({"action": "fetch", "url": "https://example.com"})),
+      DesktopToolRisk::ReadOnly
+    );
+    assert_eq!(
+      classify_tool_risk("desktop_ui_tree", &json!({})),
+      DesktopToolRisk::ReadOnly
+    );
+    assert_eq!(
+      classify_tool_risk("desktop_screenshot", &json!({})),
+      DesktopToolRisk::ReadOnly
+    );
+    assert_eq!(
+      classify_tool_risk("desktop_clipboard", &json!({"action": "read"})),
+      DesktopToolRisk::ReadOnly
+    );
+    assert_eq!(
+      classify_tool_risk("desktop_clipboard", &json!({"action": "write"})),
+      DesktopToolRisk::Gui
+    );
+    assert_eq!(
+      classify_tool_risk("desktop_clipboard", &json!({"action": "write_image"})),
+      DesktopToolRisk::Gui
+    );
+    assert_eq!(
+      classify_tool_risk("desktop_mouse", &json!({"action": "click", "x": 100, "y": 200})),
+      DesktopToolRisk::Gui
+    );
+    assert_eq!(
+      classify_tool_risk("desktop_file", &json!({"action": "read", "path": "/tmp/a"})),
+      DesktopToolRisk::ReadOnly
+    );
+    assert_eq!(
+      classify_tool_risk("desktop_file", &json!({"action": "write", "path": "/tmp/a"})),
+      DesktopToolRisk::HighRisk
+    );
+    assert_eq!(
+      classify_tool_risk("desktop_shell", &json!({"command": "ls"})),
+      DesktopToolRisk::HighRisk
+    );
+  }
+
+  #[test]
+  fn own_media_cache_exempt_but_app_data_stays_sensitive() {
+    // R3-03: registered media_cache subtree is attachable; sibling
+    // app-data files and lookalike dirs elsewhere stay sensitive, and
+    // sensitive filenames inside the cache are still refused.
+    let base = std::env::temp_dir().join(format!(
+      "diehao-media-cache-test-{}",
+      std::process::id()
+    ));
+    let app_data = base.join("com.ldjx.accountmanager");
+    let cache = app_data.join("media_cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let generated = cache.join("generated.png");
+    std::fs::write(&generated, b"png").unwrap();
+    let accounts = app_data.join("accounts.json");
+    std::fs::write(&accounts, b"{}").unwrap();
+    let lookalike = base
+      .join("elsewhere")
+      .join("com.ldjx.accountmanager")
+      .join("media_cache");
+    std::fs::create_dir_all(&lookalike).unwrap();
+    let lookalike_file = lookalike.join("generated.png");
+    std::fs::write(&lookalike_file, b"png").unwrap();
+    register_own_media_cache_root(&app_data);
+    assert_eq!(detect_sensitive_file_path(&generated), None);
+    assert!(detect_sensitive_file_path(&lookalike_file).is_some());
+    assert!(detect_sensitive_file_path(&accounts).is_some());
+    assert!(detect_sensitive_file_path(&cache.join("accounts.json")).is_some());
+    assert!(detect_sensitive_file_path(&cache.join(".env")).is_some());
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn app_guard_enforces_blocklist_and_allowlist() {
+    let mut settings = ComputerUseSettings::default();
+    assert!(evaluate_app_guard("Keychain Access", "com.apple.keychainaccess", &settings).is_err());
+    assert!(evaluate_app_guard("Safari", "com.apple.Safari", &settings).is_ok());
+
+    settings.app_allowlist = vec!["Safari".to_string()];
+    assert!(evaluate_app_guard("Safari", "com.apple.Safari", &settings).is_ok());
+    assert!(evaluate_app_guard("Notes", "com.apple.Notes", &settings).is_err());
+  }
+
+  #[test]
+  fn coordinate_normalization_maps_edges_and_origins() {
+    assert_eq!(normalized_to_screen_coord(0.0, 0, 1440), 0);
+    assert_eq!(normalized_to_screen_coord(1000.0, 0, 1440), 1439);
+    assert_eq!(normalized_to_screen_coord(500.0, 100, 1001), 600);
+    assert_eq!(normalized_to_screen_coord(-20.0, 10, 1000), 10);
+    assert_eq!(normalized_to_screen_coord(1200.0, 10, 1000), 1009);
+  }
+
+  #[test]
+  fn dot_desktop_bridge_is_absent_even_with_remote_hosts() {
+    let hosts = vec![("test".into(), "测试机".into(), "Linux".into())];
+    let dot = ProviderId::dot();
+    for local_os in [None, Some("macOS")] {
+      assert!(build_webview_desktop_bridge_js(&dot, local_os, &hosts, true).is_empty());
+      assert!(build_webview_desktop_bridge_js(&dot, local_os, &hosts, false).is_empty());
+    }
+    let muse = build_webview_desktop_bridge_js(&ProviderId::muse(), Some("macOS"), &hosts, true);
+    assert!(muse.contains("__diehaoUpdateHosts"));
+  }
+
+  #[test]
+  fn dot_desktop_requests_are_inert_in_chat_and_webview() {
+    let dot = ProviderId::dot();
+    for raw in [
+      r#"{"tool":"desktop_ui_tree","args":{}}"#,
+      r#"[{"name":"desktop_open","target":"test","arguments":{"target":"Calculator"}}]"#,
+    ] {
+      assert!(parse_desktop_action_json(&dot, raw).is_empty());
+      assert_eq!(parse_desktop_action_json(&ProviderId::muse(), raw).len(), 1);
+      for fence in ["diehao-desktop", "DIEHAO_DESKTOP", "json", ""] {
+        let text = format!("附图已生成\n```{fence}\n{raw}\n```");
+        assert!(parse_desktop_action_blocks(&dot, &text).is_empty());
+        for other in [ProviderId::muse(), ProviderId::cue(), ProviderId::hark(), ProviderId::xiaodou()] {
+          assert_eq!(parse_desktop_action_blocks(&other, &text).len(), usize::from(fence.to_lowercase().starts_with("diehao")));
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn desktop_actions_require_the_current_turn_and_a_complete_control_fence() {
+    let p=ProviderId::muse();
+    let valid="```diehao-desktop current\n{\"tool\":\"desktop_ui_tree\"}\n```";
+    assert_eq!(parse_turn_desktop_actions(&p,valid,"current").len(),1);
+    for stale in [valid.replace("current","other"),valid.replace(" current",""),valid.replace("diehao-desktop current","json"),
+      valid.trim_end_matches('`').to_string(),format!("> {valid}"),format!("```text\n{valid}\n```")] {
+      assert!(parse_turn_desktop_actions(&p,&stale,"current").is_empty());
+    }
+  }
+
+  #[test]
+  fn parse_desktop_action_blocks_supports_single_array_and_aliases() {
+    let text = r#"先看下控件树：
+```diehao-desktop
+{"tool":"desktop_ui_tree","target":"Diehao macOS","args":{"max_nodes":40}}
+```
+忽略普通代码块：
+```json
+{"tool":"desktop_shell","args":{"command":"rm -rf /"}}
+```
+也支持数组：
+```DIEHAO-DESKTOP
+[
+  {"name":"desktop_open","arguments":{"target":"Calculator"}},
+  {"tool":"desktop_shell","args":{"command":"ls ~/Desktop"}}
+]
+```"#;
+    let parsed = parse_desktop_action_blocks(&ProviderId::muse(), text);
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0].tool, "desktop_ui_tree");
+    assert_eq!(parsed[0].target.as_deref(), Some("Diehao macOS"));
+    assert_eq!(parsed[0].args["max_nodes"], 40);
+    assert_eq!(parsed[1].tool, "desktop_open");
+    assert_eq!(parsed[1].target, None);
+    assert_eq!(parsed[1].args["target"], "Calculator");
+    assert_eq!(parsed[2].tool, "desktop_shell");
+    assert_eq!(parsed[2].args["command"], "ls ~/Desktop");
+
+    let flat_text = r#"```diehao-desktop
+{"tool": "desktop_shell", "command": "ls -1 ~/Desktop", "timeout": 15}
+```"#;
+    let flat_parsed = parse_desktop_action_blocks(&ProviderId::muse(), flat_text);
+    assert_eq!(flat_parsed.len(), 1);
+    assert_eq!(flat_parsed[0].tool, "desktop_shell");
+    assert_eq!(flat_parsed[0].args["command"], "ls -1 ~/Desktop");
+    assert_eq!(flat_parsed[0].args["timeout"], 15);
+  }
+
+  #[test]
+  fn temporary_desktop_grants_do_not_survive_next_root_or_cross_members() {
+    let key = "group:scope-test";
+    set_chat_desktop_session_allow("group:scope-test#one", true);
+    assert!(get_chat_desktop_session_allows("group:scope-test#one").1);
+    assert_eq!(get_chat_desktop_session_allows("group:scope-test#two"), (false,false));
+    reset_chat_desktop_session(key);
+    assert_eq!(get_chat_desktop_session_allows("group:scope-test#one"), (false,false));
+  }
+
+  #[test]
+  fn chat_desktop_step_caps_at_max_steps() {
+    let key = "test:step:cap";
+    reset_chat_desktop_session(key);
+    assert_eq!(next_chat_desktop_step(key, 2), Some(1));
+    assert_eq!(next_chat_desktop_step(key, 2), Some(2));
+    assert_eq!(next_chat_desktop_step(key, 2), None);
+    reset_chat_desktop_session(key);
+    assert_eq!(next_chat_desktop_step(key, 0), Some(1));
+    assert_eq!(next_chat_desktop_step(key, 0), Some(2));
+    assert_eq!(next_chat_desktop_step(key, 0), Some(3));
+  }
+
+  #[test]
+  fn webview_desktop_bridge_contains_rerender_and_history_dedup_guards() {
+    let js = build_webview_desktop_bridge_js(&ProviderId::muse(), Some("macOS"), &[], true);
+    assert!(js.contains("hasBridgeResultAfter"));
+    assert!(js.contains("executedFingerprints"));
+    assert!(js.contains("__dh_desktop_exec_v1:"));
+    assert!(js.contains("baselineUntil"));
+    assert!(js.contains("entry.href !== String(location.href)"));
+    assert!(js.contains("!entry.el.isConnected"));
+    assert!(js.contains("inFlightJson"));
+    assert!(js.contains("pendingBlocks"));
+    assert!(js.contains("flushTimer"));
+    assert!(js.contains("scanAll(true);"));
+    assert!(!js.contains("scanAll(false)"));
+  }
+}

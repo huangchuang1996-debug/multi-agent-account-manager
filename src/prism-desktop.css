@@ -1,0 +1,378 @@
+/* Desktop reading scale. Native web views keep their own zoom and fonts. */
+:root {
+  --pr-type-step: 0px;
+  --pr-caption: calc(13px + var(--pr-type-step));
+  --pr-label: calc(14px + var(--pr-type-step));
+  --pr-text: calc(16px + var(--pr-type-step));
+  --pr-reading: calc(17px + var(--pr-type-step));
+  --pr-title: calc(19px + var(--pr-type-step));
+  --pr-face: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --pr-row-gap: 12px;
+}
+:root[data-reading-size="standard"] { --pr-type-step:-1px }
+:root[data-reading-size="larger"] { --pr-type-step:2px }
+:root[data-density="compact"] { --pr-row-gap:7px }
+:root:not([data-theme="dark"]) .wx-desktop { --pr-muted:#616b83 }
+:root[data-theme="dark"] .wx-desktop { --pr-muted:#a7afc6; --pr-primary:#9aa5ff; --pr-primary-hover:#b2bcff }
+.desktop-shell.wx-desktop {
+  --pr-font:var(--pr-text); --pr-font-sm:var(--pr-label); --pr-font-lg:var(--pr-title);
+  --pr-action:#505df0;
+  font-family:var(--pr-face); font-size:var(--pr-text); font-variant-numeric:tabular-nums;
+}
+.wx-desktop :is(button,select,input,textarea),.modal :is(button,select,input,textarea) { font-family:var(--pr-face) }
+.wx-desktop :is(button,summary,select,a):focus-visible { outline:2px solid var(--pr-primary);outline-offset:2px }
+.wx-desktop :is(.pr-page,.pr-sidebar,.wx-chat-list,.group-messages,.group-composer,.wx-contact-list) {
+  scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--pr-muted) 33%,transparent) transparent;
+}
+.wx-desktop :is(.pr-sidebar,.pr-page,.group-messages,.wx-chat-list,.wx-middle-col)::-webkit-scrollbar { width:7px;height:7px }
+.wx-desktop :is(.pr-sidebar,.pr-page,.group-messages,.wx-chat-list,.wx-middle-col)::-webkit-scrollbar-thumb {
+  background:color-mix(in srgb,var(--pr-muted) 30%,transparent);border-radius:10px;
+}
+
+/* Primary navigation and conversation list */
+.wx-desktop .pr-sidebar {padding:16px 12px 12px}
+.wx-desktop .pr-sidebar .pr-nav {gap:3px;margin-top:12px}
+.wx-desktop .pr-sidebar .pr-nav-item {
+  min-height:calc(28px + var(--pr-row-gap));padding:7px 11px;line-height:1.45;
+  font-size:var(--pr-text);font-weight:500;letter-spacing:.015em;gap:12px;flex-shrink:0;
+}
+.wx-desktop .pr-sidebar .pr-nav-item.active {font-weight:650}
+.wx-desktop .pr-sidebar .pr-nav-icon svg,.wx-desktop .pr-sidebar .pr-channel-icon svg {width:19px;height:19px}
+.wx-desktop .pr-sidebar .pr-nav-section {font-size:var(--pr-caption);letter-spacing:.035em;margin:14px 10px 5px;padding:0}
+.wx-desktop .pr-sidebar :is(.pr-nav-badge,.pr-owner-meta small,kbd) {font-size:var(--pr-caption)}
+.wx-desktop .pr-sidebar :is(.pr-search,.pr-owner-meta b),.wx-desktop .glass-topbar-title {font-size:var(--pr-text)}
+.wx-desktop .glass-topbar :is(.glass-account-pill,.glass-cmd-pill),.wx-desktop #topbar-model-btn {font-size:var(--pr-label)}
+.wx-desktop .wx-middle-col .wx-search-bar {min-height:64px;height:auto;padding:12px;gap:8px;background:var(--pr-bg)}
+.wx-desktop .wx-search-box {border-radius:10px;min-height:36px;background:var(--pr-soft);border:1px solid var(--pr-border)}
+.wx-desktop .wx-search-input {font-size:var(--pr-label);color:var(--pr-ink)}
+.wx-desktop .wx-search-input::placeholder {color:var(--pr-muted)}
+.wx-desktop .wx-chat-list {gap:4px;padding:8px}
+.wx-desktop .wx-chat-row {
+  gap:12px;border-radius:12px;padding:var(--pr-row-gap) 10px;
+  background:transparent;min-width:0;min-height:calc(48px + var(--pr-row-gap) * 2);
+}
+.wx-desktop .wx-chat-row:hover {background:var(--pr-soft)}
+.wx-desktop .wx-chat-row.active {background:var(--pr-primary-soft)}
+.wx-desktop .wx-chat-row .wx-chat-body {gap:5px;min-width:0}
+.wx-desktop .wx-chat-row .wx-chat-top {gap:6px}
+.wx-desktop .wx-chat-row .wx-chat-name {
+  color:var(--pr-ink);font-size:var(--pr-text);font-weight:600;line-height:1.45;letter-spacing:.01em;
+}
+.wx-desktop .wx-chat-row .wx-chat-preview {font-size:var(--pr-label);line-height:1.55;max-height:1.55em}
+.wx-desktop .wx-chat-row .wx-chat-preview:not(.warn,.limited) {color:var(--pr-muted)}
+.wx-desktop .wx-chat-row .wx-chat-time {font-size:var(--pr-caption);color:var(--pr-muted)}
+.wx-desktop .wx-brand-tag.group {background:transparent;color:var(--pr-muted);font-size:var(--pr-caption);padding:0}
+.wx-desktop .wx-chat-avatar {border-radius:12px}
+.wx-desktop .wx-gg-cell.default {background:var(--pr-primary-soft);color:var(--pr-primary);font-weight:650}
+
+/* Keep reading measure and the writing surface aligned on wide monitors. */
+.wx-desktop .group-chat-stage,.wx-desktop .cue-direct-stage {min-width:0;min-height:0}
+.wx-desktop .group-chat-header,.wx-desktop .cue-direct-header {
+  min-height:64px;height:auto;flex:none;gap:12px;padding-block:10px;
+  background:var(--pr-bg);border-color:var(--pr-border);flex-wrap:wrap;
+}
+.wx-desktop .group-chat-header .group-header-main {min-width:0;flex:1 1 auto}
+.wx-desktop .group-chat-header :is(.group-chat-title,.cue-direct-name) {font-size:var(--pr-title);font-weight:650;line-height:1.45;color:var(--pr-ink)}
+.wx-desktop .wx-group-count-txt {font-size:var(--pr-label);color:var(--pr-muted);white-space:nowrap}
+.wx-desktop .wx-group-hdr-ops {padding-right:0;gap:6px;flex-wrap:wrap}
+.wx-desktop :is(.wx-group-hdr-ops,.cue-direct-actions) :is(.wx-toolbar-chip,.wx-hdr-btn,.btn) {
+  min-height:34px;height:auto;padding:6px 10px;background:transparent;border:1px solid transparent;
+  box-shadow:none;color:var(--pr-ink-2);border-radius:9px;font-size:var(--pr-label);line-height:1.4;
+}
+.wx-desktop .wx-group-hdr-ops .wx-hdr-btn.icon-only {padding:5px;min-width:34px}
+.wx-desktop :is(.wx-group-hdr-ops,.cue-direct-actions) :is(.active,:hover):is(.wx-toolbar-chip,.wx-hdr-btn,.btn) {
+  background:var(--pr-primary-soft);color:var(--pr-primary)
+}
+.wx-desktop .group-messages {
+  padding:26px max(24px,calc((100% - 940px)/2)) 20px;gap:22px;min-height:0;background:var(--pr-bg);
+}
+.wx-desktop .group-messages .group-msg {gap:12px;max-width:min(93%,790px);flex:none}
+.wx-desktop .group-messages .group-msg.user {max-width:min(84%,720px)}
+.wx-desktop .group-messages :is(.group-msg-main,.group-msg-col) {gap:7px}
+.wx-desktop .group-messages :is(.group-msg-name,.group-msg-meta,.group-msg-head) {font-size:var(--pr-label);line-height:1.55}
+.wx-desktop .group-messages :is(.chat-time-divider,.chat-time-divider span,.group-msg-time,.group-stage-pill,.group-msg-foot,.group-msg-targets,.group-msg-quote-ref) {font-size:var(--pr-caption);line-height:1.55}
+.wx-desktop .group-messages .group-bubble {
+  font-size:var(--pr-reading);padding:13px 18px;border-radius:15px;box-shadow:none;line-break:auto;min-width:0;
+}
+.wx-desktop .group-messages .group-bubble.assistant:not(.has-error,.needs-auth) {
+  color:var(--pr-ink);background:var(--pr-soft);border:1px solid transparent;border-top-left-radius:5px;box-shadow:none;
+}
+.wx-desktop .group-messages .group-bubble.user {border-top-right-radius:5px;background:var(--pr-primary-soft);color:var(--pr-ink)}
+.wx-desktop .group-messages .group-bubble.user :is(.group-msg-targets,.md-link,.msg-mention) {color:var(--pr-primary)}
+.wx-desktop .group-messages .group-msg-text,.wx-desktop .group-msg-text.md-rendered :is(p,li,blockquote) {
+  font-size:var(--pr-reading);line-height:1.82;letter-spacing:.012em;word-break:normal;overflow-wrap:anywhere;
+}
+.wx-desktop .group-msg-text.md-rendered :is(p,ul,ol,blockquote) {margin-block:.72em}
+.wx-desktop .group-msg-text.md-rendered :is(ol,ul) {padding-inline-start:1.5em}
+.wx-desktop .group-msg-text.md-rendered li+li {margin-top:.38em}
+.wx-desktop .group-msg-text.md-rendered :is(h1,h2,h3,h4) {line-height:1.5;margin-block:1.1em .45em;font-weight:650;font-size:1.13em}
+.wx-desktop .group-msg-text.md-rendered :is(pre,code,td,th) {font-size:var(--pr-label);line-height:1.68;letter-spacing:normal}
+.wx-desktop .group-messages .group-empty-chat {background:none;border:none;padding:24px;max-width:540px}
+.wx-desktop .pr-team-stack {display:flex;justify-content:center;padding-left:8px;margin-bottom:18px}
+.wx-desktop .pr-team-stack .avatar {
+  margin-left:-8px;border-radius:50%;width:48px;height:48px;flex:none;border:3px solid var(--pr-bg);
+  box-shadow:0 3px 10px #28377117;overflow:hidden;
+}
+.wx-desktop .group-empty-title {font-size:calc(var(--pr-title) + 3px);letter-spacing:.02em;margin-bottom:9px;color:var(--pr-ink)}
+.wx-desktop .group-empty-desc {font-size:var(--pr-text);line-height:1.7;color:var(--pr-muted)}
+
+/* Shared direct and group composer. The tool row never takes width from text. */
+.wx-desktop .group-composer {
+  padding:6px max(20px,calc((100% - 940px)/2)) 20px;gap:10px;min-width:0;max-height:73%;
+  container-type:inline-size;container-name:writing;
+}
+.wx-desktop .group-composer #group-live-status-slot:empty {display:none}
+.wx-desktop .group-composer #group-live-status-slot:not(:empty) {max-height:15vh;overflow:auto}
+.wx-desktop .group-composer .group-input-wrap {min-height:0;display:flex;flex-direction:column}
+.wx-desktop .group-composer .pr-write-row {
+  position:relative;display:grid;grid-template-columns:minmax(0,1fr) auto auto;grid-template-rows:minmax(0,1fr) auto;
+  gap:12px;align-items:center;min-height:0;min-width:0;
+  padding:15px 15px 12px;background:var(--pr-card);border:1px solid var(--pr-border-strong);
+  box-shadow:0 4px 20px rgb(37 48 95 / .07),0 1px 3px rgb(37 48 95 / .04);border-radius:19px;
+  transition:box-shadow .16s,border-color .16s;
+}
+.wx-desktop .pr-write-row:focus-within,.wx-desktop .pr-home .pr-composer:focus-within {
+  border-color:color-mix(in srgb,var(--pr-primary) 72%,var(--pr-border));
+  background:var(--pr-card);box-shadow:0 0 0 3px rgb(88 103 247 / .09),var(--pr-shadow-sm);animation:none;
+}
+.wx-desktop .pr-write-row .composer-input-box,.wx-desktop .pr-write-row .composer-input-box:focus-within {
+  grid-area:1/1/2/-1;min-width:0;min-height:0;max-height:100%;padding:0 34px 0 3px;
+  overflow:auto;border:none;box-shadow:none;background:none;border-radius:0;gap:8px;
+}
+.wx-desktop .pr-write-row .composer-input-box textarea.group-chat-input,
+.wx-desktop .pr-home .pr-composer #pr-home-input {
+  font:400 var(--pr-reading)/1.7 var(--pr-face);letter-spacing:.01em;min-height:48px;
+  padding:1px 0;max-height:none;outline:none;box-shadow:none;border:0;background:none;color:var(--pr-ink);
+}
+.wx-desktop .pr-write-row textarea::placeholder,.wx-desktop .pr-home textarea::placeholder {color:var(--pr-muted);opacity:.92}
+.wx-desktop .pr-write-row .composer-attach-tray:empty {display:none}
+.wx-desktop .pr-write-row .composer-attach-tray {gap:10px;padding:4px 4px 4px 0;max-height:14vh;overflow:auto}
+.wx-desktop .pr-write-tools {grid-area:2/1;display:flex;align-items:center;gap:4px;flex-wrap:wrap;min-width:0}
+.wx-desktop .pr-write-row :is(.btn.direct-attach-btn,.pr-write-expand,.pr-recipients,.pr-mode summary) {
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;cursor:pointer;
+  width:auto;height:36px;min-width:36px;padding:0 8px;border:0;box-shadow:none;background:none;
+  font-size:var(--pr-label);font-weight:500;line-height:1.35;border-radius:9px;color:var(--pr-ink-2);
+  transition:color .14s,background .14s;white-space:nowrap;
+}
+.wx-desktop .pr-write-row .pr-write-expand {position:absolute;top:10px;right:11px;min-width:30px;height:30px;color:var(--pr-muted);padding:5px}
+.wx-desktop .pr-write-expand svg {width:17px;height:17px}
+.wx-desktop .pr-write-row :is(.btn.direct-attach-btn,.pr-write-expand,.pr-recipients,.pr-mode summary):hover,
+.wx-desktop .pr-write-row :is(.pr-recipients.active,.pr-recipients.is-open,.pr-mode[open] summary,.pr-write-expand[aria-pressed=true]) {
+  background:var(--pr-primary-soft);color:var(--pr-primary);box-shadow:none;
+}
+.wx-desktop .pr-write-row .btn.direct-attach-btn svg {width:20px;height:20px}
+.wx-desktop .pr-write-divider {width:1px;height:18px;margin-inline:6px;background:var(--pr-border-strong)}
+.wx-desktop .pr-write-row .pr-recipients {max-width: min(32cqi,200px)}
+.wx-desktop .pr-write-row .pr-recipients span {text-overflow:ellipsis;overflow:hidden}
+.wx-desktop .pr-write-row .pr-recipients svg,.wx-desktop .pr-mode summary svg {width:18px;height:18px;flex:none}
+.wx-desktop .pr-mode summary::-webkit-details-marker {display:none}
+.wx-desktop .pr-mode summary svg:last-child {width:14px;height:14px}
+.wx-desktop .pr-mode[open] summary svg:last-child {transform:rotate(180deg)}
+.wx-desktop .pr-write-keys {grid-area:2/2;font-size:var(--pr-caption);color:var(--pr-muted);white-space:nowrap}
+.wx-desktop .pr-write-row .group-send-btn {
+  grid-area:2/3;display:flex;align-items:center;justify-content:center;min-width:40px;height:40px;
+  padding:0 9px;background:var(--pr-action);color:white;border:none;border-radius:13px;box-shadow:none;
+  font-size:var(--pr-label);line-height:1.3;
+}
+.wx-desktop .pr-write-row .group-send-btn:hover:not(:disabled) {background:#404ad4}
+.wx-desktop .pr-write-row .group-send-btn.danger-outline {background:#bc394f}
+.wx-desktop .pr-write-row .group-send-btn:disabled {opacity:.55}
+.wx-desktop .group-composer :is(.wx-target-popover,.pr-mode-panel,.group-mention-menu) {
+  position:absolute;bottom:min(calc(100% + 8px),47vh);top:auto;right:auto;left:0;z-index:45;
+  width:min(430px,100%);max-height:min(40vh,340px);overflow:auto;overscroll-behavior:contain;
+  background:var(--pr-card);border:1px solid var(--pr-border);border-radius:15px;
+  color:var(--pr-ink);font-size:var(--pr-label);padding:12px;box-shadow:0 8px 32px #17204b1c;
+}
+.wx-desktop .group-composer .wx-target-popover {width:min(540px,100%);left:50%;transform:translateX(-50%);padding:16px}
+.wx-desktop .group-composer .wx-target-popover[hidden] {display:none}
+.wx-desktop .group-composer .pr-mode-panel {left:max(0px,min(22%,100% - 364px));width:min(364px,100%);padding:18px}
+.wx-desktop .pr-mode-panel strong {display:block;font-size:var(--pr-text);margin-bottom:14px}
+.wx-desktop .pr-mode-panel .wx-toolbar-left {gap:12px}
+.wx-desktop .pr-mode-panel :is(.workflow-mode-group,.workflow-hops-group) {width:100%;display:flex;background:var(--pr-soft);flex-wrap:wrap;padding:3px;border-radius:10px}
+.wx-desktop .pr-mode-panel :is(.workflow-mode-group,.workflow-hops-group) button {
+  height:34px;flex:1;font-size:var(--pr-label);color:var(--pr-ink-2);border-radius:8px;white-space:nowrap;
+}
+.wx-desktop .pr-mode-panel :is(.workflow-mode-group,.workflow-hops-group) button.active,
+.wx-desktop .group-composer .group-target-chip.active,
+.wx-desktop .pr-mode-panel .wx-toolbar-chip.active {color:var(--pr-primary);background:var(--pr-primary-soft);border-color:transparent}
+.wx-desktop .pr-mode-panel :is(input,select,.wx-toolbar-chip),.wx-desktop .wx-target-popover button {
+  color:var(--pr-ink-2);font-size:var(--pr-label);height:auto;min-height:34px;border-radius:8px;
+}
+.wx-desktop .pr-mode-panel select {width:100%;max-width:none;padding:6px 10px;background:var(--pr-card);border:1px solid var(--pr-border)}
+@container writing (max-width:750px) {
+  .wx-desktop .pr-write-keys {display:none}
+  .wx-desktop .group-composer .pr-write-row {column-gap:4px;padding-inline:10px}
+  .wx-desktop .pr-write-tools {gap:2px}
+}
+@container writing (max-width:555px) {
+  .wx-desktop .pr-write-divider,.wx-desktop .pr-mode summary svg:first-child {display:none}
+  .wx-desktop .pr-write-row :is(.pr-recipients,.pr-mode summary,.btn.direct-attach-btn) {padding-inline:5px}
+  .wx-desktop .pr-write-row .pr-recipients {max-width:110px}
+}
+@container writing (max-width:430px) {
+  .wx-desktop .pr-write-tools {display:grid;grid-template-columns:repeat(3,auto) 1fr;justify-items:start}
+  .wx-desktop .pr-write-tools .pr-mode {grid-column:1 / 4}
+  .wx-desktop .pr-write-row .group-send-btn {align-self:end}
+}
+
+/* Workspaces share a type scale and a predictable reading rhythm. */
+.wx-desktop .pr-page {line-height:1.65;font-size:var(--pr-text);letter-spacing:.008em;padding:36px clamp(28px,4vw,80px) 56px}
+.wx-desktop .pr-page h1 {font-size:clamp(27px,2.2vw,34px);line-height:1.4;font-weight:700;letter-spacing:.015em}
+.wx-desktop .pr-page h2,.wx-desktop .pr-page .pd-head h2 {font-size:calc(var(--pr-title) + 1px);line-height:1.5;font-weight:650}
+.wx-desktop .pr-page h3,.wx-desktop .pp-head h3 {font-size:var(--pr-reading);line-height:1.55}
+.wx-desktop .pr-page :is(.pr-body-text,.pr-memory-detail .pr-body-text,.pr-card p,.pd-item dl,.pd-item p,.pc-path,.pc-entry p,.pd-question) {
+  font-size:var(--pr-text);line-height:1.85;letter-spacing:.015em;word-break:normal;overflow-wrap:anywhere;
+}
+.wx-desktop .pr-page :is(.pr-subtab,.pr-table-row,.pr-card,.pr-field,.pr-input,.pr-task-card,.pr-group-entry,.pr-member-card,.pr-todo-title,.pr-agent-card,.pr-team-row,.pr-cal-day,.pr-memory-row b) {
+  font-size:var(--pr-text);line-height:1.58;
+}
+.wx-desktop .pr-page :is(.pr-muted,.pr-mini,.pr-link,.pr-btn,.pr-chip,.pr-select select,.pr-inline-select,.pr-member-card small,.pr-group-entry small,.pr-agent-tag,
+  .pr-table-head,.pr-memory-summary,.pr-memory-row small,.pr-memory-row span:nth-child(3),.pr-task-meta small,.pr-cal-today p,.pr-task-ops,.pd-info,.pc-limit,.pc-warning,.pr-kanban-empty,.pr-project-meta small) {
+  font-size:var(--pr-label);line-height:1.55;
+}
+.wx-desktop .pr-page :is(.pr-tag,.pr-count-badge,.pr-position-tag,.pr-cal-event) {font-size:var(--pr-caption);line-height:1.55}
+.wx-desktop .pr-page :is(.pr-head-actions,.pr-section-head,.pr-page-head,.pr-task-meta,.pr-task-ops,.pd-head,.pd-actions,.pr-chips) {flex-wrap:wrap;row-gap:10px}
+.wx-desktop .pr-page .pr-section-head {margin:32px 0 16px}
+.wx-desktop .pr-page .pr-btn {padding:8px 15px;min-height:36px;white-space:nowrap;transition:color .15s,background .15s,border-color .15s}
+.wx-desktop .pr-page .pr-btn.primary,.wx-desktop .pr-page .pr-send-btn {background:var(--pr-action);border-color:var(--pr-action);color:white}
+.wx-desktop .pr-page .pr-btn.primary::after,.wx-desktop .pr-home .pr-chip::before {display:none}
+.wx-desktop .pr-page .pr-btn:hover {transform:none}
+.wx-desktop .pr-page .pr-btn.primary:hover,.wx-desktop .pr-page .pr-send-btn:hover {background:#404ad4}
+.wx-desktop .pr-page .pr-input {min-height:40px;padding:9px 12px}
+.wx-desktop .pr-page .pr-memory-row {padding:18px;gap:18px}
+.wx-desktop .pr-page .pr-memory-row small {opacity:1;color:var(--pr-muted)}
+.wx-desktop .pr-page .pr-card {padding:22px}
+.wx-desktop .pr-page .pr-subtabs {gap:24px;margin-bottom:26px}
+.wx-desktop .pr-page .pr-subtab {padding:12px 3px}
+.wx-desktop .pr-page .pr-kanban {gap:20px;grid-template-columns:repeat(3,minmax(260px,1fr));overflow:auto}
+.wx-desktop .pr-page .pr-kanban-col {padding:18px 14px}
+.wx-desktop .pr-page .pr-task-card {padding:18px;margin-bottom:16px;box-shadow:none}
+.wx-desktop .pr-page .pr-task-card b {font-size:var(--pr-reading);line-height:1.5;margin-block:12px 8px;overflow-wrap:anywhere}
+.wx-desktop .pr-page .pr-task-card p {font-size:var(--pr-text);line-height:1.72;overflow-wrap:anywhere}
+.wx-desktop .pr-page .pr-task-meta {margin-top:18px}
+.wx-desktop .pr-page .pr-task-ops {gap:8px}
+.wx-desktop .pr-page .pr-mini {min-height:32px}
+.wx-desktop .pr-page .pr-member-grid {grid-template-columns:repeat(auto-fit,minmax(min(100%,192px),1fr));gap:18px}
+.wx-desktop .pr-roster .pr-member-open {gap:8px;padding:22px 12px 18px}
+.wx-desktop .pr-roster :is(.pr-member-open,.pr-group-entry) :is(b,small) {line-height:1.6;white-space:normal;overflow-wrap:anywhere}
+.wx-desktop .pr-roster :is(.pr-member-open,.pr-group-entry) b {font-size:var(--pr-reading)}
+.wx-desktop .pr-roster .pr-group-entry {padding:20px;gap:16px}
+.wx-desktop .pr-page .pd-item {padding:22px 24px}
+.wx-desktop .pr-page .pd-item dl {grid-template-columns:4em minmax(0,1fr);gap:12px}
+.wx-desktop .pr-page .pc-plan {grid-template-columns:repeat(auto-fit,minmax(min(100%,196px),1fr));gap:16px}
+.wx-desktop .pr-page .pc-plan .pr-field {font-size:var(--pr-label);line-height:1.6}
+.wx-desktop .pr-home .pr-greet-sub {font-size:var(--pr-text);margin:8px 0 26px}
+.wx-desktop .pr-home .pr-composer {padding:20px 21px 16px;border:1px solid var(--pr-border-strong);box-shadow:var(--pr-shadow);border-radius:20px}
+.wx-desktop .pr-home .pr-composer-bar {margin-top:16px;gap:12px}
+.wx-desktop .pr-home .pr-send-btn {width:40px;height:40px;border-radius:13px}
+.wx-desktop .pr-home .pr-chips {margin:18px 0;gap:12px}
+.wx-desktop .pr-home .pr-chip {font-size:var(--pr-label);padding:8px 15px;background:var(--pr-soft);border-color:transparent}
+.wx-desktop .pr-home .pr-chip:hover {color:var(--pr-primary);background:var(--pr-primary-soft)}
+.wx-desktop .pr-home .pd:has(>.pd-head:only-child):not(:has(>.pd-head h2)) {margin:0}
+.wx-desktop .pr-home .pr-project-grid {grid-template-columns:repeat(3,minmax(0,1fr));gap:18px}
+.wx-desktop .pr-page .pr-project-card {min-width:0;box-shadow:none;border-radius:16px}
+.wx-desktop .pr-page .pr-project-card:hover {transform:none;box-shadow:var(--pr-shadow-sm);border-color:color-mix(in srgb,var(--pr-primary) 55%,var(--pr-border))}
+.wx-desktop .pr-home .pr-project-open {padding:20px;text-align:left;background:var(--pr-card);border-radius:inherit;min-width:0}
+.wx-desktop .pr-project-heading {display:flex;align-items:center;gap:14px;padding-right:18px}
+.wx-desktop .pr-project-heading b {font-size:var(--pr-reading);color:var(--pr-ink);font-weight:650;line-height:1.5;overflow-wrap:anywhere}
+.wx-desktop .pr-home .pr-project-open .pr-project-body {padding:0}
+.wx-desktop .pr-home .pr-project-meta {margin-top:18px;gap:8px;flex-wrap:wrap}
+.wx-desktop .pr-home .pr-project-meta small {white-space:nowrap}
+.wx-desktop .pp .pp-filters select,.wx-desktop .pp :is(button,.pp-stat,.pp-meta b,.pp-head span,.pp-axis span b) {font-size:var(--pr-label);line-height:1.55}
+.wx-desktop .pp .pp-filters select {appearance:none;padding:8px 32px 8px 12px;min-height:38px;
+  background:linear-gradient(45deg,transparent 50%,var(--pr-muted) 50%) right 16px center / 5px 5px no-repeat,
+    linear-gradient(135deg,var(--pr-muted) 50%,transparent 50%) right 11px center / 5px 5px no-repeat,var(--pr-card)}
+.wx-desktop .pp .pp-stat {padding:16px}
+.wx-desktop .pp .pp-stat strong {font-size:30px;margin-top:12px}
+.wx-desktop .pp .pp-line {min-height:66px}
+.wx-desktop .pp :is(.pp-group,.pp-axis,.pp-axis>b,.pp-meta small,.pp-meta span,.pp-track button) {font-size:var(--pr-caption);line-height:1.5}
+@container (max-width:760px) {
+  .wx-desktop .pr-home .pr-project-grid {grid-template-columns:1fr}
+  .wx-desktop .pr-home .pr-composer-bar .pr-muted {display:none}
+  .wx-desktop .pp .pp-filters select {max-width:46%}
+  .wx-desktop .pp .pp-stat {padding:10px 5px}
+}
+#app:has(.wx-desktop) :is(.modal-card,.pr-notify-body,.pr-notify-item,.account-row,.wx-contact-row) {
+  font-family:var(--pr-face);font-size:var(--pr-text);line-height:1.58;
+}
+#app:has(.wx-desktop) :is(.modal-card,.account-row,.wx-contact-row,.pr-notify-body) :is(.btn,.modal-hint,.settings-nav-link,.appearance-seg-btn,small,.mini-link-btn,.account-sub,.wx-contact-sub) {
+  font-size:var(--pr-label);line-height:1.55;
+}
+#app:has(.wx-desktop) :is(.modal-card,.account-row,.wx-contact-row) :is(.notify-sound-label,.appearance-title,.settings-nav-item,.account-name,.wx-contact-name,label,input:not([type=checkbox],[type=range]),select,textarea) {
+  font-size:var(--pr-text);line-height:1.55;
+}
+#app:has(.wx-desktop) .modal-card .notify-sound-row {gap:14px;padding-block:12px;flex-wrap:wrap}
+#app:has(.wx-desktop) .modal-card .appearance-seg-btn {padding:7px 14px;height:auto}
+@media (prefers-reduced-motion:reduce) {
+  .wx-desktop :is(.pr-page,.pr-write-row,.pr-task-card,.pr-project-card,.group-composer button) {animation:none;transition:none}
+}
+
+/* Message actions must fit even when the message itself fills the line. */
+.wx-desktop .group-messages .group-bubble .group-save-ctx-wrap {
+  bottom:-23px;left:0;right:auto;gap:2px;padding:3px;background:var(--pr-card);
+  border:1px solid var(--pr-border);border-radius:11px;box-shadow:var(--pr-shadow-sm);
+}
+.wx-desktop .group-messages .group-bubble.user .group-save-ctx-wrap {right:0;left:auto}
+.wx-desktop .group-save-ctx-wrap .group-pin-icon-btn {
+  width:29px;height:29px;background:transparent;border:0;box-shadow:none;color:var(--pr-ink-2)
+}
+.wx-desktop .group-save-ctx-wrap .group-pin-icon-btn:hover {background:var(--pr-primary-soft);color:var(--pr-primary)}
+.wx-desktop .group-messages .group-msg-text.md-rendered>:first-child {margin-top:0}
+.wx-desktop .group-messages .group-msg-text.md-rendered>:last-child {margin-bottom:0}
+.wx-desktop .group-messages .group-msg-text.md-rendered li>p {margin-block:0}
+.wx-desktop .group-messages .chat-user-avatar {background:#535ff0;border-radius:10px;box-shadow:none}
+.wx-desktop .group-round-status-bar,.wx-desktop .group-round-status-bar :is(.group-round-label,.group-round-chip,.group-round-more,.group-round-badge) {
+  font-size:var(--pr-caption);line-height:1.55
+}
+.wx-desktop .group-round-status-bar {gap:12px;padding:0 5px}
+.wx-desktop .group-round-chip {padding:3px 9px;gap:7px;border:0;background:var(--pr-soft);color:var(--pr-ink-2)}
+.wx-desktop .group-round-chip.done .group-round-badge {color:#087859}
+:root[data-theme="dark"] .wx-desktop .group-round-chip.done .group-round-badge {color:#57d6a5}
+.wx-desktop .pr-mode:not([open]) .pr-mode-panel {display:none}
+.wx-desktop :is(.cue-direct-actions,.wx-group-hdr-ops) {min-width:0;flex-shrink:1;flex-wrap:wrap}
+.wx-desktop .group-chat-header .wx-toolbar-right {min-width:0}
+.wx-desktop .group-chat-header :is(.group-header-title-row,.cue-direct-identity) {min-width:0;flex-wrap:wrap}
+.wx-desktop .group-chat-title {overflow-wrap:anywhere}
+.wx-desktop .group-bubble .group-pin-icon-btn[data-tooltip]::after {
+  font-size:var(--pr-caption);line-height:1.5;max-width:150px;white-space:normal;width:max-content;
+}
+.wx-desktop .group-bubble.assistant .group-pin-icon-btn[data-tooltip]::after {left:0;right:auto}
+.wx-desktop .group-bubble.user .group-pin-icon-btn[data-tooltip]::after {right:0;left:auto}
+.wx-desktop .composer-attach-file-card .composer-attach-file-name {font-size:var(--pr-label)}
+.wx-desktop .composer-attach-file-card .composer-attach-file-size {font-size:var(--pr-caption)}
+.wx-desktop .group-bubble .group-pin-icon-btn[data-tooltip]:not(:hover,:focus-visible)::after {display:none}
+.wx-desktop .group-bubble.assistant .group-pin-icon-btn[data-tooltip]::after {max-width:118px}
+.wx-desktop .group-chat-header .wx-toolbar-right:has(.new-topic-confirm) {flex-wrap:wrap}
+.wx-desktop .group-chat-header .new-topic-confirm {flex-wrap:wrap;gap:8px}
+.wx-desktop .group-chat-header .new-topic-confirm .btn {min-height:34px;height:auto;font-size:var(--pr-label)}
+.wx-desktop .pr-home .pd:has(>.pd-head:only-child):not(:has(>.pd-head h2)) .pd-head {gap:14px}
+@container (min-width:860px) {
+  .wx-desktop .pr-home .pr-chips:has(+.pd>.pd-head:only-child):not(:has(+.pd>.pd-head h2)) {
+    float:left;margin:22px 0 0;max-width:calc(100% - 270px)
+  }
+  .wx-desktop .pr-home .pr-chips + .pd:has(>.pd-head:only-child):not(:has(>.pd-head h2)) {
+    margin-top:20px;display:flow-root;padding:3px 0 3px 12px
+  }
+  .wx-desktop .pr-home .pr-section-head {clear:both}
+}
+.wx-desktop .pr-sidebar .pr-nav-label {
+  min-width:0;white-space:normal;overflow-wrap:anywhere;line-height:1.48;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;
+}
+.wx-desktop .pr-sidebar .pr-channel-wrap .pr-menu-wrap {position:absolute;right:3px}
+.wx-desktop .pr-sidebar .pr-channel-wrap .pr-nav-item {padding-right:30px}
+.wx-desktop .pr-sidebar .pr-nav {min-width:0;flex:1 0 auto}
+.wx-desktop .pr-sidebar :is(.pr-nav-item,.pr-nav-section,.pr-channel-wrap,.pr-owner,.pr-brand) {flex-shrink:0}
+:root:is([data-team-perm="readonly"],[data-team-perm="unauth"]) .wx-desktop .wx-group-hdr-ops .wx-toolbar-right {display:none}
+
+#app:has(.wx-desktop) .settings-modal-card :is(.appearance-row-head,.appearance-seg,.notify-sound-presets,.notify-sound-controls,.settings-content-footer) {
+  flex-wrap:wrap;row-gap:9px;
+}
+#app:has(.wx-desktop) .settings-modal-card :is(.appearance-sub,.notify-volume-pct,.notify-preset-btn,.preset-chip,.modal-label) {
+  font-size:var(--pr-label);line-height:1.55;
+}
+#app:has(.wx-desktop) .settings-modal-card :is(.notify-preset-btn,.preset-chip) {height:auto;min-height:32px;padding:5px 11px}
+#app:has(.wx-desktop) .settings-modal-card :is(.settings-content-head,.settings-nav-title) {font-size:var(--pr-title)}
+#app:has(.wx-desktop) .settings-modal-card .appearance-section {padding:16px 18px;gap:12px}
+#app:has(.wx-desktop) .settings-modal-card .appearance-sub {margin-top:4px}
+#app:has(.wx-desktop) .settings-modal-card .notify-volume-pct {min-width:4.5em}

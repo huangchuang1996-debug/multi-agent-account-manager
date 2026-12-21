@@ -1,0 +1,22 @@
+.pr-model {
+  min-width:0; color:var(--pr-ink); font-size:var(--pr-font-sm);
+  overflow-wrap:anywhere; line-height:1.6; font-variant-numeric:tabular-nums;
+}
+.pr-model header,.pr-model [data-models]>div,.pr-model label {
+  display:flex; flex-wrap:wrap; gap:6px 10px; align-items:center;
+}
+.pr-model header strong { flex:1 1 6rem; font-size:1rem }
+.pr-model p,.pr-model [data-models] span { color:var(--pr-ink-2); margin:8px 0 }
+.pr-model button,.pr-model select {
+  min-height:34px; max-width:100%; border:1px solid var(--pr-border);
+  background:var(--pr-soft); border-radius:8px; color:inherit; padding:4px 10px;
+  cursor:pointer; font:inherit;
+}
+.pr-model select { flex:1 1 12rem; min-width:0 }
+.pr-model button:disabled,.pr-model select:disabled { opacity:.5; cursor:default }
+.pr-model button:enabled:hover { background:var(--pr-primary-soft) }
+.pr-model [data-models]>div { justify-content:space-between; border-bottom:1px solid var(--pr-border); padding:4px 0 }
+.pr-model [data-models] span { margin:0 }
+.pr-model summary { cursor:pointer; color:var(--pr-primary-hover); min-height:30px }
+.pr-model [data-probe],.pr-model output { display:block; margin-top:8px }
+.pr-model [data-recent]:empty { display:none }

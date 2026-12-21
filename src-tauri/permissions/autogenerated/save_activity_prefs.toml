@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-activity-prefs"
+description = "Enables the save_activity_prefs command without any pre-configured scope."
+commands.allow = ["save_activity_prefs"]
+
+[[permission]]
+identifier = "deny-save-activity-prefs"
+description = "Denies the save_activity_prefs command without any pre-configured scope."
+commands.deny = ["save_activity_prefs"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-update-group-task-card-status"
+description = "Enables the update_group_task_card_status command without any pre-configured scope."
+commands.allow = ["update_group_task_card_status"]
+
+[[permission]]
+identifier = "deny-update-group-task-card-status"
+description = "Denies the update_group_task_card_status command without any pre-configured scope."
+commands.deny = ["update_group_task_card_status"]

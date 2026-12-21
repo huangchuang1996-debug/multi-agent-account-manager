@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-group-files"
+description = "Enables the list_group_files command without any pre-configured scope."
+commands.allow = ["list_group_files"]
+
+[[permission]]
+identifier = "deny-list-group-files"
+description = "Denies the list_group_files command without any pre-configured scope."
+commands.deny = ["list_group_files"]

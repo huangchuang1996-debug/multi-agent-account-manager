@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-calendar-event"
+description = "Enables the save_calendar_event command without any pre-configured scope."
+commands.allow = ["save_calendar_event"]
+
+[[permission]]
+identifier = "deny-save-calendar-event"
+description = "Denies the save_calendar_event command without any pre-configured scope."
+commands.deny = ["save_calendar_event"]

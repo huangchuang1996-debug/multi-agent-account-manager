@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-home-todo"
+description = "Enables the save_home_todo command without any pre-configured scope."
+commands.allow = ["save_home_todo"]
+
+[[permission]]
+identifier = "deny-save-home-todo"
+description = "Denies the save_home_todo command without any pre-configured scope."
+commands.deny = ["save_home_todo"]

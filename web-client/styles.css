@@ -1,0 +1,38 @@
+* { box-sizing: border-box; margin: 0; }
+body { font-family: -apple-system, "PingFang SC", sans-serif; background: #101418; color: #e8e8e8; min-height: 100vh; }
+#login-view { display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 16px; }
+.login-card { background: #1a2028; border-radius: 14px; padding: 28px; width: 100%; max-width: 400px; display: flex; flex-direction: column; gap: 12px; }
+.login-card h1 { font-size: 22px; }
+.sub { color: #8a94a0; font-size: 13px; }
+label { font-size: 13px; color: #aab4c0; display: flex; flex-direction: column; gap: 4px; }
+input, textarea { background: #10151b; border: 1px solid #2a3542; border-radius: 8px; color: #e8e8e8; padding: 10px; font-size: 15px; width: 100%; }
+input:focus, textarea:focus { outline: none; border-color: #4a90d9; }
+button { background: #2f6fd0; color: #fff; border: none; border-radius: 8px; padding: 10px 18px; font-size: 15px; cursor: pointer; }
+button:active { opacity: .8; }
+.error { color: #ff7a7a; font-size: 13px; min-height: 18px; }
+.hint { color: #6a7684; font-size: 12px; }
+header { display: flex; align-items: center; gap: 10px; padding: 10px 16px; background: #1a2028; position: sticky; top: 0; z-index: 2; }
+header .sp { flex: 1; }
+.wsstate, .seqinfo { font-size: 12px; color: #7ce8a8; }
+.seqinfo { color: #8a94a0; }
+main { display: flex; gap: 12px; padding: 12px; height: calc(100vh - 48px); }
+.col { flex: 0 0 220px; overflow-y: auto; }
+.col.wide { flex: 1; display: flex; flex-direction: column; }
+h2 { font-size: 13px; color: #8a94a0; margin: 10px 0 6px; }
+.group, .note { background: #1a2028; border-radius: 8px; padding: 8px 10px; margin-bottom: 6px; cursor: pointer; font-size: 14px; }
+.group-count { font-size: 11px; color: #6a7684; }
+.note div { font-size: 12px; color: #9aa4b0; margin-top: 3px; }
+.empty { color: #55607060; font-size: 13px; padding: 12px 4px; }
+.thread { flex: 1; overflow-y: auto; background: #141a21; border-radius: 10px; padding: 12px; }
+.thread-title { font-size: 15px; font-weight: 600; margin-bottom: 10px; }
+.msg { margin-bottom: 10px; }
+.msg-who { color: #6db3f2; font-size: 12px; margin-right: 8px; }
+.msg-ts { color: #556070; font-size: 11px; }
+.msg-body { font-size: 14px; margin-top: 2px; white-space: pre-wrap; word-break: break-word; }
+.decision { display: flex; gap: 8px; margin-top: 8px; }
+.decision textarea { flex: 1; resize: none; }
+@media (max-width: 700px) {
+  main { flex-direction: column; height: auto; }
+  .col { flex: none; }
+  .thread { min-height: 40vh; }
+}

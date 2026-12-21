@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>叠号工作区 · 浏览器</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="login-view">
+  <form id="login-form" class="login-card">
+    <h1>叠号工作区</h1>
+    <p class="sub">浏览器入口 · 端到端加密同步</p>
+    <label>服务器地址<input id="server" type="url" placeholder="http://192.168.8.149:18787" required autocomplete="url"></label>
+    <label>用户名<input id="username" type="text" required autocomplete="username"></label>
+    <label>密码<input id="password" type="password" required autocomplete="current-password"></label>
+    <label>同步口令（≥12 字符，与桌面端一致）<input id="passphrase" type="password" required minlength="12" autocomplete="off"></label>
+    <button type="submit">进入工作区</button>
+    <div id="login-error" class="error"></div>
+    <p class="hint">口令只在本机浏览器内存派生密钥，不发送到服务器。</p>
+  </form>
+</div>
+<div id="main-view" hidden>
+  <header>
+    <span id="who"></span>
+    <span class="sp"></span>
+    <span id="wsstate" class="wsstate"></span>
+    <span id="seqinfo" class="seqinfo"></span>
+    <button id="refresh" type="button">刷新</button>
+  </header>
+  <main>
+    <section class="col">
+      <h2>群会话</h2>
+      <div id="groups"></div>
+      <h2>笔记</h2>
+      <div id="notes"></div>
+    </section>
+    <section class="col wide">
+      <h2>消息</h2>
+      <div id="thread" class="thread"></div>
+      <form id="decision-form" class="decision">
+        <textarea id="decision-text" rows="2" placeholder="拍板/复盘记录（写入同步流，端到端加密）"></textarea>
+        <button type="submit">发出</button>
+      </form>
+      <div id="decision-status" class="hint"></div>
+      <h2>采集导入（人工分享·官方能力）</h2>
+      <form id="import-form" class="decision import">
+        <div class="import-grid">
+          <select id="imp-platform">
+            <option value="美团">美团</option>
+            <option value="大众点评">大众点评</option>
+            <option value="抖音">抖音</option>
+            <option value="小红书">小红书</option>
+          </select>
+          <input id="imp-store" placeholder="门店（如 苏杭汇）" required>
+          <input id="imp-account" placeholder="账号别名" required>
+          <input id="imp-identity" placeholder="平台身份（抖音号/小红书号，精确）">
+          <input id="imp-metric" placeholder="指标（如 曝光人数）" required>
+          <input id="imp-value" type="number" min="0" placeholder="数值" required>
+          <input id="imp-day" type="date" required>
+        </div>
+        <textarea id="imp-note" rows="2" placeholder="备注/来源说明（公开内容须注明来源；缺报写真实原因）"></textarea>
+        <button type="submit">导入同步流</button>
+      </form>
+      <div id="import-status" class="hint"></div>
+    </section>
+  </main>
+</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

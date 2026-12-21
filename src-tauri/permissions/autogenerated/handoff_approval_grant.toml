@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-handoff-approval-grant"
+description = "Enables the handoff_approval_grant command without any pre-configured scope."
+commands.allow = ["handoff_approval_grant"]
+
+[[permission]]
+identifier = "deny-handoff-approval-grant"
+description = "Denies the handoff_approval_grant command without any pre-configured scope."
+commands.deny = ["handoff_approval_grant"]

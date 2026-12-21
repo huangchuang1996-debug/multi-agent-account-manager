@@ -1,0 +1,33 @@
+.pr-seat-evidence, .pr-chat-tools {
+  color:var(--pr-ink-2); font-size:var(--pr-font-sm); line-height:1.6;
+  min-width:0; overflow-wrap:anywhere; font-variant-numeric:tabular-nums;
+}
+.pr-seat-evidence { margin:.45rem 0; border-top:1px solid var(--pr-border); padding-top:.35rem }
+.pr-seat-evidence summary { cursor:pointer; min-height:28px; align-content:center }
+.pr-seat-evidence dl { display:grid; grid-template-columns:auto 1fr; gap:4px 10px; margin:.45rem 0 }
+.pr-seat-evidence dd { margin:0; text-align:right; color:var(--pr-ink) }
+.pr-chat-tools { display:flex; gap:4px 10px; align-items:center; flex-wrap:wrap; margin:2px 0; width:100% }
+.pr-chat-tools button { border:0; background:transparent; color:var(--pr-primary-hover); padding:0 5px;
+  cursor:pointer; min-height:28px; font:inherit; border-radius:7px }
+.pr-chat-tools button:hover, .pr-chat-tools button:focus-visible {background:var(--pr-primary-soft)}
+.pr-chat-tools [role=status] {flex:1 1 9rem}
+.pr-chat-tools [role=status][data-warn] {color:#9b4612}
+.pr-chat-tools output {white-space:normal; width:100%; padding:5px 8px; background:var(--pr-soft); border-radius:8px}
+:root[data-theme="dark"] .pr-chat-tools button {color:#b5bdff}
+:root[data-theme="dark"] .pr-chat-tools [role=status][data-warn] {color:#ffd096}
+.pr-seat-form { display:grid; gap:7px; margin-top:8px; border-top:1px solid var(--pr-border); padding-top:8px }
+.pr-seat-form label { display:grid; grid-template-columns:minmax(0,1fr) }
+.pr-seat-form :is(input,select) { min-width:0; background:var(--pr-card); color:var(--pr-ink); font:inherit;
+  min-height:34px; padding:3px 7px; border:1px solid var(--pr-border-strong); border-radius:7px }
+.pr-chat-tools [hidden] {display:none!important}
+.pr-chat-tools select {max-width: min(100%, 15em); min-height:28px; color:var(--pr-ink-2); background:var(--pr-soft);
+  border:1px solid var(--pr-border); border-radius:7px; font:inherit; text-overflow:ellipsis}
+.pr-draft-menu { margin-inline-start:auto }
+.pr-draft-menu summary { min-height:28px; cursor:pointer; padding:3px 7px; border-radius:7px }
+.pr-draft-menu[open] summary { background:var(--pr-primary-soft) }
+.pr-draft-menu>div { display:flex; gap:7px; flex-wrap:wrap; align-items:center; position:absolute; bottom:calc(100% + 4px);
+  right:0; z-index:48; width:min(325px,100%); max-height:36vh; overflow:auto; padding:14px; border:1px solid var(--pr-border);
+  border-radius:14px; background:var(--pr-card); box-shadow:var(--pr-shadow) }
+.pr-draft-menu label { display:flex; gap:5px; align-items:center; cursor:pointer; color:var(--pr-ink) }
+.pr-chat-tools {position:relative}
+.group-media-provenance{margin:4px 2px 0;max-width:240px;color:var(--muted);font-size:11px;line-height:1.35}

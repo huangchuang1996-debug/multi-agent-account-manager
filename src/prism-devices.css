@@ -1,0 +1,28 @@
+.pr-devices {min-width:0;line-height:1.6;color:var(--pr-ink);overflow-wrap:anywhere;font-size:var(--pr-font-sm)}
+.pr-devices header,.pr-devices .pr-device-row {display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding-block:7px}
+.pr-devices .pr-device-row {justify-content:space-between;border-bottom:1px solid var(--pr-border)}
+.pr-devices strong {font-size:1rem;flex:1 1 7rem}
+.pr-devices p,.pr-devices .pr-device-row span+span,.pr-devices [data-platform] {color:var(--pr-ink-2);margin:6px 0}
+.pr-devices .pr-device-cloud {margin:18px 0}
+.pr-devices button,.pr-devices select,.pr-devices textarea {font:inherit;color:inherit;border:1px solid var(--pr-border);border-radius:10px;background:var(--pr-soft);min-height:35px;padding:5px 12px;max-width:100%;cursor:pointer}
+.pr-devices textarea {box-sizing:border-box;width:100%;display:block;resize:vertical;min-height:80px;cursor:text;margin:10px 0}
+.pr-devices summary {cursor:pointer;color:var(--pr-primary);margin:10px 0}
+.pr-devices pre {white-space:pre-wrap;max-height:240px;overflow:auto;font-size:.9em}
+.pr-devices output:not(:empty) {display:block;margin-top:12px;background:var(--pr-primary-soft);padding:9px 12px;border-radius:10px}
+.pr-devices button:disabled,.pr-devices[aria-busy] button {opacity:.55;cursor:default}
+.pr-devices button:enabled:hover {background:var(--pr-primary-soft)}
+.pr-device-confirm {display:flex;align-items:center;gap:8px;cursor:pointer;margin:10px 0;color:var(--pr-ink-2)}
+.pr-device-confirm input {flex:none;width:16px;height:16px;accent-color:var(--pr-primary)}
+.pr-device-diagnostics {container-type:inline-size;margin-block:14px}
+.pr-device-diagnostics h3 {font:inherit;font-weight:650;margin:0 0 6px}
+.pr-device-diagnostics ul {list-style:none;margin:0;padding:0}
+.pr-device-diagnostics li {display:grid;grid-template-columns:minmax(100px,1fr) minmax(120px,1.1fr) minmax(100px,1fr) 1.7fr;gap:5px 12px;align-items:baseline;padding:10px 0;border-top:1px solid var(--pr-border)}
+.pr-device-diagnostics li b {font-weight:550}
+.pr-device-diagnostics small,.pr-device-guide ol {font-size:inherit;color:var(--pr-ink-2)}
+.pr-device-guide ol {padding-inline-start:1.5em}
+.pr-device-guide li+li {margin-top:6px}
+@container (max-width:680px) {
+  .pr-device-diagnostics li {grid-template-columns:1fr 1fr}
+  .pr-device-diagnostics li small {grid-column:1 / -1}
+  .pr-device-diagnostics li b {grid-column:1 / -1}
+}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-prism-h49-work-order-preview"
+description = "Enables the prism_h49_work_order_preview command without any pre-configured scope."
+commands.allow = ["prism_h49_work_order_preview"]
+
+[[permission]]
+identifier = "deny-prism-h49-work-order-preview"
+description = "Denies the prism_h49_work_order_preview command without any pre-configured scope."
+commands.deny = ["prism_h49_work_order_preview"]

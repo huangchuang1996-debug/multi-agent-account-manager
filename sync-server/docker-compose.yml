@@ -1,0 +1,49 @@
+services:
+  diehao-sync:
+    # Hardened build: build locally from audited source; do not pull the
+    # author's prebuilt image. (The fork's prebuilt image, if published, is
+    # ghcr.io/huangchuang1996-debug/diehao-sync-server -- verify provenance
+    # and hash before using it instead of this local build.)
+    build: .
+    image: diehao-sync-server:local
+    container_name: diehao-sync-server
+    restart: unless-stopped
+    # Plaintext HTTP only. Default bind is loopback: do NOT expose this port
+    # directly to the internet. For LAN/public access put an HTTPS reverse
+    # proxy (Nginx / Caddy / Cloudflare Tunnel) in front and only then widen
+    # the bind address deliberately.
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      BIND_ADDR: "0.0.0.0:8787"
+      DATA_DIR: "/data"
+      # Registration is OFF by default. First deploy: set
+      # ALLOW_REGISTER=first_only together with a strong INVITE_CODE,
+      # register the admin account immediately, then set ALLOW_REGISTER=false
+      # and restart. Leaving first_only on an exposed server is a race: the
+      # first stranger to register becomes admin and locks registration.
+      ALLOW_REGISTER: "${ALLOW_REGISTER:-false}"
+      INVITE_CODE: "${INVITE_CODE:-}"
+      MAX_SNAPSHOT_BYTES: "${MAX_SNAPSHOT_BYTES:-16777216}"
+      MAX_BLOB_BYTES: "${MAX_BLOB_BYTES:-20971520}"
+      # Behind an HTTPS reverse proxy, set TRUSTED_PROXIES to the
+      # proxy IP/CIDR (or TRUST_PROXY=true when only the proxy can
+      # reach this port) so auth rate limiting keys on the real
+      # client IP from X-Forwarded-For instead of the shared proxy IP.
+      TRUST_PROXY: "${TRUST_PROXY:-false}"
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-}"
+    volumes:
+      - ./data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "1.0"

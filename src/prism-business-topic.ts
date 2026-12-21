@@ -1,0 +1,90 @@
+import { prismEsc as esc } from "./prism-team";
+import { businessDay, isSensitive, label, latest, sameChannel, storeOnly, stores } from "./prism-business-collector";
+import type { Campaign, Ledger, Metric } from "./prism-business-data";
+import type { analyzeSocial, Social } from "./prism-business-social";
+
+type Candidate=ReturnType<typeof analyzeSocial>[number];
+type Get=(key:string)=>string;
+const targets=["询问地址","预约咨询","到店路线点击"];
+const options=(values:string[])=>values.map(v=>`<option>${esc(v)}</option>`).join("");
+export function demandText(r:Social){
+  return r.demand?r.demand.category+" · "+r.demand.summary+" · 评论凭证 "+r.demand.proof:"缺少已核评论依据，需求待核";
+}
+export function topicForm(d:Ledger,r:Social){
+  const kind=r.format==="视频"?"脚本":"图文";
+  const key=[r.platform,r.id,r.captured].join("/");
+  return `<details><summary>转为本机${kind}草稿</summary>
+    <p>先核对原作凭证，再填自家门店的场景、素材和对照。只保存到内容资产，原作授权范围不变。</p>
+    <form data-biz-form="topic:${esc(key)}" autocomplete="off">
+      <label>目标门店<select name="store" required><option value="">请选择</option>${options(stores.concat(d.extraStores??[]))}</select></label>
+      <label>目标人群和场景<input name="audience" maxlength="80" required placeholder="例如周末带孩子聚餐的家庭"></label>
+      <label>自有素材或产品凭证编号<input name="proof" maxlength="60" required></label>
+      <label>到店意向指标<select name="intent">${options(targets)}</select></label>
+      <label>试验版 · ${kind==="脚本"?"前三秒":"图文首屏"}<input name="trial" required maxlength="100" placeholder="准备让顾客先看到什么"></label>
+      <label>对照版 · 只改首屏<input name="control" required maxlength="100" placeholder="如沿用原有门店全景"></label>
+      <label>对照周期<select name="window"><option>3 天</option><option>7 天</option><option>14 天</option></select></label>
+      <label><input type="checkbox" name="confirmed" required>已核对素材来源和使用范围</label>
+      <button class="pr-btn ghost" type="submit">保存${kind}草稿</button>
+    </form>
+  </details>`;
+}
+export function draftFromTopic(d:Ledger,item:Candidate,get:Get,now=Date.now()){
+  const r=item.r;
+  const store=get("store"),intent=get("intent"),period=get("window");
+  const inputs=[get("audience"),get("trial"),get("control")];
+  if(!get("confirmed")||!stores.concat(d.extraStores??[]).includes(store)||!targets.includes(intent)||
+    !["3 天","7 天","14 天"].includes(period)||inputs.some(v=>!v||v.length>100||isSensitive(v)||/[<>\r\n]/.test(v)))
+    throw Error("请补全门店、场景、首屏和来源核对信息");
+  const [audience,trial,control]=inputs;
+  if(trial.normalize("NFKC").trim()===control.normalize("NFKC").trim())throw Error("试验版和对照版需要不同的首屏");
+  const own=label(get("proof"));
+  const kind=r.format==="视频"?"脚本":"图文";
+  const name=store+" · "+r.platform+" · "+r.topic+" #"+r.id;
+  const body=[
+    "选题草稿 · "+store+" · "+r.platform+" · "+audience,
+    "来源 · "+r.origin+" · "+r.proof+" · #"+r.id+" · 采集 "+r.captured+" · 发布 "+r.published,
+    "原作标题摘录 · "+r.title,"首屏观察 · "+(r.opening||"未提供"),"评论需求 · "+demandText(r),
+    "选题依据 · "+item.verdict+" · "+item.detail,
+    "创意假设 · "+item.idea,
+    kind==="脚本"?"前三秒 · "+trial:"图文首屏 · "+trial,
+    (kind==="脚本"?"中段镜头":"正文配图")+" · 用自有素材 "+own+" 回答"+(r.demand?"「"+r.demand.summary+"」":"待核实的顾客问题"),
+    "结尾 · 检查是否交代"+(intent==="预约咨询"?"预约方式":"地址和到店路线"),
+    "对照版 · "+control+"。保留相同正文、素材、发布时间段与流量来源，只改变首屏。",
+    "观察 · 两版各追踪 "+period+"，按每千次有效曝光的"+intent+"次数比较。缺少分母或原始凭证时暂缓判断。",
+    "反例 · 若仅收藏上涨，意向未升，或活动、投放、人群同时变化，不能归因给首屏。意向不代表实际核销。"
+  ].join("\n");
+  const previous=d.assets.filter(a=>a.name===name&&a.kind===kind&&!a.group);
+  if(previous.some(a=>a.body===body))throw Error("相同选题草稿已保存，请到内容资产查看");
+  return {id:crypto.randomUUID(),group:"",kind,name,version:Math.max(0,...previous.map(a=>a.version))+1,body,at:now};
+}
+
+export const intentInputs=`<small class="biz-wide">收藏与评论不能证明到店。可选填同店、同账号、同口径的对照作品，按发布后相同天数比较当日意向。不同活动、时段或投放会影响结果。</small>
+  <label>意向口径<select name="intent"><option value="">暂无意向依据</option>${options(targets)}</select></label>
+  <label>当前作品当日意向次数<input name="intentCount" type="number" min="0" step="1"></label>
+  <label>对照作品编号<input name="controlPost" maxlength="64"></label>
+  <label>对照作品对应日意向次数<input name="controlCount" type="number" min="0" step="1"></label>
+  <label>两版意向报表凭证编号<input name="intentProof" maxlength="60"></label>
+  <label>反例或干扰因素<input name="counter" maxlength="100" placeholder="如对照组有投放，或收藏升但询问少"></label>`;
+
+export function intentEvidence(d:Ledger,p:Campaign,m:Metric|undefined,get:Get){
+  const intent=get("intent"),post=get("controlPost"),counter=get("counter");
+  const counts=[get("intentCount"),get("controlCount")];
+  if(!intent&&!post&&!counts.some(Boolean)&&!get("intentProof")&&!counter)return "";
+  if(!m||!p.receipt||!targets.includes(intent)||!post||post===p.receipt.post||
+      !counts.every(v=>/^(0|[1-9]\d{0,11})$/.test(v))||!counter||isSensitive(counter)||counter.length>100)
+    throw Error("比较意向需原帖日报、不同的对照作品、两组实数、凭证和反例。缺少依据请留空");
+  const proof=label(get("intentProof"));
+  const control=d.plans.find(c=>sameChannel(c,p)&&c.receipt?.post===post);
+  if(!control?.receipt)throw Error("缺少同店、同平台、同账号对照作品的发布回读");
+  const elapsed=Date.parse(m.day)-Date.parse(businessDay(p.receipt.actual));
+  const day=new Date(Date.parse(businessDay(control.receipt.actual))+elapsed).toISOString().slice(0,10);
+  const compare=latest(d.metrics.filter(r=>!storeOnly(r)&&sameChannel(r,p)&&r.post===post&&r.day===day))[0];
+  if(!compare||compare.definition!==m.definition||m.coverage!=="完整"||compare.coverage!=="完整"||
+     !m.views||!compare.views||Date.parse(compare.captured)<control.receipt.actual)
+    throw Error("缺少同口径、发布后相同天数的完整日报或有效曝光为零");
+  const rate=(v:string,n:number)=>(1000*Number(v)/n).toFixed(2);
+  return ["意向人工回录 · "+proof+" · 每千次曝光的"+intent+"次数",
+    "#"+m.post+" "+m.day+" "+counts[0]+"/"+m.views+" = "+rate(counts[0],m.views),
+    "对照 #"+post+" "+day+" "+counts[1]+"/"+compare.views+" = "+rate(counts[1],compare.views)+" · "+compare.source,
+    "反例或干扰 · "+counter+"。仅供观察，无法证明首屏带来实际到店。"].join(" ｜ ");
+}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-hive-lark-list"
+description = "Enables the hive_lark_list command without any pre-configured scope."
+commands.allow = ["hive_lark_list"]
+
+[[permission]]
+identifier = "deny-hive-lark-list"
+description = "Denies the hive_lark_list command without any pre-configured scope."
+commands.deny = ["hive_lark_list"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-prism-advisor-cloud-policy"
+description = "Enables the prism_advisor_cloud_policy command without any pre-configured scope."
+commands.allow = ["prism_advisor_cloud_policy"]
+
+[[permission]]
+identifier = "deny-prism-advisor-cloud-policy"
+description = "Denies the prism_advisor_cloud_policy command without any pre-configured scope."
+commands.deny = ["prism_advisor_cloud_policy"]

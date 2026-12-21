@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-team-set-team-mode"
+description = "Enables the team_set_team_mode command without any pre-configured scope."
+commands.allow = ["team_set_team_mode"]
+
+[[permission]]
+identifier = "deny-team-set-team-mode"
+description = "Denies the team_set_team_mode command without any pre-configured scope."
+commands.deny = ["team_set_team_mode"]

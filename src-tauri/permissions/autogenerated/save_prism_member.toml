@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-prism-member"
+description = "Enables the save_prism_member command without any pre-configured scope."
+commands.allow = ["save_prism_member"]
+
+[[permission]]
+identifier = "deny-save-prism-member"
+description = "Denies the save_prism_member command without any pre-configured scope."
+commands.deny = ["save_prism_member"]

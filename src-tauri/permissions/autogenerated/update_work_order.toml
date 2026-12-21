@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-update-work-order"
+description = "Enables the update_work_order command without any pre-configured scope."
+commands.allow = ["update_work_order"]
+
+[[permission]]
+identifier = "deny-update-work-order"
+description = "Denies the update_work_order command without any pre-configured scope."
+commands.deny = ["update_work_order"]

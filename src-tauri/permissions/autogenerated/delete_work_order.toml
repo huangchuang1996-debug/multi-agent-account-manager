@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-delete-work-order"
+description = "Enables the delete_work_order command without any pre-configured scope."
+commands.allow = ["delete_work_order"]
+
+[[permission]]
+identifier = "deny-delete-work-order"
+description = "Denies the delete_work_order command without any pre-configured scope."
+commands.deny = ["delete_work_order"]

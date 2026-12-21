@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-upsert-approval-grant"
+description = "Enables the upsert_approval_grant command without any pre-configured scope."
+commands.allow = ["upsert_approval_grant"]
+
+[[permission]]
+identifier = "deny-upsert-approval-grant"
+description = "Denies the upsert_approval_grant command without any pre-configured scope."
+commands.deny = ["upsert_approval_grant"]

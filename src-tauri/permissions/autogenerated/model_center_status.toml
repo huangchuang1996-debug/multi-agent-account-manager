@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-model-center-status"
+description = "Enables the model_center_status command without any pre-configured scope."
+commands.allow = ["model_center_status"]
+
+[[permission]]
+identifier = "deny-model-center-status"
+description = "Denies the model_center_status command without any pre-configured scope."
+commands.deny = ["model_center_status"]

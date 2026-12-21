@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-hive-lark-write"
+description = "Enables the hive_lark_write command without any pre-configured scope."
+commands.allow = ["hive_lark_write"]
+
+[[permission]]
+identifier = "deny-hive-lark-write"
+description = "Denies the hive_lark_write command without any pre-configured scope."
+commands.deny = ["hive_lark_write"]

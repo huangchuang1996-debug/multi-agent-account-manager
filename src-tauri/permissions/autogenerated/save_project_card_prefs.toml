@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-project-card-prefs"
+description = "Enables the save_project_card_prefs command without any pre-configured scope."
+commands.allow = ["save_project_card_prefs"]
+
+[[permission]]
+identifier = "deny-save-project-card-prefs"
+description = "Denies the save_project_card_prefs command without any pre-configured scope."
+commands.deny = ["save_project_card_prefs"]

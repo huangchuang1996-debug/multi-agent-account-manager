@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-prism-devices"
+description = "Enables the prism_devices command without any pre-configured scope."
+commands.allow = ["prism_devices"]
+
+[[permission]]
+identifier = "deny-prism-devices"
+description = "Denies the prism_devices command without any pre-configured scope."
+commands.deny = ["prism_devices"]

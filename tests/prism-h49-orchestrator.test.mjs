@@ -1,0 +1,238 @@
+// H49 编排器 v2 隔离测试(0413M P0): 未验证绝不成功/持久化确认后核销/只读 invoke 白名单/正式 buffer。
+import test from "node:test";
+import assert from "node:assert/strict";
+import {build} from "esbuild";
+
+const result=await build({stdin:{contents:'export * from "./src/prism-h49-orchestrator";export * from "./src/prism-knowledge-outbox";',resolveDir:process.cwd()},bundle:true,write:false,platform:"node",format:"esm"});
+const p=await import("data:text/javascript;base64,"+Buffer.from(result.outputFiles[0].contents).toString("base64"));
+const { runH49WorkOrder, makeH49ReceiptKey, makeH49ReadOnlyInvoke,
+        createPendingReplayBuffer, createMemoryPendingReplayStore } = p;
+
+const NOW = Date.parse("2026-12-20T02:00:00Z");
+
+function fictionOrder(over = {}) {
+  return {
+    orderId: "wo-fiction-001",
+    storeId: "store-fiction-a",
+    platform: "douyin-fiction",
+    capability: "review",
+    kind: "review_preview",
+    // 1116M: 缺数据拒绝入库——正例工单须带完整 metrics/locator(虚构测试数据,非生产兜底)
+    payload: {
+      metrics: { reviews: 1 },
+      accountAlias: "fiction-alias-a",
+      businessDay: "2026-12-19",
+      metricVersion: "fiction-mv-1",
+    },
+    ...over,
+  };
+}
+
+function readSide(over = {}) {
+  // 只读侧证据: active takeover + 覆盖工单的 active grant
+  return {
+    "prism_ops_report": {
+      enabled: true,
+      takeovers: [{
+        storeId: "store-fiction-a", platform: "douyin-fiction",
+        capability: "review", executor: "h49-adapter",
+        generation: 3, status: "active",
+      }],
+    },
+    "get_manager_state": {
+      approvalGrants: [{
+        id: "g-fiction-1", workOrderId: "wo-fiction-001",
+        storeId: "store-fiction-a", platform: "douyin-fiction",
+        status: "active", validFromMs: NOW - 60000, expiresAtMs: NOW + 3600000,
+        publishAllowed: false,
+      }],
+    },
+    ...over,
+  };
+}
+
+async function makeDeps(over = {}) {
+  const calls = [];
+  const read = over.read ?? readSide();
+  const buffer = over.buffer ?? await createPendingReplayBuffer({
+    key: "h49-isolated-test-key", store: createMemoryPendingReplayStore(), now: () => NOW,
+  });
+  const hasRunner = Object.prototype.hasOwnProperty.call(over, "previewRunner");
+  return {
+    calls,
+    buffer,
+    invoke: async (cmd, args) => {
+      calls.push(cmd);
+      const v = read[cmd];
+      if (v === undefined) return {};
+      if (v instanceof Error) throw v;
+      return v;
+    },
+    previewRunner: hasRunner ? over.previewRunner
+      : (async () => ({ rc: 0, evidence: { status: "ok", argv: ["--check"] } })),
+    replayBuffer: over.replayBuffer ?? buffer,
+    sealedReceipts: over.sealedReceipts ?? new Set(),
+    knowledge: Object.prototype.hasOwnProperty.call(over, "knowledge") ? over.knowledge
+      : { ingestBusinessFactChecked: async () => ({ status: "confirmed" }) },
+    now: () => NOW,
+    read,
+  };
+}
+
+test("有效链路: 五段全过→queued_for_replay(核销在入队后)", async () => {
+  const d = await makeDeps();
+  const r = await runH49WorkOrder(fictionOrder(), d);
+  assert.equal(r.status, "queued_for_replay");
+  assert.equal(r.stages.takeover.status, "verified");
+  assert.equal(r.stages.approval.status, "verified");
+  assert.equal(r.stages.preview.status, "verified");
+  assert.equal(r.stages.outbox.status, "queued");
+  assert.equal(r.stages.receipt.status, "sealed");
+  // 持久化实证: buffer 里真有记录
+  const pending = await d.buffer.pending();
+  assert.equal(pending.length, 1);
+});
+
+test("失败链: 预览 runner 缺席→blocked 不核销不入队", async () => {
+  const d = await makeDeps({ previewRunner: undefined });
+  const r = await runH49WorkOrder(fictionOrder(), d);
+  assert.equal(r.status, "blocked");
+  assert.equal(r.stages.preview.status, "blocked");
+  assert.equal(r.stages.receipt, undefined);      // 未核销
+  const pending = await d.buffer.pending();
+  assert.equal(pending.length, 0);                // 未入队
+});
+
+test("失败链: rc 非零→blocked 不核销", async () => {
+  const d = await makeDeps({ previewRunner: async () => ({ rc: 3, evidence: { err: "concurrent" } }) });
+  const r = await runH49WorkOrder(fictionOrder(), d);
+  assert.equal(r.status, "blocked");
+  assert.match(String(r.stages.preview.reason), /runner_rc_3/);
+});
+
+test("outbox 失败→blocked 且核销未写(下次重试不被吞)", async () => {
+  const ledger = new Set();
+  const badBuffer = { enqueue: async () => ({ status: "rejected", businessKey: "", reason: "full" }) };
+  const d = await makeDeps({ replayBuffer: badBuffer, sealedReceipts: ledger });
+  const r = await runH49WorkOrder(fictionOrder(), d);
+  assert.equal(r.status, "blocked");
+  assert.equal(ledger.size, 0); // 核销没写——恢复后可重试
+});
+
+test("active 不凭响应放行: 空 takeovers→blocked", async () => {
+  const d = await makeDeps({ read: readSide({ prism_ops_report: { enabled: true, takeovers: [] } }) });
+  const r = await runH49WorkOrder(fictionOrder(), d);
+  assert.equal(r.status, "blocked");
+  assert.match(String(r.stages.takeover.reason), /no_takeover_record/);
+});
+
+test("A 判断不凭 active: submission_unknown→blocked 待查", async () => {
+  const rd = readSide();
+  rd.prism_ops_report.takeovers[0].submissionUnknown = true;
+  const d = await makeDeps({ read: rd });
+  const r = await runH49WorkOrder(fictionOrder(), d);
+  assert.equal(r.status, "blocked");
+  assert.match(String(r.stages.takeover.reason), /submission_unknown/);
+});
+
+test("B 核验: publishAllowed 的 grant 不算覆盖", async () => {
+  const rd = readSide();
+  rd.get_manager_state.approvalGrants[0].publishAllowed = true;
+  const d = await makeDeps({ read: rd });
+  const r = await runH49WorkOrder(fictionOrder(), d);
+  assert.equal(r.status, "blocked");
+  assert.match(String(r.stages.approval.reason), /no_covering/);
+});
+
+test("重启恢复: 核销台账恢复后重复跑=already_sealed 不重复入队", async () => {
+  const ledger = new Set();
+  const d1 = await makeDeps({ sealedReceipts: ledger });
+  const r1 = await runH49WorkOrder(fictionOrder(), d1);
+  assert.equal(r1.stages.receipt.status, "sealed");
+  // 模拟重启: 同 ledger 新 deps
+  const d2 = await makeDeps({ sealedReceipts: ledger });
+  const r2 = await runH49WorkOrder(fictionOrder(), d2);
+  assert.equal(r2.stages.receipt.status, "already_sealed");
+  const pending = await d2.buffer.pending();
+  // 0948M: 核销查重前移——已核销工单重启后连队都不入(防重在 seal 不在 D 幂等)
+  assert.equal(pending.length, 0);
+});
+
+test("只读白名单: 写命令结构不可达", async () => {
+  const invoked = [];
+  const ro = makeH49ReadOnlyInvoke(async (cmd) => { invoked.push(cmd); return {}; });
+  await assert.rejects(() => ro("upsert_approval_grant", {}), /orchestrator_read_only/);
+  await ro("get_manager_state");
+  assert.deepEqual(invoked, ["get_manager_state"]);
+});
+
+// ── 真子进程隔离验证(0613M): spawnSync 独立 PID 共享 seal 文件,非同进程两对象 ──
+test("两独立子进程共用 seal 文件: PID 不同 + already_sealed", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "h49-seal-proc-"));
+  const sealFile = path.join(dir, "sealed.jsonl");
+  const bundlePath = path.join(dir, "orch-bundle.mjs");
+  const childPath = path.join(dir, "child.mjs");
+  await build({
+    stdin: { contents: 'export * from "./src/prism-h49-orchestrator";', resolveDir: process.cwd() },
+    bundle: true, write: true, outfile: bundlePath, platform: "node", format: "esm",
+  });
+  const bundleUrl = pathToFileURL(bundlePath).href;
+  fs.writeFileSync(childPath, `
+const p = await import(${JSON.stringify(bundleUrl)});
+const [mode, sealFile, key] = process.argv.slice(2);
+const ledger = p.createSealedFileLedger(sealFile);
+if (mode === "seal") { ledger.add(key); console.log(JSON.stringify({pid: process.pid, sealed: key})); }
+else if (mode === "check") { console.log(JSON.stringify({pid: process.pid, has: ledger.has(key)})); }
+else if (mode === "crash") { ledger.add(key); console.log(JSON.stringify({pid: process.pid, wrote: key})); process.exit(3); }
+`);
+  const keyA = "wo-fiction-001|gen:3";
+  const keyB = "wo-fiction-002|gen:1"; // 全新键——崩溃写入的证据不得与已有键混淆
+  const logs = [];
+  const run = (mode, key) => {
+    const r = spawnSync(process.execPath, [childPath, mode, sealFile, key], { encoding: "utf8" });
+    logs.push({ mode, key, status: r.status, pid_line: r.stdout.trim(), stderr: r.stderr.slice(0, 300) });
+    return r;
+  };
+  // 子进程 A(独立 PID): 写核销 keyA
+  const a = run("seal", keyA);
+  assert.equal(a.status, 0, `seal 子进程失败: ${a.stderr}`);
+  const pidA = JSON.parse(a.stdout.trim()).pid;
+  // 子进程 B(独立 PID): 读同一文件
+  const b = run("check", keyA);
+  assert.equal(b.status, 0);
+  const outB = JSON.parse(b.stdout.trim());
+  assert.notEqual(outB.pid, pidA, "必须是不同 PID 的独立进程");
+  assert.equal(outB.has, true, "独立进程必须读到 A 的核销记录");
+  // ── 崩溃恢复对照(全新键 keyB): 写前查=absent → 崩溃写 → 写后查=present ──
+  const pre = run("check", keyB);
+  assert.equal(JSON.parse(pre.stdout.trim()).has, false, "写前对照: keyB 必须不存在");
+  const c = run("crash", keyB); // 写 keyB 后 exit(3) 模拟中途退出
+  assert.equal(c.status, 3, "崩溃进程应以非零码退出");
+  const d = run("check", keyB); // 新进程重启后读
+  assert.equal(d.status, 0);
+  const outD = JSON.parse(d.stdout.trim());
+  assert.equal(outD.has, true, "崩溃前写入的 keyB 必须在新进程可读(写后对照)");
+  assert.notEqual(outD.pid, JSON.parse(c.stdout.trim()).pid, "恢复进程必须是新 PID");
+  // 原始日志+文件落盘
+  const rawLines = fs.readFileSync(sealFile, "utf8").trim().split("\n");
+  assert.equal(rawLines.length, 2, "keyA 与 keyB 各一条");
+  if (process.env.H49_SEAL_EVIDENCE_DIR) {
+    const outDir = process.env.H49_SEAL_EVIDENCE_DIR;
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(path.join(outDir, "h49-seal-process-log.json"),
+      JSON.stringify({ sealFile, keyA, keyB, logs, rawLines }, null, 2));
+  }
+});
+
+test("编排层调用记录无模型命令(TS层真实自记,非全链路证明)", async () => {
+  const d = await makeDeps();
+  const r = await runH49WorkOrder(fictionOrder(), d);
+  const modelCmds = r.invokeLog.filter(c => /model|infer|generate|chat|complet/i.test(c));
+  assert.equal(modelCmds.length, 0);
+  assert.ok(r.invokeLog.includes("prism_ops_report"));
+});

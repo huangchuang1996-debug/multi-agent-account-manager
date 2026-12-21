@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sync-prism-projects"
+description = "Enables the sync_prism_projects command without any pre-configured scope."
+commands.allow = ["sync_prism_projects"]
+
+[[permission]]
+identifier = "deny-sync-prism-projects"
+description = "Denies the sync_prism_projects command without any pre-configured scope."
+commands.deny = ["sync_prism_projects"]

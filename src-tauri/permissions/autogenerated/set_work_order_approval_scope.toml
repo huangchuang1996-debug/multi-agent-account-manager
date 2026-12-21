@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-work-order-approval-scope"
+description = "Enables the set_work_order_approval_scope command without any pre-configured scope."
+commands.allow = ["set_work_order_approval_scope"]
+
+[[permission]]
+identifier = "deny-set-work-order-approval-scope"
+description = "Denies the set_work_order_approval_scope command without any pre-configured scope."
+commands.deny = ["set_work_order_approval_scope"]

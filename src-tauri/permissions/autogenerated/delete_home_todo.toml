@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-delete-home-todo"
+description = "Enables the delete_home_todo command without any pre-configured scope."
+commands.allow = ["delete_home_todo"]
+
+[[permission]]
+identifier = "deny-delete-home-todo"
+description = "Denies the delete_home_todo command without any pre-configured scope."
+commands.deny = ["delete_home_todo"]

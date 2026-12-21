@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-model-center-ask"
+description = "Enables the model_center_ask command without any pre-configured scope."
+commands.allow = ["model_center_ask"]
+
+[[permission]]
+identifier = "deny-model-center-ask"
+description = "Denies the model_center_ask command without any pre-configured scope."
+commands.deny = ["model_center_ask"]

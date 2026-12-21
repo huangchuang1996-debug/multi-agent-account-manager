@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-revoke-approval-grant"
+description = "Enables the revoke_approval_grant command without any pre-configured scope."
+commands.allow = ["revoke_approval_grant"]
+
+[[permission]]
+identifier = "deny-revoke-approval-grant"
+description = "Denies the revoke_approval_grant command without any pre-configured scope."
+commands.deny = ["revoke_approval_grant"]
