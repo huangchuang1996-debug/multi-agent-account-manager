@@ -2475,6 +2475,17 @@ pub struct DecisionLabPeer {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DecisionScopeBinding {
+  pub target: String,
+  pub actions: Vec<String>,
+  pub created_at_ms: u64,
+  pub expires_at_ms: u64,
+  pub revoked_at_ms: u64,
+  pub revoke_reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DecisionCycle {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub lab_peer: Option<DecisionLabPeer>,
@@ -2496,6 +2507,10 @@ pub struct DecisionCycle {
   pub due_ms: u64,
   pub updated_ms: u64,
   pub grant_ms: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub decision_scope: Option<DecisionScopeBinding>,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub grant_rule_id: String,
   pub automatic: bool,
 }
 

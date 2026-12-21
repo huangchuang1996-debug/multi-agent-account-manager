@@ -132,6 +132,16 @@ fn has_any(text: &str, terms: &[&str]) -> bool {
     terms.iter().any(|term| text.contains(term))
 }
 
+fn ascii_word(text: &str, needle: &str) -> bool {
+    text.match_indices(needle).any(|(start, _)| {
+        let end = start + needle.len();
+        let before = text[..start].chars().next_back();
+        let after = text[end..].chars().next();
+        before.is_none_or(|c| !c.is_ascii_alphanumeric())
+            && after.is_none_or(|c| !c.is_ascii_alphanumeric())
+    })
+}
+
 fn is_negative_option(opt: &DirectApprovalOption) -> bool {
     let raw = format!("{} {}", opt.label, opt.decision);
     let low = raw.to_ascii_lowercase();
@@ -208,7 +218,8 @@ pub fn is_high_risk_approval_request(request: &DirectApprovalRequest) -> bool {
     let cjk_terms = [
         "删除", "移除", "注销", "清空", "退出登录", "退出账户", "确认退出", "支付",
         "付款", "购买", "订阅", "充值", "转账", "密码", "更改邮箱", "停用", "封禁",
-        "银行卡", "信用卡",
+        "银行卡", "信用卡", "上传", "费用", "收费", "资费", "验证码", "身份核验",
+        "切店", "选店", "切换门店", "更换门店", "改店",
     ];
     if cjk_terms.iter().any(|term| combined.contains(term)) {
         return true;
@@ -218,10 +229,26 @@ pub fn is_high_risk_approval_request(request: &DirectApprovalRequest) -> bool {
         "delete", "remove", "logout", "log out", "sign out", "payment", "purchase",
         "billing", "checkout", "subscribe", "charge", "transfer", "password", "deactivate",
         "reset account", "cardfill", "card_fill", "credit card", "credential", "oauth_revoke",
-        "account_delete", "rm -rf", "format_disk",
+        "account_delete", "rm -rf", "format_disk", "upload", "switch store", "select store",
+        "change store",
     ]
     .iter()
     .any(|term| lower.contains(term))
+        || {
+            let machine = [
+                request.approval_type.as_deref().unwrap_or(""),
+                request.tool_name.as_deref().unwrap_or(""),
+                request.action_type.as_deref().unwrap_or(""),
+            ]
+            .join(" ")
+            .to_ascii_lowercase();
+            ["upload", "attach", "attachment", "select_store", "switch_store", "change_store", "store_switch"]
+                .iter()
+                .any(|term| machine.contains(term))
+                || ["fee", "fees", "cost"]
+                    .iter()
+                    .any(|term| ascii_word(&lower, term) || ascii_word(&machine, term))
+        }
 }
 
 /// Pick only a one-shot positive decision. Session/device/forever options are
@@ -1536,6 +1563,34 @@ mod tests {
             matches!(verdict, ApprovalVerdict::NeedsSupplement { ref missing, .. } if missing.iter().any(|m| m.contains("单次"))),
             "{verdict:?}"
         );
+    }
+
+    #[test]
+    fn b05_store_upload_fees_publish_and_identity_need_owner() {
+        for (id, action, summary) in [
+            ("b05-upload", "upload_file", "上传附件"),
+            ("b05-store", "select_store", "切换门店"),
+            ("b05-fee", "export_file", "继续前请确认费用"),
+            ("b05-publish", "publish_post", "发布抖音视频"),
+            ("b05-identity", "scan_login", "请扫码完成身份核验"),
+        ] {
+            let req = request(id, action, summary);
+            let verdict = evaluate_scoped_approval(&[grant()], &[], &context(), &req, NOW);
+            assert!(
+                matches!(verdict, ApprovalVerdict::NeedsHuman { .. }),
+                "{summary} 必须停下转本人，得到 {verdict:?}"
+            );
+        }
+
+        let mut read_req = request("b05-read", "read_page", "读取门店页面");
+        read_req.tool_name = Some("web".into());
+        read_req.display_hint = Some("tool_consent | web | read_page".into());
+        let mut read_grant = grant();
+        read_grant.actions = vec![ACTION_READ.into()];
+        assert!(matches!(
+            evaluate_scoped_approval(&[read_grant], &[], &context(), &read_req, NOW),
+            ApprovalVerdict::AutoAllowOnce { .. }
+        ));
     }
 
     #[test]

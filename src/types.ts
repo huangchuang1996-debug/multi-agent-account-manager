@@ -1117,6 +1117,14 @@ export interface DecisionPlan {
   hours: number;
   analysisOnly: boolean;
 }
+export interface DecisionScopeBinding {
+  target: string;
+  actions: string[];
+  createdAtMs: number;
+  expiresAtMs: number;
+  revokedAtMs: number;
+  revokeReason: string;
+}
 export interface DecisionCycle {
   labPeer?: {key:AccountKey; label:string; replyId:string};
   events?: {atMs:number; action:string; replyId:string; phase:DecisionCycle["phase"]; problem:string}[];
@@ -1135,6 +1143,8 @@ export interface DecisionCycle {
   dueMs: number;
   updatedMs: number;
   grantMs: number;
+  decisionScope?: DecisionScopeBinding;
+  grantRuleId?: string;
   automatic: boolean;
 }
 export interface DecisionRecord {
