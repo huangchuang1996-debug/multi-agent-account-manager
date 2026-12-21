@@ -377,7 +377,7 @@
       "[回答视角偏好]\n请重点从「审计」视角进行分析与解答。\n\n{}",
       crate::context_guard::BOUNDARY
     );
-    let plan = super::group_execution::plan_group_plain_system_section(&system, false, true);
+    let plan = super::group_execution::plan_group_plain_system_section(&system);
     let preamble = match plan {
       super::group_execution::GroupPlainSystemPlan::Preserve(preamble) => preamble,
       other => panic!("必要角色上下文必须保留，实际为 {other:?}"),
@@ -400,50 +400,103 @@
   }
 
   #[test]
-  fn group_plain_wire_scopes_desktop_capability_and_rejects_missing_capability() {
-    assert!(!super::group_execution::group_user_text_requests_desktop_control("今天谁值班"));
-    assert!(super::group_execution::group_user_text_requests_desktop_control("请用云02电脑截图当前屏幕"));
-    assert!(super::group_execution::group_user_text_requests_desktop_control("请打开 Mac 桌面"));
+  fn group_desktop_route_seat_vm_designated_device_and_unrelated_negative_instruction() {
+    let remote_hosts = vec![
+      (
+        "dev-mac-02".to_string(),
+        "五店机".to_string(),
+        "macOS".to_string(),
+      ),
+      (
+        "dev-win-01".to_string(),
+        "客服 Windows".to_string(),
+        "Windows".to_string(),
+      ),
+    ];
 
-    let desktop = "[电脑控制协议]\n当前可操控的在线电脑设备：\n- 本机（macOS）";
-    let system = format!("{desktop}\n\n{}", crate::context_guard::BOUNDARY);
-    let normal_plan = super::group_execution::plan_group_plain_system_section(&system, false, true);
     assert_eq!(
-      normal_plan,
-      super::group_execution::GroupPlainSystemPlan::UserOnly,
-      "普通聊天不得因为设备在线而夹带桌面协议"
+      super::group_chat::classify_group_desktop_route_intent("用本席 VM 查云 02", &remote_hosts),
+      super::group_chat::GroupDesktopRouteIntent::OwnVm,
+      "本席 VM 是成员自己的座机环境，不应路由到宿主机桌面协议"
+    );
+    assert_eq!(
+      super::group_chat::classify_group_desktop_route_intent("各自 VM 查云 02", &remote_hosts),
+      super::group_chat::GroupDesktopRouteIntent::OwnVm,
+      "各自 VM 也不应被宿主机桌面协议接管"
+    );
+    assert_eq!(
+      super::group_chat::classify_group_desktop_route_intent(
+        "用五店机查云 02；不要复述背景",
+        &remote_hosts
+      ),
+      super::group_chat::GroupDesktopRouteIntent::SpecifiedDevice,
+      "无关否定指令不得取消 group_chat 已识别的指定设备路由"
+    );
+    assert_eq!(
+      super::group_chat::classify_group_desktop_route_intent("今天谁值班", &remote_hosts),
+      super::group_chat::GroupDesktopRouteIntent::Discussion,
+      "普通聊天不得进入桌面路由"
     );
 
-    let missing_plan = super::group_execution::plan_group_plain_system_section(
-      crate::context_guard::BOUNDARY,
-      true,
-      true,
-    );
-    let missing_error = match missing_plan {
-      super::group_execution::GroupPlainSystemPlan::Unsupported(error) => error,
-      other => panic!("明确设备操作缺少 scoped 能力时必须 unsupported，实际为 {other:?}"),
-    };
-    assert!(missing_error.contains("本轮明确请求电脑/设备操作"));
-    assert!(missing_error.contains("已停止发送"));
-
-    let scoped_plan = super::group_execution::plan_group_plain_system_section(&system, true, true);
+    let desktop = "[电脑控制协议]\n当前可操控的在线电脑设备：\n- 五店机（macOS）";
+    let system = format!("{desktop}\n\n{}", crate::context_guard::BOUNDARY);
+    let scoped_plan = super::group_execution::plan_group_plain_system_section(&system);
     let preamble = match scoped_plan {
       super::group_execution::GroupPlainSystemPlan::Preserve(preamble) => preamble,
-      other => panic!("明确设备操作必须保留 scoped 能力，实际为 {other:?}"),
+      other => panic!("group_chat 已门控的桌面能力必须保留，实际为 {other:?}"),
     };
     assert!(preamble.contains("[电脑控制协议]"));
+    assert!(preamble.contains("五店机"));
     assert!(preamble.contains("不代表用户追加授权"));
     assert!(!preamble.contains(crate::context_guard::BOUNDARY));
 
     let wire = super::group_execution::compose_group_plain_wire_prompt(
       &super::group_execution::GroupPlainSystemPlan::Preserve(preamble),
-      "请用云02电脑截图当前屏幕",
+      "用五店机查云 02；不要复述背景",
       &[],
     )
     .unwrap();
     let protocol_pos = wire.find("[电脑控制协议]").unwrap();
-    let user_pos = wire.find("请用云02电脑截图当前屏幕").unwrap();
+    let user_pos = wire.find("用五店机查云 02；不要复述背景").unwrap();
     assert!(protocol_pos < user_pos);
+    assert!(wire.contains("不要复述背景"), "无关否定指令本身必须作为用户要求保留");
+  }
+
+  #[test]
+  fn group_plain_wire_rejects_unavailable_specified_device_without_silent_send() {
+    let system = format!(
+      "{}\n\n{}",
+      super::group_chat::GROUP_DESKTOP_UNAVAILABLE_SECTION,
+      crate::context_guard::BOUNDARY
+    );
+    let missing_plan = super::group_execution::plan_group_plain_system_section(&system);
+    let missing_error = match missing_plan {
+      super::group_execution::GroupPlainSystemPlan::Unsupported(error) => error,
+      other => panic!("指定设备缺少 scoped 能力时必须 unsupported，实际为 {other:?}"),
+    };
+    assert!(missing_error.contains("本轮明确请求电脑/设备操作"));
+    assert!(missing_error.contains("已停止发送"));
+
+    let clarification_system = format!(
+      "{}\n\n{}",
+      super::group_chat::GROUP_DESKTOP_CLARIFICATION_SECTION,
+      crate::context_guard::BOUNDARY
+    );
+    let clarification_plan = super::group_execution::plan_group_plain_system_section(&clarification_system);
+    match clarification_plan {
+      super::group_execution::GroupPlainSystemPlan::Preserve(preamble) => {
+        assert!(preamble.contains("[电脑目标待澄清]"));
+        assert!(!preamble.contains("[电脑控制协议]"));
+      }
+      other => panic!("目标不明提示必须保留给成员，实际为 {other:?}"),
+    }
+
+    let empty_plan = super::group_execution::plan_group_plain_system_section(crate::context_guard::BOUNDARY);
+    assert_eq!(
+      empty_plan,
+      super::group_execution::GroupPlainSystemPlan::UserOnly,
+      "普通聊天或本席 VM 未注入桌面协议时应保持用户原文通道"
+    );
   }
 
   #[cfg(desktop)]

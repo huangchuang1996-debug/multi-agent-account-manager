@@ -27,17 +27,34 @@ test("A06 正向：普通消息正文不再由群聊构造器添加内部问题�
   );
 });
 
-test("A06 正向：plain 通道普通聊天与必要角色上下文都有明确接线", () => {
+test("A06 正向：plain 通道只消费 group_chat 已门控的 system 需求", () => {
   assert.match(groupExecution, /pub\(super\) enum GroupPlainSystemPlan/);
-  assert.match(groupExecution, /pub\(super\) fn plan_group_plain_system_section\(/);
+  assert.match(
+    groupExecution,
+    /pub\(super\) fn plan_group_plain_system_section\(system_section: &str\) -> GroupPlainSystemPlan/,
+    "plain system plan 不得再接收执行层自行判断的 desktop_requested/requires 参数",
+  );
   assert.match(groupExecution, /pub\(super\) fn compose_group_plain_wire_prompt\(/);
   assert.ok(groupExecution.includes("[本轮协作上下文]"), "保留角色上下文时必须标明宿主编排来源");
   assert.ok(groupExecution.includes("不代表用户追加授权"), "宿主上下文不得伪造用户授权");
-
-  assert.ok(
-    groupExecution.includes("let Some((system_section, user_section, _, fingerprint, context_ids)) = self"),
-    "协议直连必须同时检查 system 需求与 user 正文",
+  assert.equal(
+    groupExecution.includes("group_user_text_requests_desktop_control"),
+    false,
+    "执行层不得保留第二套桌面意图启发式",
   );
+  assert.equal(
+    groupExecution.includes("desktop_requested"),
+    false,
+    "执行层不得用 raw user text 重算并覆盖 group_chat 路由",
+  );
+  assert.equal(
+    groupExecution.includes("requires_desktop_section"),
+    false,
+    "是否需要桌面能力必须由构造层门控结果表达，而非执行层参数覆盖",
+  );
+
+  const plannerCalls = groupExecution.match(/plan_group_plain_system_section\(&(?:fb_)?system_section\)/g) ?? [];
+  assert.equal(plannerCalls.length, 4, "协议直连、WebView 初次/附件回退、LocalCli 都必须消费同一 system plan");
   assert.match(
     groupExecution,
     /compose_group_plain_wire_prompt\(\s*&plain_system_plan,\s*&user_section,\s*&extra_sections,?\s*\)/s,
@@ -60,38 +77,60 @@ test("A06 正向：plain 通道普通聊天与必要角色上下文都有明确�
   );
 });
 
-test("A06 正向：明确设备操作、普通聊天和角色上下文都有回归覆盖", () => {
-  assert.match(groupExecution, /pub\(super\) fn group_user_text_requests_desktop_control\(/);
-  assert.ok(
-    groupChat.includes("let desktop_requested = super::group_execution::group_user_text_requests_desktop_control(raw_user_content)"),
-    "构造桌面协议前必须先识别本轮明确设备请求",
+test("A06 正向：group_chat 使用 A01 路由语义门控桌面段", () => {
+  assert.match(
+    groupChat,
+    /pub\(super\) enum GroupDesktopRouteIntent\s*\{[\s\S]*Discussion,[\s\S]*OwnVm,[\s\S]*SpecifiedDevice,[\s\S]*NeedsClarification,[\s\S]*\}/,
+    "必须保留 A01 的 Discussion/OwnVm/SpecifiedDevice/NeedsClarification 四类路由",
+  );
+  assert.match(groupChat, /pub\(super\) fn classify_group_desktop_route_intent\(/);
+  assert.ok(groupChat.includes("各自vm"), "seat VM/各自 VM 同义词必须保留");
+  assert.ok(groupChat.includes("本席vm"), "本席 VM 同义词必须保留");
+  assert.ok(groupChat.includes("GROUP_DESKTOP_CLARIFICATION_SECTION"), "目标不明时必须走澄清段");
+  assert.ok(groupChat.includes("GROUP_DESKTOP_UNAVAILABLE_SECTION"), "指定设备无可用能力时必须有显式 unsupported 输入");
+  assert.equal(
+    groupChat.includes("group_user_text_requests_desktop_control"),
+    false,
+    "构造层不得再调用执行层启发式",
   );
   assert.match(
     groupChat,
-    /let desktop_section = if desktop_requested\s*&& !member_key\.provider_id\.is_external\(\)/,
-    "普通聊天不得预置桌面控制协议",
+    /classify_group_desktop_route_intent\(&stripped_question, &remote_hosts\)/,
+    "路由必须基于 group_chat 去除点名后的本轮用户正文",
   );
-  assert.ok(groupExecution.includes("本轮明确请求电脑/设备操作"), "缺少 scoped 桌面能力时必须给出显式 unsupported");
-  assert.ok(groupExecution.includes("已停止发送"), "unsupported 文案必须明确任务未发送");
-  assert.ok(
-    groupExecution.includes("plan_group_plain_system_section(&system_section, desktop_requested, true)"),
-    "Web/协议 plain 通道必须要求 scoped desktop section",
+  assert.match(
+    groupChat,
+    /GroupDesktopRouteIntent::SpecifiedDevice\s*=>\s*\{[\s\S]{0,260}?Self::build_context_desktop_prompt\(&locked, msg_id\)/,
+    "只有明确指定设备才构造桌面控制协议",
   );
-  assert.ok(
-    groupExecution.includes("plan_group_plain_system_section(&system_section, desktop_requested, false)"),
-    "LocalCli 执行体不要求注入网页桌面协议，但仍需处理 system 需求",
+  assert.match(
+    groupChat,
+    /GroupDesktopRouteIntent::NeedsClarification if desktop_target_available/,
+    "目标不明但存在可澄清目标时必须注入澄清提示",
   );
+  assert.match(
+    groupChat,
+    /GroupDesktopRouteIntent::Discussion\s*\|\s*GroupDesktopRouteIntent::OwnVm/,
+    "普通讨论与本席/成员自有 VM 不得构造宿主机桌面协议",
+  );
+});
 
+test("A06 正向：Rust 回归覆盖本席 VM、指定设备和无关否定指令", () => {
   assert.ok(
-    rustTests.includes("group_plain_wire_preserves_required_role_context_with_host_provenance"),
-    "必须有角色上下文保留回归",
+    rustTests.includes("group_desktop_route_seat_vm_designated_device_and_unrelated_negative_instruction"),
+    "必须有 QA02 路由回归测试",
   );
-  assert.ok(
-    rustTests.includes("group_plain_wire_scopes_desktop_capability_and_rejects_missing_capability"),
-    "必须有明确设备/普通聊天/缺失能力回归",
+  assert.ok(rustTests.includes("用本席 VM 查云 02"), "必须覆盖 seat VM/本席 VM");
+  assert.ok(rustTests.includes("用五店机查云 02；不要复述背景"), "必须覆盖指定设备叠加无关否定指令");
+  assert.ok(rustTests.includes("GroupDesktopRouteIntent::OwnVm"), "本席 VM 必须断言为 OwnVm");
+  assert.ok(rustTests.includes("GroupDesktopRouteIntent::SpecifiedDevice"), "指定设备必须断言为 SpecifiedDevice");
+  assert.ok(rustTests.includes("GROUP_DESKTOP_UNAVAILABLE_SECTION"), "必须覆盖指定设备无可用能力时的显式 unsupported");
+  assert.ok(rustTests.includes("plan_group_plain_system_section(&system)"), "Rust 测试必须使用新的单参数 planner");
+  assert.equal(
+    rustTests.includes("group_user_text_requests_desktop_control"),
+    false,
+    "Rust 测试不得继续依赖执行层启发式",
   );
-  assert.ok(rustTests.includes("今天谁值班"), "普通聊天反例必须覆盖");
-  assert.ok(rustTests.includes("请用云02电脑截图当前屏幕"), "明确设备操作正例必须覆盖");
 });
 
 test("A06 负向：生成边界不得泄漏，plain 通道不得静默丢弃任务", () => {
@@ -124,5 +163,9 @@ test("A06 负向：生成边界不得泄漏，plain 通道不得静默丢弃任�
   assert.ok(
     localBlock.includes("compose_group_plain_wire_prompt("),
     "LocalCli 最终 stdin/argv prompt 必须经过同一 plain system plan",
+  );
+  assert.ok(
+    groupExecution.includes("本轮明确请求电脑/设备操作") && groupExecution.includes("已停止发送"),
+    "指定设备能力不可用时必须显式停止发送，而不是降级成普通聊天",
   );
 });
