@@ -184,6 +184,11 @@ fn direct_desktop_text_intent(raw: &str, hosts: &[(String, String, String)]) -> 
   if text.is_empty() {
     return false;
   }
+  let vm_delegation = any_direct_desktop_term(&text, &["vm", "虚拟机", "云机"])
+    && any_direct_desktop_term(&text, &["各自", "成员", "大家", "分别", "各个"]);
+  if vm_delegation {
+    return false;
+  }
   if any_direct_desktop_term(&text, &[
     "怎么", "如何", "什么是", "为什么", "教程", "教我", "介绍", "解释", "讲讲", "说说",
     "科普", "原理", "区别", "哪个好", "哪个更",
@@ -193,12 +198,12 @@ fn direct_desktop_text_intent(raw: &str, hosts: &[(String, String, String)]) -> 
   if any_direct_desktop_term(&text, &[
     "电脑控制", "控制电脑", "操作电脑", "电脑操控", "操控电脑", "远程控制", "控制远程电脑",
     "操作远程电脑", "远程桌面控制", "桌面控制", "控制桌面", "操作桌面", "操作本机", "控制本机",
-    "本机操作", "操作主机", "控制主机", "操作虚拟机", "控制虚拟机", "操作云机", "控制云机",
+    "本机操作", "操作主机", "控制主机",
   ]) {
     return true;
   }
   let device = any_direct_desktop_term(&text, &[
-    "电脑", "计算机", "本机", "桌面", "屏幕", "主机", "虚拟机", "vm", "云机", "云电脑",
+    "电脑", "计算机", "本机", "桌面", "屏幕", "主机",
     "mac", "macbook", "macos", "windows", "win", "linux", "设备",
   ]);
   let action = any_direct_desktop_term(&text, &[
@@ -5648,8 +5653,8 @@ mod direct_desktop_decision_tests {
   }
 
   #[test]
-  fn vm_or_named_host_request_includes_tools() {
-    for text in ["各自 VM 查云 02", "请在云 02 上截图", "把这张图发到微信"] {
+  fn named_host_or_gui_request_includes_tools() {
+    for text in ["请在云 02 上截图", "把这张图发到微信"] {
       let decision = direct_desktop_turn_decision(text, &hosts(), false);
       assert!(decision.include_tools, "{text}");
       assert!(decision.reset_session, "{text}");
@@ -5661,6 +5666,7 @@ mod direct_desktop_decision_tests {
     for text in [
       "今天谁值班",
       "给我讲个笑话",
+      "各自 VM 查云 02",
       "帮我写一篇微信软文",
       "怎么在电脑上截图",
       "Mac 和 Windows 哪个更适合办公",
