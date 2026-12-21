@@ -3107,6 +3107,25 @@
       SessionManager::resolve_quoted_task_root(&group, current),
       Some("u1".to_string())
     );
+
+    let mut a2_continuation = a09_assistant_message(
+      "a2-continuation",
+      &worker,
+      "续作答复",
+      Some("u2"),
+      GroupReplyStatus::Done,
+    );
+    a2_continuation.created_at_ms = 105;
+    let mut u4 = a09_user_message("u4", "继续", vec![worker.clone()]);
+    u4.created_at_ms = 106;
+    u4.reply_to_id = Some("a2-continuation".to_string());
+    group.messages.push(a2_continuation);
+    group.messages.push(u4);
+    let current = group.messages.iter().find(|m| m.id == "u4").unwrap();
+    assert_eq!(
+      SessionManager::resolve_quoted_task_root(&group, current),
+      Some("u1".to_string())
+    );
   }
 
   #[test]
