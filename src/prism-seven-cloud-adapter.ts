@@ -67,11 +67,14 @@ export type AppEgressProbe = {
 };
 
 export type ManagementExecutor = {
+  kind?: "live-client" | "simulation";
+  verifyArtifact?(version: string): Promise<{ok: boolean; sha256?: string; reason?: string}>;
   backup(hostId: SevenCloudId): Promise<VmSnapshot>;
   apply(hostId: SevenCloudId, version: string, appId: string): Promise<void>;
   probeVersion(hostId: SevenCloudId): Promise<VersionProbe>;
   probeAppEgress(hostId: SevenCloudId): Promise<AppEgressProbe>;
   restore(snapshot: VmSnapshot): Promise<void>;
+  close?(): void;
 };
 
 export interface SevenCloudTransport {
@@ -340,6 +343,9 @@ export function createLiveTransport(input: {
   const executor = input.executor;
   if (!executor) {
     throw new Error("live 传输必须接入已批准管理通道执行器，禁止直连回落");
+  }
+  if (executor.kind === "simulation") {
+    throw new Error("模拟管理进程只能用于 simulation-only，live 模式拒绝");
   }
   return wrapExecutor("live", executor);
 }

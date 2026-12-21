@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Seven-cloud operator adapter. Default dry-run. Apply requires operator approval.
-// Live mode uses the approved management channel and never falls back to direct.
+// Seven-cloud operator adapter. Default dry-run. Live fails closed without a real management interface.
+// File fixtures and --simulate are simulation-only and cannot pass live.
+import {createHash} from "node:crypto";
 import {mkdirSync, readFileSync, writeFileSync} from "node:fs";
 import {dirname, resolve} from "node:path";
 import {fileURLToPath} from "node:url";
@@ -9,6 +10,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const action = valueOf("--action") ?? "precheck";
 const apply = process.argv.includes("--apply");
 const live = process.argv.includes("--live");
+const simulate = process.argv.includes("--simulate");
 const offline = process.argv.includes("--offline") || !live;
 const dryRun = !apply;
 const now = Number(valueOf("--now") ?? Date.now());
@@ -46,7 +48,7 @@ function loadApproval() {
 }
 
 function print(payload) {
-  console.log(JSON.stringify({dryRun, live, offline, action, ...payload}, null, 2));
+  console.log(JSON.stringify({dryRun, live, offline, simulate, action, ...payload}, null, 2));
 }
 
 function persistBackup(path, manifest) {
@@ -68,6 +70,7 @@ if (action === "precheck") {
     reasons: validated.reasons,
     placeholderRejected: adapter.isPlaceholderConfig(config),
     dryRunDefault: true,
+    missingManagementDependency: mgmt.MISSING_MANAGEMENT_DEPENDENCY,
   });
   process.exit(validated.ok ? 0 : 1);
 }
@@ -79,34 +82,82 @@ if (!validated.ok) {
 
 const approval = loadApproval();
 const managementRoot = valueOf("--management-root");
-const backupOut = valueOf("--backup-out") ?? (managementRoot ? resolve(managementRoot, "backups.json") : undefined);
-const needsManagementIo = live
-  ? (!dryRun || action === "health" || action === "rollback")
-  : Boolean(managementRoot) && (!dryRun || action === "health" || (action === "rollback" && !dryRun));
+const managementConfigPath = valueOf("--management-config");
+const backupOut = valueOf("--backup-out");
+const artifactPath = valueOf("--artifact");
+const needsLiveIo = live && (!dryRun || action === "health" || action === "rollback");
+const needsSimulateIo = simulate && (!dryRun || action === "health" || action === "rollback");
+
+let simulationClient;
 
 async function resolveTransport() {
-  if (needsManagementIo) {
+  if (live && (managementRoot || simulate || isFixtureArg())) {
+    throw new Error("live 模式拒绝文件夹具和模拟进程，仅允许真实管理配置；当前为 simulation-only 材料");
+  }
+  if (needsLiveIo) {
     if (!approval) throw new Error("缺少操作员批准");
-    if (!managementRoot) throw new Error("必须提供已批准管理通道 --management-root，禁止直连回落");
-    const purpose = action === "rollback" ? "seven-cloud-rollback" : "seven-cloud-deploy";
-    const executor = mgmt.createApprovedManagementExecutor({
-      root: managementRoot,
-      config: validated.config,
+    if (!managementConfigPath) {
+      throw new Error(`${mgmt.MISSING_MANAGEMENT_DEPENDENCY}。缺少真实管理配置，live 失败关闭，禁止直连回落`);
+    }
+    const liveConfig = loadJson(managementConfigPath);
+    const executor = mgmt.createLiveManagementClient({
+      liveConfig,
       approval,
-      purpose,
+      purpose: action === "rollback" ? "seven-cloud-rollback" : "seven-cloud-deploy",
       now,
     });
-    return adapter.createLiveTransport({approval, config: validated.config, executor, now, purpose});
+    return adapter.createLiveTransport({
+      approval,
+      config: validated.config,
+      executor,
+      now,
+      purpose: action === "rollback" ? "seven-cloud-rollback" : "seven-cloud-deploy",
+    });
+  }
+  if (needsSimulateIo) {
+    if (!approval) throw new Error("缺少操作员批准");
+    if (!artifactPath) throw new Error("simulation-only 需要 --artifact");
+    const sha256 = createHash("sha256").update(readFileSync(artifactPath)).digest("hex");
+    simulationClient = mgmt.createSimulationManagementClient({
+      agentScript: resolve(here, "prism-seven-cloud-sim-agent.mjs"),
+      artifact: {path: artifactPath, sha256},
+      config: validated.config,
+      approval,
+      purpose: action === "rollback" ? "seven-cloud-rollback" : "seven-cloud-deploy",
+      now,
+    });
+    return {
+      kind: "offline",
+      backup: hostId => simulationClient.backup(hostId),
+      apply: (hostId, version, appId) => simulationClient.apply(hostId, version, appId),
+      probeVersion: hostId => simulationClient.probeVersion(hostId),
+      probeAppEgress: hostId => simulationClient.probeAppEgress(hostId),
+      restore: snapshot => simulationClient.restore(snapshot),
+    };
   }
   return adapter.createOfflineTransport();
+}
+
+function isFixtureArg() {
+  return Boolean(managementRoot) || Boolean(valueOf("--hosts-json"));
 }
 
 let transport;
 try {
   transport = await resolveTransport();
 } catch (error) {
-  print({ok: false, reasons: [error instanceof Error ? error.message : String(error)]});
+  print({
+    ok: false,
+    simulationOnly: Boolean(simulate || managementRoot),
+    label: live ? "live-fail-closed" : "simulation-only",
+    reasons: [error instanceof Error ? error.message : String(error)],
+  });
   process.exit(1);
+}
+
+function finish(code) {
+  simulationClient?.close();
+  process.exit(code);
 }
 
 if (action === "health") {
@@ -119,18 +170,23 @@ if (action === "health") {
         app: await transport.probeAppEgress(hostId),
       });
     }
-    const synthetic = !needsManagementIo;
+    const synthetic = !needsLiveIo;
     const report = adapter.evaluateHealthProbes(validated.config, probes, synthetic);
-    print(report);
-    process.exit(report.ok ? 0 : 1);
+    print({
+      ...report,
+      simulationOnly: !needsLiveIo,
+      label: needsLiveIo ? "management-channel" : (simulate ? "simulation-only" : "offline-synthetic"),
+    });
+    finish(report.ok ? 0 : 1);
   } catch (error) {
     print({
       ok: false,
-      synthetic: !needsManagementIo,
-      label: !needsManagementIo ? "offline-synthetic" : "management-channel",
+      synthetic: true,
+      simulationOnly: true,
+      label: simulate ? "simulation-only" : "offline-synthetic",
       reasons: [error instanceof Error ? error.message : String(error)],
     });
-    process.exit(1);
+    finish(1);
   }
 }
 
@@ -143,24 +199,29 @@ if (action === "deploy") {
     now,
     persistBackup: !dryRun && backupOut ? manifest => persistBackup(backupOut, manifest) : undefined,
   });
-  print({...result, backupOut: backupOut ?? null});
-  process.exit(result.ok ? 0 : 1);
+  print({
+    ...result,
+    backupOut: backupOut ?? null,
+    simulationOnly: !live || simulate,
+    label: live ? "live-fail-closed" : (simulate ? "simulation-only" : "offline-synthetic"),
+  });
+  finish(result.ok ? 0 : 1);
 }
 
 if (action === "rollback") {
   if (dryRun) {
     print({ok: true, reasons: ["dry-run：未改任何主机状态"]});
-    process.exit(0);
+    finish(0);
   }
   const backupPath = valueOf("--backups");
   if (!backupPath) {
     print({ok: false, reasons: ["回滚需要备份清单 --backups"]});
-    process.exit(1);
+    finish(1);
   }
   const manifest = adapter.validateBackupManifest(loadJson(backupPath));
   if (!manifest.ok) {
     print({ok: false, reasons: manifest.reasons});
-    process.exit(1);
+    finish(1);
   }
   const result = await adapter.runApprovedRollback({
     config: validated.config,
@@ -170,9 +231,9 @@ if (action === "rollback") {
     dryRun: false,
     now,
   });
-  print(result);
-  process.exit(result.ok ? 0 : 1);
+  print({...result, simulationOnly: !live, label: simulate ? "simulation-only" : "offline-synthetic"});
+  finish(result.ok ? 0 : 1);
 }
 
 console.error("未知动作，可用: precheck | deploy | health | rollback | tables");
-process.exit(2);
+finish(2);

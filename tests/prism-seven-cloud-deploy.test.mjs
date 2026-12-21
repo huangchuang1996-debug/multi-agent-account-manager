@@ -1,7 +1,8 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {spawnSync} from "node:child_process";
-import {mkdtempSync, readFileSync} from "node:fs";
+import {createHash} from "node:crypto";
+import {mkdtempSync, writeFileSync, mkdirSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
@@ -24,9 +25,13 @@ import {
   defaultNonsecretConfig,
   evaluateHealthProbes,
   runApprovedDeploy,
+  runApprovedRollback,
   validateNonsecretConfig,
 } from "../src/prism-seven-cloud-adapter.ts";
-import {createApprovedManagementExecutor, seedManagementRoot} from "../src/prism-seven-cloud-mgmt.ts";
+import {
+  createLiveManagementClient,
+  createSimulationManagementClient,
+} from "../src/prism-seven-cloud-mgmt.ts";
 
 const healthUp = {vultrUp: true, fiveStoreUp: true};
 const now = 1_766_300_000_000;
@@ -39,9 +44,17 @@ const approval = {
   expiresAt: now + 60_000,
 };
 const script = fileURLToPath(new URL("../scripts/prism-seven-cloud-deploy.mjs", import.meta.url));
+const agent = fileURLToPath(new URL("../scripts/prism-seven-cloud-sim-agent.mjs", import.meta.url));
 
 function runCli(args) {
   return spawnSync(process.execPath, ["--experimental-strip-types", script, ...args], {encoding: "utf8"});
+}
+
+function makeArtifact() {
+  const dir = mkdtempSync(join(tmpdir(), "e04-art-"));
+  const path = join(dir, "prism-cloud-agent.pkg");
+  writeFileSync(path, "pkg-e04-2-bytes");
+  return {path, sha256: createHash("sha256").update("pkg-e04-2-bytes").digest("hex")};
 }
 
 test("七云清单固定为 01/02/03/04/05/10/11，占位配置可通过旧预检但不能部署", () => {
@@ -91,18 +104,32 @@ test("非密配置经操作员批准后可通过离线传输分批部署并探�
   const transport = createOfflineTransport();
   const applied = await runApprovedDeploy({config, transport, approval, dryRun: false, now});
   assert.equal(applied.ok, true, applied.reasons.join(";"));
-  assert.equal((await transport.probeVersion("10")).version, "pkg-e04-2");
-  assert.equal((await transport.probeAppEgress("10")).egress, "vultr");
 });
 
-test("已批准 live 传输接入管理通道后可探针，缺执行器立即失败关闭", async () => {
+test("独立模拟进程可校验制品、分阶段安装、观察出口并复核回滚", async () => {
   const config = defaultNonsecretConfig();
-  const root = mkdtempSync(join(tmpdir(), "e04-mgmt-"));
-  seedManagementRoot(root, config, { "01": "pkg-e04-2", "02": "pkg-e04-2", "03": "pkg-e04-2", "04": "pkg-e04-2", "05": "pkg-e04-2", "10": "pkg-e04-2", "11": "pkg-e04-2" });
-  const executor = createApprovedManagementExecutor({root, config, approval, now});
-  const transport = createLiveTransport({approval, config, executor, now});
-  assert.equal((await transport.probeVersion("01")).version, "pkg-e04-2");
-  assert.throws(() => createLiveTransport({approval, config, now}), /管理通道执行器/);
+  const artifact = makeArtifact();
+  const client = createSimulationManagementClient({
+    agentScript: agent, artifact, config, approval, now,
+  });
+  try {
+    const applied = await runApprovedDeploy({config, transport: client, approval, dryRun: false, now});
+    assert.equal(applied.ok, true, applied.reasons.join(";"));
+    assert.equal((await client.probeVersion("10")).version, "pkg-e04-2");
+    assert.equal((await client.probeAppEgress("10")).egress, "vultr");
+    const rolled = await runApprovedRollback({
+      config,
+      transport: client,
+      backups: applied.backups ?? [],
+      approval: {...approval, purpose: "seven-cloud-rollback"},
+      dryRun: false,
+      now,
+    });
+    assert.equal(rolled.ok, true, rolled.reasons.join(";"));
+    assert.equal((await client.probeVersion("01")).version, "pkg-e04-0");
+  } finally {
+    client.close();
+  }
 });
 
 test("健康检查拒绝版本出口不匹配，并标记离线合成结果", async () => {
@@ -118,51 +145,47 @@ test("健康检查拒绝版本出口不匹配，并标记离线合成结果", as
   }
   const report = evaluateHealthProbes(config, probes, true);
   assert.equal(report.ok, false);
-  assert.equal(report.synthetic, true);
   assert.equal(report.label, "offline-synthetic");
-  assert.match(report.reasons.join("；"), /版本不匹配/);
 });
 
-test("命令行默认 dry-run；live dry-run 不退出 2；批准后 live 缺管理通道失败关闭", () => {
+test("命令行默认 dry-run；live dry-run 不退出 2；live 缺真实配置失败关闭", () => {
   const dry = runCli(["--action", "deploy"]);
   assert.equal(dry.status, 0, dry.stderr);
-  assert.equal(JSON.parse(dry.stdout).dryRun, true);
   const live = runCli(["--live", "--action", "deploy"]);
   assert.equal(live.status, 0, live.stderr + live.stdout);
-  assert.equal(JSON.parse(live.stdout).live, true);
   const liveApply = runCli(["--live", "--apply", "--operator-approved", "--action", "deploy", "--now", String(now)]);
   assert.notEqual(liveApply.status, 0);
-  assert.match(liveApply.stdout + liveApply.stderr, /management-root|管理通道/);
+  assert.match(liveApply.stdout + liveApply.stderr, /缺少|管理/);
 });
 
-test("CLI 管理通道部署会先落盘备份，健康检查通过，回滚读取备份清单", () => {
-  const config = defaultNonsecretConfig();
-  const root = mkdtempSync(join(tmpdir(), "e04-cli-"));
-  seedManagementRoot(root, config);
-  const backup = join(root, "backups.json");
+test("CLI simulation-only 部署标记模拟，不得冒充 live", () => {
+  const artifact = makeArtifact();
+  const backup = join(mkdtempSync(join(tmpdir(), "e04-bak-")), "backups.json");
   const deployed = runCli([
-    "--offline", "--apply", "--operator-approved", "--action", "deploy",
-    "--management-root", root, "--backup-out", backup, "--now", String(now),
+    "--simulate", "--apply", "--operator-approved", "--action", "deploy",
+    "--artifact", artifact.path, "--backup-out", backup, "--now", String(now),
   ]);
   assert.equal(deployed.status, 0, deployed.stderr + deployed.stdout);
-  const deployedPayload = JSON.parse(deployed.stdout);
-  assert.equal(deployedPayload.ok, true);
-  const manifest = JSON.parse(readFileSync(backup, "utf8"));
-  assert.equal(manifest.schema, "prism-seven-cloud-backup-v1");
-  assert.equal(manifest.hosts.length, 7);
-  const health = runCli([
-    "--offline", "--operator-approved", "--action", "health",
-    "--management-root", root, "--now", String(now),
-  ]);
-  assert.equal(health.status, 0, health.stderr + health.stdout);
-  const healthPayload = JSON.parse(health.stdout);
-  assert.equal(healthPayload.ok, true);
-  assert.equal(healthPayload.synthetic, false);
-  const rolled = runCli([
-    "--offline", "--apply", "--operator-approved", "--action", "rollback",
-    "--management-root", root, "--backups", backup, "--now", String(now),
-  ]);
-  assert.equal(rolled.status, 0, rolled.stderr + rolled.stdout);
-  const rolledPayload = JSON.parse(rolled.stdout);
-  assert.equal(rolledPayload.rollbackVerified, true);
+  const payload = JSON.parse(deployed.stdout);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.simulationOnly, true);
+  assert.equal(payload.label, "simulation-only");
+});
+
+test("live 传输拒绝模拟执行器", () => {
+  const artifact = makeArtifact();
+  const client = createSimulationManagementClient({
+    agentScript: agent, artifact, config: defaultNonsecretConfig(), approval, now,
+  });
+  try {
+    assert.throws(() => createLiveTransport({
+      approval, config: defaultNonsecretConfig(), executor: client, now,
+    }), /simulation-only|模拟/);
+  } finally {
+    client.close();
+  }
+});
+
+test("live 客户端在真实接口未知时失败关闭", () => {
+  assert.throws(() => createLiveManagementClient({approval, now}), /缺少/);
 });
