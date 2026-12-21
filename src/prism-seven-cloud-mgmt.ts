@@ -6,6 +6,7 @@ import {existsSync, readFileSync} from "node:fs";
 import {createInterface} from "node:readline";
 import {
   SEVEN_CLOUD_IDS,
+  regionOf,
   type SevenCloudId,
 } from "./prism-seven-cloud-deploy.ts";
 import type {
@@ -29,6 +30,8 @@ export const MISSING_MANAGEMENT_DEPENDENCY = [
 ].join("；");
 
 export const REAL_SERVER_BLOCKED = "真实服务器可用性已显式阻断，禁止直连回落";
+export const SERVER_AVAILABILITY_UNVERIFIED = "unverified";
+const EGRESS_EVIDENCE_MAX_AGE_MS = 5 * 60_000;
 
 export type ManagementClientKind = "live-client" | "simulation";
 
@@ -140,9 +143,13 @@ export function createHttpsManagementTransport(): ManagementHttpTransport {
         } catch {
           body = {raw: text};
         }
-        return {status: response.status, body, redirected: response.redirected};
+        const redirected = Boolean(response.redirected) || (response.status >= 300 && response.status < 400);
+        return {status: response.status, body, redirected};
       } catch (error) {
-        if (error instanceof Error && error.name === "AbortError") throw new Error("管理请求超时");
+        if (error instanceof Error && error.name === "AbortError") throw new Error("管理请求已取消或超时");
+        if (error instanceof Error && /redirect/i.test(error.message)) {
+          throw new Error("管理通道发生重定向，已拒绝");
+        }
         throw error;
       } finally {
         clearTimeout(timer);
@@ -161,6 +168,19 @@ function observedEgress(value: unknown): ObservedEgress {
   return "unknown";
 }
 
+function expectedEgressOf(hostId: SevenCloudId): "vultr" | "five-store" {
+  return regionOf(hostId) === "overseas" ? "vultr" : "five-store";
+}
+
+function isCompleteBackup(snapshot: Record<string, unknown>, hostId: SevenCloudId) {
+  return snapshot.hostId === hostId
+    && typeof snapshot.version === "string" && snapshot.version.trim() !== ""
+    && typeof snapshot.appId === "string" && snapshot.appId.trim() !== ""
+    && typeof snapshot.appRunning === "boolean"
+    && (snapshot.egress === "vultr" || snapshot.egress === "five-store" || snapshot.egress === "direct" || snapshot.egress === "unknown")
+    && snapshot.managementReachable === true;
+}
+
 export function createLiveManagementClient(input: {
   liveConfig?: unknown;
   approval?: OperatorApproval;
@@ -176,6 +196,7 @@ export function createLiveManagementClient(input: {
   const config = validated.config;
   const transport = input.transport ?? createBlockedRealManagementTransport();
   const timeoutMs = input.timeoutMs ?? 3_000;
+  const observedNow = input.now ?? Date.now();
 
   const call = async (hostId: SevenCloudId, path: string, method: "GET" | "POST", body?: unknown) => {
     const endpoint = config.hosts[hostId].managementEndpoint;
@@ -219,23 +240,34 @@ export function createLiveManagementClient(input: {
     async backup(hostId) {
       await assertIdentity(hostId);
       const snapshot = await call(hostId, "/v1/backup", "POST", {hostId});
-      if (snapshot.hostId !== hostId || typeof snapshot.version !== "string") throw new Error(`${hostId} 备份响应畸形`);
+      if (!isCompleteBackup(snapshot, hostId)) throw new Error(`${hostId} 备份不完整`);
       return snapshot as unknown as VmSnapshot;
     },
     async apply(hostId, version, appId) {
       await assertIdentity(hostId);
+      const current = await this.probeAppEgress(hostId);
+      if (current.usedDirect || current.egress === "direct") {
+        throw new Error(`${hostId} 出口为直连，apply 前拒绝`);
+      }
+      if (current.egress !== expectedEgressOf(hostId)) {
+        throw new Error(`${hostId} 出口错配，apply 前拒绝: ${current.egress}`);
+      }
       const verified = await this.verifyArtifact?.(version);
       if (!verified?.ok) throw new Error(verified?.reason ?? "制品未通过校验");
       const staged = await call(hostId, "/v1/stage-install", "POST", {
         hostId, version, appId, sha256: config.artifact.sha256,
       });
       if (staged.staged !== true || staged.version !== version) throw new Error(`${hostId} 分阶段安装响应畸形`);
+      if (staged.sha256 !== config.artifact.sha256) throw new Error(`${hostId} 已安装制品摘要不匹配`);
     },
     async probeVersion(hostId): Promise<VersionProbe> {
       await assertIdentity(hostId);
       const probe = await call(hostId, "/v1/version", "GET");
-      if (probe.processRunning !== true || typeof probe.version !== "string" || typeof probe.processId !== "string") {
+      if (probe.processRunning !== true || typeof probe.version !== "string" || typeof probe.processId !== "string" || !probe.processId.trim()) {
         throw new Error(`${hostId} 独立进程证据不足`);
+      }
+      if (probe.version === config.artifact.version && probe.sha256 !== config.artifact.sha256) {
+        throw new Error(`${hostId} 已安装制品摘要不匹配`);
       }
       return {hostId, version: probe.version};
     },
@@ -244,6 +276,9 @@ export function createLiveManagementClient(input: {
       const probe = await call(hostId, "/v1/egress", "GET");
       if (typeof probe.evidenceId !== "string" || !probe.evidenceId.trim() || typeof probe.observedAt !== "number") {
         throw new Error(`${hostId} 缺少独立出口证据`);
+      }
+      if (probe.observedAt > observedNow || observedNow - probe.observedAt > EGRESS_EVIDENCE_MAX_AGE_MS) {
+        throw new Error(`${hostId} 出口证据过期`);
       }
       const egress = observedEgress(probe.egress);
       return {

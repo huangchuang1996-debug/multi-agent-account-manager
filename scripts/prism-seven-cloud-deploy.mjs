@@ -48,7 +48,16 @@ function loadApproval() {
 }
 
 function print(payload) {
-  console.log(JSON.stringify({dryRun, live, offline, simulate, action, ...payload}, null, 2));
+  console.log(JSON.stringify({
+    dryRun,
+    live,
+    offline,
+    simulate,
+    action,
+    deploymentClaimed: false,
+    serverAvailability: live ? "unverified" : "not-applicable",
+    ...payload,
+  }, null, 2));
 }
 
 function persistBackup(path, manifest) {
@@ -105,7 +114,7 @@ async function resolveTransport() {
       approval,
       purpose: action === "rollback" ? "seven-cloud-rollback" : "seven-cloud-deploy",
       now,
-      transport: mgmt.createBlockedRealManagementTransport(),
+      transport: mgmt.createHttpsManagementTransport(),
     });
     return adapter.createLiveTransport({
       approval,
@@ -176,15 +185,15 @@ if (action === "health") {
     print({
       ...report,
       simulationOnly: !needsLiveIo,
-      label: needsLiveIo ? "management-channel" : (simulate ? "simulation-only" : "offline-synthetic"),
+      label: needsLiveIo ? "management-channel-unverified" : (simulate ? "simulation-only" : "offline-synthetic"),
     });
     finish(report.ok ? 0 : 1);
   } catch (error) {
     print({
       ok: false,
       synthetic: true,
-      simulationOnly: true,
-      label: simulate ? "simulation-only" : "offline-synthetic",
+      simulationOnly: !needsLiveIo,
+      label: needsLiveIo ? "management-channel-unverified" : (simulate ? "simulation-only" : "offline-synthetic"),
       reasons: [error instanceof Error ? error.message : String(error)],
     });
     finish(1);
@@ -204,7 +213,7 @@ if (action === "deploy") {
     ...result,
     backupOut: backupOut ?? null,
     simulationOnly: !live || simulate,
-    label: live ? "live-fail-closed" : (simulate ? "simulation-only" : "offline-synthetic"),
+    label: live ? (dryRun ? "live-dry-run" : "management-channel-unverified") : (simulate ? "simulation-only" : "offline-synthetic"),
   });
   finish(result.ok ? 0 : 1);
 }

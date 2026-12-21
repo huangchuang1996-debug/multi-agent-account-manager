@@ -225,18 +225,29 @@ function qa04Transport(hooks = {}) {
       if (url.endsWith("/v1/identity")) {
         return {status: 200, body: {hostId: hooks.wrongIdentity ? "99" : hostId, alias: `cloud-${hostId}`, interface: hooks.unsupported ? "legacy" : "prism-mgmt-v1"}};
       }
-      if (url.endsWith("/v1/backup")) return {status: 200, body: {...vm}};
+      if (url.endsWith("/v1/backup")) {
+        if (hooks.incompleteBackup) return {status: 200, body: {hostId, version: vm.version}};
+        return {status: 200, body: {...vm}};
+      }
       if (url.endsWith("/v1/stage-install")) {
         vm.version = body.version;
         if (hooks.direct === hostId) vm.egress = "direct";
-        return {status: 200, body: {staged: true, version: vm.version}};
+        return {status: 200, body: {staged: true, version: vm.version, sha256: body.sha256}};
       }
-      if (url.endsWith("/v1/version")) return {status: 200, body: {version: vm.version, processRunning: true, processId: vm.processId}};
+      if (url.endsWith("/v1/version")) {
+        return {status: 200, body: {
+          version: vm.version, processRunning: true,
+          processId: hooks.emptyProcessId ? "" : vm.processId,
+          sha256: hooks.badInstalledDigest ? "b".repeat(64) : "a".repeat(64),
+        }};
+      }
       if (url.endsWith("/v1/egress")) {
         if (hooks.noEvidence && vm.version !== "pkg-e04-0") {
           return {status: 200, body: {appId: vm.appId, processRunning: true, egress: vm.egress}};
         }
-        return {status: 200, body: {appId: vm.appId, processRunning: true, egress: vm.egress, evidenceId: `ev-${hostId}`, observedAt: now}};
+        const egress = hooks.mismatchEgress ? "vultr" : vm.egress;
+        const observedAt = hooks.staleEgress ? now - 10 * 60_000 : now;
+        return {status: 200, body: {appId: vm.appId, processRunning: true, egress, evidenceId: `ev-${hostId}`, observedAt}};
       }
       if (url.endsWith("/v1/restore")) {
         Object.assign(vm, body);
@@ -270,14 +281,46 @@ test("畸形响应、超时、缺独立出口证据或摘要不匹配必须失�
   }
 });
 
-test("CLI live 在合法管理配置下仍显式阻断真实服务器", () => {
+test("过期或错配出口、空进程号、不完整备份和已装摘要不符必须在 apply 前或探针阶段拒绝", async () => {
+  const config = defaultNonsecretConfig();
+  for (const hooks of [
+    {staleEgress: true},
+    {mismatchEgress: true},
+    {emptyProcessId: true},
+    {incompleteBackup: true},
+    {badInstalledDigest: true},
+  ]) {
+    const injected = qa04Transport(hooks);
+    let applied = 0;
+    const original = injected.request.bind(injected);
+    injected.request = async input => {
+      if (String(input.url).endsWith("/v1/stage-install")) applied += 1;
+      return original(input);
+    };
+    const client = createLiveManagementClient({liveConfig: qa04LiveConfig(), approval, now, transport: injected});
+    const result = await runApprovedDeploy({config, transport: client, approval, dryRun: false, now});
+    assert.equal(result.ok, false, JSON.stringify(hooks) + result.reasons.join(";"));
+    if (hooks.staleEgress || hooks.mismatchEgress || hooks.incompleteBackup) {
+      assert.equal(applied, 0, JSON.stringify(hooks));
+    }
+  }
+});
+
+test("CLI live 缺批准或配置仍失败关闭，合法配置不得再无条件阻断", () => {
   const dir = mkdtempSync(join(tmpdir(), "e04-livecfg-"));
   const path = join(dir, "mgmt.json");
   writeFileSync(path, JSON.stringify(qa04LiveConfig()));
-  const live = runCli([
-    "--live", "--apply", "--operator-approved", "--action", "health",
+  const missingApproval = runCli([
+    "--live", "--apply", "--action", "health",
     "--management-config", path, "--now", String(now),
   ]);
-  assert.notEqual(live.status, 0);
-  assert.match(live.stdout, /真实服务器可用性已显式阻断/);
+  assert.notEqual(missingApproval.status, 0);
+  assert.match(missingApproval.stdout, /批准/);
+
+  const missingConfig = runCli([
+    "--live", "--apply", "--operator-approved", "--action", "health",
+    "--now", String(now),
+  ]);
+  assert.notEqual(missingConfig.status, 0);
+  assert.match(missingConfig.stdout, /缺少|管理/);
 });

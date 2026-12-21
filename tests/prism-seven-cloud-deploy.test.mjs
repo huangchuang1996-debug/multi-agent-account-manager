@@ -29,6 +29,7 @@ import {
   validateNonsecretConfig,
 } from "../src/prism-seven-cloud-adapter.ts";
 import {
+  createHttpsManagementTransport,
   createLiveManagementClient,
   createSimulationManagementClient,
 } from "../src/prism-seven-cloud-mgmt.ts";
@@ -45,9 +46,20 @@ const approval = {
 };
 const script = fileURLToPath(new URL("../scripts/prism-seven-cloud-deploy.mjs", import.meta.url));
 const agent = fileURLToPath(new URL("../scripts/prism-seven-cloud-sim-agent.mjs", import.meta.url));
+const fetchMock = fileURLToPath(new URL("./prism-seven-cloud-fetch-mock.mjs", import.meta.url));
 
-function runCli(args) {
-  return spawnSync(process.execPath, ["--experimental-strip-types", script, ...args], {encoding: "utf8"});
+function runCli(args, env) {
+  return spawnSync(process.execPath, ["--experimental-strip-types", script, ...args], {
+    encoding: "utf8",
+    env: {...process.env, ...env},
+  });
+}
+
+function runCliWithFetchMock(args, scenario = "ok") {
+  return spawnSync(process.execPath, ["--import", fetchMock, "--experimental-strip-types", script, ...args], {
+    encoding: "utf8",
+    env: {...process.env, PRISM_QA05_FETCH: scenario, PRISM_QA05_NOW: String(now)},
+  });
 }
 
 function makeArtifact() {
@@ -241,10 +253,13 @@ function createInjectedTransport(hooks = {}) {
         vm.version = hooks.badVersion === hostId ? "pkg-mismatch" : body.version;
         vm.appId = body.appId;
         if (hooks.direct === hostId) vm.egress = "direct";
-        return {status: 200, body: {staged: true, version: vm.version}};
+        return {status: 200, body: {staged: true, version: vm.version, sha256: body.sha256}};
       }
       if (url.endsWith("/v1/version")) {
-        return {status: 200, body: {version: vm.version, processRunning: true, processId: vm.processId}};
+        return {status: 200, body: {
+          version: vm.version, processRunning: true, processId: vm.processId,
+          sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        }};
       }
       if (url.endsWith("/v1/egress")) {
         if (hooks.noEvidence) return {status: 200, body: {appId: vm.appId, processRunning: true, egress: vm.egress}};
@@ -287,4 +302,111 @@ test("注入离线传输后 live 客户端可校验身份、版本、摘要和�
 test("合法配置默认仍阻断真实服务器", async () => {
   const client = createLiveManagementClient({liveConfig: liveConfig(), approval, now});
   await assert.rejects(() => client.probeVersion("01"), /真实服务器可用性已显式阻断/);
+});
+
+test("HTTPS 传输经 mock fetch 可完成请求，并拒绝取消、重定向和坏状态", async () => {
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url, init) => {
+      assert.equal(init.redirect, "error");
+      return {
+        status: 200,
+        redirected: false,
+        async text() {
+          return JSON.stringify({ok: true, url: String(url)});
+        },
+      };
+    };
+    const transport = createHttpsManagementTransport();
+    const ok = await transport.request({
+      url: "https://mgmt.example.invalid/cloud-01/v1/identity",
+      method: "GET",
+      timeoutMs: 50,
+      redirect: "error",
+    });
+    assert.equal(ok.status, 200);
+
+    globalThis.fetch = async (_url, init) => {
+      await new Promise((_, reject) => {
+        init.signal.addEventListener("abort", () => {
+          const error = new Error("aborted");
+          error.name = "AbortError";
+          reject(error);
+        }, {once: true});
+      });
+    };
+    await assert.rejects(() => transport.request({
+      url: "https://mgmt.example.invalid/cloud-01/v1/identity",
+      method: "GET",
+      timeoutMs: 20,
+      redirect: "error",
+    }), /取消|超时/);
+
+    globalThis.fetch = async () => ({
+      status: 302,
+      redirected: true,
+      async text() { return ""; },
+    });
+    const redirected = await transport.request({
+      url: "https://mgmt.example.invalid/cloud-01/v1/identity",
+      method: "GET",
+      timeoutMs: 50,
+      redirect: "error",
+    });
+    assert.equal(redirected.redirected, true);
+
+    globalThis.fetch = async () => ({
+      status: 503,
+      redirected: false,
+      async text() { return JSON.stringify({error: "unavailable"}); },
+    });
+    const bad = await transport.request({
+      url: "https://mgmt.example.invalid/cloud-01/v1/identity",
+      method: "GET",
+      timeoutMs: 50,
+      redirect: "error",
+    });
+    assert.equal(bad.status, 503);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("CLI live 在批准且配置齐全时走 HTTPS，dry-run 仍默认且不宣称部署", () => {
+  const dir = mkdtempSync(join(tmpdir(), "e04-qa05-"));
+  const path = join(dir, "mgmt.json");
+  writeFileSync(path, JSON.stringify(liveConfig()));
+
+  const dry = runCliWithFetchMock([
+    "--live", "--operator-approved", "--action", "deploy",
+    "--management-config", path, "--now", String(now),
+  ]);
+  assert.equal(dry.status, 0, dry.stderr + dry.stdout);
+  const dryPayload = JSON.parse(dry.stdout);
+  assert.equal(dryPayload.dryRun, true);
+  assert.equal(dryPayload.deploymentClaimed, false);
+  assert.equal(dryPayload.serverAvailability, "unverified");
+
+  const health = runCliWithFetchMock([
+    "--live", "--operator-approved", "--action", "health",
+    "--management-config", path, "--now", String(now),
+  ], "ok");
+  assert.equal(health.status, 0, health.stderr + health.stdout);
+  const healthPayload = JSON.parse(health.stdout);
+  assert.equal(healthPayload.ok, true, health.stdout);
+  assert.equal(healthPayload.deploymentClaimed, false);
+  assert.equal(healthPayload.serverAvailability, "unverified");
+  assert.doesNotMatch(health.stdout, /真实服务器可用性已显式阻断/);
+
+  for (const scenario of ["cancel", "redirect", "bad-status"]) {
+    const failed = runCliWithFetchMock([
+      "--live", "--operator-approved", "--action", "health",
+      "--management-config", path, "--now", String(now),
+    ], scenario);
+    assert.notEqual(failed.status, 0, scenario + failed.stdout);
+    assert.match(failed.stdout, /取消|超时|重定向|状态/);
+    const payload = JSON.parse(failed.stdout);
+    assert.equal(payload.deploymentClaimed, false);
+    assert.equal(payload.serverAvailability, "unverified");
+  }
 });
