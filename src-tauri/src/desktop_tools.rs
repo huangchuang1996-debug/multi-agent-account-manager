@@ -283,8 +283,18 @@ pub fn build_webview_desktop_bridge_js(
     var hosts = {hosts_json};
     var protocolHint = {protocol_json};
     var isDesktop = {desktop_flag};
+    function desktopHostSig(list) {{
+      return JSON.stringify((list || []).map(function(h) {{
+        return [
+          String(h && h.id || ''),
+          String(h && h.name || ''),
+          String(h && h.platform || '')
+        ];
+      }}));
+    }}
     window.__diehaoDesktopHosts = hosts;
     window.__diehaoDesktopProtocolHint = protocolHint;
+    window.__diehaoDesktopProtocolHintHostSig = desktopHostSig(hosts);
     if (window.__diehaoUpdateHosts) {{
       window.__diehaoUpdateHosts(hosts, protocolHint);
       return;
@@ -820,7 +830,14 @@ pub fn build_webview_desktop_bridge_js(
 
     window.__diehaoUpdateHosts = function(newHosts, newHint) {{
       window.__diehaoDesktopHosts = newHosts || [];
-      if (typeof newHint === 'string') window.__diehaoDesktopProtocolHint = newHint;
+      var nextSig = desktopHostSig(window.__diehaoDesktopHosts);
+      if (typeof newHint === 'string') {{
+        window.__diehaoDesktopProtocolHint = newHint;
+        window.__diehaoDesktopProtocolHintHostSig = nextSig;
+      }} else if (window.__diehaoDesktopProtocolHintHostSig !== nextSig) {{
+        window.__diehaoDesktopProtocolHint = '';
+        window.__diehaoDesktopProtocolHintHostSig = nextSig;
+      }}
       ensureBadge();
       scanAll(true);
     }};
@@ -3451,6 +3468,17 @@ mod tests {
     assert_eq!(next_chat_desktop_step(key, 0), Some(1));
     assert_eq!(next_chat_desktop_step(key, 0), Some(2));
     assert_eq!(next_chat_desktop_step(key, 0), Some(3));
+  }
+
+  #[test]
+  fn webview_bridge_invalidates_stale_protocol_hint_on_host_only_updates() {
+    let js = build_webview_desktop_bridge_js(&ProviderId::muse(), Some("macOS"), &[], true);
+    assert!(js.contains("function desktopHostSig(list)"));
+    assert!(js.contains("window.__diehaoDesktopProtocolHintHostSig = desktopHostSig(hosts);"));
+    assert!(js.contains("var nextSig = desktopHostSig(window.__diehaoDesktopHosts);"));
+    assert!(js.contains("else if (window.__diehaoDesktopProtocolHintHostSig !== nextSig)"));
+    assert!(js.contains("window.__diehaoDesktopProtocolHint = '';"));
+    assert!(js.contains("window.__diehaoDesktopProtocolHintHostSig = nextSig;"));
   }
 
   #[test]

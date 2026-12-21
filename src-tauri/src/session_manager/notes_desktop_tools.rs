@@ -48,6 +48,54 @@ fn only_live_owner_can_act_before_a_new_user_turn() {
   assert!(active_turn(&messages,&key,"r",false).is_none());
 }
 
+
+#[cfg(all(test, desktop))]
+#[test]
+fn webview_host_sync_script_carries_current_hosts_without_protocol_hint() {
+  let hosts = vec![
+    ("dev-a".into(), "办公室 Mac".into(), "macOS".into()),
+    ("dev-b".into(), "仓库 Windows".into(), "Windows".into()),
+  ];
+  let script = SessionManager::build_desktop_webview_host_sync_script(Some("macOS"), &hosts);
+  assert!(script.contains("window.__diehaoUpdateHosts("));
+  assert!(script.contains("\"id\":\"__local__\""));
+  assert!(script.contains("dev-a"));
+  assert!(script.contains("办公室 Mac"));
+  assert!(script.contains("dev-b"));
+  assert!(script.contains("仓库 Windows"));
+  for stale in [
+    "[电脑控制协议]",
+    "普通问答请勿输出该代码块",
+    "desktop_ui_tree",
+    "__diehaoDesktopProtocolHint",
+    "hint_json",
+  ] {
+    assert!(!script.contains(stale), "host sync must not carry {stale}");
+  }
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn webview_host_sync_script_reflects_offline_and_reconnect_without_stale_hosts() {
+  let online = vec![("dev-a".into(), "办公室 Mac".into(), "macOS".into())];
+  let online_script = SessionManager::build_desktop_webview_host_sync_script(None, &online);
+  assert!(online_script.contains("dev-a"));
+
+  let offline_script = SessionManager::build_desktop_webview_host_sync_script(None, &[]);
+  assert!(!offline_script.contains("dev-a"));
+  assert!(!offline_script.contains("__local__"));
+
+  let reconnected = vec![("dev-b".into(), "仓库 Windows".into(), "Windows".into())];
+  let reconnect_script = SessionManager::build_desktop_webview_host_sync_script(None, &reconnected);
+  assert!(reconnect_script.contains("dev-b"));
+  assert!(!reconnect_script.contains("dev-a"));
+  for script in [online_script, offline_script, reconnect_script] {
+    assert!(!script.contains("[电脑控制协议]"));
+    assert!(!script.contains("desktop_shell"));
+    assert_eq!(script.matches("__diehaoUpdateHosts(").count(), 1);
+  }
+}
+
 enum TranslateCandidate {
   ProtocolAccount {
     key: AccountKey,
@@ -1830,6 +1878,24 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  fn build_desktop_webview_host_sync_script(
+    local_os: Option<&str>,
+    remote_hosts: &[(String, String, String)],
+  ) -> String {
+    let mut host_items: Vec<serde_json::Value> = Vec::new();
+    if let Some(os) = local_os {
+      host_items.push(serde_json::json!({ "id": "__local__", "name": "本机", "platform": os }));
+    }
+    for (id, name, plat) in remote_hosts {
+      host_items.push(serde_json::json!({ "id": id, "name": name, "platform": plat }));
+    }
+    let hosts_json = serde_json::to_string(&host_items).unwrap_or_else(|_| "[]".to_string());
+    format!(
+      "(() => {{ try {{ if (typeof window.__diehaoUpdateHosts === 'function') window.__diehaoUpdateHosts({hosts_json}); }} catch (_) {{}} }})();"
+    )
+  }
+
+  #[cfg(desktop)]
   pub(super) async fn sync_desktop_webview_bridge_to_open_views(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -1854,19 +1920,7 @@ impl SessionManager {
       "Linux"
     };
     let local_os = if local_enabled { Some(os_label) } else { None };
-    let mut host_items: Vec<serde_json::Value> = Vec::new();
-    if let Some(os) = local_os {
-      host_items.push(serde_json::json!({ "id": "__local__", "name": "本机", "platform": os }));
-    }
-    for (id, name, plat) in &remote_hosts {
-      host_items.push(serde_json::json!({ "id": id, "name": name, "platform": plat }));
-    }
-    let hosts_json = serde_json::to_string(&host_items).unwrap_or_else(|_| "[]".to_string());
-    let hint = crate::desktop_tools::build_desktop_control_prompt_with_hosts(local_os, &remote_hosts);
-    let hint_json = serde_json::to_string(&hint).unwrap_or_else(|_| "\"\"".to_string());
-    let script = format!(
-      "(() => {{ try {{ if (typeof window.__diehaoUpdateHosts === 'function') window.__diehaoUpdateHosts({hosts_json}, {hint_json}); }} catch (_) {{}} }})();"
-    );
+    let script = Self::build_desktop_webview_host_sync_script(local_os, &remote_hosts);
     for (label, wv) in app.webviews() {
       if label == "manager" || excluded_views.contains(&label) {
         continue;
