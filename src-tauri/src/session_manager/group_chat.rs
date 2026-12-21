@@ -2586,6 +2586,18 @@ impl SessionManager {
       task.instruction = stage_instruction.map(str::to_owned);
       task.fallback_instruction = fallback_stage_instruction.map(str::to_owned);
       task.attachment = attachment.cloned();
+      let receipt_target = format!("group:{group_id}");
+      if let Some(binding) = task.receipt_binding.as_mut() {
+        binding.rebind_for_dispatch(member_key, &receipt_target);
+      } else {
+        task.receipt_binding = Some(crate::storage::ChatReceiptBinding::new(
+          &task.user_msg_id,
+          member_key,
+          &receipt_target,
+          1,
+          1,
+        ));
+      }
       if previous.as_deref() == Some(&task) {
         Ok(())
       } else {
@@ -2687,6 +2699,20 @@ impl SessionManager {
           m.status = GroupReplyStatus::Queued;
           m.error = None;
           m.content.clear();
+          let receipt_target = format!("group:{group_id}");
+          if let Some(task) = m.task.as_mut() {
+            if let Some(binding) = task.receipt_binding.as_mut() {
+              binding.rebind_for_dispatch(&next_key, &receipt_target);
+            } else {
+              task.receipt_binding = Some(crate::storage::ChatReceiptBinding::new(
+                &task.user_msg_id,
+                &next_key,
+                &receipt_target,
+                1,
+                1,
+              ));
+            }
+          }
         }
         if let Some(um) = locked.store.group_chats[g_idx]
           .messages
@@ -2747,6 +2773,41 @@ impl SessionManager {
     unconfirmed: bool,
     submitted_prompt: Option<&str>,
   ) -> Result<(), String> {
+    self
+      .store_group_submission_inner(group_id, msg_id, receipt, unconfirmed, submitted_prompt, None)
+      .await
+  }
+
+  pub(super) async fn store_group_submission_for_receipt(
+    &self,
+    group_id: &str,
+    msg_id: &str,
+    receipt: Option<crate::protocol_dot::DotFollowupMeta>,
+    unconfirmed: bool,
+    submitted_prompt: Option<&str>,
+    receipt_binding: &crate::storage::ChatReceiptBinding,
+  ) -> Result<(), String> {
+    self
+      .store_group_submission_inner(
+        group_id,
+        msg_id,
+        receipt,
+        unconfirmed,
+        submitted_prompt,
+        Some(receipt_binding),
+      )
+      .await
+  }
+
+  async fn store_group_submission_inner(
+    &self,
+    group_id: &str,
+    msg_id: &str,
+    receipt: Option<crate::protocol_dot::DotFollowupMeta>,
+    unconfirmed: bool,
+    submitted_prompt: Option<&str>,
+    receipt_binding: Option<&crate::storage::ChatReceiptBinding>,
+  ) -> Result<(), String> {
     let mut locked = self.inner.lock().await;
     let group_index = locked.store.group_chats.iter().position(|group| group.id == group_id)
       .ok_or_else(|| "未找到原任务".to_string())?;
@@ -2763,6 +2824,12 @@ impl SessionManager {
     }
     let task = message.task.as_mut()
       .ok_or_else(|| "未找到原任务".to_string())?;
+    if let Some(incoming) = receipt_binding {
+      let current = task.receipt_binding.as_ref();
+      if !current.is_some_and(|current| incoming.can_update(current)) {
+        return Err("回执尝试已过期，未覆盖新尝试".into());
+      }
+    }
     if task.submission_unconfirmed == unconfirmed && task.dot_receipt == receipt
       && task.submitted_prompt.as_deref() == submitted_prompt
     {
@@ -3514,6 +3581,7 @@ impl SessionManager {
     serde_json::from_str::<serde_json::Value>(&raw).ok()
   }
 
+  #[allow(clippy::too_many_arguments)]
   pub(super) async fn update_group_message_approval_state(
     &self,
     app: &AppHandle,
@@ -3524,6 +3592,62 @@ impl SessionManager {
     error_opt: Option<Option<String>>,
     pending_approval: Option<Option<DirectApprovalRequest>>,
     persist: bool,
+  ) -> bool {
+    self
+      .update_group_message_approval_state_inner(
+        app,
+        group_id,
+        msg_id,
+        status,
+        content_opt,
+        error_opt,
+        pending_approval,
+        persist,
+        None,
+      )
+      .await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn update_group_message_approval_state_for_receipt(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    status: GroupReplyStatus,
+    content_opt: Option<String>,
+    error_opt: Option<Option<String>>,
+    pending_approval: Option<Option<DirectApprovalRequest>>,
+    persist: bool,
+    receipt_binding: &crate::storage::ChatReceiptBinding,
+  ) -> bool {
+    self
+      .update_group_message_approval_state_inner(
+        app,
+        group_id,
+        msg_id,
+        status,
+        content_opt,
+        error_opt,
+        pending_approval,
+        persist,
+        Some(receipt_binding),
+      )
+      .await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn update_group_message_approval_state_inner(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    status: GroupReplyStatus,
+    content_opt: Option<String>,
+    error_opt: Option<Option<String>>,
+    pending_approval: Option<Option<DirectApprovalRequest>>,
+    persist: bool,
+    receipt_binding: Option<&crate::storage::ChatReceiptBinding>,
   ) -> bool {
     let (snap_opt, notify_info) = {
       let mut locked = self.inner.lock().await;
@@ -3549,6 +3673,12 @@ impl SessionManager {
       let m = &mut locked.store.group_chats[group_index].messages[message_index];
       if m.status == GroupReplyStatus::Error && m.error.as_deref() == Some("已手动停止接力") {
         return false;
+      }
+      if let Some(incoming) = receipt_binding {
+        let current = m.task.as_ref().and_then(|task| task.receipt_binding.as_ref());
+        if !current.is_some_and(|current| incoming.can_update(current)) {
+          return false;
+        }
       }
       let prev_status = m.status;
       let text_only = !persist && prev_status == GroupReplyStatus::Streaming && status == prev_status
@@ -3709,6 +3839,121 @@ impl SessionManager {
         persist,
       )
       .await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn update_group_message_state_for_receipt(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    status: GroupReplyStatus,
+    content_opt: Option<String>,
+    error_opt: Option<Option<String>>,
+    persist: bool,
+    receipt_binding: &crate::storage::ChatReceiptBinding,
+  ) -> bool {
+    let clear_ap = if matches!(status, GroupReplyStatus::Done | GroupReplyStatus::Error) {
+      Some(None)
+    } else {
+      None
+    };
+    self
+      .update_group_message_approval_state_for_receipt(
+        app,
+        group_id,
+        msg_id,
+        status,
+        content_opt,
+        error_opt,
+        clear_ap,
+        persist,
+        receipt_binding,
+      )
+      .await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn update_group_message_state_maybe_receipt(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    status: GroupReplyStatus,
+    content_opt: Option<String>,
+    error_opt: Option<Option<String>>,
+    persist: bool,
+    receipt_binding: Option<&crate::storage::ChatReceiptBinding>,
+  ) -> bool {
+    if let Some(binding) = receipt_binding {
+      self
+        .update_group_message_state_for_receipt(
+          app,
+          group_id,
+          msg_id,
+          status,
+          content_opt,
+          error_opt,
+          persist,
+          binding,
+        )
+        .await
+    } else {
+      self
+        .update_group_message_state(
+          app,
+          group_id,
+          msg_id,
+          status,
+          content_opt,
+          error_opt,
+          persist,
+        )
+        .await
+    }
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn update_group_message_approval_state_maybe_receipt(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    status: GroupReplyStatus,
+    content_opt: Option<String>,
+    error_opt: Option<Option<String>>,
+    pending_approval: Option<Option<DirectApprovalRequest>>,
+    persist: bool,
+    receipt_binding: Option<&crate::storage::ChatReceiptBinding>,
+  ) -> bool {
+    if let Some(binding) = receipt_binding {
+      self
+        .update_group_message_approval_state_for_receipt(
+          app,
+          group_id,
+          msg_id,
+          status,
+          content_opt,
+          error_opt,
+          pending_approval,
+          persist,
+          binding,
+        )
+        .await
+    } else {
+      self
+        .update_group_message_approval_state(
+          app,
+          group_id,
+          msg_id,
+          status,
+          content_opt,
+          error_opt,
+          pending_approval,
+          persist,
+        )
+        .await
+    }
   }
 
   #[cfg(desktop)]

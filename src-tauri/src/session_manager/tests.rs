@@ -31,6 +31,117 @@
     }
   }
 
+  #[tokio::test]
+  async fn stale_group_receipt_checkpoint_cannot_overwrite_new_attempt() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-receipt-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000201".into(),
+    };
+    let current = crate::storage::ChatReceiptBinding::new(
+      "logical-task-g7",
+      &key,
+      "group:g-receipt",
+      7,
+      2,
+    );
+    let stale = crate::storage::ChatReceiptBinding::new(
+      "logical-task-g7",
+      &key,
+      "group:g-receipt",
+      7,
+      1,
+    );
+    assert_ne!(current.receipt_key(), stale.receipt_key());
+
+    let mut task = GroupReplyTask::new("u-receipt", "检查回执", GroupTaskKind::Reply);
+    task.receipt_binding = Some(current.clone());
+    let message = GroupChatMessage {
+      id: "m-receipt".into(),
+      role: "assistant".into(),
+      sender: Some(key.clone()),
+      sender_name: "Muse1".into(),
+      content: String::new(),
+      created_at_ms: 1,
+      status: GroupReplyStatus::Sending,
+      targets: vec![key.clone()],
+      error: None,
+      stage_label: None,
+      hop_depth: 0,
+      auto_routed_channel: None,
+      media: Vec::new(),
+      pending_approval: None,
+      remote_id: None,
+      note_actions: Vec::new(),
+      reply_to_id: Some("u-receipt".into()),
+      task: Some(Box::new(task)),
+    };
+    let group = GroupChatRecord {
+      id: "g-receipt".into(),
+      name: "回执验收".into(),
+      members: vec![key.clone()],
+      created_at_ms: 1,
+      messages: vec![message],
+      shared_context: String::new(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 3,
+      commander: None,
+      thread_bindings: Vec::new(),
+      cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 1,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: crate::storage::GroupAutomationConfig::default(),
+    };
+    mgr.inner.lock().await.store.group_chats.push(group);
+
+    let err = mgr
+      .store_group_submission_for_receipt(
+        "g-receipt",
+        "m-receipt",
+        None,
+        true,
+        Some("旧尝试已提交"),
+        &stale,
+      )
+      .await
+      .unwrap_err();
+    assert!(err.contains("已过期"));
+    {
+      let locked = mgr.inner.lock().await;
+      let task = locked.store.group_chats[0].messages[0].task.as_ref().unwrap();
+      assert!(!task.submission_unconfirmed, "stale P1 checkpoint overwrote P2 state");
+      assert_eq!(task.submitted_prompt, None);
+    }
+
+    mgr
+      .store_group_submission_for_receipt(
+        "g-receipt",
+        "m-receipt",
+        None,
+        true,
+        Some("新尝试已提交"),
+        &current,
+      )
+      .await
+      .unwrap();
+    {
+      let locked = mgr.inner.lock().await;
+      let task = locked.store.group_chats[0].messages[0].task.as_ref().unwrap();
+      assert!(task.submission_unconfirmed);
+      assert_eq!(task.submitted_prompt.as_deref(), Some("新尝试已提交"));
+      assert_eq!(task.receipt_binding.as_ref().unwrap().generation, 7);
+      assert_eq!(task.receipt_binding.as_ref().unwrap().attempt, 2);
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
   #[test]
   fn account_routes_do_not_share_a_web_profile_across_providers() {
     let uuid = Uuid::new_v4().to_string();

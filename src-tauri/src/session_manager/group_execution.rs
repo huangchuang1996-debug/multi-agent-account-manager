@@ -15,6 +15,7 @@ impl SessionManager {
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
     side_title: Option<&str>,
+    receipt_binding: Option<&crate::storage::ChatReceiptBinding>,
   ) -> Option<Option<String>> {
     let base_key = base_account_key(member_key);
     enum SetupAbort {
@@ -357,9 +358,20 @@ impl SessionManager {
     let mut dot_followup_meta: Option<crate::protocol_dot::DotFollowupMeta> = None;
     let mut dot_complete = true;
     let checkpoint = |unconfirmed: bool| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
-      Box::pin(self.store_group_submission(
-        group_id, msg_id, None, unconfirmed, unconfirmed.then_some(prompt.as_str()),
-      ))
+      if let Some(binding) = receipt_binding {
+        Box::pin(self.store_group_submission_for_receipt(
+          group_id,
+          msg_id,
+          None,
+          unconfirmed,
+          unconfirmed.then_some(prompt.as_str()),
+          binding,
+        ))
+      } else {
+        Box::pin(self.store_group_submission(
+          group_id, msg_id, None, unconfirmed, unconfirmed.then_some(prompt.as_str()),
+        ))
+      }
     };
     let initial_outcome = if member_key.provider_id.is_hark() {
       crate::protocol_hark::send_and_poll_reply(
@@ -434,7 +446,11 @@ impl SessionManager {
         prompt.clone()
       };
       let checkpoint = |receipt| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
-        Box::pin(self.store_group_submission(group_id, msg_id, receipt, true, None))
+        if let Some(binding) = receipt_binding {
+          Box::pin(self.store_group_submission_for_receipt(group_id, msg_id, receipt, true, None, binding))
+        } else {
+          Box::pin(self.store_group_submission(group_id, msg_id, receipt, true, None))
+        }
       };
       let result = crate::protocol_dot::send_and_stream_reply_with_meta(
         &dot_profile_dir,
@@ -531,13 +547,13 @@ impl SessionManager {
             || (await_dispatch
               && (!dot_complete || !crate::group_orchestrator::has_complete_dispatch(&reply.text))))
         {
-          self.update_group_message_state(
+          self.update_group_message_state_maybe_receipt(
             app, group_id, msg_id, GroupReplyStatus::Error, Some(reply.text),
             Some(Some(if await_dispatch {
               "派单超时，重试时会先同步原请求"
             } else {
               "原请求尚未返回回复，重试时会先同步原请求"
-            }.to_string())), true,
+            }.to_string())), true, receipt_binding,
           ).await;
           return Some(None);
         }
@@ -577,7 +593,7 @@ impl SessionManager {
             .await;
         }
         let updated_done = self
-          .update_group_message_state(
+          .update_group_message_state_maybe_receipt(
             app,
             group_id,
             msg_id,
@@ -585,6 +601,7 @@ impl SessionManager {
             Some(clean_text.clone()),
             Some(None),
             true,
+            receipt_binding,
           )
           .await;
         if !updated_done {
@@ -644,7 +661,15 @@ impl SessionManager {
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => {
         if member_key.provider_id.is_dot() {
-          let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
+          let _ = if let Some(binding) = receipt_binding {
+            self
+              .store_group_submission_for_receipt(group_id, msg_id, None, false, None, binding)
+              .await
+          } else {
+            self
+              .store_group_submission(group_id, msg_id, None, false, None)
+              .await
+          };
         }
         self.invalidate_windows_protocol_cookie_cache(&base_key);
         eprintln!(
@@ -652,7 +677,7 @@ impl SessionManager {
           member_key.provider_id, member_key.uuid, reason
         );
         self
-          .update_group_message_state(
+          .update_group_message_state_maybe_receipt(
             app,
             group_id,
             msg_id,
@@ -660,6 +685,7 @@ impl SessionManager {
             None,
             Some(Some(reason)),
             true,
+            receipt_binding,
           )
           .await;
         Some(None)
@@ -680,7 +706,7 @@ impl SessionManager {
           Some(partial_text)
         };
         self
-          .update_group_message_approval_state(
+          .update_group_message_approval_state_maybe_receipt(
             app,
             group_id,
             msg_id,
@@ -689,6 +715,7 @@ impl SessionManager {
             Some(None),
             Some(Some(approval)),
             true,
+            receipt_binding,
           )
           .await;
         Some(None)
@@ -714,7 +741,15 @@ impl SessionManager {
             || reason.contains("未能定位")
             || reason.contains("流式订阅失败"));
         if definite_dot_unsubmitted {
-          let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
+          let _ = if let Some(binding) = receipt_binding {
+            self
+              .store_group_submission_for_receipt(group_id, msg_id, None, false, None, binding)
+              .await
+          } else {
+            self
+              .store_group_submission(group_id, msg_id, None, false, None)
+              .await
+          };
           submission_unconfirmed = false;
         }
         if submission_unconfirmed
@@ -726,7 +761,7 @@ impl SessionManager {
           || (member_key.provider_id.is_muse() && !reason.contains("CVM"))
         {
           self
-            .update_group_message_state(
+            .update_group_message_state_maybe_receipt(
               app,
               group_id,
               msg_id,
@@ -734,12 +769,13 @@ impl SessionManager {
               None,
               Some(Some(reason)),
               true,
+              receipt_binding,
             )
             .await;
           return Some(None);
         }
         self
-          .update_group_message_state(
+          .update_group_message_state_maybe_receipt(
             app,
             group_id,
             msg_id,
@@ -747,6 +783,7 @@ impl SessionManager {
             None,
             Some(None),
             false,
+            receipt_binding,
           )
           .await;
         None
@@ -973,7 +1010,7 @@ impl SessionManager {
     allow_read_followup: bool,
   ) -> Option<String> {
     let turn_start = std::time::Instant::now();
-    let (transport, member_lock) = {
+    let (transport, member_lock, receipt_binding) = {
       let mut locked = self.inner.lock().await;
       let message = locked.store.group_chats.iter_mut().find(|group| group.id == group_id)?
         .messages.iter_mut().find(|message| message.id == msg_id)?;
@@ -989,13 +1026,17 @@ impl SessionManager {
         task.attachment = attachment.cloned();
         message.task = Some(Box::new(task));
       }
+      let receipt_binding = message
+        .task
+        .as_ref()
+        .and_then(|task| task.receipt_binding.clone());
       let transport = Self::resolve_member_transport_locked(&locked, member_key).await;
       // Take a handle during lookup, then release the store before waiting on
       // the account. Concurrent groups still serialize on the real account.
       let member_lock = matches!(&transport, Ok(ResolvedMemberTransport::WebView { .. })).then(|| {
         Arc::clone(locked.group_member_locks.entry(base_account_key(member_key)).or_default())
       });
-      (transport, member_lock)
+      (transport, member_lock, receipt_binding)
     };
 
     let transport = match transport {
@@ -1069,6 +1110,7 @@ impl SessionManager {
               attachment,
               hop_depth,
               side_title.as_deref(),
+              receipt_binding.as_ref(),
             );
           proto_done = if let Some(timer) = timer {
             timer.measure(turn).await

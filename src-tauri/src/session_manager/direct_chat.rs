@@ -1230,6 +1230,39 @@ impl SessionManager {
     Ok(snap)
   }
 
+  async fn direct_receipt_still_current(
+    &self,
+    key: &AccountKey,
+    msg_id: &str,
+    incoming: Option<&crate::storage::ChatReceiptBinding>,
+  ) -> bool {
+    let Some(incoming) = incoming else {
+      return true;
+    };
+    let locked = self.inner.lock().await;
+    let current = locked
+      .store
+      .cue_direct_chats
+      .iter()
+      .find(|chat| {
+        chat.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+          && chat.account_uuid == key.uuid
+      })
+      .and_then(|chat| {
+        chat
+          .messages
+          .iter()
+          .find(|message| message.id == msg_id)
+          .or_else(|| {
+            chat.archived_topics.iter().find_map(|topic| {
+              topic.messages.iter().find(|message| message.id == msg_id)
+            })
+          })
+      })
+      .and_then(|message| message.task.as_ref().and_then(|task| task.receipt_binding.as_ref()));
+    current.is_some_and(|current| incoming.can_update(current))
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn update_direct_reply(
     self: &Arc<Self>,
@@ -1244,6 +1277,74 @@ impl SessionManager {
     thread_url: Option<String>,
     pending_approval: Option<Option<DirectApprovalRequest>>,
     persist: bool,
+  ) {
+    self
+      .update_direct_reply_inner(
+        app,
+        provider_id,
+        account_uuid,
+        msg_id,
+        status,
+        content,
+        error,
+        media,
+        thread_url,
+        pending_approval,
+        persist,
+        None,
+      )
+      .await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn update_direct_reply_for_receipt(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    provider_id: &ProviderId,
+    account_uuid: &str,
+    msg_id: &str,
+    status: GroupReplyStatus,
+    content: Option<String>,
+    error: Option<Option<String>>,
+    media: Option<Vec<GroupMediaAttachment>>,
+    thread_url: Option<String>,
+    pending_approval: Option<Option<DirectApprovalRequest>>,
+    persist: bool,
+    receipt_binding: Option<&crate::storage::ChatReceiptBinding>,
+  ) {
+    self
+      .update_direct_reply_inner(
+        app,
+        provider_id,
+        account_uuid,
+        msg_id,
+        status,
+        content,
+        error,
+        media,
+        thread_url,
+        pending_approval,
+        persist,
+        receipt_binding,
+      )
+      .await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn update_direct_reply_inner(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    provider_id: &ProviderId,
+    account_uuid: &str,
+    msg_id: &str,
+    status: GroupReplyStatus,
+    content: Option<String>,
+    error: Option<Option<String>>,
+    media: Option<Vec<GroupMediaAttachment>>,
+    thread_url: Option<String>,
+    pending_approval: Option<Option<DirectApprovalRequest>>,
+    persist: bool,
+    receipt_binding: Option<&crate::storage::ChatReceiptBinding>,
   ) {
     let (snap, notify_info) = {
       let mut locked = self.inner.lock().await;
@@ -1316,6 +1417,12 @@ impl SessionManager {
           };
           (m, topic_thread_url)
         };
+      if let Some(incoming) = receipt_binding {
+        let current = msg.task.as_ref().and_then(|task| task.receipt_binding.as_ref());
+        if !current.is_some_and(|current| incoming.can_update(current)) {
+          return;
+        }
+      }
       let text_only = !persist && msg.status == GroupReplyStatus::Streaming && status == msg.status
         && !msg.content.trim().is_empty() && content.as_ref().is_some_and(|text| !text.trim().is_empty())
         && error.is_none() && media.is_none() && pending_approval.is_none()
@@ -2306,6 +2413,29 @@ impl SessionManager {
     let daily_started = daily_origin.as_ref().map(|(_, at)| *at).unwrap_or_else(now_ms);
     tauri::async_runtime::spawn(async move {
       let cancel_key = (key.provider_id.clone(), key.uuid.clone(), assistant_msg_id.clone());
+      let receipt_binding = {
+        let locked = mgr.inner.lock().await;
+        locked
+          .store
+          .cue_direct_chats
+          .iter()
+          .find(|chat| {
+            chat.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+              && chat.account_uuid == key.uuid
+          })
+          .and_then(|chat| {
+            chat
+              .messages
+              .iter()
+              .find(|message| message.id == assistant_msg_id)
+              .or_else(|| {
+                chat.archived_topics.iter().find_map(|topic| {
+                  topic.messages.iter().find(|message| message.id == assistant_msg_id)
+                })
+              })
+          })
+          .and_then(|message| message.task.as_ref().and_then(|task| task.receipt_binding.clone()))
+      };
       let resolved_targets = if !brain_targets.is_empty() {
         brain_targets
       } else if external_agent.is_none() && crate::storage::is_local_brain_channel_key(&key) {
@@ -3089,6 +3219,12 @@ impl SessionManager {
         return;
       }
       if ops_prompt {
+        if !mgr
+          .direct_receipt_still_current(&key, &assistant_msg_id, receipt_binding.as_ref())
+          .await
+        {
+          return;
+        }
         // Six-store inspection is a read-only receipt channel. Do not auto-approve,
         // download media, execute action blocks or run read-followup tools locally.
         let (status, text, error) = match outcome_opt.unwrap() {
@@ -3103,8 +3239,8 @@ impl SessionManager {
           crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) =>
             (GroupReplyStatus::Error, String::new(), Some(msg)),
         };
-        mgr.update_direct_reply(&app_handle, &key.provider_id, &key.uuid, &assistant_msg_id,
-          status, Some(text), Some(error), None, None, Some(None), true).await;
+        mgr.update_direct_reply_for_receipt(&app_handle, &key.provider_id, &key.uuid, &assistant_msg_id,
+          status, Some(text), Some(error), None, None, Some(None), true, receipt_binding.as_ref()).await;
         return;
       }
       if identity_prompt {
@@ -3949,6 +4085,15 @@ impl SessionManager {
       let bound_thread = locked.store.cue_direct_chats[pos].thread_url.clone();
       let last_remote_event_id = locked.store.cue_direct_chats[pos].last_remote_event_id.clone();
       let target_msg = &mut locked.store.cue_direct_chats[pos].messages[msg_idx];
+      if key.provider_id.is_muse() && super::ops_schedule::is_ops_prompt(&prompt) {
+        if let Some(binding) = target_msg
+          .task
+          .as_mut()
+          .and_then(|task| task.receipt_binding.as_mut())
+        {
+          binding.advance_attempt();
+        }
+      }
       target_msg.status = GroupReplyStatus::Sending;
       target_msg.content.clear();
       target_msg.error = None;
