@@ -1123,11 +1123,11 @@ impl SessionManager {
       let g_idx = locked.store.group_chats.iter().position(|g| g.id == group_id)?;
       let alias = Self::resolve_member_alias_locked(&locked, member_key)
         .unwrap_or_else(|| member_key.uuid.chars().take(6).collect());
-      let parent_live = active_turn(
-        &locked.store.group_chats[g_idx].messages,
+      let parent_live = live_turn(
+        &locked.store,
+        Some(group_id),
         member_key,
         parent_msg_id,
-        true,
       ).is_some();
       if !parent_live {
         return None;
