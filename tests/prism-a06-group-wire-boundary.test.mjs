@@ -44,6 +44,10 @@ test("A06 正向：无系统角色的 Web 提供方发送边界只消费 user_se
     groupExecution.includes("effective_prompt_text = compose_group_user_wire_prompt(&fb_user_section, &[]);"),
     "WebView 附件回退发送文本必须来自用户正文通道",
   );
+  assert.ok(
+    groupExecution.includes("let Some((system_section, user_section, _, _, _)) = self"),
+    "外部成员通道必须同时拆分 system 与 user",
+  );
   assert.match(
     groupExecution,
     /execute_openai_api_turn_with_attachments\(\s*agent,\s*&system_section,\s*&user_section,/s,
@@ -71,4 +75,13 @@ test("A06 负向：系统内容与生成边界不得混入用户消息 payload",
   assert.ok(webviewEnd > webviewStart);
   const webviewBlock = groupExecution.slice(webviewStart, webviewEnd);
   assert.equal(webviewBlock.includes("full_prompt"), false, "WebView 发送路径不得使用 full_prompt");
+
+  const localStart = groupExecution.indexOf("ExternalAgentKind::LocalCli =>");
+  assert.notEqual(localStart, -1);
+  const localBlock = groupExecution.slice(localStart, localStart + 1800);
+  assert.equal(localBlock.includes("full_prompt"), false, "LocalCli 单通道输入不得拼接 full_prompt/system 内容");
+  assert.ok(
+    localBlock.includes("let cli_prompt = compose_group_user_wire_prompt(&user_section, &extra_sections);"),
+    "LocalCli 最终 stdin/argv prompt 必须来自用户正文通道",
+  );
 });
