@@ -6300,6 +6300,27 @@ function resolveGroupMessageSenderName(state: ManagerSnapshot, msg: GroupChatMes
   return msg.senderName;
 }
 
+function groupTimingEvidence(msg: GroupChatMessage): string {
+  const error = (msg.error ?? "").replace(/\s+/g, " ").trim();
+  if (error) return error.slice(0, 160);
+  return msg.content.replace(/\s+/g, " ").trim().slice(0, 160);
+}
+
+function groupTimingSeat(state: ManagerSnapshot, msg: GroupChatMessage) {
+  return {
+    message: msg.id,
+    member: resolveGroupMessageSenderName(state, msg),
+    status: msg.status,
+    evidence: groupTimingEvidence(msg),
+  };
+}
+
+function groupTimingSeats(state: ManagerSnapshot, group: GroupChatRecord, userMsgId: string) {
+  return group.messages
+    .filter((message) => message.role === "assistant" && message.task?.userMsgId === userMsgId)
+    .map((message) => groupTimingSeat(state, message));
+}
+
 function resolveAccountAvatarUrl(
   acc?: { providerId?: string; avatarUrl?: string | null } | null
 ): string | undefined {
@@ -14564,6 +14585,17 @@ function renderGroupMessagesHtml(
   page = chatPage(state, `group:${activeGroup.id}`, activeGroup.messages, groupSearchQuery.trim().toLowerCase())
 ): string {
   const timingOwner = prismOwnerKey(state);
+  const timingSeatsByOrder = new Map<string, ReturnType<typeof groupTimingSeats>>();
+  for (const message of activeGroup.messages) {
+    const order = message.role === "assistant" ? message.task?.userMsgId : undefined;
+    if (!order) continue;
+    const rows = timingSeatsByOrder.get(order) ?? [];
+    rows.push(groupTimingSeat(state, message));
+    timingSeatsByOrder.set(order, rows);
+  }
+  for (const [order, seats] of timingSeatsByOrder) {
+    groupTimings.syncOrder(timingOwner, activeGroup.id, order, seats);
+  }
   const groupAliasCounts = new Map<string, number>();
   for (const m of activeGroup.members) {
     const meta = resolveMemberMeta(state, m);
@@ -26534,14 +26566,24 @@ async function bootstrap(): Promise<void> {
   await safeListen<TimingEvent>("group-turn-timing", ({ payload }) => {
     if (!snapshot || !Array.isArray(payload)) return;
     const [group, message] = payload;
-    if (typeof group !== "string" || typeof message !== "string" ||
-        !snapshot.groupChats.some(g => g.id === group)) return;
-    const html = groupTimings.record(prismOwnerKey(snapshot), payload);
-    if (!html || snapshot.activeGroupId !== group) return;
-    const host = document.querySelector<HTMLElement>(
-      `.group-messages[data-chat-scroll-key="group:${CSS.escape(group)}"] .group-msg[data-msg-id="${CSS.escape(message)}"] .turn-time-host`
-    );
-    if (host) {
+    if (typeof group !== "string" || typeof message !== "string") return;
+    const groupRecord = snapshot.groupChats.find((entry) => entry.id === group);
+    if (!groupRecord) return;
+    const seatMessage = groupRecord.messages.find((entry) => entry.id === message);
+    const order = seatMessage?.task?.userMsgId;
+    const updates = groupTimings.recordUpdate(prismOwnerKey(snapshot), payload, {
+      order,
+      member: seatMessage ? resolveGroupMessageSenderName(snapshot, seatMessage) : undefined,
+      status: seatMessage?.status,
+      evidence: seatMessage ? groupTimingEvidence(seatMessage) : undefined,
+      seats: order ? groupTimingSeats(snapshot, groupRecord, order) : undefined,
+    });
+    if (snapshot.activeGroupId !== group) return;
+    for (const [id, html] of updates) {
+      const host = document.querySelector<HTMLElement>(
+        `.group-messages[data-chat-scroll-key="group:${CSS.escape(group)}"] .group-msg[data-msg-id="${CSS.escape(id)}"] .turn-time-host`
+      );
+      if (!host) continue;
       const expanded = !!host.querySelector("details[open]");
       host.innerHTML = html;
       if (expanded) host.querySelector("details")?.setAttribute("open", "");

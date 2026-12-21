@@ -15157,7 +15157,15 @@ body.wx-split-dragging {
 .turn-time { font-size: 11px; line-height: 1.55; color: var(--text-sub); font-variant-numeric: tabular-nums; }
 .turn-time summary { cursor: pointer; }
 .turn-time summary:hover, .turn-time[open] summary { color: var(--primary); }
-.turn-time[open] div { max-width: 42em; padding: 4px 0; overflow-wrap: anywhere; }
+.turn-time[open] > div { max-width: 42em; padding: 4px 0; overflow-wrap: anywhere; }
+.turn-time-seat { padding: 4px 0; overflow-wrap: anywhere; }
+.turn-time-seat + .turn-time-seat { border-top: 1px solid var(--border); }
+.turn-time-seat strong { color: var(--text-main); font-weight: 600; margin-right: 6px; }
+.turn-time-seat small { display: block; color: var(--text-sub); }
+.turn-time-state { margin-inline: 6px; font-weight: 600; }
+.turn-time-state.success { color: var(--online); }
+.turn-time-state.failure { color: var(--danger); }
+.turn-time-state.pending { color: var(--text-muted); }
 
 /* Operations visualization V1 */
 .biz-visual {
