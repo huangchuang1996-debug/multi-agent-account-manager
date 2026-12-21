@@ -12,7 +12,7 @@ const groupChat = readSource("src-tauri/src/session_manager/group_chat.rs");
 
 test("PRISM1221-A01 正向：路由意图覆盖讨论、本人 VM、指定设备、待澄清", () => {
   for (const variant of ["Discussion", "OwnVm", "SpecifiedDevice", "NeedsClarification"]) {
-    assert.match(groupChat, new RegExp(`\b${variant}\b`));
+    assert.ok(groupChat.includes(variant), `missing route variant ${variant}`);
   }
   assert.ok(groupChat.includes("classify_group_desktop_route_intent(&stripped_question"));
   for (const token of [
@@ -20,6 +20,7 @@ test("PRISM1221-A01 正向：路由意图覆盖讨论、本人 VM、指定设备
     'classify_group_desktop_route_intent("各自 VM 查云 02"',
     'classify_group_desktop_route_intent("用五店机查云 02"',
     'classify_group_desktop_route_intent("查一下云 02"',
+    'classify_group_desktop_route_intent("打开桌面上的文件"',
   ]) {
     assert.ok(groupChat.includes(token), `missing Rust regression vector: ${token}`);
   }
@@ -38,6 +39,7 @@ test("PRISM1221-A01 正向：desktop_section 仅让指定设备进入桌面协�
     /GroupDesktopRouteIntent::Discussion\s*\|\s*GroupDesktopRouteIntent::OwnVm\s*\|\s*GroupDesktopRouteIntent::NeedsClarification\s*=>\s*None/,
   );
   assert.ok(gate.includes("GroupDesktopRouteIntent::NeedsClarification if desktop_target_available"));
+  assert.ok(!groupChat.includes("target_count == 1"), "ambiguous targets must not fall back to a sole local Mac");
   assert.ok(groupChat.includes("if let Some(ref ds) = desktop_section"), "parallel branch must consume the gated section");
   assert.ok(groupChat.includes("if let Some(ds) = desktop_section"), "general branch must consume the gated section");
 });
@@ -49,7 +51,9 @@ test("PRISM1221-A01 负向：普通问答和成员 VM 不拼入桌面协议", ()
     'assert!(sys.contains("[电脑控制协议]"));',
     'assert!(sys.contains("[电脑目标待澄清]"));',
     'assert!(!sys.contains("[电脑控制协议]"));',
+    'assert!(!full.contains("[电脑控制协议]"));',
     'assert!(!full.contains("```diehao-desktop"));',
+    '"打开桌面上的文件"',
     "GroupWorkflowMode::Parallel",
     "GroupWorkflowMode::Review",
   ]) {

@@ -158,7 +158,6 @@ fn mentions_numbered_device(compact: &str) -> bool {
 
 pub(super) fn classify_group_desktop_route_intent(
   question: &str,
-  local_available: bool,
   remote_hosts: &[(String, String, String)],
 ) -> GroupDesktopRouteIntent {
   let lower = question.trim().to_lowercase();
@@ -233,12 +232,7 @@ pub(super) fn classify_group_desktop_route_intent(
   if cloud_target {
     return GroupDesktopRouteIntent::NeedsClarification;
   }
-  let target_count = remote_hosts.len() + if local_available { 1usize } else { 0usize };
-  if target_count == 1 {
-    GroupDesktopRouteIntent::SpecifiedDevice
-  } else {
-    GroupDesktopRouteIntent::NeedsClarification
-  }
+  GroupDesktopRouteIntent::NeedsClarification
 }
 
 impl SessionManager {
@@ -4534,7 +4528,7 @@ impl SessionManager {
       let remote_hosts = Self::collect_online_remote_control_hosts(&locked);
       let local_available = cfg!(desktop) && locked.store.settings.computer_use.enabled;
       (
-        classify_group_desktop_route_intent(&stripped_question, local_available, &remote_hosts),
+        classify_group_desktop_route_intent(&stripped_question, &remote_hosts),
         local_available || !remote_hosts.is_empty(),
       )
     } else {
@@ -5194,39 +5188,39 @@ mod group_desktop_route_tests {
     ];
 
     assert_eq!(
-      classify_group_desktop_route_intent("今天谁值班", true, &remote_hosts),
+      classify_group_desktop_route_intent("今天谁值班", &remote_hosts),
       GroupDesktopRouteIntent::Discussion
     );
     assert_eq!(
-      classify_group_desktop_route_intent("请总结这份方案", true, &remote_hosts),
+      classify_group_desktop_route_intent("请总结这份方案", &remote_hosts),
       GroupDesktopRouteIntent::Discussion
     );
     assert_eq!(
-      classify_group_desktop_route_intent("各自 VM 查云 02", true, &remote_hosts),
+      classify_group_desktop_route_intent("各自 VM 查云 02", &remote_hosts),
       GroupDesktopRouteIntent::OwnVm
     );
     assert_eq!(
-      classify_group_desktop_route_intent("用五店机查云 02", true, &remote_hosts),
+      classify_group_desktop_route_intent("用五店机查云 02", &remote_hosts),
       GroupDesktopRouteIntent::SpecifiedDevice
     );
     assert_eq!(
-      classify_group_desktop_route_intent("在 Mac 上打开云 02", true, &remote_hosts),
+      classify_group_desktop_route_intent("在 Mac 上打开云 02", &remote_hosts),
       GroupDesktopRouteIntent::SpecifiedDevice
     );
     assert_eq!(
-      classify_group_desktop_route_intent("用 02 号电脑查云 02", true, &[]),
+      classify_group_desktop_route_intent("用 02 号电脑查云 02", &[]),
       GroupDesktopRouteIntent::SpecifiedDevice
     );
     assert_eq!(
-      classify_group_desktop_route_intent("查一下云 02", true, &[]),
+      classify_group_desktop_route_intent("查一下云 02", &[]),
       GroupDesktopRouteIntent::NeedsClarification
     );
     assert_eq!(
-      classify_group_desktop_route_intent("打开桌面上的文件", true, &[]),
-      GroupDesktopRouteIntent::SpecifiedDevice
+      classify_group_desktop_route_intent("打开桌面上的文件", &[]),
+      GroupDesktopRouteIntent::NeedsClarification
     );
     assert_eq!(
-      classify_group_desktop_route_intent("打开桌面上的文件", true, &remote_hosts),
+      classify_group_desktop_route_intent("打开桌面上的文件", &remote_hosts),
       GroupDesktopRouteIntent::NeedsClarification
     );
   }
@@ -5355,6 +5349,8 @@ mod group_desktop_route_tests {
       assert_eq!(sys, "");
       assert_eq!(user, "各自 VM 查云 02");
       assert_eq!(full, "各自 VM 查云 02");
+      assert!(!full.contains("[电脑控制协议]"));
+      assert!(!full.contains("```diehao-desktop"));
 
       let (sys, _, _, _, _) = mgr
         .build_turn_prompt_for_member(
@@ -5379,6 +5375,23 @@ mod group_desktop_route_tests {
           "a-desktop-route",
           "u-desktop-route",
           "查一下云 02",
+          None,
+          0,
+        )
+        .await
+        .unwrap();
+      assert!(sys.contains("[电脑目标待澄清]"));
+      assert!(!sys.contains("[电脑控制协议]"));
+      assert!(!full.contains("```diehao-desktop"));
+
+      let (sys, _, full, _, _) = mgr
+        .build_turn_prompt_for_member(
+          &group_id,
+          &key,
+          1,
+          "a-desktop-route",
+          "u-desktop-route",
+          "打开桌面上的文件",
           None,
           0,
         )
