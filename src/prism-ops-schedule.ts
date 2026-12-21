@@ -1,6 +1,7 @@
 import type { PrismUiCtx } from "./prism-ui";
 import { ledgerKey } from "./prism-business-data";
 import { teamGate } from "./prism-team";
+import { consumeOpsReportStatus } from "./prism-ops-report-d02";
 
 type OpsStatus={
   enabled:boolean;
@@ -16,7 +17,9 @@ type OpsStatus={
   parkedTasks?:number;
   parkedBlocking?:string[];
   takeovers?:{storeId:string;platform?:string;capability:string;loginGroup?:string;executor:string;generation:number;status:string;submissionUnknown?:boolean;inFlightTask?:string}[];
-  eveningReport?:{generatedAt:number;revisedAt:number;revisions:number;missingStores:number;text:string};
+  eveningReport?:{generatedAt:number;revisedAt:number;revisions:number;missingStores:number;text:string;businessDay?:string;collectedAt?:string;tradeDay?:string;sourceVersion?:string};
+  historicalRows?:string[];
+  submittedKeys?:string[];
   actualParallelism?:number;
   coverage?:string;
   coverageRisk?:string[];
@@ -49,6 +52,9 @@ export function bindOpsSchedule(ctx:PrismUiCtx) {
     try{
       const r=await ctx.invoke<OpsStatus>("prism_ops_report",{action});
       if(!current())return;
+      const consumed=consumeOpsReportStatus(r);
+      const clockText=consumed.clocks?`业务日 ${consumed.clocks.businessDay} · 采集 ${consumed.clocks.collectedAt} · 交易日 ${consumed.clocks.tradeDay} · 来源 ${consumed.clocks.sourceVersion}`:"";
+      const histText=consumed.historical.map(item=>item.action==="ready"?"历史样本可回传":item.action==="skip_duplicate"?"已交不重复回传":item.action==="hold"?"缺报不填零":"历史样本拒收").join(" · ");
       const counts=[
         typeof r.activeTasks==="number"?`在途 ${r.activeTasks}`:"",
         typeof r.queuedTasks==="number"?`排队 ${r.queuedTasks}`:"",
@@ -66,7 +72,7 @@ export function bindOpsSchedule(ctx:PrismUiCtx) {
       const takeover=standby.length?`接管状态 ${standby.map(t=>`${t.storeId}/${t.platform??""}/${t.capability}:${t.executor=== "02"?"主端":"备用"}·代${t.generation}·${t.status}${t.submissionUnknown?"·提交未知":""}`).join("；")}`:"";
       split.hidden=!!r.enabled || !!r.splitSeats;
       split.onclick=()=>{if(window.confirm(split.title+"。将立即开始只读巡检，确认已交接旧任务？"))void change("enable_split")};
-      hint.textContent=[r.splitSeats?split.title:"",r.summary,counts,r.coverage,risk,parked,takeover].filter(Boolean).join(" ｜ ");
+      hint.textContent=[r.splitSeats?split.title:"",r.summary,counts,clockText,histText,r.coverage,risk,parked,takeover].filter(Boolean).join(" ｜ ");
       let detail=panel.querySelector<HTMLDetailsElement>("details");
       if(r.eveningReport?.text){
         if(!detail){

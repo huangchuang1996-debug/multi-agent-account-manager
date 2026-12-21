@@ -2439,13 +2439,20 @@ fn status_json(
     out
   }).unwrap_or_default();
   let evening = state.and_then(|state| {
-    state.evening_reports.last().map(|report| json!({
-      "generatedAt": report.generated_at_ms,
-      "revisedAt": report.revised_at_ms,
-      "revisions": report.revisions,
-      "missingStores": report.missing_stores,
-      "text": report.text,
-    }))
+    state.evening_reports.last().map(|report| {
+      let clock = production_report_clock(report.day_start_ms, report.generated_at_ms, "ops-evening-v1");
+      json!({
+        "generatedAt": report.generated_at_ms,
+        "revisedAt": report.revised_at_ms,
+        "revisions": report.revisions,
+        "missingStores": report.missing_stores,
+        "text": report.text,
+        "businessDay": clock.business_day,
+        "collectedAt": clock.collected_at,
+        "tradeDay": clock.trade_day,
+        "sourceVersion": clock.source_version,
+      })
+    })
   });
   let coverage_risk = state.map(|state| coverage_risk_stores(state, now)).unwrap_or_default();
   let mut queued_wait_seconds = 0u64;
@@ -2487,6 +2494,10 @@ fn status_json(
     "parkedBlocking": parked_blocking,
     "takeovers": takeover_status(state, now),
     "eveningReport": evening,
+    "historicalConsume": consume_historical_ops_reports(
+      &[HISTORICAL_710_SAMPLE],
+      &std::collections::BTreeSet::new(),
+    ),
     "coverage": coverage,
     "coverageRisk": coverage_risk,
     "evaluationMode": "21:30 只拟稿，不对客发送",
@@ -3118,6 +3129,48 @@ pub fn decide_ops_report_retransmit(
   } else {
     OpsReportRetransmit::Ready { key }
   }
+}
+
+pub fn production_report_clock(day_start_ms: u64, collected_at_ms: u64, source_version: &str) -> OpsReportStamp {
+  let day = sched::bj_label(day_start_ms.saturating_add(60_000));
+  let business_day = day.get(..10).unwrap_or("").to_string();
+  OpsReportStamp {
+    business_day: business_day.clone(),
+    collected_at: sched::bj_label(collected_at_ms),
+    trade_day: business_day,
+    source_version: source_version.to_string(),
+  }
+}
+
+pub fn consume_historical_ops_reports(
+  lines: &[&str],
+  submitted: &std::collections::BTreeSet<String>,
+) -> Vec<serde_json::Value> {
+  lines
+    .iter()
+    .map(|line| match parse_historical_ops_report_row(line) {
+      Err(reason) => json!({"action":"reject","reason":reason}),
+      Ok(sample) => match decide_ops_report_retransmit(&sample, submitted) {
+        OpsReportRetransmit::Hold { reason } => json!({
+          "action":"hold",
+          "reason":reason,
+          "businessDay": sample.stamp.business_day,
+          "collectedAt": sample.stamp.collected_at,
+          "tradeDay": sample.stamp.trade_day,
+          "sourceVersion": sample.stamp.source_version,
+          "exposure": sample.exposure,
+          "favorites": sample.favorites,
+          "reviews": sample.reviews,
+        }),
+        OpsReportRetransmit::SkipDuplicate { key } => json!({"action":"skip_duplicate","key":key}),
+        OpsReportRetransmit::Ready { key } => json!({
+          "action":"ready",
+          "key":key,
+          "identifiedThree": historical_710_identifies_three(&sample),
+        }),
+      },
+    })
+    .collect()
 }
 
 #[cfg(test)]

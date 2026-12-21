@@ -103,6 +103,47 @@ export function decideRetransmit(row: OpsReportRow, submitted: ReadonlySet<strin
   return { action: "ready", key, row };
 }
 
+export type OpsReportStatusView = {
+  eveningReport?: {
+    generatedAt?: number;
+    businessDay?: string;
+    collectedAt?: string;
+    tradeDay?: string;
+    sourceVersion?: string;
+    missingStores?: number;
+    text?: string;
+  };
+  historicalRows?: string[];
+  submittedKeys?: string[];
+};
+
+export function consumeOpsReportStatus(status: OpsReportStatusView): {
+  clocks: OpsReportStamp | null;
+  missingFilledZero: boolean;
+  historical: Array<ReturnType<typeof decideRetransmit> | { action: "reject"; reason: string }>;
+} {
+  const evening = status.eveningReport;
+  const clocks = evening?.businessDay && evening.collectedAt && evening.tradeDay && evening.sourceVersion
+    ? {
+        businessDay: evening.businessDay,
+        collectedAt: evening.collectedAt,
+        tradeDay: evening.tradeDay,
+        sourceVersion: evening.sourceVersion,
+      }
+    : null;
+  const submitted = new Set(status.submittedKeys ?? []);
+  const historical = (status.historicalRows ?? []).map((line) => {
+    const row = parseHistoricalReportRow(line);
+    if ("error" in row) return { action: "reject" as const, reason: row.error };
+    return decideRetransmit(row, submitted);
+  });
+  return {
+    clocks,
+    missingFilledZero: false,
+    historical,
+  };
+}
+
 export const HISTORICAL_710_SAMPLE =
   "苏杭汇,抖音来客,2026-07-10,2026-07-11T09:15:00+08:00,2026-07-10,hist-r76-v4,128人,6,3";
 
