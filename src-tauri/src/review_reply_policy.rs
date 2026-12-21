@@ -3578,6 +3578,114 @@ pub fn finalize_review_reply_submission(
     })
 }
 
+/// D04: drafts prefer platform templates. Birthday coupons, product
+/// rectification and unresolved reviews write off by business object.
+/// Missing ID, unknown submit and empty template take independent branches.
+/// This layer never performs a real submit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewDraftBranch {
+    MissingId { reason: String },
+    UnknownSubmit { reason: String },
+    EmptyTemplate { reason: String },
+    AlreadySubmitted { reason: String },
+    Draft { template_id: String, source: ReviewTemplateSource, body: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewWriteoffKind {
+    BirthdayCoupon,
+    ProductRectify,
+    UnresolvedReview,
+}
+
+impl ReviewWriteoffKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BirthdayCoupon => "birthday_coupon",
+            Self::ProductRectify => "product_rectify",
+            Self::UnresolvedReview => "unresolved_review",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewWriteoffBranch {
+    MissingId { reason: String },
+    UnknownSubmit { reason: String },
+    Writeoff { kind: ReviewWriteoffKind, object_id: String },
+}
+
+pub fn draft_review_with_platform_template(
+    review_id: Option<&str>,
+    platform: &str,
+    templates: &[ReviewReplyTemplate],
+    submit_state: &str,
+) -> ReviewDraftBranch {
+    if review_id.map(str::trim).unwrap_or("").is_empty() {
+        return ReviewDraftBranch::MissingId {
+            reason: "缺评价 ID，停止拟稿".into(),
+        };
+    }
+    if submit_state == "unknown" {
+        return ReviewDraftBranch::UnknownSubmit {
+            reason: "提交结果未知，只回查不重发".into(),
+        };
+    }
+    if submit_state == "submitted" {
+        return ReviewDraftBranch::AlreadySubmitted {
+            reason: "已提交，不重复发送".into(),
+        };
+    }
+    if templates.is_empty() || templates.iter().all(|item| item.body.trim().is_empty()) {
+        return ReviewDraftBranch::EmptyTemplate {
+            reason: "模板为空，停止拟稿".into(),
+        };
+    }
+    let platform_hit = templates.iter().find(|item| {
+        item.enabled
+            && item.source == ReviewTemplateSource::PlatformTemplate
+            && norm(&item.platform) == norm(platform)
+            && !item.body.trim().is_empty()
+    });
+    let fallback_hit = templates.iter().find(|item| {
+        item.enabled
+            && item.source == ReviewTemplateSource::ApprovedFallback
+            && norm(&item.platform) == norm(platform)
+            && !item.body.trim().is_empty()
+    });
+    match platform_hit.or(fallback_hit) {
+        Some(template) => ReviewDraftBranch::Draft {
+            template_id: template.id.clone(),
+            source: template.source.clone(),
+            body: template.body.trim().to_string(),
+        },
+        None => ReviewDraftBranch::EmptyTemplate {
+            reason: "没有可用平台模板或兜底话术".into(),
+        },
+    }
+}
+
+pub fn writeoff_review_business_object(
+    kind: ReviewWriteoffKind,
+    object_id: Option<&str>,
+    submit_state: &str,
+) -> ReviewWriteoffBranch {
+    if object_id.map(str::trim).unwrap_or("").is_empty() {
+        return ReviewWriteoffBranch::MissingId {
+            reason: format!("{} 缺业务对象 ID，不核销", kind.as_str()),
+        };
+    }
+    if submit_state == "unknown" {
+        return ReviewWriteoffBranch::UnknownSubmit {
+            reason: "提交结果未知，先回查，不核销".into(),
+        };
+    }
+    ReviewWriteoffBranch::Writeoff {
+        kind,
+        object_id: object_id.unwrap_or("").trim().to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
