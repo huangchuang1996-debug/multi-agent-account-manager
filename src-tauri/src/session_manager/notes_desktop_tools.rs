@@ -9,12 +9,17 @@ fn active_turn<'a>(messages: &'a [GroupChatMessage], key: &AccountKey, id: &str,
   -> Option<(&'a GroupChatMessage, &'a GroupChatMessage)> {
   let start = messages.iter().rposition(|m| m.role == "user")?;
   let user = &messages[start];
-  let reply = messages[start + 1..].iter().find(|m| m.id == id)?;
+  let tail = &messages[start + 1..];
+  let reply_pos = tail.iter().position(|m| m.id == id)?;
+  let reply = &tail[reply_pos];
   if user.id.is_empty() || user.sender.is_some() || reply.role != "assistant"
     || reply.sender.as_ref() != Some(key)
     || matches!(reply.status, GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth)
     || (group && reply.task.as_ref()?.user_msg_id != user.id)
   { return None; }
+  if tail[reply_pos + 1..].iter().any(|m| m.role == "assistant" && m.sender.as_ref() == Some(key)) {
+    return None;
+  }
   Some((user,reply))
 }
 
@@ -42,6 +47,17 @@ fn only_live_owner_can_act_before_a_new_user_turn() {
   assert!(active_turn(&messages,&key,"r",true).is_some());
   assert!(active_turn(&messages,&key,"r",false).is_some());
   assert!(active_turn(&messages,&other,"r",true).is_none());
+  let mut missing_task = messages.clone();
+  missing_task[1].task = None;
+  assert!(active_turn(&missing_task,&key,"r",true).is_none());
+  assert!(active_turn(&missing_task,&key,"r",false).is_some());
+  let mut superseded = messages.clone();
+  let mut newer = messages[1].clone();
+  newer.id = "r2".into();
+  superseded.push(newer);
+  assert!(active_turn(&superseded,&key,"r",true).is_none());
+  assert!(active_turn(&superseded,&key,"r",false).is_none());
+  assert!(active_turn(&superseded,&key,"r2",true).is_some());
   messages[1].task.as_mut().unwrap().user_msg_id = "old".into();
   assert!(active_turn(&messages,&key,"r",true).is_none());
   messages.push(GroupChatMessage {id:"next".into(),..user});
@@ -1107,10 +1123,16 @@ impl SessionManager {
       let g_idx = locked.store.group_chats.iter().position(|g| g.id == group_id)?;
       let alias = Self::resolve_member_alias_locked(&locked, member_key)
         .unwrap_or_else(|| member_key.uuid.chars().take(6).collect());
-      let messages = &mut locked.store.group_chats[g_idx].messages;
-      if !messages.iter().any(|message| message.id == parent_msg_id) {
+      let parent_live = active_turn(
+        &locked.store.group_chats[g_idx].messages,
+        member_key,
+        parent_msg_id,
+        true,
+      ).is_some();
+      if !parent_live {
         return None;
       }
+      let messages = &mut locked.store.group_chats[g_idx].messages;
       let fid = Uuid::new_v4().hyphenated().to_string();
       messages.push(GroupChatMessage {
         id: fid.clone(),
@@ -1638,6 +1660,10 @@ impl SessionManager {
     }
 
     if !collected_outbound_media.is_empty() {
+      {
+        let locked = self.inner.lock().await;
+        if active_key(&locked)?.as_str() != chat_key { return None; }
+      }
       self
         .append_outbound_media_to_chat_message(
           app,
@@ -1649,6 +1675,11 @@ impl SessionManager {
           collected_outbound_media,
         )
         .await;
+    }
+
+    {
+      let locked = self.inner.lock().await;
+      if active_key(&locked)?.as_str() != chat_key { return None; }
     }
 
     let _ = app.emit(
@@ -1666,7 +1697,7 @@ impl SessionManager {
       return None;
     }
 
-    let summary_text = crate::context_guard::reference("工具输出", &result_blocks.join("\n\n"));
+    let summary_text = crate::context_guard::reference_with_boundary("工具输出", &result_blocks.join("\n\n"));
     let mut trace = format!("[本机桌面控制执行结果]\n{summary_text}");
     if !screenshot_atts.is_empty() {
       trace.push_str(&format!("\n\n（已附带 {} 张最新屏幕截图，请结合截图继续）", screenshot_atts.len()));
@@ -1797,6 +1828,18 @@ impl SessionManager {
     self.emit_snapshot(app, &prep.4);
     let cu_prefix = {
       let locked = self.inner.lock().await;
+      let followup_live = locked
+        .store
+        .cue_direct_chats
+        .iter()
+        .find(|c| {
+          c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+            && c.account_uuid == key.uuid
+        })
+        .is_some_and(|chat| active_turn(&chat.messages, key, &prep.0, false).is_some());
+      if !followup_live {
+        return;
+      }
       Self::build_context_desktop_prompt(&locked, &prep.0).unwrap_or_default()
     };
     let effective_followup = if key.provider_id.is_muse() || crate::storage::is_local_brain_channel_key(&key) {
@@ -2097,7 +2140,7 @@ impl SessionManager {
               target_name: String::new(),
             },
           );
-          let body = crate::context_guard::reference("网页电脑操作回执", &parts.join("\n\n"));
+          let body = crate::context_guard::reference_with_boundary("网页电脑操作回执", &parts.join("\n\n"));
           let summary = format!(
             "[本机桌面控制执行结果]\n{body}\n\n请根据以上执行结果继续下一步操作（只使用本轮电脑控制协议中指定的代码块），或若任务已完成则直接向用户汇报结果（不要再输出代码块）。"
           );
