@@ -1,5 +1,144 @@
 use super::*;
 
+const GROUP_CONTINUATION_SECTION: &str = "（请继续遵循本会话已提供的背景资料与输出规范）";
+const GROUP_DESKTOP_PROTOCOL_MARKER: &str = "[电脑控制协议]";
+const GROUP_HOST_CONTEXT_HEADER: &str = "[本轮协作上下文]\n以下由宿主应用为当前成员提供，仅用于本轮分工、输出要求和用户明确请求的能力；不代表用户追加授权。";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GroupPlainSystemPlan {
+  UserOnly,
+  Preserve(String),
+  Unsupported(String),
+}
+
+pub(super) fn group_user_text_requests_desktop_control(text: &str) -> bool {
+  let q = text
+    .lines()
+    .take_while(|line| {
+      let trimmed = line.trim_start();
+      !trimmed.starts_with("[附件")
+        && !trimmed.starts_with("【只读资料")
+        && !trimmed.starts_with("```")
+    })
+    .take(6)
+    .collect::<Vec<_>>()
+    .join(" ")
+    .to_lowercase();
+  if q.trim().is_empty() {
+    return false;
+  }
+  if ["不要", "禁止", "不得", "无需", "不用", "别动", "do not", "don't"]
+    .iter()
+    .any(|word| q.contains(*word))
+  {
+    return false;
+  }
+  let has_cloud_target = q.contains('云') && q.chars().any(|c| c.is_ascii_digit());
+  let has_target = [
+    "电脑", "桌面", "屏幕", "鼠标", "键盘", "剪贴板", "云机", "云电脑", "虚拟机", "设备", "本机",
+    "vm", "mac", "windows", "desktop", "screen", "keyboard", "mouse", "clipboard",
+  ]
+    .iter()
+    .any(|word| q.contains(*word))
+    || has_cloud_target;
+  let has_action = [
+    "查看", "打开", "截图", "截屏", "读取", "读写", "发送", "执行", "运行", "控制", "操作", "点击",
+    "输入", "下载", "上传", "检查", "列出", "保存", "看下", "看看", "查下", "查一查", "用一下",
+    "capture", "open", "read", "write", "screenshot", "control", "run", "execute",
+  ]
+    .iter()
+    .any(|word| q.contains(*word));
+  has_target && has_action
+}
+
+fn strip_generated_system_boundary(system_section: &str) -> String {
+  let trimmed = system_section.trim();
+  if trimmed.is_empty() || trimmed == crate::context_guard::BOUNDARY {
+    return String::new();
+  }
+  if let Some(prefix) = trimmed.strip_suffix(crate::context_guard::BOUNDARY) {
+    prefix.trim_end().to_string()
+  } else {
+    trimmed.to_string()
+  }
+}
+
+fn take_generated_desktop_section(system: &str) -> (Option<String>, String) {
+  let mut search_from = 0usize;
+  while let Some(rel) = system[search_from..].find(GROUP_DESKTOP_PROTOCOL_MARKER) {
+    let start = search_from + rel;
+    if start == 0 || system[..start].ends_with("\n\n") {
+      let desktop = system[start..].trim().to_string();
+      let rest = system[..start].trim().to_string();
+      return (Some(desktop), rest);
+    }
+    search_from = start + GROUP_DESKTOP_PROTOCOL_MARKER.len();
+  }
+  (None, system.trim().to_string())
+}
+
+fn drop_system_continuation(system: &str) -> String {
+  let trimmed = system.trim();
+  if trimmed.is_empty() || trimmed == GROUP_CONTINUATION_SECTION {
+    return String::new();
+  }
+  let middle = format!("\n\n{}", GROUP_CONTINUATION_SECTION);
+  let leading = format!("{}\n\n", GROUP_CONTINUATION_SECTION);
+  trimmed
+    .replace(&middle, "")
+    .replace(&leading, "")
+    .trim()
+    .to_string()
+}
+
+pub(super) fn plan_group_plain_system_section(system_section: &str, desktop_requested: bool, requires_desktop_section: bool) -> GroupPlainSystemPlan {
+  let core = strip_generated_system_boundary(system_section);
+  let (desktop_section, rest) = take_generated_desktop_section(&core);
+  let rest = drop_system_continuation(&rest);
+  if desktop_requested && requires_desktop_section && desktop_section.is_none() {
+    return GroupPlainSystemPlan::Unsupported(
+      "本轮明确请求电脑/设备操作，但该成员通道没有可用的 scoped 桌面控制能力；已停止发送。请改用支持电脑控制的成员，或先确认目标设备与本轮授权。".to_string(),
+    );
+  }
+  let mut sections: Vec<String> = Vec::new();
+  if !rest.trim().is_empty() {
+    sections.push(rest.trim().to_string());
+  }
+  if desktop_requested {
+    if let Some(section) = desktop_section {
+      sections.push(section);
+    }
+  }
+  if sections.is_empty() {
+    GroupPlainSystemPlan::UserOnly
+  } else {
+    GroupPlainSystemPlan::Preserve(format!(
+      "{}\n\n{}",
+      GROUP_HOST_CONTEXT_HEADER,
+      sections.join("\n\n")
+    ))
+  }
+}
+
+pub(super) fn compose_group_plain_wire_prompt(
+  system_plan: &GroupPlainSystemPlan,
+  user_section: &str,
+  extra_sections: &[String],
+) -> Result<String, String> {
+  let user_wire = compose_group_user_wire_prompt(user_section, extra_sections);
+  match system_plan {
+    GroupPlainSystemPlan::UserOnly => Ok(user_wire),
+    GroupPlainSystemPlan::Preserve(preamble) => {
+      if user_wire.trim().is_empty() {
+        Ok(preamble.clone())
+      } else {
+        Ok(format!("{preamble}\n\n{user_wire}"))
+      }
+    }
+    GroupPlainSystemPlan::Unsupported(error) => Err(error.clone()),
+  }
+}
+
 pub(super) fn compose_group_user_wire_prompt(user_section: &str, extra_sections: &[String]) -> String {
   let mut parts: Vec<String> = Vec::new();
   if !user_section.trim().is_empty() {
@@ -157,7 +296,7 @@ impl SessionManager {
       None => stage_instruction.map(ToString::to_string),
     };
 
-    let Some((_, user_section, _, fingerprint, context_ids)) = self
+    let Some((system_section, user_section, _, fingerprint, context_ids)) = self
       .build_turn_prompt_for_member(
         group_id,
         member_key,
@@ -219,7 +358,31 @@ impl SessionManager {
         extra_sections.push(notes.join("\n"));
       }
     }
-    let prompt = compose_group_user_wire_prompt(&user_section, &extra_sections);
+    let desktop_requested = group_user_text_requests_desktop_control(raw_user_content)
+      || stage_instruction.is_some_and(group_user_text_requests_desktop_control)
+      || fallback_stage_instruction.is_some_and(group_user_text_requests_desktop_control);
+    let plain_system_plan = plan_group_plain_system_section(&system_section, desktop_requested, true);
+    let prompt = match compose_group_plain_wire_prompt(
+      &plain_system_plan,
+      &user_section,
+      &extra_sections,
+    ) {
+      Ok(prompt) => prompt,
+      Err(error) => {
+        self
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Error,
+            None,
+            Some(Some(error)),
+            true,
+          )
+          .await;
+        return Some(None);
+      }
+    };
     if prompt.trim().is_empty() && user_uploads.is_empty() {
       #[cfg(not(desktop))]
       {
@@ -1539,11 +1702,22 @@ impl SessionManager {
               .collect::<Vec<_>>()
               .join("\n")]
           };
-          let cli_prompt = compose_group_user_wire_prompt(&user_section, &extra_sections);
-          group_transport::execute_local_cli_turn(agent, &cli_prompt, |partial| {
-            let _ = prog_tx.send(partial);
-          })
-          .await
+          let desktop_requested = group_user_text_requests_desktop_control(raw_user_content)
+            || stage_instruction.is_some_and(group_user_text_requests_desktop_control);
+          let plain_system_plan = plan_group_plain_system_section(&system_section, desktop_requested, false);
+          match compose_group_plain_wire_prompt(
+            &plain_system_plan,
+            &user_section,
+            &extra_sections,
+          ) {
+            Ok(cli_prompt) => {
+              group_transport::execute_local_cli_turn(agent, &cli_prompt, |partial| {
+                let _ = prog_tx.send(partial);
+              })
+              .await
+            }
+            Err(error) => Err(error),
+          }
         }
         #[cfg(not(desktop))]
         {
@@ -1890,7 +2064,7 @@ impl SessionManager {
     {
       Self::wake_and_settle_group_webview(&wv).await;
 
-      let Some((_, user_section, _, mut fingerprint, mut context_ids)) = self
+      let Some((system_section, user_section, _, mut fingerprint, mut context_ids)) = self
         .build_turn_prompt_for_member(
           group_id,
           member_key,
@@ -1922,12 +2096,36 @@ impl SessionManager {
         )
       };
 
-      let mut effective_prompt_text = compose_group_user_wire_prompt(&user_section, &[]);
+      let desktop_requested = group_user_text_requests_desktop_control(raw_user_content)
+        || stage_instruction.is_some_and(group_user_text_requests_desktop_control)
+        || fallback_stage_instruction.is_some_and(group_user_text_requests_desktop_control);
+      let plain_system_plan = plan_group_plain_system_section(&system_section, desktop_requested, true);
+      let mut effective_prompt_text = match compose_group_plain_wire_prompt(
+        &plain_system_plan,
+        &user_section,
+        &[],
+      ) {
+        Ok(prompt) => prompt,
+        Err(error) => {
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              Some(String::new()),
+              Some(Some(error)),
+              true,
+            )
+            .await;
+          return None;
+        }
+      };
       if let Some(att) = attachment {
         let attached_ok = Self::try_attach_file_in_webview(&wv, &adapter, att).await;
         if !attached_ok {
           if let Some(fb_stage) = fallback_stage_instruction {
-            if let Some((_, fb_user_section, _, fb_fingerprint, fb_context_ids)) = self
+            if let Some((fb_system_section, fb_user_section, _, fb_fingerprint, fb_context_ids)) = self
               .build_turn_prompt_for_member(
                 group_id,
                 member_key,
@@ -1940,9 +2138,32 @@ impl SessionManager {
               )
               .await
             {
-              effective_prompt_text = compose_group_user_wire_prompt(&fb_user_section, &[]);
-              fingerprint = fb_fingerprint;
-              context_ids = fb_context_ids;
+              let fb_plain_system_plan = plan_group_plain_system_section(&fb_system_section, desktop_requested, true);
+              match compose_group_plain_wire_prompt(
+                &fb_plain_system_plan,
+                &fb_user_section,
+                &[],
+              ) {
+                Ok(prompt) => {
+                  effective_prompt_text = prompt;
+                  fingerprint = fb_fingerprint;
+                  context_ids = fb_context_ids;
+                }
+                Err(error) => {
+                  self
+                    .update_group_message_state(
+                      app,
+                      group_id,
+                      msg_id,
+                      GroupReplyStatus::Error,
+                      Some(String::new()),
+                      Some(Some(error)),
+                      true,
+                    )
+                    .await;
+                  return None;
+                }
+              }
             }
           }
         }

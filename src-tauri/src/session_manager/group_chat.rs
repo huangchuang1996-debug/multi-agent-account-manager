@@ -4392,7 +4392,10 @@ impl SessionManager {
     } else {
       None
     };
-    let desktop_section = if !member_key.provider_id.is_external()
+    let desktop_requested = super::group_execution::group_user_text_requests_desktop_control(raw_user_content)
+      || stage_instruction.is_some_and(super::group_execution::group_user_text_requests_desktop_control);
+    let desktop_section = if desktop_requested
+      && !member_key.provider_id.is_external()
       && member_key.provider_id.allows_desktop_control()
     {
       Self::build_context_desktop_prompt(&locked, msg_id)
