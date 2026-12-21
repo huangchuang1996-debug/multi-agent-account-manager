@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Seven-cloud operator adapter. Default dry-run. Apply requires operator approval.
-// Live mode uses the management-channel adapter and never falls back to direct.
-import {readFileSync} from "node:fs";
+// Live mode uses the approved management channel and never falls back to direct.
+import {mkdirSync, readFileSync, writeFileSync} from "node:fs";
 import {dirname, resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 
@@ -15,6 +15,7 @@ const now = Number(valueOf("--now") ?? Date.now());
 
 const adapter = await import(new URL("../src/prism-seven-cloud-adapter.ts", import.meta.url));
 const deploy = await import(new URL("../src/prism-seven-cloud-deploy.ts", import.meta.url));
+const mgmt = await import(new URL("../src/prism-seven-cloud-mgmt.ts", import.meta.url));
 
 function valueOf(flag) {
   const index = process.argv.indexOf(flag);
@@ -48,6 +49,11 @@ function print(payload) {
   console.log(JSON.stringify({dryRun, live, offline, action, ...payload}, null, 2));
 }
 
+function persistBackup(path, manifest) {
+  mkdirSync(dirname(path), {recursive: true});
+  writeFileSync(path, JSON.stringify(manifest, null, 2) + "\n");
+}
+
 const config = loadConfig();
 const validated = adapter.validateNonsecretConfig(config);
 
@@ -72,13 +78,25 @@ if (!validated.ok) {
 }
 
 const approval = loadApproval();
+const managementRoot = valueOf("--management-root");
+const backupOut = valueOf("--backup-out") ?? (managementRoot ? resolve(managementRoot, "backups.json") : undefined);
+const needsManagementIo = live
+  ? (!dryRun || action === "health" || action === "rollback")
+  : Boolean(managementRoot) && (!dryRun || action === "health" || (action === "rollback" && !dryRun));
 
 async function resolveTransport() {
-  if (live && !dryRun) {
-    return adapter.createLiveTransport({approval, config: validated.config, now});
-  }
-  if (live && action === "health") {
-    return adapter.createLiveTransport({approval, config: validated.config, now});
+  if (needsManagementIo) {
+    if (!approval) throw new Error("缺少操作员批准");
+    if (!managementRoot) throw new Error("必须提供已批准管理通道 --management-root，禁止直连回落");
+    const purpose = action === "rollback" ? "seven-cloud-rollback" : "seven-cloud-deploy";
+    const executor = mgmt.createApprovedManagementExecutor({
+      root: managementRoot,
+      config: validated.config,
+      approval,
+      purpose,
+      now,
+    });
+    return adapter.createLiveTransport({approval, config: validated.config, executor, now, purpose});
   }
   return adapter.createOfflineTransport();
 }
@@ -101,10 +119,17 @@ if (action === "health") {
         app: await transport.probeAppEgress(hostId),
       });
     }
-    print({ok: true, probes, syntheticHealth: false});
-    process.exit(0);
+    const synthetic = !needsManagementIo;
+    const report = adapter.evaluateHealthProbes(validated.config, probes, synthetic);
+    print(report);
+    process.exit(report.ok ? 0 : 1);
   } catch (error) {
-    print({ok: false, reasons: [error instanceof Error ? error.message : String(error)], syntheticHealth: false});
+    print({
+      ok: false,
+      synthetic: !needsManagementIo,
+      label: !needsManagementIo ? "offline-synthetic" : "management-channel",
+      reasons: [error instanceof Error ? error.message : String(error)],
+    });
     process.exit(1);
   }
 }
@@ -116,14 +141,37 @@ if (action === "deploy") {
     approval,
     dryRun,
     now,
+    persistBackup: !dryRun && backupOut ? manifest => persistBackup(backupOut, manifest) : undefined,
   });
-  print(result);
+  print({...result, backupOut: backupOut ?? null});
   process.exit(result.ok ? 0 : 1);
 }
 
 if (action === "rollback") {
-  print({ok: dryRun, reasons: dryRun ? ["dry-run：未改任何主机状态"] : ["回滚需要备份清单 --backups"]});
-  process.exit(dryRun ? 0 : 1);
+  if (dryRun) {
+    print({ok: true, reasons: ["dry-run：未改任何主机状态"]});
+    process.exit(0);
+  }
+  const backupPath = valueOf("--backups");
+  if (!backupPath) {
+    print({ok: false, reasons: ["回滚需要备份清单 --backups"]});
+    process.exit(1);
+  }
+  const manifest = adapter.validateBackupManifest(loadJson(backupPath));
+  if (!manifest.ok) {
+    print({ok: false, reasons: manifest.reasons});
+    process.exit(1);
+  }
+  const result = await adapter.runApprovedRollback({
+    config: validated.config,
+    transport,
+    backups: manifest.manifest.hosts,
+    approval,
+    dryRun: false,
+    now,
+  });
+  print(result);
+  process.exit(result.ok ? 0 : 1);
 }
 
 console.error("未知动作，可用: precheck | deploy | health | rollback | tables");

@@ -8,6 +8,7 @@ import {
 } from "./prism-seven-cloud-deploy.ts";
 
 export const NONSECRET_SCHEMA = "prism-seven-cloud-v2";
+export const BACKUP_SCHEMA = "prism-seven-cloud-backup-v1";
 export const DEPLOY_STAGES: SevenCloudId[][] = [["01"], ["02", "03"], ["04", "05"], ["10", "11"]];
 
 export type ExpectedEgress = "vultr" | "five-store";
@@ -50,6 +51,12 @@ export type VmSnapshot = {
   managementReachable: boolean;
 };
 
+export type BackupManifest = {
+  schema: typeof BACKUP_SCHEMA;
+  createdAt: number;
+  hosts: VmSnapshot[];
+};
+
 export type VersionProbe = {hostId: SevenCloudId; version: string};
 export type AppEgressProbe = {
   hostId: SevenCloudId;
@@ -90,6 +97,15 @@ export type AdapterResult = {
   rolledBack: SevenCloudId[];
   rollbackVerified: boolean;
   stages: StageResult[];
+  reasons: string[];
+  backups?: VmSnapshot[];
+};
+
+export type HealthReport = {
+  ok: boolean;
+  synthetic: boolean;
+  label: string;
+  probes: {hostId: SevenCloudId; version: VersionProbe; app: AppEgressProbe}[];
   reasons: string[];
 };
 
@@ -182,6 +198,64 @@ export function validateOperatorApproval(
   return {ok: reasons.length === 0, reasons};
 }
 
+function isObservedEgress(value: unknown): value is ObservedEgress {
+  return value === "vultr" || value === "five-store" || value === "direct" || value === "unknown";
+}
+
+export function validateBackupManifest(value: unknown): {ok: boolean; manifest?: BackupManifest; reasons: string[]} {
+  const reasons: string[] = [];
+  if (!value || typeof value !== "object") return {ok: false, reasons: ["备份清单必须是对象"]};
+  const raw = value as Partial<BackupManifest>;
+  if (raw.schema !== BACKUP_SCHEMA) reasons.push("备份清单 schema 必须是 prism-seven-cloud-backup-v1");
+  if (!Number.isFinite(raw.createdAt)) reasons.push("备份清单缺少时间");
+  if (!Array.isArray(raw.hosts) || raw.hosts.length === 0) reasons.push("备份清单缺少主机快照");
+  const seen = new Set<string>();
+  for (const snapshot of raw.hosts ?? []) {
+    if (!snapshot || !isSevenCloudId(snapshot.hostId)) {
+      reasons.push("备份快照主机无效");
+      continue;
+    }
+    if (seen.has(snapshot.hostId)) reasons.push(`备份快照重复: ${snapshot.hostId}`);
+    seen.add(snapshot.hostId);
+    if (!snapshot.version?.trim() || !snapshot.appId?.trim()) reasons.push(`${snapshot.hostId} 备份缺少版本或应用`);
+    if (typeof snapshot.appRunning !== "boolean") reasons.push(`${snapshot.hostId} 备份缺少应用状态`);
+    if (!isObservedEgress(snapshot.egress)) reasons.push(`${snapshot.hostId} 备份出口无效`);
+    for (const text of collectStrings(snapshot)) {
+      if (SECRET_PATTERN.test(text)) reasons.push(`备份含凭据: ${snapshot.hostId}`);
+    }
+  }
+  if (reasons.length) return {ok: false, reasons};
+  return {ok: true, manifest: raw as BackupManifest, reasons: []};
+}
+
+export function evaluateHealthProbes(
+  config: NonsecretDeployConfig,
+  probes: {hostId: SevenCloudId; version: VersionProbe; app: AppEgressProbe}[],
+  synthetic: boolean,
+): HealthReport {
+  const reasons: string[] = [];
+  if (probes.length !== SEVEN_CLOUD_IDS.length) reasons.push("健康检查未覆盖七云");
+  for (const id of SEVEN_CLOUD_IDS) {
+    const probe = probes.find(item => item.hostId === id);
+    const host = config.hosts[id];
+    if (!probe) {
+      reasons.push(`${id} 缺少探针`);
+      continue;
+    }
+    if (probe.version.version !== host.desiredVersion) reasons.push(`${id} 版本不匹配: ${probe.version.version}`);
+    if (probe.app.appId !== host.appId || !probe.app.appRunning) reasons.push(`${id} 应用不匹配`);
+    if (probe.app.usedDirect || probe.app.egress === "direct") reasons.push(`${id} 检测到直连`);
+    if (probe.app.egress !== host.expectedEgress) reasons.push(`${id} 出口不匹配: ${probe.app.egress}`);
+  }
+  return {
+    ok: reasons.length === 0,
+    synthetic,
+    label: synthetic ? "offline-synthetic" : "management-channel",
+    probes,
+    reasons,
+  };
+}
+
 function wrapExecutor(kind: "offline" | "live", executor: ManagementExecutor): SevenCloudTransport {
   return {
     kind,
@@ -197,6 +271,7 @@ export function createOfflineTransport(
   initial: Partial<Record<SevenCloudId, Partial<VmSnapshot>>> = {},
   hooks: {
     failApplyHost?: SevenCloudId;
+    mutateThenThrowHost?: SevenCloudId;
     failVersionHost?: SevenCloudId;
     forceDirectHost?: SevenCloudId;
     failRestoreHost?: SevenCloudId;
@@ -227,8 +302,9 @@ export function createOfflineTransport(
         version: hooks.failVersionHost === hostId ? "pkg-mismatch" : version,
         appId,
         appRunning: true,
-        egress: hooks.forceDirectHost === hostId ? "direct" : vms[hostId].egress === "direct" ? "direct" : (regionOf(hostId) === "overseas" ? "vultr" : "five-store"),
+        egress: hooks.forceDirectHost === hostId ? "direct" : (regionOf(hostId) === "overseas" ? "vultr" : "five-store"),
       };
+      if (hooks.mutateThenThrowHost === hostId) throw new Error(`${hostId} 已写入后失败`);
     },
     async probeVersion(hostId) {
       if (!vms[hostId].managementReachable) throw new Error(`${hostId} 管理通道不可达，禁止直连回落`);
@@ -252,8 +328,9 @@ export function createLiveTransport(input: {
   config: NonsecretDeployConfig;
   executor?: ManagementExecutor;
   now?: number;
+  purpose?: OperatorApproval["purpose"];
 }): SevenCloudTransport {
-  const checked = validateOperatorApproval(input.approval, "seven-cloud-deploy", input.now ?? Date.now());
+  const checked = validateOperatorApproval(input.approval, input.purpose ?? "seven-cloud-deploy", input.now ?? Date.now());
   if (!checked.ok) {
     throw new Error(checked.reasons.join("；"));
   }
@@ -262,17 +339,7 @@ export function createLiveTransport(input: {
   }
   const executor = input.executor;
   if (!executor) {
-    const missing = async () => {
-      throw new Error("live 传输未注入管理通道执行器，已失败关闭，禁止直连");
-    };
-    return {
-      kind: "live",
-      backup: missing,
-      apply: missing,
-      probeVersion: missing,
-      probeAppEgress: missing,
-      restore: missing,
-    };
+    throw new Error("live 传输必须接入已批准管理通道执行器，禁止直连回落");
   }
   return wrapExecutor("live", executor);
 }
@@ -308,6 +375,7 @@ export async function runApprovedDeploy(input: {
   dryRun?: boolean;
   now?: number;
   purpose?: OperatorApproval["purpose"];
+  persistBackup?: (manifest: BackupManifest) => void | Promise<void>;
 }): Promise<AdapterResult> {
   const dryRun = input.dryRun !== false;
   const now = input.now ?? Date.now();
@@ -330,14 +398,24 @@ export async function runApprovedDeploy(input: {
   if (!approval.ok) return {...empty, reasons: approval.reasons};
 
   const applied: SevenCloudId[] = [];
+  const mutating: SevenCloudId[] = [];
   const backups = new Map<SevenCloudId, VmSnapshot>();
   const stages: StageResult[] = [];
   const reasons: string[] = [];
 
+  const persist = async () => {
+    if (!input.persistBackup) return;
+    await input.persistBackup({
+      schema: BACKUP_SCHEMA,
+      createdAt: now,
+      hosts: [...backups.values()],
+    });
+  };
+
   const rollbackAll = async () => {
     const rolledBack: SevenCloudId[] = [];
     const verifyReasons: string[] = [];
-    for (const hostId of [...applied].reverse()) {
+    for (const hostId of [...mutating].reverse()) {
       const snapshot = backups.get(hostId);
       if (!snapshot) {
         verifyReasons.push(`${hostId} 缺少备份，无法回滚`);
@@ -352,7 +430,7 @@ export async function runApprovedDeploy(input: {
         verifyReasons.push(error instanceof Error ? error.message : String(error));
       }
     }
-    return {rolledBack, rollbackVerified: verifyReasons.length === 0 && rolledBack.length === applied.length, verifyReasons};
+    return {rolledBack, rollbackVerified: verifyReasons.length === 0 && rolledBack.length === mutating.length, verifyReasons};
   };
 
   try {
@@ -364,6 +442,7 @@ export async function runApprovedDeploy(input: {
         const snapshot = await input.transport.backup(hostId);
         backups.set(hostId, snapshot);
         stage.backups.push(snapshot);
+        await persist();
         if (snapshot.version === host.desiredVersion) {
           const version = await input.transport.probeVersion(hostId);
           const app = await input.transport.probeAppEgress(hostId);
@@ -372,6 +451,7 @@ export async function runApprovedDeploy(input: {
           stage.probes.push({hostId, version, app});
           continue;
         }
+        mutating.push(hostId);
         await input.transport.apply(hostId, host.desiredVersion, host.appId);
         applied.push(hostId);
         const version = await input.transport.probeVersion(hostId);
@@ -382,7 +462,7 @@ export async function runApprovedDeploy(input: {
       }
       stages.push(stage);
     }
-    return {ok: true, dryRun: false, applied, rolledBack: [], rollbackVerified: false, stages, reasons: []};
+    return {ok: true, dryRun: false, applied, rolledBack: [], rollbackVerified: false, stages, reasons: [], backups: [...backups.values()]};
   } catch (error) {
     reasons.push(error instanceof Error ? error.message : String(error));
     const rolled = await rollbackAll();
@@ -396,6 +476,7 @@ export async function runApprovedDeploy(input: {
       rollbackVerified: rolled.rollbackVerified,
       stages,
       reasons,
+      backups: [...backups.values()],
     };
   }
 }
@@ -412,6 +493,8 @@ export async function runApprovedRollback(input: {
   const empty: AdapterResult = {ok: false, dryRun, applied: [], rolledBack: [], rollbackVerified: false, stages: [], reasons: []};
   const validated = validateNonsecretConfig(input.config);
   if (!validated.ok) return {...empty, reasons: validated.reasons};
+  const manifest = validateBackupManifest({schema: BACKUP_SCHEMA, createdAt: input.now ?? Date.now(), hosts: input.backups});
+  if (!manifest.ok) return {...empty, reasons: manifest.reasons};
   if (dryRun) return {...empty, ok: true, reasons: ["dry-run：未改任何主机状态"]};
   const approval = validateOperatorApproval(input.approval, "seven-cloud-rollback", input.now ?? Date.now());
   if (!approval.ok) return {...empty, reasons: approval.reasons};
