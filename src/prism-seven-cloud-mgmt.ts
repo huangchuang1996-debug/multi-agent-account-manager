@@ -263,7 +263,10 @@ export function createLiveManagementClient(input: {
     async probeVersion(hostId): Promise<VersionProbe> {
       await assertIdentity(hostId);
       const probe = await call(hostId, "/v1/version", "GET");
-      if (probe.processRunning !== true || typeof probe.version !== "string" || typeof probe.processId !== "string" || !probe.processId.trim()) {
+      if (typeof probe.version !== "string" || typeof probe.processRunning !== "boolean" || typeof probe.processId !== "string") {
+        throw new Error(`${hostId} 独立进程证据不足`);
+      }
+      if (probe.processRunning === true && !probe.processId.trim()) {
         throw new Error(`${hostId} 独立进程证据不足`);
       }
       if (probe.version === config.artifact.version && probe.sha256 !== config.artifact.sha256) {
@@ -277,7 +280,7 @@ export function createLiveManagementClient(input: {
       if (typeof probe.evidenceId !== "string" || !probe.evidenceId.trim() || typeof probe.observedAt !== "number") {
         throw new Error(`${hostId} 缺少独立出口证据`);
       }
-      if (probe.observedAt > observedNow || observedNow - probe.observedAt > EGRESS_EVIDENCE_MAX_AGE_MS) {
+      if (probe.observedAt > observedNow + 5_000 || observedNow - probe.observedAt > EGRESS_EVIDENCE_MAX_AGE_MS) {
         throw new Error(`${hostId} 出口证据过期`);
       }
       const egress = observedEgress(probe.egress);

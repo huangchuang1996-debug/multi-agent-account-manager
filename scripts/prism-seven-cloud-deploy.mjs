@@ -2,7 +2,7 @@
 // Seven-cloud operator adapter. Default dry-run. Live fails closed without a real management interface.
 // File fixtures and --simulate are simulation-only and cannot pass live.
 import {createHash} from "node:crypto";
-import {mkdirSync, readFileSync, writeFileSync} from "node:fs";
+import {mkdirSync, readFileSync, renameSync, writeFileSync} from "node:fs";
 import {dirname, resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 
@@ -11,9 +11,11 @@ const action = valueOf("--action") ?? "precheck";
 const apply = process.argv.includes("--apply");
 const live = process.argv.includes("--live");
 const simulate = process.argv.includes("--simulate");
-const offline = process.argv.includes("--offline") || !live;
+const offlineFlag = process.argv.includes("--offline");
+const offline = offlineFlag || !live;
 const dryRun = !apply;
-const now = Number(valueOf("--now") ?? Date.now());
+const nowFlag = valueOf("--now");
+const now = live ? Date.now() : Number(nowFlag ?? Date.now());
 
 const adapter = await import(new URL("../src/prism-seven-cloud-adapter.ts", import.meta.url));
 const deploy = await import(new URL("../src/prism-seven-cloud-deploy.ts", import.meta.url));
@@ -62,7 +64,15 @@ function print(payload) {
 
 function persistBackup(path, manifest) {
   mkdirSync(dirname(path), {recursive: true});
-  writeFileSync(path, JSON.stringify(manifest, null, 2) + "\n");
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(manifest, null, 2) + "\n");
+  renameSync(tmp, path);
+  const readback = JSON.parse(readFileSync(path, "utf8"));
+  const checked = adapter.validateBackupManifest(readback);
+  if (!checked.ok) throw new Error(`备份回读失败: ${checked.reasons.join("；")}`);
+  if (JSON.stringify(readback.hosts) !== JSON.stringify(manifest.hosts)) {
+    throw new Error("备份回读与写入不一致");
+  }
 }
 
 const config = loadConfig();
@@ -89,6 +99,19 @@ if (!validated.ok) {
   process.exit(1);
 }
 
+if (live && offlineFlag) {
+  print({ok: false, reasons: ["禁止混合 --live 与 --offline"]});
+  process.exit(1);
+}
+if (live && nowFlag !== undefined) {
+  print({ok: false, reasons: ["live 禁止测试时钟 --now"]});
+  process.exit(1);
+}
+if (live && process.argv.includes("--operator-approved") && !valueOf("--approval")) {
+  print({ok: false, reasons: ["live 禁止合成批准，必须提供 --approval 批准文件"]});
+  process.exit(1);
+}
+
 const approval = loadApproval();
 const managementRoot = valueOf("--management-root");
 const managementConfigPath = valueOf("--management-config");
@@ -105,8 +128,12 @@ async function resolveTransport() {
   }
   if (needsLiveIo) {
     if (!approval) throw new Error("缺少操作员批准");
+    if (!valueOf("--approval")) throw new Error("live 禁止合成批准，必须提供 --approval 批准文件");
     if (!managementConfigPath) {
       throw new Error(`${mgmt.MISSING_MANAGEMENT_DEPENDENCY}。缺少真实管理配置，live 失败关闭，禁止直连回落`);
+    }
+    if (!dryRun && action === "deploy" && !backupOut) {
+      throw new Error("live apply 必须提供 --backup-out 以持久化备份");
     }
     const liveConfig = loadJson(managementConfigPath);
     const executor = mgmt.createLiveManagementClient({
@@ -241,7 +268,11 @@ if (action === "rollback") {
     dryRun: false,
     now,
   });
-  print({...result, simulationOnly: !live, label: simulate ? "simulation-only" : "offline-synthetic"});
+  print({
+    ...result,
+    simulationOnly: !live,
+    label: live ? "management-channel-unverified" : (simulate ? "simulation-only" : "offline-synthetic"),
+  });
   finish(result.ok ? 0 : 1);
 }
 

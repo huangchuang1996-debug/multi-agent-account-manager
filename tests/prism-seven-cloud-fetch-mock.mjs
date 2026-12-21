@@ -1,18 +1,19 @@
 // Offline fetch mock for QA05 CLI tests. Never opens a real network socket.
 const scenario = process.env.PRISM_QA05_FETCH ?? "ok";
-const now = Number(process.env.PRISM_QA05_NOW ?? "1766300000000");
 const digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const startOld = scenario === "apply" || scenario === "delay-install" || scenario === "stopped" || scenario === "fail-after-apply";
 
 const vms = {};
 for (const id of ["01", "02", "03", "04", "05", "10", "11"]) {
+  const stopped = scenario === "stopped";
   vms[id] = {
     hostId: id,
-    version: "pkg-e04-2",
+    version: startOld ? "pkg-e04-0" : "pkg-e04-2",
     appId: "prism-cloud-agent",
-    appRunning: true,
-    processRunning: true,
-    processId: `pid-${id}`,
-    sha256: digest,
+    appRunning: !stopped,
+    processRunning: !stopped,
+    processId: stopped ? "" : `pid-${id}`,
+    sha256: startOld ? "0".repeat(64) : digest,
     egress: id === "10" || id === "11" ? "vultr" : "five-store",
     managementReachable: true,
   };
@@ -75,15 +76,24 @@ globalThis.fetch = async (url, init = {}) => {
   }
   if (href.endsWith("/v1/stage-install")) {
     const body = init.body ? JSON.parse(String(init.body)) : {};
+    if (scenario === "delay-install") {
+      await new Promise(resolve => setTimeout(resolve, 8_000));
+    }
     vm.version = body.version;
     vm.appId = body.appId;
     vm.sha256 = body.sha256;
+    vm.appRunning = true;
+    vm.processRunning = true;
+    vm.processId = `pid-${hostId}`;
+    if (scenario === "fail-after-apply" && hostId === "02") {
+      return jsonResponse(500, {error: "install interrupted"});
+    }
     return jsonResponse(200, {staged: true, version: vm.version, sha256: vm.sha256});
   }
   if (href.endsWith("/v1/version")) {
     return jsonResponse(200, {
       version: vm.version,
-      processRunning: true,
+      processRunning: vm.processRunning,
       processId: vm.processId,
       sha256: vm.sha256,
     });
@@ -91,16 +101,18 @@ globalThis.fetch = async (url, init = {}) => {
   if (href.endsWith("/v1/egress")) {
     return jsonResponse(200, {
       appId: vm.appId,
-      processRunning: true,
+      processRunning: vm.processRunning,
       egress: vm.egress,
       evidenceId: `ev-${hostId}`,
-      observedAt: now,
+      observedAt: process.env.PRISM_QA05_NOW && process.env.PRISM_QA05_NOW !== "" ? Number(process.env.PRISM_QA05_NOW) : Date.now() - 1_000,
       usedDirect: vm.egress === "direct",
     });
   }
   if (href.endsWith("/v1/restore")) {
     const body = init.body ? JSON.parse(String(init.body)) : {};
     Object.assign(vm, body);
+    vm.processRunning = body.appRunning === true;
+    vm.processId = vm.processRunning ? `pid-${hostId}` : "";
     return jsonResponse(200, {restored: true});
   }
   return jsonResponse(500, {error: "unexpected"});

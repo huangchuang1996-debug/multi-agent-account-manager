@@ -1,8 +1,8 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {spawnSync} from "node:child_process";
+import {spawn, spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {mkdtempSync, writeFileSync, mkdirSync} from "node:fs";
+import {existsSync, mkdtempSync, writeFileSync, mkdirSync, readFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
@@ -55,11 +55,28 @@ function runCli(args, env) {
   });
 }
 
-function runCliWithFetchMock(args, scenario = "ok") {
+function runCliWithFetchMock(args, scenario = "ok", useFixedNow = true) {
+  const env = {...process.env, PRISM_QA05_FETCH: scenario};
+  if (useFixedNow) env.PRISM_QA05_NOW = String(now);
+  else delete env.PRISM_QA05_NOW;
   return spawnSync(process.execPath, ["--import", fetchMock, "--experimental-strip-types", script, ...args], {
     encoding: "utf8",
-    env: {...process.env, PRISM_QA05_FETCH: scenario, PRISM_QA05_NOW: String(now)},
+    env,
   });
+}
+
+function writeLiveApproval(dir, purpose = "seven-cloud-deploy") {
+  const issuedAt = Date.now() - 1_000;
+  const path = join(dir, `${purpose}.json`);
+  writeFileSync(path, JSON.stringify({
+    approved: true,
+    operator: "qa-operator",
+    purpose,
+    hosts: ["01", "02", "03", "04", "05", "10", "11"],
+    issuedAt,
+    expiresAt: issuedAt + 30 * 60_000,
+  }));
+  return path;
 }
 
 function makeArtifact() {
@@ -167,7 +184,7 @@ test("命令行默认 dry-run；live dry-run 不退出 2；live 缺真实配置�
   assert.equal(live.status, 0, live.stderr + live.stdout);
   const liveApply = runCli(["--live", "--apply", "--operator-approved", "--action", "deploy", "--now", String(now)]);
   assert.notEqual(liveApply.status, 0);
-  assert.match(liveApply.stdout + liveApply.stderr, /缺少|管理/);
+  assert.match(liveApply.stdout + liveApply.stderr, /缺少|管理|批准|时钟|备份/);
 });
 
 test("CLI simulation-only 部署标记模拟，不得冒充 live", () => {
@@ -377,10 +394,11 @@ test("CLI live 在批准且配置齐全时走 HTTPS，dry-run 仍默认且不宣
   const path = join(dir, "mgmt.json");
   writeFileSync(path, JSON.stringify(liveConfig()));
 
+  const approvalPath = writeLiveApproval(dir);
   const dry = runCliWithFetchMock([
-    "--live", "--operator-approved", "--action", "deploy",
-    "--management-config", path, "--now", String(now),
-  ]);
+    "--live", "--action", "deploy",
+    "--management-config", path,
+  ], "ok", false);
   assert.equal(dry.status, 0, dry.stderr + dry.stdout);
   const dryPayload = JSON.parse(dry.stdout);
   assert.equal(dryPayload.dryRun, true);
@@ -388,9 +406,9 @@ test("CLI live 在批准且配置齐全时走 HTTPS，dry-run 仍默认且不宣
   assert.equal(dryPayload.serverAvailability, "unverified");
 
   const health = runCliWithFetchMock([
-    "--live", "--operator-approved", "--action", "health",
-    "--management-config", path, "--now", String(now),
-  ], "ok");
+    "--live", "--approval", approvalPath, "--action", "health",
+    "--management-config", path,
+  ], "ok", false);
   assert.equal(health.status, 0, health.stderr + health.stdout);
   const healthPayload = JSON.parse(health.stdout);
   assert.equal(healthPayload.ok, true, health.stdout);
@@ -400,13 +418,120 @@ test("CLI live 在批准且配置齐全时走 HTTPS，dry-run 仍默认且不宣
 
   for (const scenario of ["cancel", "redirect", "bad-status"]) {
     const failed = runCliWithFetchMock([
-      "--live", "--operator-approved", "--action", "health",
-      "--management-config", path, "--now", String(now),
-    ], scenario);
+      "--live", "--approval", approvalPath, "--action", "health",
+      "--management-config", path,
+    ], scenario, false);
     assert.notEqual(failed.status, 0, scenario + failed.stdout);
     assert.match(failed.stdout, /取消|超时|重定向|状态/);
     const payload = JSON.parse(failed.stdout);
     assert.equal(payload.deploymentClaimed, false);
     assert.equal(payload.serverAvailability, "unverified");
   }
+});
+
+test("CLI live 拒绝缺备份落盘、混合模式、合成批准和测试时钟", () => {
+  const dir = mkdtempSync(join(tmpdir(), "e04-qa06-"));
+  const mgmt = join(dir, "mgmt.json");
+  const approvalPath = writeLiveApproval(dir);
+  writeFileSync(mgmt, JSON.stringify(liveConfig()));
+
+  const noBackup = runCliWithFetchMock([
+    "--live", "--apply", "--approval", approvalPath, "--action", "deploy",
+    "--management-config", mgmt,
+  ], "apply", false);
+  assert.notEqual(noBackup.status, 0);
+  assert.match(noBackup.stdout, /备份/);
+
+  const mixed = runCliWithFetchMock([
+    "--live", "--offline", "--apply", "--approval", approvalPath, "--action", "deploy",
+    "--management-config", mgmt, "--backup-out", join(dir, "mixed.json"),
+  ], "apply", false);
+  assert.notEqual(mixed.status, 0);
+  assert.match(mixed.stdout, /混合|offline|live/);
+
+  const synthetic = runCliWithFetchMock([
+    "--live", "--apply", "--operator-approved", "--action", "health",
+    "--management-config", mgmt,
+  ], "ok", false);
+  assert.notEqual(synthetic.status, 0);
+  assert.match(synthetic.stdout, /合成|批准文件|--approval/);
+
+  const clock = runCliWithFetchMock([
+    "--live", "--approval", approvalPath, "--action", "health",
+    "--management-config", mgmt, "--now", String(now),
+  ], "ok", false);
+  assert.notEqual(clock.status, 0);
+  assert.match(clock.stdout, /时钟|--now|测试时间/);
+});
+
+test("CLI live apply 必须原子落盘并回读备份，回滚标签不得是 offline-synthetic", () => {
+  const dir = mkdtempSync(join(tmpdir(), "e04-qa06-bak-"));
+  const mgmt = join(dir, "mgmt.json");
+  const approvalPath = writeLiveApproval(dir);
+  const rollbackApproval = writeLiveApproval(dir, "seven-cloud-rollback");
+  const backup = join(dir, "backups.json");
+  writeFileSync(mgmt, JSON.stringify(liveConfig()));
+
+  const deployed = runCliWithFetchMock([
+    "--live", "--apply", "--approval", approvalPath, "--action", "deploy",
+    "--management-config", mgmt, "--backup-out", backup,
+  ], "apply", false);
+  assert.equal(deployed.status, 0, deployed.stderr + deployed.stdout);
+  const payload = JSON.parse(deployed.stdout);
+  assert.equal(payload.ok, true, deployed.stdout);
+  assert.equal(payload.deploymentClaimed, false);
+  assert.equal(existsSync(backup), true);
+  const manifest = JSON.parse(readFileSync(backup, "utf8"));
+  assert.equal(manifest.schema, "prism-seven-cloud-backup-v1");
+  assert.equal(manifest.hosts.length, 7);
+
+  const rolled = runCliWithFetchMock([
+    "--live", "--apply", "--approval", rollbackApproval, "--action", "rollback",
+    "--management-config", mgmt, "--backups", backup,
+  ], "apply", false);
+  const rolledPayload = JSON.parse(rolled.stdout);
+  assert.notEqual(rolledPayload.label, "offline-synthetic");
+  assert.equal(rolledPayload.label, "management-channel-unverified");
+});
+
+test("CLI live 在停机备份上可精确恢复，进程中断后备份仍可回读", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "e04-qa06-stop-"));
+  const mgmt = join(dir, "mgmt.json");
+  const approvalPath = writeLiveApproval(dir);
+  const backup = join(dir, "backups.json");
+  writeFileSync(mgmt, JSON.stringify(liveConfig()));
+
+  const stopped = runCliWithFetchMock([
+    "--live", "--apply", "--approval", approvalPath, "--action", "deploy",
+    "--management-config", mgmt, "--backup-out", backup,
+  ], "stopped", false);
+  assert.equal(stopped.status, 0, stopped.stderr + stopped.stdout);
+  const rollbackApproval = writeLiveApproval(dir, "seven-cloud-rollback");
+  const rolled = runCliWithFetchMock([
+    "--live", "--apply", "--approval", rollbackApproval, "--action", "rollback",
+    "--management-config", mgmt, "--backups", backup,
+  ], "stopped", false);
+  assert.equal(rolled.status, 0, rolled.stderr + rolled.stdout);
+  assert.equal(JSON.parse(rolled.stdout).rollbackVerified, true);
+
+  const interruptBackup = join(dir, "interrupt.json");
+  const child = spawn(process.execPath, [
+    "--import", fetchMock, "--experimental-strip-types", script,
+    "--live", "--apply", "--approval", approvalPath, "--action", "deploy",
+    "--management-config", mgmt, "--backup-out", interruptBackup,
+  ], {env: (() => {
+    const env = {...process.env, PRISM_QA05_FETCH: "delay-install"};
+    delete env.PRISM_QA05_NOW;
+    return env;
+  })()});
+  const started = Date.now();
+  while (!existsSync(interruptBackup) && Date.now() - started < 5_000) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  child.kill("SIGTERM");
+  await new Promise(resolve => child.on("exit", resolve));
+  assert.equal(existsSync(interruptBackup), true);
+  const interrupted = JSON.parse(readFileSync(interruptBackup, "utf8"));
+  assert.equal(interrupted.schema, "prism-seven-cloud-backup-v1");
+  assert.equal(interrupted.hosts.length >= 1, true);
 });

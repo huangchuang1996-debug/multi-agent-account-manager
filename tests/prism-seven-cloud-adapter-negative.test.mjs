@@ -167,21 +167,21 @@ test("CLI：种子 JSON 不能通过 live，合成健康拒绝不匹配，回滚
 
   const root = seedFixtureRoot();
   const liveFixture = runCli([
-    "--live", "--apply", "--operator-approved", "--action", "deploy",
-    "--management-root", root, "--now", String(now),
+    "--live", "--apply", "--action", "deploy",
+    "--management-root", root,
   ]);
   assert.notEqual(liveFixture.status, 0);
-  assert.match(liveFixture.stdout, /文件夹具|simulation-only|真实管理/);
+  assert.match(liveFixture.stdout, /文件夹具|simulation-only|真实管理|批准/);
 
   const liveHealthFixture = runCli([
-    "--live", "--operator-approved", "--action", "health",
-    "--management-root", root, "--now", String(now),
+    "--live", "--action", "health",
+    "--management-root", root,
   ]);
   assert.notEqual(liveHealthFixture.status, 0);
 
   const liveSim = runCli([
-    "--live", "--simulate", "--apply", "--operator-approved", "--action", "deploy",
-    "--artifact", makeArtifact().path, "--now", String(now),
+    "--live", "--simulate", "--apply", "--action", "deploy",
+    "--artifact", makeArtifact().path,
   ]);
   assert.notEqual(liveSim.status, 0);
 });
@@ -306,6 +306,57 @@ test("过期或错配出口、空进程号、不完整备份和已装摘要不�
   }
 });
 
+test("备份为停机时恢复不得因 probeVersion 要求运行而失败", async () => {
+  const injected = qa04Transport();
+  injected.vms["01"].appRunning = false;
+  injected.vms["01"].processRunning = false;
+  injected.vms["01"].processId = "";
+  const original = injected.request.bind(injected);
+  injected.request = async input => {
+    const url = String(input.url);
+    if (url.endsWith("/v1/version")) {
+      const hostId = url.split("/cloud-")[1]?.slice(0, 2);
+      const vm = injected.vms[hostId];
+      return {status: 200, body: {
+        version: vm.version, processRunning: vm.processRunning, processId: vm.processId,
+        sha256: "a".repeat(64),
+      }};
+    }
+    if (url.endsWith("/v1/egress")) {
+      const hostId = url.split("/cloud-")[1]?.slice(0, 2);
+      const vm = injected.vms[hostId];
+      return {status: 200, body: {
+        appId: vm.appId, processRunning: vm.processRunning, egress: vm.egress,
+        evidenceId: `ev-${hostId}`, observedAt: now,
+      }};
+    }
+    if (url.endsWith("/v1/restore")) {
+      const hostId = url.split("/cloud-")[1]?.slice(0, 2);
+      Object.assign(injected.vms[hostId], input.body);
+      injected.vms[hostId].processRunning = input.body.appRunning === true;
+      injected.vms[hostId].processId = injected.vms[hostId].processRunning ? `pid-${hostId}` : "";
+      return {status: 200, body: {restored: true}};
+    }
+    if (url.endsWith("/v1/stage-install") && url.includes("/cloud-02")) {
+      injected.vms["02"].version = input.body.version;
+      throw new Error("02 安装中断");
+    }
+    return original(input);
+  };
+  const client = createLiveManagementClient({liveConfig: qa04LiveConfig(), approval, now, transport: injected});
+  await client.restore({
+    hostId: "01", version: "pkg-e04-0", appId: "prism-cloud-agent",
+    appRunning: false, egress: "five-store", managementReachable: true,
+  });
+  assert.equal(injected.vms["01"].appRunning, false);
+  const result = await runApprovedDeploy({
+    config: defaultNonsecretConfig(), transport: client, approval, dryRun: false, now,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.rollbackVerified, true, result.reasons.join(";"));
+  assert.equal(injected.vms["01"].appRunning, false);
+});
+
 test("CLI live 缺批准或配置仍失败关闭，合法配置不得再无条件阻断", () => {
   const dir = mkdtempSync(join(tmpdir(), "e04-livecfg-"));
   const path = join(dir, "mgmt.json");
@@ -315,12 +366,12 @@ test("CLI live 缺批准或配置仍失败关闭，合法配置不得再无条�
     "--management-config", path, "--now", String(now),
   ]);
   assert.notEqual(missingApproval.status, 0);
-  assert.match(missingApproval.stdout, /批准/);
+  assert.match(missingApproval.stdout, /批准|时钟/);
 
   const missingConfig = runCli([
     "--live", "--apply", "--operator-approved", "--action", "health",
     "--now", String(now),
   ]);
   assert.notEqual(missingConfig.status, 0);
-  assert.match(missingConfig.stdout, /缺少|管理/);
+  assert.match(missingConfig.stdout, /缺少|管理|批准|时钟/);
 });
