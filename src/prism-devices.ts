@@ -260,6 +260,9 @@ export function renderDevices(root: HTMLElement, state?: ManagerSnapshot, openTo
           }
         } finally { pending.delete(key); }
       } else {
+        if ((action === "scan" || action === "mirror") && id) {
+          await inspect("claim", id, "local-operator");
+        }
         show(await inspect(action,id));
       }
     } catch (e) {

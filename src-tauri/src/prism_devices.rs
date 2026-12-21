@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
   path::{Path, PathBuf},
   process::{Command, Stdio},
-  sync::{Arc, LazyLock},
+  sync::{Arc, LazyLock, Mutex},
   time::{Duration, Instant},
 };
 
@@ -202,7 +202,14 @@ fn selected(phones: &[Phone], id: Option<&str>) -> Result<String, String> {
   }
 }
 
+static DEVICE_LEASES: LazyLock<Mutex<std::collections::BTreeMap<String, DeviceLease>>> =
+  LazyLock::new(|| Mutex::new(std::collections::BTreeMap::new()));
+
 fn local(action: &str, id: Option<&str>) -> Result<DeviceStatus, String> {
+  local_with_holder(action, id, None)
+}
+
+fn local_with_holder(action: &str, id: Option<&str>, holder: Option<&str>) -> Result<DeviceStatus, String> {
   let mut status = DeviceStatus {
     platform: std::env::consts::OS,
     iphone: cfg!(target_os = "macos") && Path::new(IPHONE).is_dir(),
@@ -213,6 +220,36 @@ fn local(action: &str, id: Option<&str>) -> Result<DeviceStatus, String> {
     notice: String::new(),
   };
   match action {
+    "claim" | "release" | "reclaim" => {
+      let device_id = id.unwrap_or("").trim();
+      let holder = holder.unwrap_or("").trim();
+      if device_id.is_empty() || holder.is_empty() {
+        return Err("设备或领取人缺失".into());
+      }
+      let mut leases = DEVICE_LEASES.lock().map_err(|_| "设备领取登记不可用。")?;
+      let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+      if action == "claim" {
+        match claim_device_lease(leases.get(device_id), device_id, device_id, holder, now, 30_000, true, false) {
+          DeviceClaimResult::Granted(lease) => {
+            leases.insert(device_id.to_string(), lease);
+            status.notice = format!("已领取设备 {device_id}");
+          }
+          DeviceClaimResult::Rejected(reason) => return Err(reason.into()),
+        }
+      } else if action == "reclaim" {
+        reclaim_device_lease(leases.get(device_id), now, device_id, true, false).map_err(|e| e.to_string())?;
+        status.notice = "领取仍有效".into();
+      } else {
+        if leases.get(device_id).is_some_and(|lease| lease.holder != holder) {
+          return Err("非持有人不能收回设备".into());
+        }
+        leases.remove(device_id);
+        status.notice = format!("已收回设备 {device_id}");
+      }
+    }
     "status" => (),
     "templates" => {
       for name in ["dreamina-canvas", "lark-cli"] {
@@ -330,9 +367,10 @@ pub(crate) async fn prism_devices(
     None
   };
   let mut status = tokio::task::spawn_blocking(move || {
-    local(
+    local_with_holder(
       if action == "grok" { "status" } else { &action },
       device.as_deref(),
+      task.as_deref(),
     )
   })
   .await

@@ -35,6 +35,20 @@ export function mobileCollectStage(kind:string,v:{deviceSerial?:string;at?:numbe
 
 // 四段必须按序：boot/attach 为前置段，act 必须至少一次，receipt 必须在 act 之后。
 export function mobileCollectSequence(prelude:{status:string}[],...steps:MobileStep[]){
+  return mobileCollectSequenceWithLease(null, 0, {serial:"", connected:true, locked:false}, prelude, ...steps);
+}
+
+export function mobileCollectSequenceWithLease(
+  lease: DeviceLease | null,
+  now: number,
+  observed: {serial:string; connected:boolean; locked:boolean},
+  prelude:{status:string}[],
+  ...steps: MobileStep[]
+){
+  if (lease) {
+    const held = reclaimMobileDevice(lease, now, observed);
+    if (held.status !== "held") return {status:"rejected", reason: held.reason};
+  }
   if(prelude.length<2||prelude.some(s=>s.status!=="ok"))return {status:"rejected",reason:"启动或接入未完成，不得操作"};
   let acted=false;
   for(const step of steps){
