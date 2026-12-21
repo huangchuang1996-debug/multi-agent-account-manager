@@ -1,3 +1,5 @@
+MATCH src/prism-cloud-runner.ts
+MATCH src/prism-cloud-ingest.ts
 MATCH src/prism-h49-orchestrator.ts
 MATCH src/prism-takeover-audit.ts
 MATCH src-tauri/src/lib.rs
@@ -7,6 +9,8 @@ MATCH scripts/prism-executor-authority.mjs
 MATCH scripts/prism-executor-precheck.mjs
 MATCH scripts/prism-release-lib.mjs
 MATCH scripts/prism-release-precheck.mjs
+MATCH tests/prism-cloud-runner.test.mjs
+MATCH tests/prism-cloud-ingest.test.mjs
 MATCH tests/prism-h49-orchestrator.test.mjs
 MATCH tests/prism-takeover-audit-fleet.test.mjs
 MATCH tests/prism-executor-authority.test.mjs
