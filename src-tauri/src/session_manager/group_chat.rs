@@ -105,6 +105,142 @@ pub(super) fn truncate_shared_context(raw: &str, limit: usize, keep_tail: bool) 
   }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GroupDesktopRouteIntent {
+  Discussion,
+  OwnVm,
+  SpecifiedDevice,
+  NeedsClarification,
+}
+
+const GROUP_DESKTOP_CLARIFICATION_SECTION: &str = "[电脑目标待澄清]\n用户可能在请求电脑、虚拟机或云设备操作，但本轮没有明确目标设备。请先简短询问要使用本机、成员本人 VM，还是哪台已授权设备；目标明确前不要执行或声称已执行电脑操作，只输出澄清问题。";
+
+fn compact_desktop_route_text(raw: &str) -> String {
+  raw.chars()
+    .filter(|c| c.is_alphanumeric())
+    .flat_map(|c| c.to_lowercase())
+    .collect()
+}
+
+fn contains_ascii_word(text: &str, needle: &str) -> bool {
+  text.match_indices(needle).any(|(start, _)| {
+    let before = text[..start]
+      .chars()
+      .next_back()
+      .is_none_or(|c| !c.is_ascii_alphanumeric());
+    let after = text[start + needle.len()..]
+      .chars()
+      .next()
+      .is_none_or(|c| !c.is_ascii_alphanumeric());
+    before && after
+  })
+}
+
+fn mentions_numbered_cloud_target(compact: &str) -> bool {
+  if compact.contains("cloud") {
+    return true;
+  }
+  let chars: Vec<char> = compact.chars().collect();
+  chars.iter().enumerate().any(|(idx, c)| {
+    *c == '云'
+      && chars.get(idx + 1).is_some_and(|next| {
+        (*next).is_ascii_digit()
+          || matches!(*next, '零' | '一' | '二' | '两' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十')
+      })
+  })
+}
+
+fn mentions_numbered_device(compact: &str) -> bool {
+  ["号电脑", "号主机", "号设备", "号机", "号vm"]
+    .iter()
+    .any(|word| compact.contains(word))
+}
+
+pub(super) fn classify_group_desktop_route_intent(
+  question: &str,
+  local_available: bool,
+  remote_hosts: &[(String, String, String)],
+) -> GroupDesktopRouteIntent {
+  let lower = question.trim().to_lowercase();
+  if lower.is_empty() {
+    return GroupDesktopRouteIntent::Discussion;
+  }
+  let compact = compact_desktop_route_text(&lower);
+  if compact.is_empty() {
+    return GroupDesktopRouteIntent::Discussion;
+  }
+
+  let cloud_target = mentions_numbered_cloud_target(&compact);
+  let apple_platform = ["mac", "macos", "macbook", "imac"]
+    .iter()
+    .any(|word| contains_ascii_word(&lower, word))
+    && !compact.contains("mac地址");
+  let platform_mentioned = apple_platform
+    || ["windows", "win", "win10", "win11", "linux", "ubuntu", "debian"]
+      .iter()
+      .any(|word| contains_ascii_word(&lower, word));
+  let surface_mentioned = [
+    "电脑", "计算机", "桌面", "屏幕", "显示器", "文件", "文件夹", "目录", "终端", "命令行", "控制台",
+    "剪贴板", "窗口", "鼠标", "键盘", "浏览器", "网页", "应用", "软件", "虚拟机", "云机", "主机", "设备", "vm",
+  ]
+    .iter()
+    .any(|word| compact.contains(word))
+    || platform_mentioned;
+  let direct_desktop_action = [
+    "截图", "截屏", "点击", "双击", "右键", "拖动", "滚动", "滚屏", "输入文字", "敲键盘", "快捷键",
+    "执行命令", "运行命令", "查看屏幕", "读取文件", "写入文件", "复制文件", "移动文件", "删除文件",
+    "打开文件", "控制电脑", "操作电脑", "远程控制", "desktop",
+  ]
+    .iter()
+    .any(|word| compact.contains(word));
+  let lookup_action = [
+    "查", "查看", "检查", "看", "看下", "看看", "打开", "登录", "登陆", "操作", "控制", "运行", "执行", "读取",
+    "巡检", "核对", "处理", "访问", "进入",
+  ]
+    .iter()
+    .any(|word| compact.contains(word));
+  let has_action_intent = direct_desktop_action
+    || ((surface_mentioned || cloud_target) && lookup_action);
+  if !has_action_intent {
+    return GroupDesktopRouteIntent::Discussion;
+  }
+
+  let own_vm = [
+    "各自vm", "各自的vm", "自己vm", "自己的vm", "本人vm", "你的vm", "你们vm", "成员vm", "每台vm",
+    "各自虚拟机", "各自的虚拟机", "自己的虚拟机", "本人虚拟机", "你的虚拟机", "你们自己的虚拟机",
+    "各自云机", "各自的云机", "自己云机", "自己的云机", "本人云机", "你的云机",
+    "各自电脑", "各自的电脑", "自己电脑", "自己的电脑", "本人电脑", "你的电脑", "你们自己的电脑",
+    "用自己电脑", "用各自电脑", "用自己的电脑", "使用自己的电脑",
+  ]
+    .iter()
+    .any(|word| compact.contains(word));
+  if own_vm {
+    return GroupDesktopRouteIntent::OwnVm;
+  }
+
+  let host_specified = remote_hosts.iter().any(|(id, name, _)| {
+    let compact_id = compact_desktop_route_text(id);
+    let compact_name = compact_desktop_route_text(name);
+    (compact_id.chars().count() >= 4 && compact.contains(&compact_id))
+      || (compact_name.chars().count() >= 2 && compact.contains(&compact_name))
+  });
+  let local_specified = ["本机", "这台电脑", "当前电脑", "本地电脑", "本地主机", "这台设备", "当前设备", "我的电脑", "用户电脑"]
+    .iter()
+    .any(|word| compact.contains(word));
+  if host_specified || platform_mentioned || local_specified || mentions_numbered_device(&compact) {
+    return GroupDesktopRouteIntent::SpecifiedDevice;
+  }
+  if cloud_target {
+    return GroupDesktopRouteIntent::NeedsClarification;
+  }
+  let target_count = remote_hosts.len() + if local_available { 1usize } else { 0usize };
+  if target_count == 1 {
+    GroupDesktopRouteIntent::SpecifiedDevice
+  } else {
+    GroupDesktopRouteIntent::NeedsClarification
+  }
+}
+
 impl SessionManager {
   pub(crate) fn normalize_group_member_key(raw: &AccountKey) -> Option<AccountKey> {
     if raw.provider_id.is_cue() {
@@ -4392,10 +4528,30 @@ impl SessionManager {
     } else {
       None
     };
-    let desktop_section = if !member_key.provider_id.is_external()
-      && member_key.provider_id.allows_desktop_control()
-    {
-      Self::build_context_desktop_prompt(&locked, msg_id)
+    let desktop_eligible = !member_key.provider_id.is_external()
+      && member_key.provider_id.allows_desktop_control();
+    let (desktop_route_intent, desktop_target_available) = if desktop_eligible {
+      let remote_hosts = Self::collect_online_remote_control_hosts(&locked);
+      let local_available = cfg!(desktop) && locked.store.settings.computer_use.enabled;
+      (
+        classify_group_desktop_route_intent(&stripped_question, local_available, &remote_hosts),
+        local_available || !remote_hosts.is_empty(),
+      )
+    } else {
+      (GroupDesktopRouteIntent::Discussion, false)
+    };
+    let desktop_section = if desktop_eligible {
+      match desktop_route_intent {
+        GroupDesktopRouteIntent::SpecifiedDevice => {
+          Self::build_context_desktop_prompt(&locked, msg_id)
+        }
+        GroupDesktopRouteIntent::NeedsClarification if desktop_target_available => {
+          Some(GROUP_DESKTOP_CLARIFICATION_SECTION.to_string())
+        }
+        GroupDesktopRouteIntent::Discussion
+        | GroupDesktopRouteIntent::OwnVm
+        | GroupDesktopRouteIntent::NeedsClarification => None,
+      }
     } else {
       None
     };
@@ -4976,5 +5132,263 @@ impl SessionManager {
       format!("{system_section}\n\n{user_section}")
     };
     Some((system_section, user_section, full_prompt, fingerprint, context_ids))
+  }
+}
+
+#[cfg(test)]
+mod group_desktop_route_tests {
+  use super::*;
+  #[cfg(desktop)]
+  use crate::providers::ProviderId;
+  #[cfg(desktop)]
+  use crate::session_manager::SessionManager;
+  #[cfg(desktop)]
+  use crate::storage::{
+    AccountKey, AccountRecord, AuthState, GroupChatMessage, GroupChatRecord, GroupReplyStatus,
+    GroupWorkflowMode,
+  };
+  #[cfg(desktop)]
+  use uuid::Uuid;
+
+  #[cfg(desktop)]
+  fn make_route_test_account(provider_id: ProviderId, uuid: &str, alias: &str) -> AccountRecord {
+    AccountRecord {
+      provider_id,
+      uuid: uuid.to_string(),
+      alias: alias.to_string(),
+      created_at_ms: 1,
+      auto_alias: false,
+      proxy_url: None,
+      proxy_via_relay: false,
+      proxy_pool_id: None,
+      proxy_pool_node_id: None,
+      proxy_session_nonce: None,
+      timezone: None,
+      avatar_url: None,
+      quota_text: None,
+      quota_percent: None,
+      quota_detail: None,
+      auth_state: AuthState::Unknown,
+      auth_updated_at_ms: 0,
+      cookie_expires_at_ms: None,
+      cookie_session_only: false,
+      lightweight_chat: false,
+      cue_agents: Vec::new(),
+      active_cue_agent_uid: None,
+    }
+  }
+
+  #[test]
+  fn desktop_route_intent_distinguishes_discussion_own_vm_device_and_clarification() {
+    let remote_hosts = vec![
+      (
+        "dev-mac-02".to_string(),
+        "五店机".to_string(),
+        "macOS".to_string(),
+      ),
+      (
+        "dev-win-01".to_string(),
+        "客服 Windows".to_string(),
+        "Windows".to_string(),
+      ),
+    ];
+
+    assert_eq!(
+      classify_group_desktop_route_intent("今天谁值班", true, &remote_hosts),
+      GroupDesktopRouteIntent::Discussion
+    );
+    assert_eq!(
+      classify_group_desktop_route_intent("请总结这份方案", true, &remote_hosts),
+      GroupDesktopRouteIntent::Discussion
+    );
+    assert_eq!(
+      classify_group_desktop_route_intent("各自 VM 查云 02", true, &remote_hosts),
+      GroupDesktopRouteIntent::OwnVm
+    );
+    assert_eq!(
+      classify_group_desktop_route_intent("用五店机查云 02", true, &remote_hosts),
+      GroupDesktopRouteIntent::SpecifiedDevice
+    );
+    assert_eq!(
+      classify_group_desktop_route_intent("在 Mac 上打开云 02", true, &remote_hosts),
+      GroupDesktopRouteIntent::SpecifiedDevice
+    );
+    assert_eq!(
+      classify_group_desktop_route_intent("用 02 号电脑查云 02", true, &[]),
+      GroupDesktopRouteIntent::SpecifiedDevice
+    );
+    assert_eq!(
+      classify_group_desktop_route_intent("查一下云 02", true, &[]),
+      GroupDesktopRouteIntent::NeedsClarification
+    );
+    assert_eq!(
+      classify_group_desktop_route_intent("打开桌面上的文件", true, &[]),
+      GroupDesktopRouteIntent::SpecifiedDevice
+    );
+    assert_eq!(
+      classify_group_desktop_route_intent("打开桌面上的文件", true, &remote_hosts),
+      GroupDesktopRouteIntent::NeedsClarification
+    );
+  }
+
+  #[cfg(desktop)]
+  #[tokio::test]
+  async fn turn_prompt_gates_desktop_section_by_route_intent() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-group-desktop-route-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+
+    let uuid = "00000000-0000-4000-8000-00000000a101";
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: uuid.to_string(),
+    };
+    let mut account = make_route_test_account(ProviderId::muse(), uuid, "Muse1");
+    account.auth_state = AuthState::Authenticated;
+
+    let group_id = "g-desktop-route".to_string();
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.accounts = vec![account];
+      locked.store.settings.computer_use.enabled = true;
+      locked.store.group_chats.push(GroupChatRecord {
+        id: group_id.clone(),
+        name: "桌面路由测试群".to_string(),
+        members: vec![key.clone()],
+        created_at_ms: 1,
+        messages: vec![
+          GroupChatMessage {
+            id: "u-desktop-route".to_string(),
+            role: "user".to_string(),
+            sender: None,
+            sender_name: "我".to_string(),
+            content: "今天谁值班".to_string(),
+            created_at_ms: 1,
+            status: GroupReplyStatus::Done,
+            targets: vec![key.clone()],
+            error: None,
+            stage_label: None,
+            hop_depth: 0,
+            auto_routed_channel: None,
+            media: Vec::new(),
+            pending_approval: None,
+            remote_id: None,
+            note_actions: Vec::new(),
+            reply_to_id: None,
+            task: None,
+          },
+          GroupChatMessage {
+            id: "a-desktop-route".to_string(),
+            role: "assistant".to_string(),
+            sender: Some(key.clone()),
+            sender_name: "Muse1".to_string(),
+            content: String::new(),
+            created_at_ms: 2,
+            status: GroupReplyStatus::Queued,
+            targets: Vec::new(),
+            error: None,
+            stage_label: None,
+            hop_depth: 0,
+            auto_routed_channel: None,
+            media: Vec::new(),
+            pending_approval: None,
+            remote_id: None,
+            note_actions: Vec::new(),
+            reply_to_id: None,
+            task: None,
+          },
+        ],
+        shared_context: String::new(),
+        shared_skills: Vec::new(),
+        member_roles: Vec::new(),
+        workflow_mode: GroupWorkflowMode::Parallel,
+        max_relay_hops: 2,
+        commander: None,
+        thread_bindings: Vec::new(),
+        cross_member_context: false,
+        allow_relay_return: true,
+        max_revisits_per_member: 3,
+        task_cards: Vec::new(),
+        relay_templates: Vec::new(),
+        automation: Default::default(),
+      });
+    }
+
+    for mode in [GroupWorkflowMode::Parallel, GroupWorkflowMode::Review] {
+      {
+        let mut locked = mgr.inner.lock().await;
+        locked.store.group_chats[0].workflow_mode = mode;
+        locked.group_context_synced.clear();
+        locked.group_member_context_ids.clear();
+      }
+
+      let (sys, user, full, _, _) = mgr
+        .build_turn_prompt_for_member(
+          &group_id,
+          &key,
+          1,
+          "a-desktop-route",
+          "u-desktop-route",
+          "今天谁值班",
+          None,
+          0,
+        )
+        .await
+        .unwrap();
+      assert_eq!(sys, "");
+      assert_eq!(user, "今天谁值班");
+      assert_eq!(full, "今天谁值班");
+
+      let (sys, user, full, _, _) = mgr
+        .build_turn_prompt_for_member(
+          &group_id,
+          &key,
+          1,
+          "a-desktop-route",
+          "u-desktop-route",
+          "各自 VM 查云 02",
+          None,
+          0,
+        )
+        .await
+        .unwrap();
+      assert_eq!(sys, "");
+      assert_eq!(user, "各自 VM 查云 02");
+      assert_eq!(full, "各自 VM 查云 02");
+
+      let (sys, _, _, _, _) = mgr
+        .build_turn_prompt_for_member(
+          &group_id,
+          &key,
+          1,
+          "a-desktop-route",
+          "u-desktop-route",
+          "用 Mac 查云 02",
+          None,
+          0,
+        )
+        .await
+        .unwrap();
+      assert!(sys.contains("[电脑控制协议]"));
+
+      let (sys, _, full, _, _) = mgr
+        .build_turn_prompt_for_member(
+          &group_id,
+          &key,
+          1,
+          "a-desktop-route",
+          "u-desktop-route",
+          "查一下云 02",
+          None,
+          0,
+        )
+        .await
+        .unwrap();
+      assert!(sys.contains("[电脑目标待澄清]"));
+      assert!(!sys.contains("[电脑控制协议]"));
+      assert!(!full.contains("```diehao-desktop"));
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
   }
 }
