@@ -30,6 +30,31 @@ fn project_wire_format_refuses_extra_fields_and_cross_links() {
   assert!(!accepts(p));
 }
 
+#[test]
+fn project_wire_format_rejects_duplicate_active_claim_but_allows_dormant_copy() {
+  let accepts = |v: Value| {
+    serde_json::from_value::<Projects>(v)
+      .map(|p| p.validate().is_ok())
+      .unwrap_or(false)
+  };
+  let mut duplicate = plans();
+  duplicate["projects"].as_array_mut().unwrap().push(json!({
+    "id":"q","title":"另一端项目","goal":"虚构样例","updated":1235,"archived":false,
+    "groups":["g3"],"orders":["a"]
+  }));
+  assert!(!accepts(duplicate));
+
+  let mut dormant = plans();
+  dormant["projects"].as_array_mut().unwrap().push(json!({
+    "id":"z","title":"归档留存","goal":"虚构样例","updated":1235,"archived":true,
+    "groups":["g4"],"orders":["a"]
+  }));
+  assert!(accepts(dormant));
+
+  let parsed = serde_json::from_value::<Projects>(plans()).unwrap();
+  assert!(parsed.validate().is_ok());
+}
+
 #[cfg(desktop)]
 #[tokio::test]
 #[ignore = "Supply isolated local Diehao server binary in PRISM_TEST_SYNC_BIN"]

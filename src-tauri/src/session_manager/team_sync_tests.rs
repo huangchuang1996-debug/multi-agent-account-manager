@@ -6,6 +6,74 @@ use crate::team_sync::{
   sensitive_findings, SeatDirectoryEntry,
 };
 
+
+fn c02_envelope(seq: u64, event_id: &str) -> crate::self_hosted_sync::SelfHostedEventEnvelope {
+  crate::self_hosted_sync::SelfHostedEventEnvelope {
+    seq,
+    event_id: event_id.to_string(),
+    device_id: "peer-device".to_string(),
+    kind: "remote_task_cancel".to_string(),
+    entity_id: "entity".to_string(),
+    ciphertext: "ciphertext".to_string(),
+    created_at_ms: seq,
+  }
+}
+
+#[test]
+fn c02_event_batch_orders_generations_and_filters_replayed_sequences() {
+  let ordered = prepare_self_hosted_event_batch(
+    vec![c02_envelope(9, "e9"), c02_envelope(7, "e7"), c02_envelope(8, "e8")],
+    7,
+  );
+  assert_eq!(
+    ordered.iter().map(|env| env.seq).collect::<Vec<_>>(),
+    vec![8, 9],
+    "cursor 7 之后只按服务端序号正序应用 8、9"
+  );
+  assert!(prepare_self_hosted_event_batch(vec![c02_envelope(8, "e8")], 8).is_empty());
+  let zero = prepare_self_hosted_event_batch(vec![c02_envelope(0, "legacy")], 99);
+  assert_eq!(zero.len(), 1, "历史无序号事件保持原兼容路径");
+}
+
+#[test]
+fn c02_stale_control_filter_preserves_ordinary_chat() {
+  let ordinary = crate::self_hosted_sync::SyncEventPayload::GroupDelete {
+    group_id: "g-content".to_string(),
+    deleted_at_ms: 8,
+  };
+  let stale_cancel = crate::self_hosted_sync::SyncEventPayload::RemoteTaskCancel {
+    target_device_id: "local-device".to_string(),
+    provider_id: ProviderId::cue(),
+    account_uuid: SEATS[0].1.to_string(),
+    msg_id: "msg-stale".to_string(),
+  };
+  let fresh_cancel = crate::self_hosted_sync::SyncEventPayload::RemoteTaskCancel {
+    target_device_id: "local-device".to_string(),
+    provider_id: ProviderId::cue(),
+    account_uuid: SEATS[0].1.to_string(),
+    msg_id: "msg-fresh".to_string(),
+  };
+  let mut decoded = vec![(8, ordinary), (8, stale_cancel), (10, fresh_cancel)];
+  retain_events_after_cursor_refresh(&mut decoded, 9);
+  assert_eq!(decoded.len(), 2);
+  assert!(matches!(
+    &decoded[0].1,
+    crate::self_hosted_sync::SyncEventPayload::GroupDelete { .. }
+  ));
+  assert_eq!(decoded[1].0, 10);
+}
+
+#[test]
+fn c02_remote_cancel_supersedes_only_earlier_dispatch_generation() {
+  let key = "muse:6b2db7c2-0000-4000-8000-000000000001:msg-1".to_string();
+  let mut cancelled = std::collections::HashMap::new();
+  cancelled.insert(key.clone(), 10u64);
+  assert!(remote_dispatch_cancelled(&cancelled, &key, 9), "撤销后的旧代次不得执行");
+  assert!(remote_dispatch_cancelled(&cancelled, &key, 10), "同序号按失败关闭处理");
+  assert!(!remote_dispatch_cancelled(&cancelled, &key, 11), "撤销后的重试新代次仍可执行");
+  assert!(!remote_dispatch_cancelled(&cancelled, "muse:other:msg-1", 9));
+}
+
 const SEATS: [(&str, &str, &str); 8] = [
   ("muse", "6b2db7c2-0000-4000-8000-000000000001", "01 · 视频剪辑"),
   ("muse", "551ac721-0000-4000-8000-000000000002", "02 · 五店经营"),
