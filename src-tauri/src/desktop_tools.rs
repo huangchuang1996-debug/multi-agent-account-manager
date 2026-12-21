@@ -200,7 +200,7 @@ pub fn build_desktop_control_prompt_with_hosts(
   }).unwrap_or("macOS / Windows");
   let mut host_lines: Vec<String> = Vec::new();
   if let Some(os) = local_os {
-    host_lines.push(format!("- 本机（{os}）：默认不传 target 即控制本机"));
+    host_lines.push(format!("- 本机（{os}）：target=\"__local__\" 或 \"本机\""));
   }
   for (dev_id, dev_name, plat) in remote_hosts {
     host_lines.push(format!("- {dev_name}（{plat}，target=\"{dev_id}\"）"));
@@ -210,38 +210,29 @@ pub fn build_desktop_control_prompt_with_hosts(
   } else {
     format!(
       "当前可操控的在线电脑设备：\n{}\n\
-      说明：跨设备操作时在 JSON 中传入 \"target\"（可填设备 ID、设备名或 macOS/Windows）；仅有一台可用电脑时可省略 \"target\"。",
+      说明：只有用户已明确点名或上下文已唯一锁定设备时才填写 \"target\"；不确定就用自然中文询问，不要猜测，也不要把本机当作默认目标。",
       host_lines.join("\n")
     )
   };
   format!(
     "[电脑控制协议]\n\
 {host_section}\n\
-重要：严禁只口头回复「我来看看/我来查一下」就结束！只要用户要求查看或操作电脑，必须在本次回复中直接输出 ```diehao-desktop 代码块，否则叠号不会执行任何工具。\n\
-查看目录或读写文件优先使用 desktop_file，仅在必要时使用与目标系统匹配的 desktop_shell。\n\
-你已连接用户授权的「叠号桌面控制器」，仅当用户明确要求查看或操作电脑时使用。如需调用工具，请在回复中输出一个或多个 ```diehao-desktop 代码块（每块内为 JSON，支持对象或对象数组），系统会自动执行并把结果/截图回传给你继续完成任务；普通问答请勿输出该代码块。\n\
-非侵入优先原则：\n\
-- 能用后台工具（desktop_file、desktop_shell / CLI / AppleScript、desktop_clipboard、desktop_send_file）完成时，优先后台完成，尽量不抢占用户当前窗口焦点、鼠标和键盘。\n\
-- 严禁通过截屏、鼠标或键盘去操作「叠号」自身聊天窗口！需要将电脑文件/图片发回当前对话（或手机端）时，直接调用 desktop_send_file(path=\"...\")。\n\
-- 仅在目标应用无后台/CLI 接口时才调用 desktop_open / desktop_mouse / desktop_keyboard，尽量用最少的快捷键步骤完成操作。\n\
-发送附件/图片说明：\n\
-- 用户的当前消息即明确指令（无需因截图中出现叠号聊天窗口而二次索要确认）。若消息附带 [本地附件文件路径]，表示用户发送的图片/文件已保存在这些绝对路径。\n\
-- 向微信/聊天软件发送图片时：先调用 desktop_clipboard(action=\"write_image\", path=\"本地图片路径\") 将图片写入系统剪贴板，再用 desktop_open 打开应用并用快捷键（如 cmd+f 搜索联系人并回车）进入目标会话，最后粘贴（cmd+v / ctrl+v）并回车发送。\n\
-格式：\n\
+当前通道是纯文本对话，没有结构化工具调用能力。普通问答、闲聊、无法确认目标或超出下列只读范围的请求，都用自然中文直接回复，不要输出控制代码块。\n\
+仅在用户明确要求查看电脑、读取文件或检索网页，并且请求能全部由下列只读能力完成时，才可以输出一个本轮控制块；如果需要点击、输入、打开应用、写文件、执行终端命令、读写剪贴板、回传文件或其他改变状态的操作，不要输出控制块，直接说明当前纯文本通道无法安全执行，并建议改用具备结构化工具能力的通道。\n\
+非侵入与安全原则：\n\
+- 不执行任何写操作、GUI 操作或终端命令；不要把这类操作拆入文件写入、系统命令或其他任意命令。\n\
+- 严禁通过截屏、鼠标或键盘去操作「叠号」自身聊天窗口。\n\
+- 仅使用用户明确授权和当前任务必需的只读能力；涉及敏感路径、凭据、验证码、付款或生产操作时，直接拒绝并说明限制。\n\
+格式（仅在确有必要时；target 填用户明确指定的设备名或 ID）：\n\
 ```diehao-desktop\n\
-{{\"tool\":\"工具名\",\"target\":\"可选目标设备名或ID\",\"args\":{{参数}}}}\n\
+{{\"tool\":\"工具名\",\"target\":\"用户明确指定的设备名或ID\",\"args\":{{参数}}}}\n\
 ```\n\
-可用工具（屏幕坐标统一使用 0..1000 归一化坐标）：\n\
-- desktop_ui_tree: {{\"max_nodes\":60}} — 读取前台窗口控件树与精确坐标（定位按钮前优先用它）\n\
-- desktop_screenshot: {{\"display_index\":0}} — 截取当前屏幕画面\n\
-- desktop_mouse: {{\"action\":\"move|click|double_click|right_click|drag|scroll\",\"x\":500,\"y\":500,\"to_x\":0,\"to_y\":0,\"delta\":3}}\n\
-- desktop_keyboard: {{\"action\":\"type|hotkey\",\"text\":\"...\",\"keys\":[\"cmd\",\"c\"]}}\n\
-- desktop_clipboard: {{\"action\":\"read|write|write_image\",\"text\":\"...\",\"path\":\"/abs/image.png\"}}\n\
-- desktop_open: {{\"target\":\"应用名、文件路径或 https:// 链接\"}}\n\
-- desktop_file: {{\"action\":\"list|read|write\",\"path\":\"~/Desktop\",\"content\":\"...\"}}\n\
-- desktop_send_file: {{\"path\":\"/abs/file.zip\",\"name\":\"可选显示名\"}} — 将目标电脑上的本地文件/图片直接回传到当前聊天（远程时自动加密同步至手机）\n\
-- desktop_shell: {{\"command\":\"...\",\"workdir\":\"...\",\"timeout_secs\":30}}\n\
-- desktop_browser: {{\"action\":\"fetch|search\",\"url\":\"https://...\",\"query\":\"...\",\"render_js\":false}} — 后台检索网页或抓取页面正文，不抢占用户前台浏览器焦点（查网页优先使用此工具）"
+纯文本通道本轮仅开放以下只读工具：\n\
+- desktop_ui_tree — 读取前台窗口控件树与精确坐标，参数 max_nodes 可选。\n\
+- desktop_screenshot — 截取当前屏幕画面，参数 display_index 可选。\n\
+- desktop_file — 仅 action=\"list\" 或 action=\"read\"；不得写入，敏感路径不可用。\n\
+- desktop_browser — 仅 action=\"fetch\" 或 action=\"search\"，用于后台抓取公开网页或检索。\n\
+除上述只读能力外，本通道不提供鼠标、键盘、打开应用、剪贴板、写文件、终端命令或文件回传能力。"
   )
 }
 
@@ -963,11 +954,29 @@ fn push_parsed_desktop_value(val: Value, out: &mut Vec<ParsedDesktopAction>) {
   }
 }
 
+fn is_plain_text_desktop_action_allowed(tool: &str, args: &Value) -> bool {
+  matches!(
+    tool,
+    "desktop_ui_tree" | "desktop_screenshot" | "desktop_browser" | "desktop_file"
+  ) && classify_tool_risk(tool, args) == DesktopToolRisk::ReadOnly
+}
+
+fn parse_plain_text_desktop_json(raw_json: &str) -> Vec<ParsedDesktopAction> {
+  let parsed = parse_desktop_json(raw_json);
+  if parsed
+    .iter()
+    .any(|action| !is_plain_text_desktop_action_allowed(&action.tool, &action.args))
+  {
+    return Vec::new();
+  }
+  parsed
+}
+
 pub fn parse_desktop_action_json(provider: &ProviderId, raw_json: &str) -> Vec<ParsedDesktopAction> {
   if !provider.allows_desktop_control() {
     return Vec::new();
   }
-  parse_desktop_json(raw_json)
+  parse_plain_text_desktop_json(raw_json)
 }
 
 fn parse_desktop_json(raw_json: &str) -> Vec<ParsedDesktopAction> {
@@ -1022,7 +1031,7 @@ fn desktop_blocks(provider: &ProviderId, reply: &str, turn: Option<&str>) -> Vec
       if matched {body.push_str(content);body.push('\n');}
     }
     if !matched || !closed {continue;}
-    let batch=parse_desktop_json(body.trim());
+    let batch=parse_plain_text_desktop_json(body.trim());
     if batch.is_empty() || batch.iter().any(|a| !is_known_desktop_tool(&a.tool)) {return Vec::new();}
     out.extend(batch);
     if out.len()>=6 {out.truncate(6); break;}
@@ -3365,21 +3374,28 @@ mod tests {
   #[test]
   fn dot_desktop_requests_are_inert_in_chat_and_webview() {
     let dot = ProviderId::dot();
+    let read_only = r#"{"tool":"desktop_ui_tree","args":{}}"#;
+    assert!(parse_desktop_action_json(&dot, read_only).is_empty());
+    assert_eq!(parse_desktop_action_json(&ProviderId::muse(), read_only).len(), 1);
+
     for raw in [
-      r#"{"tool":"desktop_ui_tree","args":{}}"#,
-      r#"[{"name":"desktop_open","target":"test","arguments":{"target":"Calculator"}}]"#,
+      r#"{"tool":"desktop_open","args":{"target":"Calculator"}}"#,
+      r#"{"tool":"desktop_shell","args":{"command":"ls"}}"#,
+      r#"{"tool":"desktop_file","args":{"action":"write","path":"/tmp/a","content":"x"}}"#,
     ] {
       assert!(parse_desktop_action_json(&dot, raw).is_empty());
-      assert_eq!(parse_desktop_action_json(&ProviderId::muse(), raw).len(), 1);
-      for fence in ["diehao-desktop", "DIEHAO_DESKTOP", "json", ""] {
-        let text = format!("附图已生成\n```{fence}\n{raw}\n```");
-        assert!(parse_desktop_action_blocks(&dot, &text).is_empty());
-        for other in [ProviderId::muse(), ProviderId::cue(), ProviderId::hark(), ProviderId::xiaodou()] {
-          assert_eq!(parse_desktop_action_blocks(&other, &text).len(), usize::from(fence.to_lowercase().starts_with("diehao")));
-        }
+      assert!(parse_desktop_action_json(&ProviderId::muse(), raw).is_empty());
+    }
+
+    for fence in ["diehao-desktop", "DIEHAO_DESKTOP", "json", ""] {
+      let text = format!("附图已生成\n```{fence}\n{read_only}\n```");
+      assert!(parse_desktop_action_blocks(&dot, &text).is_empty());
+      for other in [ProviderId::muse(), ProviderId::cue(), ProviderId::hark(), ProviderId::xiaodou()] {
+        assert_eq!(parse_desktop_action_blocks(&other, &text).len(), usize::from(fence.to_lowercase().starts_with("diehao")));
       }
     }
   }
+
 
   #[test]
   fn desktop_actions_require_the_current_turn_and_a_complete_control_fence() {
@@ -3405,8 +3421,8 @@ mod tests {
 也支持数组：
 ```DIEHAO-DESKTOP
 [
-  {"name":"desktop_open","arguments":{"target":"Calculator"}},
-  {"tool":"desktop_shell","args":{"command":"ls ~/Desktop"}}
+  {"name":"desktop_browser","arguments":{"action":"search","query":"Rust"}},
+  {"tool":"desktop_file","args":{"action":"read","path":"/tmp/prism-a07-note.txt"}}
 ]
 ```"#;
     let parsed = parse_desktop_action_blocks(&ProviderId::muse(), text);
@@ -3414,20 +3430,75 @@ mod tests {
     assert_eq!(parsed[0].tool, "desktop_ui_tree");
     assert_eq!(parsed[0].target.as_deref(), Some("Diehao macOS"));
     assert_eq!(parsed[0].args["max_nodes"], 40);
-    assert_eq!(parsed[1].tool, "desktop_open");
+    assert_eq!(parsed[1].tool, "desktop_browser");
     assert_eq!(parsed[1].target, None);
-    assert_eq!(parsed[1].args["target"], "Calculator");
-    assert_eq!(parsed[2].tool, "desktop_shell");
-    assert_eq!(parsed[2].args["command"], "ls ~/Desktop");
+    assert_eq!(parsed[1].args["action"], "search");
+    assert_eq!(parsed[2].tool, "desktop_file");
+    assert_eq!(parsed[2].args["action"], "read");
 
     let flat_text = r#"```diehao-desktop
-{"tool": "desktop_shell", "command": "ls -1 ~/Desktop", "timeout": 15}
+{"tool": "desktop_file", "action": "read", "path": "/tmp/prism-a07-note.txt"}
 ```"#;
     let flat_parsed = parse_desktop_action_blocks(&ProviderId::muse(), flat_text);
     assert_eq!(flat_parsed.len(), 1);
-    assert_eq!(flat_parsed[0].tool, "desktop_shell");
-    assert_eq!(flat_parsed[0].args["command"], "ls -1 ~/Desktop");
-    assert_eq!(flat_parsed[0].args["timeout"], 15);
+    assert_eq!(flat_parsed[0].tool, "desktop_file");
+    assert_eq!(flat_parsed[0].args["action"], "read");
+    assert_eq!(flat_parsed[0].args["path"], "/tmp/prism-a07-note.txt");
+  }
+
+  #[test]
+  fn plain_text_prompt_avoids_forced_blocks_default_local_and_outbound_tutorial() {
+    let hosts = vec![("vm-02".into(), "云 02".into(), "Windows".into())];
+    let prompt = build_desktop_control_prompt_with_hosts(Some("macOS"), &hosts);
+    assert!(prompt.contains("纯文本对话"));
+    assert!(prompt.contains("没有结构化工具调用能力"));
+    assert!(prompt.contains("无法安全执行"));
+    assert!(prompt.contains("仅开放以下只读工具"));
+    assert!(!prompt.contains("严禁只口头回复"));
+    assert!(!prompt.contains("必须在本次回复中直接输出"));
+    assert!(!prompt.contains("默认不传 target"));
+    assert!(!prompt.contains("可省略"));
+    assert!(!prompt.contains("微信/聊天软件"));
+    assert!(!prompt.contains("write_image"));
+    assert!(!prompt.contains("desktop_mouse"));
+    assert!(!prompt.contains("desktop_keyboard"));
+    assert!(!prompt.contains("desktop_shell"));
+    assert!(!prompt.contains("desktop_send_file"));
+  }
+
+  #[test]
+  fn plain_text_desktop_actions_are_degraded_to_necessary_read_only_tools() {
+    let p = ProviderId::muse();
+    for raw in [
+      r#"{"tool":"desktop_ui_tree","args":{"max_nodes":20}}"#,
+      r#"{"tool":"desktop_screenshot","args":{"display_index":0}}"#,
+      r#"{"tool":"desktop_browser","args":{"action":"fetch","url":"https://example.com"}}"#,
+      r#"{"tool":"desktop_file","args":{"action":"read","path":"/tmp/prism-a07-note.txt"}}"#,
+    ] {
+      assert_eq!(parse_desktop_action_json(&p, raw).len(), 1);
+    }
+
+    for raw in [
+      r#"{"tool":"desktop_mouse","args":{"action":"click","x":1,"y":1}}"#,
+      r#"{"tool":"desktop_keyboard","args":{"action":"type","text":"x"}}"#,
+      r#"{"tool":"desktop_clipboard","args":{"action":"read"}}"#,
+      r#"{"tool":"desktop_open","args":{"target":"Calculator"}}"#,
+      r#"{"tool":"desktop_file","args":{"action":"write","path":"/tmp/a","content":"x"}}"#,
+      r#"{"tool":"desktop_file","args":{"action":"read","path":"~/.ssh/id_rsa"}}"#,
+      r#"{"tool":"desktop_shell","args":{"command":"ls"}}"#,
+      r#"{"tool":"desktop_send_file","args":{"path":"/tmp/a"}}"#,
+    ] {
+      assert!(parse_desktop_action_json(&p, raw).is_empty());
+    }
+
+    let mixed = r#"```diehao-desktop current
+[
+  {"tool":"desktop_ui_tree","args":{}},
+  {"tool":"desktop_shell","args":{"command":"ls"}}
+]
+```"#;
+    assert!(parse_turn_desktop_actions(&p, mixed, "current").is_empty());
+    assert_eq!(classify_tool_risk("desktop_shell", &json!({"command":"ls"})), DesktopToolRisk::HighRisk);
   }
 
   #[test]
