@@ -343,6 +343,97 @@ pub(crate) async fn prism_devices(
   Ok(status)
 }
 
+// E01 in-memory device lease. Claiming never starts ADB, mirroring or capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceLease {
+  pub device_id: String,
+  pub serial: String,
+  pub holder: String,
+  pub claimed_at_ms: u64,
+  pub expires_at_ms: u64,
+  pub connected: bool,
+  pub locked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceClaimResult {
+  Granted(DeviceLease),
+  Rejected(&'static str),
+}
+
+pub fn claim_device_lease(
+  current: Option<&DeviceLease>,
+  device_id: &str,
+  serial: &str,
+  holder: &str,
+  now_ms: u64,
+  ttl_ms: u64,
+  connected: bool,
+  locked: bool,
+) -> DeviceClaimResult {
+  if device_id.trim().is_empty() || serial.trim().is_empty() || holder.trim().is_empty() {
+    return DeviceClaimResult::Rejected("设备或领取人缺失");
+  }
+  if !connected {
+    return DeviceClaimResult::Rejected("设备已拔线，不能领取");
+  }
+  if locked {
+    return DeviceClaimResult::Rejected("设备锁屏，不能领取");
+  }
+  if ttl_ms == 0 {
+    return DeviceClaimResult::Rejected("领取时限无效");
+  }
+  if let Some(lease) = current {
+    if lease_still_valid(lease, now_ms, serial, connected, locked) && lease.holder != holder {
+      return DeviceClaimResult::Rejected("双人争用仅一人得权");
+    }
+  }
+  DeviceClaimResult::Granted(DeviceLease {
+    device_id: device_id.into(),
+    serial: serial.into(),
+    holder: holder.into(),
+    claimed_at_ms: now_ms,
+    expires_at_ms: now_ms.saturating_add(ttl_ms),
+    connected: true,
+    locked: false,
+  })
+}
+
+pub fn lease_still_valid(
+  lease: &DeviceLease,
+  now_ms: u64,
+  serial: &str,
+  connected: bool,
+  locked: bool,
+) -> bool {
+  connected && lease.connected && !locked && !lease.locked && serial == lease.serial && now_ms < lease.expires_at_ms
+}
+
+pub fn reclaim_device_lease(
+  lease: Option<&DeviceLease>,
+  now_ms: u64,
+  serial: &str,
+  connected: bool,
+  locked: bool,
+) -> Result<(), &'static str> {
+  let Some(lease) = lease else {
+    return Ok(());
+  };
+  if !connected {
+    return Err("拔线后领取失效");
+  }
+  if locked {
+    return Err("锁屏后领取失效");
+  }
+  if serial != lease.serial {
+    return Err("设备更换后领取失效");
+  }
+  if now_ms >= lease.expires_at_ms {
+    return Err("超时后领取失效");
+  }
+  Ok(())
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -382,5 +473,18 @@ mod tests {
     }
     assert!(binary("../fake").is_none());
     assert!(local("unknown", None).is_err());
+  }
+  #[test]
+  fn exclusive_claim_and_invalidating_events() {
+    let first = claim_device_lease(None, "phone-a", "SER-A", "alice", 1_000, 5_000, true, false);
+    let DeviceClaimResult::Granted(lease) = first else { panic!("first claim") };
+    match claim_device_lease(Some(&lease), "phone-a", "SER-A", "bob", 1_100, 5_000, true, false) {
+      DeviceClaimResult::Rejected(reason) => assert_eq!(reason, "双人争用仅一人得权"),
+      DeviceClaimResult::Granted(_) => panic!("second holder must lose"),
+    }
+    assert_eq!(reclaim_device_lease(Some(&lease), 6_000, "SER-A", true, false), Err("超时后领取失效"));
+    assert_eq!(reclaim_device_lease(Some(&lease), 1_100, "SER-A", false, false), Err("拔线后领取失效"));
+    assert_eq!(reclaim_device_lease(Some(&lease), 1_100, "SER-A", true, true), Err("锁屏后领取失效"));
+    assert_eq!(reclaim_device_lease(Some(&lease), 1_100, "SER-B", true, false), Err("设备更换后领取失效"));
   }
 }

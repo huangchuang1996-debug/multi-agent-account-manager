@@ -116,3 +116,93 @@ export function admitMobileRows(existing:MobileEvidence[],incoming:MobileEvidenc
   }
   return {rows,added,quarantined,replayed,staleDropped};
 }
+
+// E01 设备领取/收回：双人争用仅一人得权；超时、拔线、锁屏、设备更换均失效。
+// 仅内存租约，不启动 ADB、镜像或真实采集。
+export type DeviceLease = {
+  deviceId: string;
+  serial: string;
+  holder: string;
+  claimedAt: number;
+  expiresAt: number;
+  connected: boolean;
+  locked: boolean;
+};
+
+export type DeviceClaimRequest = {
+  deviceId: string;
+  serial: string;
+  holder: string;
+  now: number;
+  ttlMs: number;
+  connected: boolean;
+  locked: boolean;
+};
+
+export type DeviceClaimResult =
+  | {status:"granted"; lease:DeviceLease}
+  | {status:"rejected"; reason:string};
+
+export function claimMobileDevice(
+  current: DeviceLease | null,
+  request: DeviceClaimRequest,
+): DeviceClaimResult {
+  if (!id(request.deviceId) || !id(request.serial) || !id(request.holder)) {
+    return {status:"rejected", reason:"设备或领取人缺失"};
+  }
+  if (!request.connected) return {status:"rejected", reason:"设备已拔线，不能领取"};
+  if (request.locked) return {status:"rejected", reason:"设备锁屏，不能领取"};
+  if (!Number.isSafeInteger(request.now) || !Number.isSafeInteger(request.ttlMs) || request.ttlMs <= 0) {
+    return {status:"rejected", reason:"领取时限无效"};
+  }
+  if (current && leaseStillValid(current, request.now, request.serial, request.connected, request.locked)) {
+    if (current.holder !== request.holder) {
+      return {status:"rejected", reason:"双人争用仅一人得权"};
+    }
+  }
+  return {
+    status:"granted",
+    lease: {
+      deviceId: request.deviceId,
+      serial: request.serial,
+      holder: request.holder,
+      claimedAt: request.now,
+      expiresAt: request.now + request.ttlMs,
+      connected: true,
+      locked: false,
+    },
+  };
+}
+
+export function leaseStillValid(
+  lease: DeviceLease,
+  now: number,
+  serial: string,
+  connected: boolean,
+  locked: boolean,
+): boolean {
+  if (!connected || !lease.connected) return false;
+  if (locked || lease.locked) return false;
+  if (serial !== lease.serial) return false;
+  if (now >= lease.expiresAt) return false;
+  return true;
+}
+
+export function reclaimMobileDevice(
+  lease: DeviceLease | null,
+  now: number,
+  observed: {serial:string; connected:boolean; locked:boolean},
+): {status:"released"|"held"|"invalid"; reason:string; lease:DeviceLease | null} {
+  if (!lease) return {status:"released", reason:"当前无领取", lease:null};
+  if (!observed.connected) return {status:"invalid", reason:"拔线后领取失效", lease:null};
+  if (observed.locked) return {status:"invalid", reason:"锁屏后领取失效", lease:null};
+  if (observed.serial !== lease.serial) return {status:"invalid", reason:"设备更换后领取失效", lease:null};
+  if (now >= lease.expiresAt) return {status:"invalid", reason:"超时后领取失效", lease:null};
+  return {status:"held", reason:"领取仍有效", lease};
+}
+
+export function releaseMobileDevice(lease: DeviceLease | null, holder: string): DeviceLease | null {
+  if (!lease) return null;
+  if (lease.holder !== holder) return lease;
+  return null;
+}
