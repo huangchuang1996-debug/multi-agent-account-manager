@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import { build } from "esbuild";
 const bundle = await build({ entryPoints: ["src/group-timing.ts"], write: false, bundle: true, format: "esm", platform: "node" });
 globalThis.document = { documentElement: {} };
@@ -128,4 +129,49 @@ test("group order evidence escapes member and evidence html", () => {
   assert.ok(order.html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
   assert.ok(order.html.includes("&lt;img alt=&quot;proof&quot;&gt;"));
   assert.ok(!order.html.includes("<script>alert"));
+});
+
+
+test("nine-seat snapshot renders one collapsed ui timing block with balanced totals", () => {
+  const view = createTimingView();
+  const seats = [
+    ...[1,2,3,4].map(n=>({message:"done"+n,member:"成功席"+n,status:"done",evidence:"真实回复 "+n})),
+    ...[1,2].map(n=>({message:"fail"+n,member:"失败席"+n,status:"error",evidence:"真实失败 "+n})),
+    {message:"pending1",member:"未回席1",status:"queued",evidence:""},
+    {message:"pending2",member:"未回席2",status:"sending",evidence:""},
+    {message:"pending3",member:"未回席3",status:"streaming",evidence:""},
+  ];
+  const updates = view.syncOrder("one","g","u-nine",seats);
+  assert.equal(updates.length,9);
+  const canonical = seats[0].message;
+  const html = view.get("one","g",canonical);
+  assert.equal((html.match(/<details/g)??[]).length,1);
+  assert.equal((html.match(/data-seat-message=/g)??[]).length,9);
+  assert.match(html,/同单 9 席 · 成功 4 · 失败 2 · 未回 3/);
+  for (const seat of seats.slice(1)) assert.equal(view.get("one","g",seat.message),"");
+  const byId = new Map(updates);
+  for (const seat of seats.slice(1)) assert.equal(byId.get(seat.message),"");
+  assert.ok(!html.includes("好的，收到"));
+  assert.ok(!html.includes("收到，马上"));
+});
+
+test("malformed group timing rosters are rejected instead of padded", () => {
+  assert.equal(describeGroupTiming([]),null);
+  assert.equal(describeGroupTiming([null]),null);
+  assert.equal(describeGroupTiming([{message:"",member:"空",status:"done",evidence:"x"}]),null);
+  const view = createTimingView();
+  assert.deepEqual(view.syncOrder("one","g","bad",[]),[]);
+  assert.equal(view.get("one","g","done1"),"");
+});
+
+test("group ui wires order roster sync and multi-seat timing host updates", () => {
+  const main = readFileSync("src/main.ts","utf8");
+  const expectations = [
+    [/groupTimings\.syncOrder\(timingOwner, activeGroup\.id, order, seats\)/, "render syncs roster"],
+    [/groupTimings\.recordUpdate\(prismOwnerKey\(snapshot\), payload/, "listener records updates"],
+    [/for \(const \[id, html\] of updates\)/, "listener updates every affected host"],
+    [/groupTimingSeats\(snapshot, groupRecord, order\)/, "listener passes same-order roster"],
+    [/member: seatMessage \? resolveGroupMessageSenderName\(snapshot, seatMessage\) : undefined/, "listener passes member label"],
+  ];
+  for (const [pattern, label] of expectations) assert.ok(pattern.test(main), label);
 });
