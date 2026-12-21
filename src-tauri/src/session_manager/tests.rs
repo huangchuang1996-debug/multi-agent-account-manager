@@ -371,6 +371,81 @@
     assert!(!wire.contains(crate::context_guard::BOUNDARY));
   }
 
+  #[test]
+  fn group_plain_wire_preserves_required_role_context_with_host_provenance() {
+    let system = format!(
+      "[回答视角偏好]\n请重点从「审计」视角进行分析与解答。\n\n{}",
+      crate::context_guard::BOUNDARY
+    );
+    let plan = super::group_execution::plan_group_plain_system_section(&system, false, true);
+    let preamble = match plan {
+      super::group_execution::GroupPlainSystemPlan::Preserve(preamble) => preamble,
+      other => panic!("必要角色上下文必须保留，实际为 {other:?}"),
+    };
+    assert!(preamble.starts_with("[本轮协作上下文]"));
+    assert!(preamble.contains("以下由宿主应用"));
+    assert!(preamble.contains("不代表用户追加授权"));
+    assert!(preamble.contains("请重点从「审计」视角"));
+    assert!(!preamble.contains(crate::context_guard::BOUNDARY));
+
+    let wire = super::group_execution::compose_group_plain_wire_prompt(
+      &super::group_execution::GroupPlainSystemPlan::Preserve(preamble),
+      "请评审",
+      &[],
+    )
+    .unwrap();
+    assert!(wire.starts_with("[本轮协作上下文]"));
+    assert!(wire.ends_with("请评审"));
+    assert!(!wire.contains(crate::context_guard::BOUNDARY));
+  }
+
+  #[test]
+  fn group_plain_wire_scopes_desktop_capability_and_rejects_missing_capability() {
+    assert!(!super::group_execution::group_user_text_requests_desktop_control("今天谁值班"));
+    assert!(super::group_execution::group_user_text_requests_desktop_control("请用云02电脑截图当前屏幕"));
+    assert!(super::group_execution::group_user_text_requests_desktop_control("请打开 Mac 桌面"));
+
+    let desktop = "[电脑控制协议]\n当前可操控的在线电脑设备：\n- 本机（macOS）";
+    let system = format!("{desktop}\n\n{}", crate::context_guard::BOUNDARY);
+    let normal_plan = super::group_execution::plan_group_plain_system_section(&system, false, true);
+    assert_eq!(
+      normal_plan,
+      super::group_execution::GroupPlainSystemPlan::UserOnly,
+      "普通聊天不得因为设备在线而夹带桌面协议"
+    );
+
+    let missing_plan = super::group_execution::plan_group_plain_system_section(
+      crate::context_guard::BOUNDARY,
+      true,
+      true,
+    );
+    let missing_error = match missing_plan {
+      super::group_execution::GroupPlainSystemPlan::Unsupported(error) => error,
+      other => panic!("明确设备操作缺少 scoped 能力时必须 unsupported，实际为 {other:?}"),
+    };
+    assert!(missing_error.contains("本轮明确请求电脑/设备操作"));
+    assert!(missing_error.contains("已停止发送"));
+
+    let scoped_plan = super::group_execution::plan_group_plain_system_section(&system, true, true);
+    let preamble = match scoped_plan {
+      super::group_execution::GroupPlainSystemPlan::Preserve(preamble) => preamble,
+      other => panic!("明确设备操作必须保留 scoped 能力，实际为 {other:?}"),
+    };
+    assert!(preamble.contains("[电脑控制协议]"));
+    assert!(preamble.contains("不代表用户追加授权"));
+    assert!(!preamble.contains(crate::context_guard::BOUNDARY));
+
+    let wire = super::group_execution::compose_group_plain_wire_prompt(
+      &super::group_execution::GroupPlainSystemPlan::Preserve(preamble),
+      "请用云02电脑截图当前屏幕",
+      &[],
+    )
+    .unwrap();
+    let protocol_pos = wire.find("[电脑控制协议]").unwrap();
+    let user_pos = wire.find("请用云02电脑截图当前屏幕").unwrap();
+    assert!(protocol_pos < user_pos);
+  }
+
   #[cfg(desktop)]
   #[tokio::test]
   async fn group_turn_prompt_differential_sync_relay_and_rename() {
