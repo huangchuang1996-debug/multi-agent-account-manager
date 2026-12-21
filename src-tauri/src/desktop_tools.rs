@@ -89,6 +89,7 @@ struct DesktopChatSession {
   step: u8,
   allow_gui: bool,
   allow_high_risk: bool,
+  target_grants: HashMap<String, (bool, bool)>,
 }
 
 static CHAT_DESKTOP_SESSIONS: OnceLock<Mutex<HashMap<String, DesktopChatSession>>> =
@@ -154,6 +155,46 @@ pub fn set_chat_desktop_session_allow(chat_key: &str, high_risk: bool) {
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
+pub fn get_chat_desktop_session_target_allows(chat_key: &str, target_object: &str) -> (bool, bool) {
+  let target = target_object.trim();
+  if target.is_empty() {
+    return (false, false);
+  }
+  chat_sessions()
+    .lock()
+    .ok()
+    .and_then(|map| {
+      map.get(chat_key)
+        .and_then(|s| s.target_grants.get(target).copied())
+    })
+    .unwrap_or((false, false))
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn set_chat_desktop_session_target_allow(
+  chat_key: &str,
+  target_object: &str,
+  high_risk: bool,
+) {
+  let target = target_object.trim();
+  if target.is_empty() {
+    return;
+  }
+  if let Ok(mut map) = chat_sessions().lock() {
+    let entry = map.entry(chat_key.to_string()).or_default();
+    let grants = entry
+      .target_grants
+      .entry(target.to_string())
+      .or_insert((false, false));
+    if high_risk {
+      grants.1 = true;
+    } else {
+      grants.0 = true;
+    }
+  }
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
 pub fn push_group_followup_attachments(
   msg_id: String,
   atts: Vec<crate::protocol_client::DirectUploadAttachment>,
@@ -193,27 +234,25 @@ pub fn build_desktop_control_prompt_with_hosts(
   local_os: Option<&str>,
   remote_hosts: &[(String, String, String)],
 ) -> String {
-  let host_os_label = local_os.or_else(|| {
-    remote_hosts
-      .first()
-      .map(|(_, _, p)| p.as_str())
-  }).unwrap_or("macOS / Windows");
   let mut host_lines: Vec<String> = Vec::new();
   if let Some(os) = local_os {
-    host_lines.push(format!("- 本机（{os}）：默认不传 target 即控制本机"));
-  }
-  for (dev_id, dev_name, plat) in remote_hosts {
-    host_lines.push(format!("- {dev_name}（{plat}，target=\"{dev_id}\"）"));
-  }
-  let host_section = if host_lines.is_empty() {
-    format!("当前可用电脑：{host_os_label}。")
+    host_lines.push(format!("- 本机/本席 VM（{os}）：不传 target 时只表示本轮目标选择本机"));
+  } else if cfg!(desktop) {
+    host_lines.push("- 本机/本席 VM：当前未授权或不可用，在线设备不能自动递补".to_string());
   } else {
-    format!(
-      "当前可操控的在线电脑设备：\n{}\n\
-      说明：跨设备操作时在 JSON 中传入 \"target\"（可填设备 ID、设备名或 macOS/Windows）；仅有一台可用电脑时可省略 \"target\"。",
-      host_lines.join("\n")
-    )
-  };
+    host_lines.push("- 当前设备：不能直接执行桌面工具，远程目标也必须逐项核对".to_string());
+  }
+  if !remote_hosts.is_empty() {
+    host_lines.push("- 在线发现（仅表示设备可见，不代表本轮已授权）：".to_string());
+    for (dev_id, dev_name, plat) in remote_hosts {
+      host_lines.push(format!("  - {dev_name}（{plat}，target=\"{dev_id}\"）"));
+    }
+  }
+  let host_section = format!(
+    "电脑控制目标核对（设备可见不等于本轮授权）：\n{}\n\
+    说明：未明确要求远程设备时只能选择本机/本席 VM；本机不可用或用户明确要求远程设备时，必须在 JSON 中显式填写唯一 target（设备 ID 或完整设备名）。在线设备不能自动递补本席 VM；严禁因为只看到在线 Mac/Windows 就让它替代本席 VM。远程设备即使在线，也必须在本轮执行前按设备和动作核对授权。",
+    host_lines.join("\n")
+  );
   format!(
     "[电脑控制协议]\n\
 {host_section}\n\
@@ -229,7 +268,7 @@ pub fn build_desktop_control_prompt_with_hosts(
 - 向微信/聊天软件发送图片时：先调用 desktop_clipboard(action=\"write_image\", path=\"本地图片路径\") 将图片写入系统剪贴板，再用 desktop_open 打开应用并用快捷键（如 cmd+f 搜索联系人并回车）进入目标会话，最后粘贴（cmd+v / ctrl+v）并回车发送。\n\
 格式：\n\
 ```diehao-desktop\n\
-{{\"tool\":\"工具名\",\"target\":\"可选目标设备名或ID\",\"args\":{{参数}}}}\n\
+{{\"tool\":\"工具名\",\"target\":\"仅远程目标必填：设备ID或完整设备名\",\"args\":{{参数}}}}\n\
 ```\n\
 可用工具（屏幕坐标统一使用 0..1000 归一化坐标）：\n\
 - desktop_ui_tree: {{\"max_nodes\":60}} — 读取前台窗口控件树与精确坐标（定位按钮前优先用它）\n\
@@ -3468,4 +3507,36 @@ mod tests {
     assert!(js.contains("scanAll(true);"));
     assert!(!js.contains("scanAll(false)"));
   }
+  #[test]
+  fn remote_host_discovery_is_not_turn_authorization_in_prompt() {
+    let hosts = vec![
+      ("mac-1".to_string(), "Mac 主机".to_string(), "macos".to_string()),
+      ("win-1".to_string(), "设计 Windows".to_string(), "windows".to_string()),
+    ];
+    let prompt = build_desktop_control_prompt_with_hosts(Some("Windows"), &hosts);
+    assert!(prompt.contains("设备可见不等于本轮授权"));
+    assert!(prompt.contains("在线发现"));
+    assert!(prompt.contains("在线设备不能自动递补"));
+    assert!(prompt.contains("设备 ID 或完整设备名"));
+    assert!(!prompt.contains("当前可操控的在线电脑设备"));
+    assert!(!prompt.contains("仅有一台可用电脑时可省略"));
+  }
+
+  #[test]
+  fn target_scoped_session_grants_do_not_cross_devices_or_tasks() {
+    let task_one = "group:target-scope-test#task-1";
+    let task_two = "group:target-scope-test#task-2";
+    reset_chat_desktop_session(task_one);
+    reset_chat_desktop_session(task_two);
+    set_chat_desktop_session_target_allow(task_one, "remote:mac-1", true);
+    assert_eq!(get_chat_desktop_session_target_allows(task_one, "remote:mac-1"), (false, true));
+    assert_eq!(get_chat_desktop_session_target_allows(task_one, "remote:win-1"), (false, false));
+    assert_eq!(get_chat_desktop_session_target_allows(task_two, "remote:mac-1"), (false, false));
+    assert_eq!(get_chat_desktop_session_allows(task_one), (false, false));
+    reset_chat_desktop_session(task_one);
+    assert_eq!(get_chat_desktop_session_target_allows(task_one, "remote:mac-1"), (false, false));
+    reset_chat_desktop_session(task_two);
+  }
+
+
 }
