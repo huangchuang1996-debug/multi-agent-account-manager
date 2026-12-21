@@ -3,6 +3,9 @@
 // 不存在shell注入面。base/table/字段全部由前端传入但仅作数据,
 // 操作面不可越出两操作。默认指向隔离测试base,生产base理论上也可传——
 // 但蜂巢实验室默认关闭且面板默认内存适配器,三重默认保护。
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Command, Stdio};
 
 fn lark_cli_path() -> String {
@@ -166,9 +169,789 @@ pub async fn hive_lark_list(
   Ok(out)
 }
 
+
+const HIVE_TASK_EVENT_SCHEMA: &str = "hive-task-events-v1";
+const HIVE_TASK_EVENT_TYPE: &str = "实验室-任务事件";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HiveTaskLane {
+  Real,
+  Simulated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HiveTaskEventKind {
+  Pause,
+  Resume,
+  Revoke,
+  Receipt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HiveTaskLifecycle {
+  Active,
+  Paused,
+  Revoked,
+  Conflict,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HiveTaskReceiptState {
+  NoReceipt,
+  Receipted,
+  Conflict,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HiveTaskEvent {
+  pub event_id: String,
+  pub task_id: String,
+  pub kind: HiveTaskEventKind,
+  pub lane: HiveTaskLane,
+  pub device_id: String,
+  pub generation: u64,
+  pub at_ms: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub receipt_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub outcome: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub evidence_ref: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HiveTaskEventConflict {
+  pub lane: HiveTaskLane,
+  pub event_id: String,
+  pub fingerprints: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HiveTaskEventBoard {
+  pub schema: String,
+  #[serde(default)]
+  pub events: Vec<HiveTaskEvent>,
+  #[serde(default)]
+  pub conflicts: Vec<HiveTaskEventConflict>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HiveTaskEventApplyOutcome {
+  pub duplicate: bool,
+  pub conflicted: bool,
+  pub canonical: bool,
+  pub fingerprint: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HiveTaskProjection {
+  pub task_id: String,
+  pub lane: HiveTaskLane,
+  pub generation: u64,
+  pub lifecycle: HiveTaskLifecycle,
+  pub receipt_state: HiveTaskReceiptState,
+  pub applied_event_count: usize,
+  pub stale_event_count: usize,
+  pub pause_count: usize,
+  pub resume_count: usize,
+  pub revoke_count: usize,
+  pub receipt_event_count: usize,
+  pub receipt_count: usize,
+  pub duplicate_receipt_count: usize,
+  pub receipt_ids: Vec<String>,
+  pub devices: Vec<String>,
+  pub last_event_at_ms: u64,
+  pub conflict_event_ids: Vec<String>,
+  pub conflict_receipt_ids: Vec<String>,
+  pub ledger_fingerprint: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HiveTaskEventRows {
+  pub board: HiveTaskEventBoard,
+  pub scanned_rows: usize,
+  pub skipped_non_event_rows: usize,
+  pub input_event_rows: usize,
+  pub collapsed_rows: usize,
+}
+
+pub fn empty_task_event_board() -> HiveTaskEventBoard {
+  HiveTaskEventBoard {
+    schema: HIVE_TASK_EVENT_SCHEMA.to_string(),
+    events: Vec::new(),
+    conflicts: Vec::new(),
+  }
+}
+
+fn lane_name(lane: HiveTaskLane) -> &'static str {
+  match lane {
+    HiveTaskLane::Real => "real",
+    HiveTaskLane::Simulated => "simulated",
+  }
+}
+
+fn lane_rank(lane: HiveTaskLane) -> u8 {
+  match lane {
+    HiveTaskLane::Real => 0,
+    HiveTaskLane::Simulated => 1,
+  }
+}
+
+fn kind_name(kind: HiveTaskEventKind) -> &'static str {
+  match kind {
+    HiveTaskEventKind::Pause => "pause",
+    HiveTaskEventKind::Resume => "resume",
+    HiveTaskEventKind::Revoke => "revoke",
+    HiveTaskEventKind::Receipt => "receipt",
+  }
+}
+
+fn id_token_ok(s: &str) -> bool {
+  !s.is_empty()
+    && s.len() <= 128
+    && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'))
+}
+
+fn outcome_ok(s: &str) -> bool {
+  !s.is_empty()
+    && s.len() <= 64
+    && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'))
+}
+
+fn bounded_text_ok(s: &str, max_chars: usize) -> bool {
+  !s.is_empty() && s.chars().count() <= max_chars && !s.chars().any(|c| c.is_control())
+}
+
+fn fingerprint_ok(s: &str) -> bool {
+  s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn validate_task_event(event: &HiveTaskEvent) -> Result<(), String> {
+  if !id_token_ok(&event.event_id) {
+    return Err("eventId字符集不合法".into());
+  }
+  if !id_token_ok(&event.task_id) {
+    return Err("taskId字符集不合法".into());
+  }
+  if !id_token_ok(&event.device_id) {
+    return Err("deviceId字符集不合法".into());
+  }
+  if event.at_ms == 0 {
+    return Err("atMs须为正毫秒时间".into());
+  }
+  match event.kind {
+    HiveTaskEventKind::Receipt => {
+      let Some(receipt_id) = &event.receipt_id else {
+        return Err("receipt事件缺receiptId".into());
+      };
+      if !id_token_ok(receipt_id) {
+        return Err("receiptId字符集不合法".into());
+      }
+    }
+    _ => {
+      if event.receipt_id.is_some() {
+        return Err("非receipt事件不得携带receiptId".into());
+      }
+    }
+  }
+  if let Some(outcome) = &event.outcome {
+    if !outcome_ok(outcome) {
+      return Err("outcome字符集不合法".into());
+    }
+  }
+  if let Some(evidence_ref) = &event.evidence_ref {
+    if !bounded_text_ok(evidence_ref, 512) {
+      return Err("evidenceRef为空、超长或含控制字符".into());
+    }
+  }
+  if let Some(note) = &event.note {
+    if !bounded_text_ok(note, 300) {
+      return Err("note为空、超长或含控制字符".into());
+    }
+  }
+  Ok(())
+}
+
+fn sha256_hex(text: &str) -> String {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  let digest = Sha256::digest(text.as_bytes());
+  let mut out = String::with_capacity(digest.len() * 2);
+  for byte in digest.iter() {
+    let value = *byte;
+    out.push(HEX[(value >> 4) as usize] as char);
+    out.push(HEX[(value & 0x0f) as usize] as char);
+  }
+  out
+}
+
+fn canonical_task_event_json(event: &HiveTaskEvent) -> Result<String, String> {
+  serde_json::to_string(event).map_err(|e| format!("事件序列化失败: {e}"))
+}
+
+fn task_event_fingerprint(event: &HiveTaskEvent) -> Result<String, String> {
+  Ok(sha256_hex(&canonical_task_event_json(event)?))
+}
+
+fn task_event_identity(lane: HiveTaskLane, event_id: &str) -> String {
+  format!("{}|{}", lane_name(lane), event_id)
+}
+
+fn sort_task_events(events: &mut [HiveTaskEvent]) {
+  events.sort_by(|a, b| {
+    lane_rank(a.lane)
+      .cmp(&lane_rank(b.lane))
+      .then_with(|| a.task_id.cmp(&b.task_id))
+      .then_with(|| a.generation.cmp(&b.generation))
+      .then_with(|| a.at_ms.cmp(&b.at_ms))
+      .then_with(|| a.event_id.cmp(&b.event_id))
+  });
+}
+
+fn normalize_board_parts(
+  events: Vec<HiveTaskEvent>,
+  conflicts: Vec<HiveTaskEventConflict>,
+) -> Result<HiveTaskEventBoard, String> {
+  let mut variants: BTreeMap<String, BTreeMap<String, HiveTaskEvent>> = BTreeMap::new();
+  let mut identities: BTreeMap<String, (HiveTaskLane, String)> = BTreeMap::new();
+  for event in events {
+    validate_task_event(&event)?;
+    let fingerprint = task_event_fingerprint(&event)?;
+    let key = task_event_identity(event.lane, &event.event_id);
+    identities.insert(key.clone(), (event.lane, event.event_id.clone()));
+    variants.entry(key).or_default().insert(fingerprint, event);
+  }
+
+  let mut conflict_prints: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+  for conflict in conflicts {
+    if !id_token_ok(&conflict.event_id) {
+      return Err("冲突记录eventId字符集不合法".into());
+    }
+    if conflict.fingerprints.is_empty() {
+      return Err("冲突记录缺指纹".into());
+    }
+    let key = task_event_identity(conflict.lane, &conflict.event_id);
+    if !variants.contains_key(&key) {
+      return Err(format!("冲突记录{}缺对应事件", conflict.event_id));
+    }
+    let entry = conflict_prints.entry(key).or_default();
+    for fingerprint in conflict.fingerprints {
+      if !fingerprint_ok(&fingerprint) {
+        return Err("冲突记录指纹格式不合法".into());
+      }
+      entry.insert(fingerprint);
+    }
+  }
+
+  let mut normalized_events = Vec::new();
+  let mut normalized_conflicts = Vec::new();
+  for (key, variants_for_key) in variants {
+    let Some((lane, event_id)) = identities.remove(&key) else {
+      return Err("事件身份索引不完整".into());
+    };
+    let mut fingerprints = conflict_prints.remove(&key).unwrap_or_default();
+    for fingerprint in variants_for_key.keys() {
+      fingerprints.insert(fingerprint.clone());
+    }
+    let Some(canonical_fingerprint) = variants_for_key.keys().next().cloned() else {
+      return Err("事件指纹为空".into());
+    };
+    let Some(event) = variants_for_key.get(&canonical_fingerprint) else {
+      return Err(format!("事件{event_id}的冲突证据与规范事件不一致"));
+    };
+    normalized_events.push(HiveTaskEvent::clone(event));
+    if fingerprints.len() > 1 {
+      normalized_conflicts.push(HiveTaskEventConflict {
+        lane,
+        event_id,
+        fingerprints: fingerprints.into_iter().collect(),
+      });
+    }
+  }
+  sort_task_events(&mut normalized_events);
+  normalized_conflicts.sort_by(|a, b| {
+    lane_rank(a.lane)
+      .cmp(&lane_rank(b.lane))
+      .then_with(|| a.event_id.cmp(&b.event_id))
+  });
+  Ok(HiveTaskEventBoard {
+    schema: HIVE_TASK_EVENT_SCHEMA.to_string(),
+    events: normalized_events,
+    conflicts: normalized_conflicts,
+  })
+}
+
+pub fn normalize_task_events(events: Vec<HiveTaskEvent>) -> Result<HiveTaskEventBoard, String> {
+  normalize_board_parts(events, Vec::new())
+}
+
+pub fn merge_task_event_boards(
+  left: &HiveTaskEventBoard,
+  right: &HiveTaskEventBoard,
+) -> Result<HiveTaskEventBoard, String> {
+  let mut events = left.events.clone();
+  events.extend(right.events.iter().cloned());
+  let mut conflicts = left.conflicts.clone();
+  conflicts.extend(right.conflicts.iter().cloned());
+  normalize_board_parts(events, conflicts)
+}
+
+pub fn apply_task_event(
+  board: &HiveTaskEventBoard,
+  event: HiveTaskEvent,
+) -> Result<(HiveTaskEventBoard, HiveTaskEventApplyOutcome), String> {
+  validate_task_event(&event)?;
+  let applied_event = event.clone();
+  let fingerprint = task_event_fingerprint(&event)?;
+  let duplicate = board.events.iter().any(|e| {
+    e.lane == event.lane && e.event_id == event.event_id && e == &event
+  }) || board.conflicts.iter().any(|c| {
+    c.lane == event.lane
+      && c.event_id == event.event_id
+      && c.fingerprints.iter().any(|fp| fp == &fingerprint)
+  });
+  let mut events = board.events.clone();
+  events.push(event);
+  let merged = normalize_board_parts(events, board.conflicts.clone())?;
+  let canonical = merged.events.iter().any(|e| {
+    e.lane == applied_event.lane && e.event_id == applied_event.event_id && e == &applied_event
+  });
+  let conflicted = merged.conflicts.iter().any(|c| {
+    c.lane == applied_event.lane && c.event_id == applied_event.event_id
+  });
+  Ok((
+    merged,
+    HiveTaskEventApplyOutcome {
+      duplicate,
+      conflicted,
+      canonical,
+      fingerprint,
+    },
+  ))
+}
+
+pub fn project_task_events(board: &HiveTaskEventBoard) -> Result<Vec<HiveTaskProjection>, String> {
+  let mut groups: BTreeMap<(HiveTaskLane, String), Vec<&HiveTaskEvent>> = BTreeMap::new();
+  for event in &board.events {
+    groups
+      .entry((event.lane, event.task_id.clone()))
+      .or_default()
+      .push(event);
+  }
+  let mut projections = Vec::new();
+  for ((lane, task_id), events) in groups {
+    let generation = events.iter().map(|e| e.generation).max().unwrap_or(0);
+    let current: Vec<&HiveTaskEvent> = events
+      .iter()
+      .copied()
+      .filter(|e| e.generation == generation)
+      .collect();
+    let stale_event_count = events.len().saturating_sub(current.len());
+    let mut conflict_event_ids: Vec<String> = board
+      .conflicts
+      .iter()
+      .filter(|c| c.lane == lane && current.iter().any(|e| e.event_id == c.event_id))
+      .map(|c| c.event_id.clone())
+      .collect();
+    conflict_event_ids.sort();
+    conflict_event_ids.dedup();
+    let conflicted = !conflict_event_ids.is_empty();
+    let pause_count = current.iter().filter(|e| e.kind == HiveTaskEventKind::Pause).count();
+    let resume_count = current.iter().filter(|e| e.kind == HiveTaskEventKind::Resume).count();
+    let revoke_count = current.iter().filter(|e| e.kind == HiveTaskEventKind::Revoke).count();
+    let latest_pause = current
+      .iter()
+      .filter(|e| e.kind == HiveTaskEventKind::Pause)
+      .map(|e| e.at_ms)
+      .max();
+    let latest_resume = current
+      .iter()
+      .filter(|e| e.kind == HiveTaskEventKind::Resume)
+      .map(|e| e.at_ms)
+      .max();
+    let pause_wins = match (latest_pause, latest_resume) {
+      (Some(pause_at), Some(resume_at)) => pause_at >= resume_at,
+      (Some(_), None) => true,
+      _ => false,
+    };
+    let lifecycle = if conflicted {
+      HiveTaskLifecycle::Conflict
+    } else if revoke_count > 0 {
+      HiveTaskLifecycle::Revoked
+    } else if pause_wins {
+      HiveTaskLifecycle::Paused
+    } else {
+      HiveTaskLifecycle::Active
+    };
+    let receipt_events: Vec<&HiveTaskEvent> = current
+      .iter()
+      .copied()
+      .filter(|e| e.kind == HiveTaskEventKind::Receipt)
+      .collect();
+    let mut receipt_id_set = BTreeSet::new();
+    let mut receipt_contents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for event in &receipt_events {
+      if let Some(receipt_id) = &event.receipt_id {
+        receipt_id_set.insert(receipt_id.clone());
+        let outcome = event.outcome.as_deref().unwrap_or("");
+        let evidence = event.evidence_ref.as_deref().unwrap_or("");
+        let content = format!("{}:{}|{}:{}", outcome.len(), outcome, evidence.len(), evidence);
+        receipt_contents.entry(receipt_id.clone()).or_default().insert(content);
+      }
+    }
+    let conflict_receipt_ids: Vec<String> = receipt_contents
+      .iter()
+      .filter(|(_, contents)| contents.len() > 1)
+      .map(|(receipt_id, _)| receipt_id.clone())
+      .collect();
+    let receipt_conflict = !conflict_receipt_ids.is_empty();
+    let receipt_count = receipt_id_set.len();
+    let receipt_state = if conflicted || receipt_conflict {
+      HiveTaskReceiptState::Conflict
+    } else if receipt_count > 0 {
+      HiveTaskReceiptState::Receipted
+    } else {
+      HiveTaskReceiptState::NoReceipt
+    };
+    let mut devices = BTreeSet::new();
+    let mut canonical_events = Vec::new();
+    let mut last_event_at_ms = 0u64;
+    for event in &current {
+      devices.insert(event.device_id.clone());
+      canonical_events.push(canonical_task_event_json(*event)?);
+      last_event_at_ms = last_event_at_ms.max(event.at_ms);
+    }
+    canonical_events.sort();
+    projections.push(HiveTaskProjection {
+      task_id,
+      lane,
+      generation,
+      lifecycle,
+      receipt_state,
+      applied_event_count: current.len(),
+      stale_event_count,
+      pause_count,
+      resume_count,
+      revoke_count,
+      receipt_event_count: receipt_events.len(),
+      receipt_count,
+      duplicate_receipt_count: receipt_events.len().saturating_sub(receipt_count),
+      receipt_ids: receipt_id_set.into_iter().collect(),
+      devices: devices.into_iter().collect(),
+      last_event_at_ms,
+      conflict_event_ids,
+      conflict_receipt_ids,
+      ledger_fingerprint: sha256_hex(&canonical_events.join("\n")),
+    });
+  }
+  Ok(projections)
+}
+
+fn parse_task_event_board(input: &str) -> Result<HiveTaskEventBoard, String> {
+  let trimmed = input.trim();
+  if trimmed.is_empty() {
+    return Ok(empty_task_event_board());
+  }
+  let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| format!("任务事件板非JSON: {e}"))?;
+  if value.is_array() {
+    let events: Vec<HiveTaskEvent> = serde_json::from_value(value).map_err(|e| format!("任务事件数组不合法: {e}"))?;
+    return normalize_task_events(events);
+  }
+  let board: HiveTaskEventBoard = serde_json::from_value(value).map_err(|e| format!("任务事件板结构不合法: {e}"))?;
+  if board.schema != HIVE_TASK_EVENT_SCHEMA {
+    return Err("任务事件板schema不符".into());
+  }
+  normalize_board_parts(board.events, board.conflicts)
+}
+
+fn parse_task_events_input(input: &str) -> Result<Vec<HiveTaskEvent>, String> {
+  let value: serde_json::Value = serde_json::from_str(input.trim()).map_err(|e| format!("任务事件非JSON: {e}"))?;
+  if value.is_array() {
+    return serde_json::from_value(value).map_err(|e| format!("任务事件数组不合法: {e}"));
+  }
+  if value.is_object() {
+    let event: HiveTaskEvent = serde_json::from_value(value).map_err(|e| format!("任务事件结构不合法: {e}"))?;
+    return Ok(vec![event]);
+  }
+  Err("任务事件须为对象或数组".into())
+}
+
+pub fn task_event_row_key(event: &HiveTaskEvent) -> Result<String, String> {
+  validate_task_event(event)?;
+  let lane_code = match event.lane {
+    HiveTaskLane::Real => "r",
+    HiveTaskLane::Simulated => "s",
+  };
+  let digest = sha256_hex(&format!(
+    "{}|{}|{}",
+    lane_name(event.lane),
+    event.task_id,
+    event.event_id
+  ));
+  Ok(format!("tev1_{}_{}", lane_code, &digest[..32]))
+}
+
+fn encode_task_event_row(event: &HiveTaskEvent) -> Result<serde_json::Value, String> {
+  validate_task_event(event)?;
+  Ok(serde_json::json!({
+    "话题编号": task_event_row_key(event)?,
+    "类型": HIVE_TASK_EVENT_TYPE,
+    "状态": kind_name(event.kind),
+    "创建时间": event.at_ms.to_string(),
+    "内容JSON": canonical_task_event_json(event)?,
+  }))
+}
+
+pub fn decode_task_event_rows(list_json: &str) -> Result<HiveTaskEventRows, String> {
+  let value: serde_json::Value = serde_json::from_str(list_json).map_err(|e| format!("list输出非JSON: {e}"))?;
+  let data = value
+    .get("data")
+    .and_then(|x| x.as_object())
+    .ok_or_else(|| "list输出缺data对象".to_string())?;
+  if data.get("skipped_lines").and_then(|x| x.as_u64()).unwrap_or(0) > 0 {
+    return Err("list输出含不可解析行，停止按不完整远端同步".into());
+  }
+  let fields_value = data
+    .get("fields")
+    .and_then(|x| x.as_array())
+    .ok_or_else(|| "list输出缺fields数组".to_string())?;
+  let mut fields = Vec::new();
+  for field in fields_value {
+    fields.push(
+      field
+        .as_str()
+        .ok_or_else(|| "list输出fields含非字符串".to_string())?,
+    );
+  }
+  let rows = data
+    .get("data")
+    .and_then(|x| x.as_array())
+    .ok_or_else(|| "list输出缺data.data数组".to_string())?;
+  let scanned_rows = rows.len();
+  let Some(type_index) = fields.iter().position(|f| *f == "类型") else {
+    return Ok(HiveTaskEventRows {
+      board: empty_task_event_board(),
+      scanned_rows,
+      skipped_non_event_rows: scanned_rows,
+      input_event_rows: 0,
+      collapsed_rows: 0,
+    });
+  };
+  let content_index = fields
+    .iter()
+    .position(|f| *f == "内容JSON")
+    .ok_or_else(|| "list输出缺内容JSON列".to_string())?;
+  let key_index = fields
+    .iter()
+    .position(|f| *f == "话题编号")
+    .ok_or_else(|| "list输出缺话题编号列".to_string())?;
+  let mut raw_events = Vec::new();
+  let mut skipped_non_event_rows = 0usize;
+  let mut input_event_rows = 0usize;
+  for (row_index, row) in rows.iter().enumerate() {
+    let cells = row
+      .as_array()
+      .ok_or_else(|| format!("list第{}行不是数组", row_index + 1))?;
+    let cell = |index: usize| cells.get(index).and_then(|x| x.as_str());
+    if cell(type_index) != Some(HIVE_TASK_EVENT_TYPE) {
+      skipped_non_event_rows += 1;
+      continue;
+    }
+    input_event_rows += 1;
+    let content = cell(content_index).ok_or_else(|| format!("list第{}行内容JSON不是字符串", row_index + 1))?;
+    let event: HiveTaskEvent = serde_json::from_str(content)
+      .map_err(|e| format!("list第{}行任务事件JSON不合法: {e}", row_index + 1))?;
+    validate_task_event(&event)?;
+    let expected_key = task_event_row_key(&event)?;
+    let actual_key = cell(key_index).ok_or_else(|| format!("list第{}行话题编号不是字符串", row_index + 1))?;
+    if actual_key != expected_key {
+      return Err(format!("list第{}行话题编号与事件内容不符", row_index + 1));
+    }
+    raw_events.push(event);
+  }
+  let board = normalize_task_events(raw_events)?;
+  let collapsed_rows = input_event_rows.saturating_sub(board.events.len());
+  Ok(HiveTaskEventRows {
+    board,
+    scanned_rows,
+    skipped_non_event_rows,
+    input_event_rows,
+    collapsed_rows,
+  })
+}
+
+#[tauri::command]
+pub async fn hive_lark_task_event_apply(board_json: String, events_json: String) -> Result<String, String> {
+  let mut board = parse_task_event_board(&board_json)?;
+  let events = parse_task_events_input(&events_json)?;
+  let input_count = events.len();
+  let mut duplicate_count = 0usize;
+  let mut conflict_count = 0usize;
+  for event in events {
+    let (next, outcome) = apply_task_event(&board, event)?;
+    if outcome.duplicate {
+      duplicate_count += 1;
+    }
+    if outcome.conflicted {
+      conflict_count += 1;
+    }
+    board = next;
+  }
+  let projection = project_task_events(&board)?;
+  Ok(serde_json::json!({
+    "ok": true,
+    "board": board,
+    "projection": projection,
+    "inputEvents": input_count,
+    "duplicateEvents": duplicate_count,
+    "conflictEvents": conflict_count,
+  })
+  .to_string())
+}
+
+#[tauri::command]
+pub async fn hive_lark_task_event_merge(
+  local_board_json: String,
+  remote_board_json: String,
+) -> Result<String, String> {
+  let local = parse_task_event_board(&local_board_json)?;
+  let remote = parse_task_event_board(&remote_board_json)?;
+  let board = merge_task_event_boards(&local, &remote)?;
+  let projection = project_task_events(&board)?;
+  let conflict_count = board.conflicts.len();
+  Ok(serde_json::json!({
+    "ok": true,
+    "board": board,
+    "projection": projection,
+    "conflicts": conflict_count,
+  })
+  .to_string())
+}
+
+#[tauri::command]
+pub async fn hive_lark_task_event_project(board_json: String) -> Result<String, String> {
+  let board = parse_task_event_board(&board_json)?;
+  let projection = project_task_events(&board)?;
+  let conflict_count = board.conflicts.len();
+  Ok(serde_json::json!({
+    "ok": true,
+    "projection": projection,
+    "conflicts": conflict_count,
+  })
+  .to_string())
+}
+
+#[tauri::command]
+pub async fn hive_lark_task_event_sync(
+  base_token: String,
+  table_id: String,
+  local_board_json: String,
+) -> Result<String, String> {
+  if !token_ok(&base_token) || !token_ok(&table_id) {
+    return Err("base_token/table_id字符集不合法".into());
+  }
+  let local = parse_task_event_board(&local_board_json)?;
+  let filter = serde_json::json!({
+    "conjunction": "and",
+    "conditions": [{
+      "field_name": "类型",
+      "operator": "is",
+      "value": HIVE_TASK_EVENT_TYPE,
+    }],
+  })
+  .to_string();
+  let before_text = hive_lark_list(base_token.clone(), table_id.clone(), Some(filter.clone())).await?;
+  let before = decode_task_event_rows(&before_text)?;
+  let before_keys: BTreeSet<String> = before
+    .board
+    .events
+    .iter()
+    .map(|e| task_event_identity(e.lane, &e.event_id))
+    .collect();
+  let merged = merge_task_event_boards(&local, &before.board)?;
+  let mut to_upload = Vec::new();
+  for event in &merged.events {
+    let key = task_event_identity(event.lane, &event.event_id);
+    if !before_keys.contains(&key) {
+      to_upload.push(event.clone());
+    }
+  }
+  let mut uploaded = 0usize;
+  for event in to_upload {
+    let fields = encode_task_event_row(&event)?.to_string();
+    hive_lark_write(base_token.clone(), table_id.clone(), fields, None)
+      .await
+      .map_err(|e| format!("事件{}写入失败(本批已成功{}条，未盲目重发): {}", event.event_id, uploaded, e))?;
+    uploaded += 1;
+  }
+  let after_text = hive_lark_list(base_token, table_id, Some(filter)).await?;
+  let after = decode_task_event_rows(&after_text)?;
+  let final_board = merge_task_event_boards(&local, &after.board)?;
+  let projection = project_task_events(&final_board)?;
+  let after_keys: BTreeSet<String> = after
+    .board
+    .events
+    .iter()
+    .map(|e| task_event_identity(e.lane, &e.event_id))
+    .collect();
+  let missing: Vec<String> = local
+    .events
+    .iter()
+    .filter(|e| !after_keys.contains(&task_event_identity(e.lane, &e.event_id)))
+    .map(|e| e.event_id.clone())
+    .collect();
+  if !missing.is_empty() {
+    return Err(format!("任务事件写入后回读缺事件{}，状态待核且不得重发", missing.join(",")));
+  }
+  let already_remote = local
+    .events
+    .iter()
+    .filter(|e| before_keys.contains(&task_event_identity(e.lane, &e.event_id)))
+    .count();
+  let real_events = final_board
+    .events
+    .iter()
+    .filter(|e| e.lane == HiveTaskLane::Real)
+    .count();
+  let simulated_events = final_board
+    .events
+    .iter()
+    .filter(|e| e.lane == HiveTaskLane::Simulated)
+    .count();
+  let conflict_count = final_board.conflicts.len();
+  let status = if conflict_count == 0 { "synced" } else { "conflict" };
+  let remote_events = after.board.events.len();
+  let collapsed_remote_rows = after.collapsed_rows;
+  Ok(serde_json::json!({
+    "ok": true,
+    "status": status,
+    "board": final_board,
+    "projection": projection,
+    "uploaded": uploaded,
+    "alreadyRemote": already_remote,
+    "remoteEvents": remote_events,
+    "collapsedRemoteRows": collapsed_remote_rows,
+    "realEvents": real_events,
+    "simulatedEvents": simulated_events,
+    "conflicts": conflict_count,
+  })
+  .to_string())
+}
+
 #[cfg(test)]
 mod tests {
-  use super::{token_ok, reshape_ndjson};
+  use super::*;
   #[test]
   fn token_charset() {
     assert!(token_ok("ZTJobBRt5aT7uMsjYUucQwCBnbc"));
@@ -215,6 +998,262 @@ mod tests {
     let ci = fields.iter().position(|f| f == "新增评价").expect("并集须含新增评价列");
     assert!(rows[0][ci].is_null(), "首行缺键补null");
     assert_eq!(rows[1][ci].as_i64(), Some(0), "零值保留");
+  }
+
+
+  fn task_event(
+    event_id: &str,
+    kind: HiveTaskEventKind,
+    lane: HiveTaskLane,
+    device: &str,
+    generation: u64,
+    at: u64,
+  ) -> HiveTaskEvent {
+    HiveTaskEvent {
+      event_id: event_id.into(),
+      task_id: "task-c04".into(),
+      kind,
+      lane,
+      device_id: device.into(),
+      generation,
+      at_ms: at,
+      receipt_id: None,
+      outcome: None,
+      evidence_ref: None,
+      note: None,
+    }
+  }
+
+  fn receipt_event(
+    event_id: &str,
+    lane: HiveTaskLane,
+    device: &str,
+    generation: u64,
+    at: u64,
+    receipt_id: &str,
+  ) -> HiveTaskEvent {
+    let mut event = task_event(event_id, HiveTaskEventKind::Receipt, lane, device, generation, at);
+    event.receipt_id = Some(receipt_id.into());
+    event.outcome = Some("readback".into());
+    event.evidence_ref = Some("evidence/c04".into());
+    event
+  }
+
+  #[test]
+  fn duplicate_event_applies_once() {
+    let event = task_event("evt-pause-1", HiveTaskEventKind::Pause, HiveTaskLane::Real, "mac", 3, 100);
+    let board = empty_task_event_board();
+    let (board, first) = apply_task_event(&board, event.clone()).unwrap();
+    assert!(!first.duplicate);
+    let (board, second) = apply_task_event(&board, event).unwrap();
+    assert!(second.duplicate);
+    assert_eq!(board.events.len(), 1);
+    let projection = project_task_events(&board).unwrap();
+    assert_eq!(projection.len(), 1);
+    assert_eq!(projection[0].lifecycle, HiveTaskLifecycle::Paused);
+    assert_eq!(projection[0].applied_event_count, 1);
+  }
+
+  #[test]
+  fn conflicting_duplicate_event_fails_closed() {
+    let first_event = task_event("evt-pause-conflict", HiveTaskEventKind::Pause, HiveTaskLane::Real, "mac", 3, 100);
+    let mut second_event = first_event.clone();
+    second_event.at_ms = 101;
+    second_event.note = Some("另一条同号事件".into());
+    let board = normalize_task_events(vec![first_event]).unwrap();
+    let (board, outcome) = apply_task_event(&board, second_event).unwrap();
+    assert!(outcome.conflicted);
+    assert_eq!(board.events.len(), 1);
+    assert_eq!(board.conflicts.len(), 1);
+    assert_eq!(board.conflicts[0].fingerprints.len(), 2);
+    let projection = project_task_events(&board).unwrap();
+    assert_eq!(projection[0].lifecycle, HiveTaskLifecycle::Conflict);
+    assert_eq!(projection[0].receipt_state, HiveTaskReceiptState::Conflict);
+    assert_eq!(projection[0].conflict_event_ids, vec!["evt-pause-conflict"]);
+  }
+
+
+  #[test]
+  fn conflicted_board_roundtrip_preserves_conflict_projection() {
+    let first_event = task_event("evt-conflict-roundtrip", HiveTaskEventKind::Pause, HiveTaskLane::Real, "mac", 3, 100);
+    let mut second_event = first_event.clone();
+    second_event.device_id = "phone".into();
+    second_event.at_ms = 101;
+    let board = normalize_task_events(vec![first_event, second_event]).unwrap();
+    assert_eq!(board.conflicts.len(), 1);
+    let encoded = serde_json::to_string(&board).unwrap();
+    let decoded = parse_task_event_board(&encoded).unwrap();
+    assert_eq!(decoded, board);
+    let projection = project_task_events(&decoded).unwrap();
+    assert_eq!(projection[0].lifecycle, HiveTaskLifecycle::Conflict);
+    assert_eq!(projection[0].conflict_event_ids, vec!["evt-conflict-roundtrip"]);
+  }
+
+  #[test]
+  fn receipt_id_dedupes_retry_events() {
+    let first = receipt_event("evt-receipt-1", HiveTaskLane::Real, "mac", 3, 100, "rcp-1");
+    let second = receipt_event("evt-receipt-2", HiveTaskLane::Real, "phone", 3, 101, "rcp-1");
+    let board = normalize_task_events(vec![first, second]).unwrap();
+    let projection = project_task_events(&board).unwrap();
+    assert_eq!(projection[0].receipt_state, HiveTaskReceiptState::Receipted);
+    assert_eq!(projection[0].receipt_event_count, 2);
+    assert_eq!(projection[0].receipt_count, 1);
+    assert_eq!(projection[0].duplicate_receipt_count, 1);
+    assert_eq!(projection[0].receipt_ids, vec!["rcp-1"]);
+  }
+
+
+  #[test]
+  fn same_receipt_id_with_different_outcome_conflicts() {
+    let first = receipt_event("evt-receipt-mismatch-1", HiveTaskLane::Real, "mac", 3, 100, "rcp-mismatch");
+    let mut second = receipt_event("evt-receipt-mismatch-2", HiveTaskLane::Real, "phone", 3, 101, "rcp-mismatch");
+    second.outcome = Some("failed".into());
+    let board = normalize_task_events(vec![first, second]).unwrap();
+    let projection = project_task_events(&board).unwrap();
+    assert_eq!(projection[0].receipt_state, HiveTaskReceiptState::Conflict);
+    assert_eq!(projection[0].conflict_receipt_ids, vec!["rcp-mismatch"]);
+    assert_eq!(projection[0].receipt_count, 1);
+  }
+
+  #[test]
+  fn revoke_wins_and_offline_merge_is_deterministic() {
+    let mac_pause = task_event("evt-mac-pause", HiveTaskEventKind::Pause, HiveTaskLane::Real, "mac", 3, 100);
+    let phone_resume = task_event("evt-phone-resume", HiveTaskEventKind::Resume, HiveTaskLane::Real, "phone", 3, 110);
+    let phone_revoke = task_event("evt-phone-revoke", HiveTaskEventKind::Revoke, HiveTaskLane::Real, "phone", 3, 120);
+    let phone_receipt = receipt_event("evt-phone-receipt", HiveTaskLane::Real, "phone", 3, 121, "rcp-offline-1");
+    let late_resume = task_event("evt-phone-resume-late", HiveTaskEventKind::Resume, HiveTaskLane::Real, "phone", 3, 130);
+    let local = normalize_task_events(vec![mac_pause]).unwrap();
+    let remote = normalize_task_events(vec![phone_resume, phone_revoke, phone_receipt, late_resume]).unwrap();
+    let forward = merge_task_event_boards(&local, &remote).unwrap();
+    let reverse = merge_task_event_boards(&remote, &local).unwrap();
+    assert_eq!(serde_json::to_string(&forward).unwrap(), serde_json::to_string(&reverse).unwrap());
+    let projection = project_task_events(&forward).unwrap();
+    assert_eq!(projection.len(), 1);
+    assert_eq!(projection[0].lifecycle, HiveTaskLifecycle::Revoked);
+    assert_eq!(projection[0].receipt_state, HiveTaskReceiptState::Receipted);
+    assert_eq!(projection[0].devices, vec!["mac", "phone"]);
+    assert_eq!(projection[0].receipt_ids, vec!["rcp-offline-1"]);
+  }
+
+  #[test]
+  fn simulated_and_real_lanes_stay_separate() {
+    let simulated_pause = task_event("evt-shared", HiveTaskEventKind::Pause, HiveTaskLane::Simulated, "mac", 3, 100);
+    let real_receipt = receipt_event("evt-shared", HiveTaskLane::Real, "phone", 3, 100, "rcp-real-1");
+    let board = normalize_task_events(vec![simulated_pause, real_receipt]).unwrap();
+    assert_eq!(board.conflicts.len(), 0);
+    let projection = project_task_events(&board).unwrap();
+    assert_eq!(projection.len(), 2);
+    let real = projection.iter().find(|p| p.lane == HiveTaskLane::Real).unwrap();
+    let simulated = projection.iter().find(|p| p.lane == HiveTaskLane::Simulated).unwrap();
+    assert_eq!(real.lifecycle, HiveTaskLifecycle::Active);
+    assert_eq!(real.receipt_state, HiveTaskReceiptState::Receipted);
+    assert_eq!(simulated.lifecycle, HiveTaskLifecycle::Paused);
+    assert_eq!(simulated.receipt_state, HiveTaskReceiptState::NoReceipt);
+  }
+
+  #[test]
+  fn stale_generation_does_not_control_current_projection() {
+    let old_pause = task_event("evt-old-pause", HiveTaskEventKind::Pause, HiveTaskLane::Real, "mac", 1, 200);
+    let new_resume = task_event("evt-new-resume", HiveTaskEventKind::Resume, HiveTaskLane::Real, "mac", 2, 50);
+    let board = normalize_task_events(vec![old_pause, new_resume]).unwrap();
+    let projection = project_task_events(&board).unwrap();
+    assert_eq!(projection[0].generation, 2);
+    assert_eq!(projection[0].lifecycle, HiveTaskLifecycle::Active);
+    assert_eq!(projection[0].stale_event_count, 1);
+  }
+
+  #[test]
+  fn conflicting_event_merge_is_orientation_independent() {
+    let first = task_event("evt-conflict-orientation", HiveTaskEventKind::Pause, HiveTaskLane::Real, "mac", 3, 100);
+    let mut second = first.clone();
+    second.device_id = "phone".into();
+    second.at_ms = 101;
+    let left = normalize_task_events(vec![first]).unwrap();
+    let right = normalize_task_events(vec![second]).unwrap();
+    let forward = merge_task_event_boards(&left, &right).unwrap();
+    let reverse = merge_task_event_boards(&right, &left).unwrap();
+    assert_eq!(serde_json::to_string(&forward).unwrap(), serde_json::to_string(&reverse).unwrap());
+    assert_eq!(forward.conflicts.len(), 1);
+    assert_eq!(forward.conflicts[0].fingerprints.len(), 2);
+  }
+
+  #[test]
+  fn task_event_validation_rejects_bad_facts() {
+    let mut missing_receipt = receipt_event("evt-receipt-bad", HiveTaskLane::Real, "mac", 3, 100, "rcp-1");
+    missing_receipt.receipt_id = None;
+    assert!(validate_task_event(&missing_receipt).is_err());
+    let mut lifecycle_with_receipt = task_event("evt-pause-bad", HiveTaskEventKind::Pause, HiveTaskLane::Real, "mac", 3, 100);
+    lifecycle_with_receipt.receipt_id = Some("rcp-not-allowed".into());
+    assert!(validate_task_event(&lifecycle_with_receipt).is_err());
+    let mut bad_id = task_event("bad id", HiveTaskEventKind::Pause, HiveTaskLane::Real, "mac", 3, 100);
+    assert!(validate_task_event(&bad_id).is_err());
+    bad_id = task_event("evt-control-note", HiveTaskEventKind::Pause, HiveTaskLane::Real, "mac", 3, 100);
+    bad_id.note = Some("含\n控制字符".into());
+    assert!(validate_task_event(&bad_id).is_err());
+  }
+
+
+  #[test]
+  fn resume_after_pause_is_deterministic_across_devices() {
+    let mac_pause = task_event("evt-resume-mac-pause", HiveTaskEventKind::Pause, HiveTaskLane::Real, "mac", 4, 200);
+    let phone_resume = task_event("evt-resume-phone", HiveTaskEventKind::Resume, HiveTaskLane::Real, "phone", 4, 210);
+    let local = normalize_task_events(vec![mac_pause]).unwrap();
+    let remote = normalize_task_events(vec![phone_resume]).unwrap();
+    let forward = merge_task_event_boards(&local, &remote).unwrap();
+    let reverse = merge_task_event_boards(&remote, &local).unwrap();
+    assert_eq!(serde_json::to_string(&forward).unwrap(), serde_json::to_string(&reverse).unwrap());
+    let projection = project_task_events(&forward).unwrap();
+    assert_eq!(projection[0].lifecycle, HiveTaskLifecycle::Active);
+    assert_eq!(projection[0].pause_count, 1);
+    assert_eq!(projection[0].resume_count, 1);
+    assert_eq!(projection[0].devices, vec!["mac", "phone"]);
+  }
+
+  #[test]
+  fn task_event_row_decode_rejects_key_mismatch_and_incomplete_read() {
+    let event = receipt_event("evt-row-negative", HiveTaskLane::Real, "mac", 3, 100, "rcp-row-negative");
+    let row = encode_task_event_row(&event).unwrap();
+    let make_list = |key: serde_json::Value, skipped: u64| {
+      serde_json::json!({
+        "ok": true,
+        "data": {
+          "fields": ["话题编号", "类型", "状态", "创建时间", "内容JSON"],
+          "data": [[key, row["类型"].clone(), row["状态"].clone(), row["创建时间"].clone(), row["内容JSON"].clone()]],
+          "record_id_list": ["rec1"],
+          "skipped_lines": skipped,
+        }
+      })
+      .to_string()
+    };
+    assert!(decode_task_event_rows(&make_list(serde_json::json!("wrong-key"), 0)).is_err());
+    assert!(decode_task_event_rows(&make_list(row["话题编号"].clone(), 1)).is_err());
+  }
+
+  #[test]
+  fn task_event_row_codec_roundtrip_and_skips_non_event_rows() {
+    let event = receipt_event("evt-row-receipt", HiveTaskLane::Real, "mac", 3, 100, "rcp-row-1");
+    let row = encode_task_event_row(&event).unwrap();
+    assert_eq!(row["类型"].as_str(), Some(HIVE_TASK_EVENT_TYPE));
+    assert_eq!(row["状态"].as_str(), Some("receipt"));
+    let list = serde_json::json!({
+      "ok": true,
+      "data": {
+        "fields": ["话题编号", "类型", "状态", "创建时间", "内容JSON"],
+        "data": [
+          ["daily-key", "实验室-日报", "已同步", "1", "{}"],
+          [row["话题编号"].clone(), row["类型"].clone(), row["状态"].clone(), row["创建时间"].clone(), row["内容JSON"].clone()],
+        ],
+        "record_id_list": ["rec0", "rec1"],
+        "skipped_lines": 0,
+      }
+    })
+    .to_string();
+    let decoded = decode_task_event_rows(&list).unwrap();
+    assert_eq!(decoded.scanned_rows, 2);
+    assert_eq!(decoded.skipped_non_event_rows, 1);
+    assert_eq!(decoded.input_event_rows, 1);
+    assert_eq!(decoded.collapsed_rows, 0);
+    assert_eq!(decoded.board.events, vec![event]);
   }
 
   #[tokio::test]
