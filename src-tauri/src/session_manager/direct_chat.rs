@@ -189,10 +189,18 @@ fn direct_desktop_text_intent(raw: &str, hosts: &[(String, String, String)]) -> 
   if vm_delegation {
     return false;
   }
-  if any_direct_desktop_term(&text, &[
+  let explicit_request = any_direct_desktop_term(&text, &[
+    "帮我", "替我", "帮忙", "请帮", "请你", "麻烦", "直接", "现在", "马上", "立即", "给我",
+  ]);
+  let informational = any_direct_desktop_term(&text, &[
     "怎么", "如何", "什么是", "为什么", "教程", "教我", "介绍", "解释", "讲讲", "说说",
     "科普", "原理", "区别", "哪个好", "哪个更",
-  ]) {
+  ]);
+  let question_form = informational || any_direct_desktop_term(&text, &[
+    "?", "？", "吗", "么", "呢", "会不会", "能不能", "能否", "是不是", "是否", "哪些",
+    "哪里", "谁", "什么", "为何", "是什么",
+  ]);
+  if question_form && !explicit_request {
     return false;
   }
   if any_direct_desktop_term(&text, &[
@@ -227,15 +235,11 @@ fn direct_desktop_text_intent(raw: &str, hosts: &[(String, String, String)]) -> 
     return true;
   }
   if direct_desktop_host_mentioned(&text, hosts) && any_direct_desktop_term(&text, &[
-    "查", "查看", "查询", "操作", "控制", "登录", "打开", "检查", "连接", "进入", "访问",
-    "执行", "运行", "截图", "截屏", "部署",
+    "操作", "控制", "登录", "打开", "连接", "进入", "执行", "运行", "截图", "截屏",
   ]) {
     return true;
   }
   let capture = any_direct_desktop_term(&text, &["截图", "截屏", "录屏", "抓屏"]);
-  let explicit_request = any_direct_desktop_term(&text, &[
-    "帮我", "替我", "帮忙", "请帮", "请你", "麻烦", "直接", "现在", "马上", "立即", "给我",
-  ]);
   let capture_imperative = text.starts_with("截图") || text.starts_with("截屏")
     || text.starts_with("录屏") || text.starts_with("抓屏")
     || text.starts_with("请截图") || text.starts_with("请截屏")
@@ -5671,6 +5675,7 @@ mod direct_desktop_decision_tests {
       "怎么在电脑上截图",
       "Mac 和 Windows 哪个更适合办公",
       "远程电脑多少钱",
+      "远程控制安全吗",
     ] {
       let decision = direct_desktop_turn_decision(text, &hosts(), false);
       assert!(!decision.include_tools, "{text}");
