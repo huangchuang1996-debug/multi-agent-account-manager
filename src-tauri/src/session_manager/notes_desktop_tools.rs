@@ -142,6 +142,7 @@ fn desktop_target_plan_keeps_local_seat_when_it_is_available() {
   assert_eq!(dest, None);
   assert_eq!(scope, "local:local-dev-1");
   assert!(label.contains("本机"));
+  assert!(label.contains("local-dev-1"));
   let (_, fallback_scope, _) = desktop_target_plan(None, &hosts, true, None).unwrap();
   assert_eq!(fallback_scope, "local:seat");
 }
@@ -1350,7 +1351,7 @@ impl SessionManager {
   ) -> Option<(String, Vec<crate::protocol_client::DirectUploadAttachment>, bool)> {
     use base64::Engine as _;
     use crate::desktop_tools::{
-      classify_tool_risk, execute_desktop_tool, get_chat_desktop_session_target_allows,
+      classify_tool_risk, execute_desktop_tool, is_chat_desktop_session_target_allowed,
       is_emergency_stopped, next_chat_desktop_step, parse_turn_desktop_actions,
       register_approval_waiter, set_chat_desktop_session_target_allow, summarize_tool_call,
       DesktopControlProgress, DesktopToolRisk,
@@ -1475,10 +1476,11 @@ impl SessionManager {
 
       let risk = classify_tool_risk(&act.tool, &act.args);
       let summary = summarize_tool_call(&act.tool, &act.args);
-      let (allow_gui, allow_high_risk) = get_chat_desktop_session_target_allows(chat_key, &target_scope);
+      let target_risk_allowed = is_chat_desktop_session_target_allowed(chat_key, &target_scope, risk);
+      let remote_needs_task_grant = remote_dest.is_some() && !target_risk_allowed;
       let global_auto = self.auto_approve.load(Ordering::SeqCst)
         && !Self::is_catastrophic_desktop_command(&act.tool, &act.args);
-      let need_approval = if force_member_approval
+      let policy_needs_approval = if force_member_approval
         && risk != DesktopToolRisk::ReadOnly
       {
         true
@@ -1489,11 +1491,12 @@ impl SessionManager {
           (_, DesktopToolRisk::ReadOnly) => false,
           (ComputerUseApprovalMode::AutoAll, _) => false,
           (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::Gui) => false,
-          (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::HighRisk) => !allow_high_risk,
-          (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::Gui) => !allow_gui,
-          (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => !allow_high_risk,
+          (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::HighRisk) => !target_risk_allowed,
+          (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::Gui) => !target_risk_allowed,
+          (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => !target_risk_allowed,
         }
       };
+      let need_approval = remote_needs_task_grant || policy_needs_approval;
 
       let _ = app.emit(
         "desktop-control-progress",
@@ -1524,6 +1527,11 @@ impl SessionManager {
           input_mode: None,
           input_placeholder: None,
           tool_name: Some(act.tool.clone()),
+          action_type: Some(match risk {
+            DesktopToolRisk::ReadOnly => "read_only",
+            DesktopToolRisk::Gui => "gui",
+            DesktopToolRisk::HighRisk => "high_risk",
+          }.to_string()),
           destination: Some(target_scope.clone()),
           resource_hint: Some(target_label.clone()),
           summary: if max_steps == 0 {
@@ -1538,7 +1546,7 @@ impl SessionManager {
               destructive: false,
             },
             DirectApprovalOption {
-              label: "本轮允许同类".to_string(),
+              label: "本轮允许此设备同类".to_string(),
               decision: "allow_session".to_string(),
               destructive: false,
             },
@@ -1635,11 +1643,7 @@ impl SessionManager {
             approved = true;
             let locked = self.inner.lock().await;
             if active_key(&locked)?.as_str() != chat_key { return None; }
-            set_chat_desktop_session_target_allow(
-              chat_key,
-              &target_scope,
-              risk == DesktopToolRisk::HighRisk,
-            );
+            set_chat_desktop_session_target_allow(chat_key, &target_scope, risk);
           }
           _ => approved = false,
         }
@@ -2115,10 +2119,24 @@ impl SessionManager {
         let mut need_confirm_labels: Vec<String> = Vec::new();
         for act in &actions {
           let risk = classify_tool_risk(&act.tool, &act.args);
+          let target_plan = desktop_target_plan(
+            act.target.as_deref(),
+            &remote_hosts,
+            cu_settings.enabled,
+            Some(local_dev_id.as_str()),
+          );
+          let remote_exact_target = target_plan
+            .as_ref()
+            .ok()
+            .and_then(|plan| plan.0.as_ref())
+            .is_some();
+          let target_label = target_plan
+            .map(|plan| plan.2)
+            .unwrap_or_else(|err| err);
           let auto_pass = !force_member_approval
             && global_auto_enabled
             && !Self::is_catastrophic_desktop_command(&act.tool, &act.args);
-          let must_ask = !auto_pass
+          let policy_must_ask = !auto_pass
             && (force_member_approval && risk != DesktopToolRisk::ReadOnly
               || match (cu_settings.approval_mode, risk) {
               (_, DesktopToolRisk::ReadOnly) => false,
@@ -2128,15 +2146,8 @@ impl SessionManager {
               (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::Gui) => true,
               (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => true,
               });
-          if must_ask {
-            let target_label = desktop_target_plan(
-              act.target.as_deref(),
-              &remote_hosts,
-              cu_settings.enabled,
-              Some(local_dev_id.as_str()),
-            )
-            .map(|plan| plan.2)
-            .unwrap_or_else(|err| err);
+          let device_must_ask = remote_exact_target && !approved_by_user;
+          if device_must_ask || policy_must_ask {
             need_confirm_labels.push(format!(
               "{}（设备：{}）",
               summarize_tool_call(&act.tool, &act.args),

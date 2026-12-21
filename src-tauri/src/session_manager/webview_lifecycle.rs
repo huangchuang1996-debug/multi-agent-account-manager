@@ -3875,12 +3875,7 @@ impl SessionManager {
                 .unwrap_or_else(|| "远程电脑".to_string());
 
               for act in actions {
-                if !approved_by_user
-                  && !matches!(
-                    crate::desktop_tools::classify_tool_risk(&act.tool, &act.args),
-                    crate::desktop_tools::DesktopToolRisk::ReadOnly
-                  )
-                {
+                if !approved_by_user {
                   all_ok = false;
                   parts.push(format!("[{}] 需要用户先点击确认授权才可执行", act.tool));
                   continue;
@@ -3961,6 +3956,7 @@ impl SessionManager {
 
           let res_payload = serde_json::json!({
             "ok": res_ok,
+            "needsApproval": !approved_by_user,
             "hostName": host_label,
             "summaryText": summary_text,
           });

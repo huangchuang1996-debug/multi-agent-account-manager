@@ -83,13 +83,21 @@ pub fn resolve_pending_desktop_approval(approval_id: &str, decision: &str) -> bo
   }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(not(desktop), allow(dead_code))]
+struct DesktopTargetGrant {
+  read_only: bool,
+  gui: bool,
+  high_risk: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(not(desktop), allow(dead_code))]
 struct DesktopChatSession {
   step: u8,
   allow_gui: bool,
   allow_high_risk: bool,
-  target_grants: HashMap<String, (bool, bool)>,
+  target_grants: HashMap<String, DesktopTargetGrant>,
 }
 
 static CHAT_DESKTOP_SESSIONS: OnceLock<Mutex<HashMap<String, DesktopChatSession>>> =
@@ -155,26 +163,35 @@ pub fn set_chat_desktop_session_allow(chat_key: &str, high_risk: bool) {
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
-pub fn get_chat_desktop_session_target_allows(chat_key: &str, target_object: &str) -> (bool, bool) {
+pub fn is_chat_desktop_session_target_allowed(
+  chat_key: &str,
+  target_object: &str,
+  risk: DesktopToolRisk,
+) -> bool {
   let target = target_object.trim();
   if target.is_empty() {
-    return (false, false);
+    return false;
   }
-  chat_sessions()
+  let grant = chat_sessions()
     .lock()
     .ok()
     .and_then(|map| {
       map.get(chat_key)
         .and_then(|s| s.target_grants.get(target).copied())
-    })
-    .unwrap_or((false, false))
+    });
+  match (grant, risk) {
+    (Some(grant), DesktopToolRisk::ReadOnly) => grant.read_only,
+    (Some(grant), DesktopToolRisk::Gui) => grant.gui,
+    (Some(grant), DesktopToolRisk::HighRisk) => grant.high_risk,
+    (None, _) => false,
+  }
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
 pub fn set_chat_desktop_session_target_allow(
   chat_key: &str,
   target_object: &str,
-  high_risk: bool,
+  risk: DesktopToolRisk,
 ) {
   let target = target_object.trim();
   if target.is_empty() {
@@ -182,14 +199,11 @@ pub fn set_chat_desktop_session_target_allow(
   }
   if let Ok(mut map) = chat_sessions().lock() {
     let entry = map.entry(chat_key.to_string()).or_default();
-    let grants = entry
-      .target_grants
-      .entry(target.to_string())
-      .or_insert((false, false));
-    if high_risk {
-      grants.1 = true;
-    } else {
-      grants.0 = true;
+    let grants = entry.target_grants.entry(target.to_string()).or_default();
+    match risk {
+      DesktopToolRisk::ReadOnly => grants.read_only = true,
+      DesktopToolRisk::Gui => grants.gui = true,
+      DesktopToolRisk::HighRisk => grants.high_risk = true,
     }
   }
 }
@@ -3528,13 +3542,17 @@ mod tests {
     let task_two = "group:target-scope-test#task-2";
     reset_chat_desktop_session(task_one);
     reset_chat_desktop_session(task_two);
-    set_chat_desktop_session_target_allow(task_one, "remote:mac-1", true);
-    assert_eq!(get_chat_desktop_session_target_allows(task_one, "remote:mac-1"), (false, true));
-    assert_eq!(get_chat_desktop_session_target_allows(task_one, "remote:win-1"), (false, false));
-    assert_eq!(get_chat_desktop_session_target_allows(task_two, "remote:mac-1"), (false, false));
+    set_chat_desktop_session_target_allow(task_one, "remote:mac-1", DesktopToolRisk::HighRisk);
+    assert!(is_chat_desktop_session_target_allowed(task_one, "remote:mac-1", DesktopToolRisk::HighRisk));
+    assert!(!is_chat_desktop_session_target_allowed(task_one, "remote:win-1", DesktopToolRisk::HighRisk));
+    assert!(!is_chat_desktop_session_target_allowed(task_two, "remote:mac-1", DesktopToolRisk::HighRisk));
+    assert!(!is_chat_desktop_session_target_allowed(task_one, "remote:mac-1", DesktopToolRisk::Gui));
+    set_chat_desktop_session_target_allow(task_two, "remote:mac-1", DesktopToolRisk::ReadOnly);
+    assert!(is_chat_desktop_session_target_allowed(task_two, "remote:mac-1", DesktopToolRisk::ReadOnly));
+    assert!(!is_chat_desktop_session_target_allowed(task_two, "remote:mac-1", DesktopToolRisk::Gui));
     assert_eq!(get_chat_desktop_session_allows(task_one), (false, false));
     reset_chat_desktop_session(task_one);
-    assert_eq!(get_chat_desktop_session_target_allows(task_one, "remote:mac-1"), (false, false));
+    assert!(!is_chat_desktop_session_target_allowed(task_one, "remote:mac-1", DesktopToolRisk::HighRisk));
     reset_chat_desktop_session(task_two);
   }
 
