@@ -2202,6 +2202,202 @@ pub fn local_evening_report(input: &EveningReportInput) -> String {
 ")
 }
 
+// Current ops denominator: six legal entities and ten store-platform routes.
+// S5/S6 share the PARTYKING login and must stay serial. The historical
+// five-brand nine-route roster (PARTYKING merged) is an old schedule source
+// and must never silently stand in for the current ten-route list.
+pub const TEN_ROUTE_COUNT: usize = 10;
+pub const SIX_ENTITY_COUNT: usize = 6;
+pub const LEGACY_NINE_ROUTE_COUNT: usize = 9;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteSpec {
+  pub store_id: &'static str,
+  pub brand: &'static str,
+  pub entity: &'static str,
+  pub platform: &'static str,
+  pub shared_login: Option<&'static str>,
+}
+
+pub fn ten_routes() -> Vec<RouteSpec> {
+  let mut out = Vec::new();
+  for store in STORES {
+    for platform in store.channels {
+      out.push(RouteSpec {
+        store_id: store.id,
+        brand: store.brand,
+        entity: store.entity,
+        platform,
+        shared_login: store.shared_login,
+      });
+    }
+  }
+  out
+}
+
+// Old daily/advisor schedule source: five brands, PARTYKING unsplit.
+pub const LEGACY_NINE_ROUTES: &[(&str, &str)] = &[
+  ("苏杭汇", "抖音来客"),
+  ("苏杭汇", "美团经营宝"),
+  ("江南公社", "抖音来客"),
+  ("江南公社", "美团经营宝"),
+  ("海屿季", "抖音来客"),
+  ("海屿季", "美团经营宝"),
+  ("芝小官", "抖音来客"),
+  ("芝小官", "美团经营宝"),
+  ("PARTYKING", "抖音来客"),
+];
+
+pub fn production_schedule_buttons_enabled() -> bool {
+  false
+}
+
+pub fn s5_s6_must_serialize() -> bool {
+  let s5 = STORES.iter().find(|store| store.id == "S5");
+  let s6 = STORES.iter().find(|store| store.id == "S6");
+  match (s5, s6) {
+    (Some(left), Some(right)) => {
+      left.shared_login == Some("partyking")
+        && right.shared_login == Some("partyking")
+        && !can_run_together(left, right, false)
+    }
+    _ => false,
+  }
+}
+
+pub fn ten_route_inventory_ok() -> bool {
+  let routes = ten_routes();
+  let entities = STORES.iter().map(|store| store.entity).collect::<std::collections::BTreeSet<_>>();
+  routes.len() == TEN_ROUTE_COUNT
+    && STORES.len() == SIX_ENTITY_COUNT
+    && entities.len() == SIX_ENTITY_COUNT
+    && s5_s6_must_serialize()
+    && routes.iter().any(|route| route.store_id == "S5" && route.platform == "抖音来客")
+    && routes.iter().any(|route| route.store_id == "S6" && route.platform == "抖音来客")
+    && !routes.iter().any(|route| route.brand == "PARTYKING" && route.platform == "美团经营宝")
+}
+
+fn alias_store_id(store: &str) -> Option<&'static str> {
+  match store {
+    "S1" | "苏杭汇" | "昆山首创奥特莱斯店" => Some("S1"),
+    "S2" | "江南公社" | "奥特莱斯店" => Some("S2"),
+    "S3" | "海屿季" | "昆山奥莱店" => Some("S3"),
+    "S4" | "芝小官" | "太仓华发广场店" => Some("S4"),
+    "S5" | "PARTYKING星悦里" | "工业园区星悦里" => Some("S5"),
+    "S6" | "PARTYKING钜潮荟" | "昆山钜潮荟" => Some("S6"),
+    _ => None,
+  }
+}
+
+pub fn canonical_route_key(store: &str, platform: &str) -> Option<String> {
+  let store_id = alias_store_id(store)?;
+  let spec = STORES.iter().find(|item| item.id == store_id)?;
+  if spec.channels.contains(&platform) {
+    Some(format!("{store_id}|{platform}"))
+  } else {
+    None
+  }
+}
+
+pub fn classify_schedule_source(source: &str) -> &'static str {
+  let text = source.trim();
+  if text.is_empty() {
+    return "unknown";
+  }
+  let lower = text.to_ascii_lowercase();
+  if matches!(
+    text,
+    "ops-ten-route" | "ops_schedule" | "advisorRoutes" | "prism-ops-schedule"
+  ) {
+    return "current-ten";
+  }
+  if matches!(
+    text,
+    "legacy-nine"
+      | "expectedChannels"
+      | "advisor-schedule"
+      | "prism-advisor-schedule"
+      | "五店九路"
+      | "九渠道"
+  ) || lower.contains("advisor-schedule")
+    || lower.contains("expectedchannels")
+    || text.contains("五店九路")
+    || text.contains("九渠道")
+    || text.contains("PARTYKING合并")
+  {
+    return "legacy-nine";
+  }
+  "unknown"
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteCoverageAudit {
+  pub expected: usize,
+  pub present: usize,
+  pub missing: Vec<String>,
+  pub unexpected: Vec<String>,
+  pub source_kind: &'static str,
+  pub alarm: Option<String>,
+}
+
+pub fn audit_ten_route_coverage(observed: &[(&str, &str)], source: &str) -> RouteCoverageAudit {
+  let expected_keys = ten_routes()
+    .iter()
+    .map(|route| format!("{}|{}", route.store_id, route.platform))
+    .collect::<Vec<_>>();
+  let mut present_keys = std::collections::BTreeSet::new();
+  let mut unexpected = Vec::new();
+  let mut saw_legacy_merged = false;
+  for (store, platform) in observed {
+    if *store == "PARTYKING" {
+      saw_legacy_merged = true;
+      unexpected.push(format!("{store}|{platform}"));
+      continue;
+    }
+    match canonical_route_key(store, platform) {
+      Some(key) => {
+        present_keys.insert(key);
+      }
+      None => unexpected.push(format!("{store}|{platform}")),
+    }
+  }
+  let missing = expected_keys
+    .iter()
+    .filter(|key| !present_keys.contains(*key))
+    .cloned()
+    .collect::<Vec<_>>();
+  let source_kind = classify_schedule_source(source);
+  let present = present_keys.len();
+  let mut reasons = Vec::new();
+  if !ten_route_inventory_ok() {
+    reasons.push("现行清单不是六实体十路或 S5/S6 未串行".to_string());
+  }
+  if source_kind == "legacy-nine" || saw_legacy_merged {
+    reasons.push("旧调度来源仍按五店九路/PARTYKING 合并口径，不得替代现行十路".to_string());
+  }
+  if present == LEGACY_NINE_ROUTE_COUNT && missing.len() == 1 {
+    reasons.push(format!("十路漏一：缺 {}", missing.join("、")));
+  } else if !missing.is_empty() {
+    reasons.push(format!("十路缺项：{}", missing.join("、")));
+  }
+  if !unexpected.is_empty() {
+    reasons.push(format!("非现行十路：{}", unexpected.join("、")));
+  }
+  let alarm = if reasons.is_empty() {
+    None
+  } else {
+    Some(format!("十路清单报警：{}", reasons.join("；")))
+  };
+  RouteCoverageAudit {
+    expected: TEN_ROUTE_COUNT,
+    present,
+    missing,
+    unexpected,
+    source_kind,
+    alarm,
+  }
+}
+
 pub fn is_ops_prompt(text: &str) -> bool {
   let first = text.lines().next().unwrap_or_default();
   let fixed = matches!(

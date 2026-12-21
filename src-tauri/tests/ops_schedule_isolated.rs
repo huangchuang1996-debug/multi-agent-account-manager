@@ -1668,3 +1668,49 @@ fn probe_keys_are_scoped_and_cannot_be_regular_tasks() {
   let draft = task_spec(store, BatchKind::EvaluationDraft, now);
   assert!(scoped_task_id(store, &draft, platform, true).is_none());
 }
+
+#[test]
+fn ten_route_inventory_covers_six_entities_and_serializes_partyking() {
+  assert!(ten_route_inventory_ok());
+  assert!(s5_s6_must_serialize());
+  assert_eq!(ten_routes().len(), TEN_ROUTE_COUNT);
+  assert_eq!(STORES.len(), SIX_ENTITY_COUNT);
+  assert_eq!(LEGACY_NINE_ROUTES.len(), LEGACY_NINE_ROUTE_COUNT);
+  assert!(!production_schedule_buttons_enabled());
+  let full = ten_routes()
+    .iter()
+    .map(|route| (route.store_id, route.platform))
+    .collect::<Vec<_>>();
+  let ok = audit_ten_route_coverage(&full, "ops-ten-route");
+  assert_eq!(ok.present, 10);
+  assert!(ok.missing.is_empty());
+  assert!(ok.alarm.is_none());
+}
+
+#[test]
+fn missing_one_of_ten_routes_raises_explicit_alarm() {
+  let mut nine = ten_routes()
+    .iter()
+    .map(|route| (route.store_id, route.platform))
+    .collect::<Vec<_>>();
+  nine.pop();
+  let audit = audit_ten_route_coverage(&nine, "ops-ten-route");
+  assert_eq!(audit.present, 9);
+  assert_eq!(audit.missing.len(), 1);
+  let alarm = audit.alarm.expect("missing one route must alarm");
+  assert!(alarm.contains("十路漏一"));
+  assert!(alarm.contains(audit.missing[0].as_str()));
+}
+
+#[test]
+fn legacy_nine_route_source_cannot_replace_current_ten() {
+  let audit = audit_ten_route_coverage(LEGACY_NINE_ROUTES, "prism-advisor-schedule");
+  assert_eq!(audit.source_kind, "legacy-nine");
+  let alarm = audit.alarm.expect("legacy nine-route source must alarm");
+  assert!(alarm.contains("旧调度来源"));
+  assert!(audit.unexpected.iter().any(|row| row.starts_with("PARTYKING|")));
+  assert!(audit.missing.iter().any(|row| row.starts_with("S5|")));
+  assert!(audit.missing.iter().any(|row| row.starts_with("S6|")));
+  assert_eq!(classify_schedule_source("expectedChannels"), "legacy-nine");
+  assert_eq!(classify_schedule_source("advisorRoutes"), "current-ten");
+}
