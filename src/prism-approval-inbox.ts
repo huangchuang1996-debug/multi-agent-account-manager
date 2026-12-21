@@ -103,11 +103,9 @@ export function approvalInboxStatusLabel(status: ApprovalInboxStatus): string {
 }
 
 /**
- * Stable logical identity of one approval request. A platform `approvalId` is
- * the strongest identity and intentionally ignores work-order/context fill-in:
- * the same popup may first be seen without trusted work context and later be
- * attributed to a work order. Scoped action keys contain the grant id, so they
- * are only a fallback; using them first would split one request after补批/重批.
+ * 一条审批请求的稳定逻辑身份。平台 `approvalId` 是最强身份，且不随
+ * 工单上下文补全而变化； scoped action key 含授权 id，只能作为补充身份，
+ * 否则会拒绝/补批后重建授权时把同一平台请求拆成多张卡。
  */
 export function approvalInboxKey(event: Pick<ApprovalEvent, "id" | "workOrderId" | "approvalId" | "actionKey" | "tool" | "action" | "targetAlias" | "storeId">): string {
   const approvalId = clean(event.approvalId);
@@ -116,6 +114,56 @@ export function approvalInboxKey(event: Pick<ApprovalEvent, "id" | "workOrderId"
   const fallback = [clean(event.tool), clean(event.action), clean(event.targetAlias), clean(event.storeId)].filter(Boolean).join(":");
   const requestId = clean(event.actionKey) || clean(event.id) || fallback || "unknown-approval";
   return JSON.stringify(["request", workOrderId, requestId]);
+}
+
+function approvalInboxIdentityKeys(event: ApprovalEvent): string[] {
+  const keys: string[] = [];
+  const approvalId = clean(event.approvalId);
+  const actionKey = clean(event.actionKey);
+  const eventId = clean(event.id);
+  if (approvalId) keys.push(`approval:${approvalId}`);
+  if (actionKey) keys.push(`action:${actionKey}`);
+  if (eventId) keys.push(`event:${eventId}`);
+  if (!keys.length) {
+    const fallback = [clean(event.workOrderId), clean(event.tool), clean(event.action), clean(event.targetAlias), clean(event.storeId)].filter(Boolean).join(":");
+    keys.push(`fallback:${fallback || "unknown-approval"}`);
+  }
+  return keys;
+}
+
+function unionApprovalInboxEvents(events: ApprovalEvent[]): ApprovalEvent[][] {
+  const parent = events.map((_, index) => index);
+  const find = (index: number): number => {
+    let root = index;
+    while (parent[root] !== root) root = parent[root] as number;
+    while (parent[index] !== index) {
+      const next = parent[index] as number;
+      parent[index] = root;
+      index = next;
+    }
+    return root;
+  };
+  const union = (left: number, right: number) => {
+    const a = find(left);
+    const b = find(right);
+    if (a !== b) parent[b] = a;
+  };
+  const seen = new Map<string, number>();
+  events.forEach((event, index) => {
+    for (const key of approvalInboxIdentityKeys(event)) {
+      const previous = seen.get(key);
+      if (previous === undefined) seen.set(key, index);
+      else union(index, previous);
+    }
+  });
+  const grouped = new Map<number, ApprovalEvent[]>();
+  events.forEach((event, index) => {
+    const root = find(index);
+    const group = grouped.get(root) ?? [];
+    group.push(event);
+    grouped.set(root, group);
+  });
+  return [...grouped.values()];
 }
 
 function statusFromEvent(kind: ApprovalEventKind): ApprovalInboxStatus {
@@ -162,12 +210,12 @@ function outcomeForAction(action: ApprovalActionRecord): InboxOutcome | null {
 function matchingApprovalAction(actions: ApprovalActionRecord[], events: ApprovalEvent[]): ApprovalActionRecord | undefined {
   const actionKeys = new Set(events.map((event) => clean(event.actionKey)).filter(Boolean));
   const approvalIds = new Set(events.map((event) => clean(event.approvalId)).filter(Boolean));
-  const workOrderIds = new Set(events.map((event) => clean(event.workOrderId)).filter(Boolean));
   return actions
     .filter((action) => {
       const key = clean(action.actionKey);
       if (key && actionKeys.has(key)) return true;
-      return approvalIds.has(clean(action.approvalId)) && workOrderIds.has(clean(action.workOrderId));
+      const approvalId = clean(action.approvalId);
+      return !!approvalId && approvalIds.has(approvalId);
     })
     .sort((a, b) => ms(b.lastSeenMs) - ms(a.lastSeenMs))[0];
 }
@@ -217,8 +265,8 @@ function selectGrant(grants: ApprovalGrant[], events: ApprovalEvent[], action: A
     const id = clean(value);
     if (id && !ids.includes(id)) ids.push(id);
   };
-  push(action?.grantId);
   for (const event of [...events].reverse()) push(event.grantId);
+  push(action?.grantId);
   for (const id of ids) {
     const grant = grants.find((item) => clean(item.id) === id);
     if (grant) return grant;
@@ -288,7 +336,7 @@ function buildItem(state: ManagerSnapshot, dedupeKey: string, groupedEvents: App
     ms(action?.lastSeenMs),
     ms(grant?.updatedAtMs),
   );
-  const grantId = clean(action?.grantId) || lastNonEmpty(events, (event) => event.grantId);
+  const grantId = lastNonEmpty(events, (event) => event.grantId) || clean(action?.grantId);
   return {
     id: `approval-inbox:${dedupeKey}`,
     dedupeKey,
@@ -304,7 +352,7 @@ function buildItem(state: ManagerSnapshot, dedupeKey: string, groupedEvents: App
     grantId,
     workOrderId: lastNonEmpty(events, (event) => event.workOrderId),
     approvalId: lastNonEmpty(events, (event) => event.approvalId),
-    actionKey: clean(action?.actionKey) || lastNonEmpty(events, (event) => event.actionKey),
+    actionKey: lastNonEmpty(events, (event) => event.actionKey) || clean(action?.actionKey),
     groupId: grant?.groupId ?? null,
     targetAlias: target,
     tool,
@@ -315,17 +363,11 @@ function buildItem(state: ManagerSnapshot, dedupeKey: string, groupedEvents: App
 
 /** Reduce all background approval request events to one card per logical request. */
 export function approvalInboxItems(state: ManagerSnapshot, nowMs = Date.now()): ApprovalInboxItem[] {
-  const groups = new Map<string, ApprovalEvent[]>();
-  for (const event of state.approvalEvents ?? []) {
-    if (!REQUEST_EVENT_KINDS.has(event.kind)) continue;
-    const key = approvalInboxKey(event);
-    const group = groups.get(key) ?? [];
-    group.push(event);
-    groups.set(key, group);
-  }
+  const requestEvents = (state.approvalEvents ?? []).filter((event) => REQUEST_EVENT_KINDS.has(event.kind));
+  const groups = unionApprovalInboxEvents(requestEvents);
   const lifecycleEvents = latestLifecycleEvents(state.approvalEvents ?? []);
-  return [...groups.entries()]
-    .map(([key, events]) => buildItem(state, key, events, nowMs, lifecycleEvents))
+  return groups
+    .map((events) => buildItem(state, approvalInboxKey(events[0] as ApprovalEvent), events, nowMs, lifecycleEvents))
     .sort((a, b) => Number(b.actionable) - Number(a.actionable) || b.updatedAtMs - a.updatedAtMs);
 }
 
