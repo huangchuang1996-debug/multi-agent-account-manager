@@ -1157,15 +1157,20 @@ pub fn main_task_prompt(kind: BatchKind, slot: &str, digest: &str) -> String {
 
 
 // ---------- Executor takeover: per-store per-capability authority ----------
-// 02 (primary) and the five-store Windows standby share one execution right per
-// store+capability. Authority is a lease with heartbeat, a monotonic generation
-// and an in-flight reconciliation checkpoint. Expired authority suspends; a
-// standby activates only after in-flight and unknown submissions are checked;
-// handback freezes standby work, reconciles, bumps the generation and requests
-// the standby job be shut down. A stale generation never submits again.
+// The cloud executor fleet (七云 01/02/03/04/05/10/11) and the five-store
+// machine share one execution right per store+platform+capability. "02" remains
+// the default legacy primary; `EXECUTOR_STANDBY` is the machine id for the
+// five-store endpoint, not the only endpoint allowed to act as standby.
+// Authority is a lease with heartbeat, a monotonic generation and an in-flight
+// reconciliation checkpoint. Expired authority suspends; a standby activates
+// only after in-flight and unknown submissions are checked; handback freezes
+// standby work, reconciles, bumps the generation and requests the standby job
+// be shut down. A stale generation never submits again.
 
 pub const EXECUTOR_PRIMARY: &str = "02";
 pub const EXECUTOR_STANDBY: &str = "windows";
+pub const CLOUD_EXECUTORS: [&str; 7] = ["01", "02", "03", "04", "05", "10", "11"];
+pub const EXECUTOR_FLEET: [&str; 8] = ["01", "02", "03", "04", "05", "10", "11", EXECUTOR_STANDBY];
 pub const TAKEOVER_LEASE_MS: u64 = 15 * 60_000;
 pub const REQUIRED_HEALTH_PROBES: u8 = 2;
 // Evidence timestamped further than this into the future is treated as clock
@@ -1182,6 +1187,14 @@ pub struct TakeoverRecord {
   pub capability: String,
   pub login_group: String,
   pub executor: String,
+  // Persistent return holder for this key. `executor` is the current sole
+  // holder; when the two differ the current holder is the standby side and a
+  // handback must return authority to `primary_executor` with generation+1.
+  pub primary_executor: String,
+  // Candidate/current standby endpoint learned only through trusted probe
+  // reports. This makes failover target identity explicit instead of hardcoding
+  // the legacy Windows endpoint.
+  pub standby_executor: String,
   pub generation: u64,
   pub lease_until_ms: u64,
   pub status: String,
@@ -1233,10 +1246,92 @@ pub fn takeover_key(store_id: &str, platform: &str, capability: &str) -> String 
   format!("{store_id}|{platform}|{capability}")
 }
 
+// Normalize executor aliases to the canonical fleet ids. Unknown values return
+// None instead of being silently treated as a holder.
+pub fn canonical_executor_id(value: &str) -> Option<&'static str> {
+  let raw = value.trim();
+  if raw.is_empty() {
+    return None;
+  }
+  if raw == "五店机" {
+    return Some(EXECUTOR_STANDBY);
+  }
+  let compact: String = raw
+    .to_lowercase()
+    .chars()
+    .filter(|ch| ch.is_ascii_alphanumeric())
+    .collect();
+  if compact.is_empty() {
+    return None;
+  }
+  let stripped = compact
+    .strip_prefix("cloudmachine")
+    .or_else(|| compact.strip_prefix("cloud"))
+    .or_else(|| compact.strip_prefix("yun"))
+    .or_else(|| compact.strip_prefix("vm"))
+    .unwrap_or(compact.as_str());
+  let id = match stripped {
+    "1" | "01" => "01",
+    "2" | "02" => "02",
+    "3" | "03" => "03",
+    "4" | "04" => "04",
+    "5" | "05" => "05",
+    "10" => "10",
+    "11" => "11",
+    "windows" | "storemachine" | "wudian" | "wudianji" => EXECUTOR_STANDBY,
+    _ => return None,
+  };
+  EXECUTOR_FLEET.iter().copied().find(|candidate| *candidate == id)
+}
+
+pub fn executor_is_cloud(value: &str) -> bool {
+  canonical_executor_id(value).is_some_and(|id| CLOUD_EXECUTORS.contains(&id))
+}
+
+pub fn executor_is_fleet(value: &str) -> bool {
+  canonical_executor_id(value).is_some()
+}
+
+// Canonical fleet id when recognized, otherwise the trimmed original. Use this
+// only for equality decisions; unknown endpoints are never silently admitted.
+pub fn executor_id_or_self(value: &str) -> &str {
+  if let Some(id) = canonical_executor_id(value) {
+    id
+  } else {
+    value.trim()
+  }
+}
+
+// Return holder for this key. Legacy records predate the persisted field and
+// were created for 02, so an empty value conservatively means the legacy 02.
+pub fn return_executor(record: &TakeoverRecord) -> &str {
+  if record.primary_executor.trim().is_empty() {
+    return EXECUTOR_PRIMARY;
+  }
+  if let Some(id) = canonical_executor_id(&record.primary_executor) {
+    id
+  } else {
+    record.primary_executor.as_str()
+  }
+}
+
+// Any current holder other than the return holder is the standby side. This is
+// deliberately identity-based rather than hardcoded to Windows.
+pub fn standby_holds_authority(record: &TakeoverRecord) -> bool {
+  executor_id_or_self(&record.executor) != return_executor(record)
+}
+
 pub fn new_takeover_records(store_id: &str, now: u64) -> Vec<TakeoverRecord> {
+  new_takeover_records_for_executor(store_id, EXECUTOR_PRIMARY, now)
+}
+
+// Seed authority for an explicit fleet endpoint. The endpoint is both the
+// current holder and the return holder at generation 1.
+pub fn new_takeover_records_for_executor(store_id: &str, primary_executor: &str, now: u64) -> Vec<TakeoverRecord> {
   let Some(store) = STORES.iter().find(|store| store.id == store_id) else {
     return Vec::new();
   };
+  let primary = canonical_executor_id(primary_executor).unwrap_or(EXECUTOR_PRIMARY);
   let login_group = store.shared_login.unwrap_or(store.id).to_string();
   let mut records = Vec::new();
   for platform in store.channels {
@@ -1247,7 +1342,9 @@ pub fn new_takeover_records(store_id: &str, now: u64) -> Vec<TakeoverRecord> {
         platform: platform.to_string(),
         capability: capability.to_string(),
         login_group: login_group.clone(),
-        executor: EXECUTOR_PRIMARY.to_string(),
+        executor: primary.to_string(),
+        primary_executor: primary.to_string(),
+        standby_executor: String::new(),
         generation: 1,
         lease_until_ms: now.saturating_add(TAKEOVER_LEASE_MS),
         status: "active".to_string(),
@@ -1303,7 +1400,7 @@ pub fn lease_ok(record: &TakeoverRecord, now: u64) -> bool {
 pub fn takeover_blocked_reason(record: &TakeoverRecord, now: u64) -> Option<&'static str> {
   if record.status == "handover" {
     Some("交还中")
-  } else if record.executor != EXECUTOR_PRIMARY {
+  } else if standby_holds_authority(record) {
     Some("备用端持有执行权")
   } else {
     let _ = now;
@@ -1312,7 +1409,7 @@ pub fn takeover_blocked_reason(record: &TakeoverRecord, now: u64) -> Option<&'st
 }
 
 pub fn heartbeat(record: &mut TakeoverRecord, now: u64) {
-  if record.status == "active" && record.executor == EXECUTOR_PRIMARY {
+  if record.status == "active" && !standby_holds_authority(record) {
     record.lease_until_ms = now.saturating_add(TAKEOVER_LEASE_MS);
     record.updated_at_ms = now;
   }
@@ -1354,7 +1451,7 @@ pub fn resolve_in_flight(record: &mut TakeoverRecord, task_id: &str, completed_w
 // alive. Only validated receipts count as evidence; a dispatch attempt proves
 // the channel accepted a message, not that the executor answered.
 pub fn maintain_primary_record(record: &mut TakeoverRecord, evidence_ms: u64, now: u64) -> bool {
-  if record.executor != EXECUTOR_PRIMARY {
+  if standby_holds_authority(record) {
     return false;
   }
   let fresh = evidence_ms > 0
@@ -1393,7 +1490,7 @@ pub fn shared_login_standby_held(records: &[TakeoverRecord], login_group: &str, 
   records.iter().any(|record| {
     record.login_group == login_group
       && record.key != exclude_key
-      && record.executor == EXECUTOR_STANDBY
+      && standby_holds_authority(record)
       && matches!(record.status.as_str(), "active" | "handover")
   })
 }
@@ -1412,7 +1509,9 @@ pub fn suspend_expired(records: &mut [TakeoverRecord], now: u64) -> usize {
 
 // Standby may take over only a suspended capability whose in-flight and unknown
 // submissions have been reconciled. Activation bumps the generation so every
-// later receipt from the old generation is rejected.
+// later receipt from the old generation is rejected. The target is the trusted
+// probe-nominated standby endpoint; legacy direct tests with no probe identity
+// still default to the five-store machine.
 pub fn activate_standby(record: &mut TakeoverRecord, now: u64, lease_ms: u64) -> Result<u64, &'static str> {
   if record.status != "suspended" {
     return Err("执行权未挂起，备用不得抢占");
@@ -1424,8 +1523,9 @@ pub fn activate_standby(record: &mut TakeoverRecord, now: u64, lease_ms: u64) ->
     return Err("提交结果未知，须先回查核销");
   }
   // Resource deferral is not executor-offline: while fresh held-reports show
-  // 02 alive but gated, standby must not take over — that would flap the
-  // executor pair every time memory pressure crosses the threshold.
+  // the return executor alive but gated, standby must not take over — that
+  // would flap the executor pair every time memory pressure crosses the
+  // threshold.
   if primary_resource_hold_fresh(record, now) {
     return Err("主端资源暂缓（存活但资源不足），保持原执行权不切换");
   }
@@ -1435,7 +1535,21 @@ pub fn activate_standby(record: &mut TakeoverRecord, now: u64, lease_ms: u64) ->
   if !record.readonly_verified {
     return Err("同店只读验证未通过");
   }
-  record.executor = EXECUTOR_STANDBY.to_string();
+  let nominated = if record.standby_executor.trim().is_empty() {
+    EXECUTOR_STANDBY
+  } else {
+    record.standby_executor.as_str()
+  };
+  let Some(target) = canonical_executor_id(nominated) else {
+    return Err("备用执行端不在七云或五店机识别范围");
+  };
+  let primary = return_executor(record).to_string();
+  if target == primary {
+    return Err("备用执行端不能与回切持有端相同");
+  }
+  record.executor = target.to_string();
+  record.primary_executor = primary;
+  record.standby_executor = target.to_string();
   record.generation += 1;
   record.status = "active".to_string();
   record.lease_until_ms = now.saturating_add(lease_ms);
@@ -1473,20 +1587,23 @@ pub fn mark_readonly_verified(record: &mut TakeoverRecord, now: u64) {
 }
 
 // One trusted probe/readonly report as delivered through the local inbox.
-// `target_executor` selects which evidence pair it may touch: "02" feeds only
-// the primary-side (handback) streak, "windows" only the standby-side
-// (activation) streak — a standby self-check can never count as 02 recovery.
+// `target_executor` selects which evidence pair it may touch: the key's return
+// executor feeds only the primary-side (handback) streak, while the nominated
+// standby endpoint feeds only the standby-side (activation) streak — a standby
+// self-check can never count as return-executor recovery. Targets are limited
+// to the seven cloud endpoints and the five-store machine.
 pub struct ProbeReport<'a> {
   pub target_executor: &'a str,
   pub generation: u64,
   pub ok: bool,
   pub readonly: bool,
   // Standby-only acknowledgement: the adapter confirms it has fully stopped
-  // the standby executor for this key. Only meaningful on "windows" reports.
+  // the standby executor for this key. Only meaningful on reports from the
+  // current standby endpoint.
   pub standby_stopped: bool,
-  // Primary-side resource hold: the executor is alive and answering probes
+  // Return-side resource hold: the executor is alive and answering probes
   // but declares it cannot run business work right now (e.g. the dual memory
-  // threshold is unmet). Only meaningful on "02" reports. A fresh held report
+  // threshold is unmet). Only meaningful on return-executor reports. A fresh held report
   // keeps single ownership and defers dispatch — it is neither offline
   // evidence nor recovery evidence.
   pub resource_held: bool,
@@ -1497,12 +1614,12 @@ pub struct ProbeReport<'a> {
 // (stale batch), future-dated or over-age reports, and per-target
 // out-of-order/duplicate timestamps. A failed probe resets that target's
 // streak and clears its readonly flag; success increments the streak and a
-// readonly=true report sets the verification flag.
+// readonly=true report sets the verification flag. While no standby holds the
+// key a different fleet endpoint may replace the nomination, but its evidence
+// never carries over.
 pub fn apply_probe_report(record: &mut TakeoverRecord, report: &ProbeReport, now: u64) -> Result<(), &'static str> {
-  let is_primary = match report.target_executor {
-    EXECUTOR_PRIMARY => true,
-    EXECUTOR_STANDBY => false,
-    _ => return Err("探测目标执行端不在约认识别范围"),
+  let Some(target) = canonical_executor_id(report.target_executor) else {
+    return Err("探测目标执行端不在七云或五店机识别范围");
   };
   if report.generation != record.generation {
     return Err("探测报告代次与当前执行权代次不符");
@@ -1513,6 +1630,34 @@ pub fn apply_probe_report(record: &mut TakeoverRecord, report: &ProbeReport, now
   if now.saturating_sub(report.reported_at_ms) > PROBE_REPORT_MAX_AGE_MS {
     return Err("探测报告已过有效期");
   }
+
+  let primary = return_executor(record).to_string();
+  let is_primary = target == primary;
+  if !is_primary {
+    let current = executor_id_or_self(&record.executor);
+    let nominated = if !record.standby_executor.trim().is_empty() {
+      executor_id_or_self(&record.standby_executor)
+    } else if standby_holds_authority(record) {
+      current
+    } else {
+      ""
+    };
+    if nominated.is_empty() {
+      record.standby_executor = target.to_string();
+    } else if nominated != target {
+      if standby_holds_authority(record) {
+        return Err("探测目标与当前备用执行端冲突");
+      }
+      // A candidate that has not taken over may be replaced. Evidence is bound
+      // to endpoint identity, so changing the nomination resets the streak,
+      // readonly proof and duplicate-order baseline rather than transferring it.
+      record.standby_executor = target.to_string();
+      record.health_probe_streak = 0;
+      record.readonly_verified = false;
+      record.last_standby_report_ms = 0;
+    }
+  }
+
   let last = if is_primary { record.last_primary_report_ms } else { record.last_standby_report_ms };
   if report.reported_at_ms <= last {
     return Err("探测报告陈旧、重复或乱序");
@@ -1548,14 +1693,17 @@ pub fn apply_probe_report(record: &mut TakeoverRecord, report: &ProbeReport, now
     // the scheduler merely ticking. A stopped/failed standby stops reporting
     // and the lease expires on its own.
     if report.ok
-      && record.executor == EXECUTOR_STANDBY
+      && target == executor_id_or_self(&record.executor)
       && record.status == "active"
     {
       record.lease_until_ms = now.saturating_add(TAKEOVER_LEASE_MS);
     }
     // Standby stop acknowledgement for the handback contract: only an
-    // accepted, healthy windows report may confirm the executor is stopped.
-    if report.ok && report.standby_stopped {
+    // accepted, healthy report from the current standby may confirm it stopped.
+    if report.ok
+      && report.standby_stopped
+      && target == executor_id_or_self(&record.executor)
+    {
       record.standby_stopped_confirmed_ms = report.reported_at_ms;
     }
   }
@@ -1587,7 +1735,7 @@ pub fn activate_standby_guarded(
 // this escape a stalled handover would freeze the standby forever. All
 // handover coordination fields reset so a later attempt starts clean.
 pub fn resume_standby(record: &mut TakeoverRecord, now: u64) -> bool {
-  if record.status == "handover" && record.executor == EXECUTOR_STANDBY {
+  if record.status == "handover" && standby_holds_authority(record) {
     record.status = "active".to_string();
     record.standby_stop_requested_ms = 0;
     record.standby_stopped_confirmed_ms = 0;
@@ -1627,7 +1775,9 @@ pub fn authority_query(records: &[TakeoverRecord], query: &AuthorityQuery) -> Au
   if record.generation != query.generation {
     return AuthorityDecision::Denied("generation_stale");
   }
-  if record.executor != query.executor {
+  let record_executor = executor_id_or_self(&record.executor);
+  let query_executor = executor_id_or_self(query.executor);
+  if record_executor != query_executor {
     return AuthorityDecision::Denied("executor_mismatch");
   }
   match record.status.as_str() {
@@ -1640,7 +1790,7 @@ pub fn authority_query(records: &[TakeoverRecord], query: &AuthorityQuery) -> Au
   if !record.in_flight_task.is_empty() || record.submission_unknown {
     return AuthorityDecision::Denied("in_flight_unresolved");
   }
-  if query.executor == EXECUTOR_STANDBY
+  if query_executor != return_executor(record)
     && shared_login_standby_held(records, &record.login_group, &record.key)
   {
     return AuthorityDecision::Denied("shared_login_standby_conflict");
@@ -1656,7 +1806,7 @@ pub fn generation_current(record: &TakeoverRecord, generation: u64) -> bool {
 // completion still requires reconciliation, fresh primary evidence and a
 // confirmed standby stop.
 pub fn begin_handover(record: &mut TakeoverRecord, now: u64) -> bool {
-  if record.status == "active" && record.executor == EXECUTOR_STANDBY {
+  if record.status == "active" && standby_holds_authority(record) {
     record.status = "handover".to_string();
     record.handover_started_ms = now;
     record.updated_at_ms = now;
@@ -1670,7 +1820,7 @@ pub fn begin_handover(record: &mut TakeoverRecord, now: u64) -> bool {
 // standbyStopRequestedMs; the adapter must stop the standby executor for this
 // key and confirm through a windows probe report carrying standbyStopped.
 pub fn request_standby_stop(record: &mut TakeoverRecord, now: u64) -> bool {
-  if record.status == "handover" && record.executor == EXECUTOR_STANDBY {
+  if record.status == "handover" && standby_holds_authority(record) {
     if record.standby_stop_requested_ms == 0 {
       record.standby_stop_requested_ms = now;
       record.updated_at_ms = now;
@@ -1694,7 +1844,7 @@ pub fn primary_resource_hold_fresh(record: &TakeoverRecord, now: u64) -> bool {
 }
 
 pub fn resource_deferred(record: &TakeoverRecord, now: u64) -> bool {
-  record.executor == EXECUTOR_PRIMARY && primary_resource_hold_fresh(record, now)
+  !standby_holds_authority(record) && primary_resource_hold_fresh(record, now)
 }
 
 // A handback may only start once the primary proves recovery through all
@@ -1703,7 +1853,7 @@ pub fn resource_deferred(record: &TakeoverRecord, now: u64) -> bool {
 // platform+generation key. `evidence_ms` is the freshest validated-receipt
 // timestamp; freshness uses the same rule lease renewal applies.
 pub fn handover_ready(record: &TakeoverRecord, evidence_ms: u64, now: u64) -> bool {
-  record.executor == EXECUTOR_STANDBY
+  standby_holds_authority(record)
     && record.status == "active"
     && record.primary_probe_streak >= REQUIRED_HEALTH_PROBES
     && record.primary_readonly_verified
@@ -1712,20 +1862,23 @@ pub fn handover_ready(record: &TakeoverRecord, evidence_ms: u64, now: u64) -> bo
     && now.saturating_sub(evidence_ms) <= TAKEOVER_LEASE_MS
 }
 
-// Reclaim authority for the primary when a standby-held record suspends: the
-// standby's lease lapsed without probe reports, which is itself the failure
-// evidence. In-flight and unknown submissions must be reconciled first —
-// same gate as standby activation. Generation bumps so any late standby-era
-// receipt is rejected; the primary's own evidence cycle then renews the new
-// lease through ordinary receipts.
+// Reclaim authority for the return executor when a standby-held record
+// suspends: the standby's lease lapsed without probe reports, which is itself
+// the failure evidence. In-flight and unknown submissions must be reconciled
+// first — same gate as standby activation. Generation bumps so any late
+// standby-era receipt is rejected; the return executor's own evidence cycle
+// then renews the new lease through ordinary receipts.
 pub fn reclaim_primary(record: &mut TakeoverRecord, now: u64, lease_ms: u64) -> bool {
-  if record.status != "suspended" || record.executor != EXECUTOR_STANDBY {
+  if record.status != "suspended" || !standby_holds_authority(record) {
     return false;
   }
   if !record.in_flight_task.is_empty() || record.submission_unknown {
     return false;
   }
-  record.executor = EXECUTOR_PRIMARY.to_string();
+  let target = return_executor(record).to_string();
+  record.executor = target.clone();
+  record.primary_executor = target;
+  record.standby_executor.clear();
   record.generation += 1;
   record.status = "active".to_string();
   record.lease_until_ms = now.saturating_add(lease_ms);
@@ -1775,7 +1928,10 @@ pub fn complete_handover(
   if record.standby_stopped_confirmed_ms < record.standby_stop_requested_ms {
     return Err("备用端停止未确认，交还挂起");
   }
-  record.executor = EXECUTOR_PRIMARY.to_string();
+  let target = return_executor(record).to_string();
+  record.executor = target.clone();
+  record.primary_executor = target;
+  record.standby_executor.clear();
   record.generation += 1;
   record.status = "active".to_string();
   record.lease_until_ms = now.saturating_add(lease_ms);

@@ -131,3 +131,76 @@ test('unrecognized artifact never leaks into updater platforms', () => {
   assert.equal(Object.keys(m.platforms).length, 0);
   assert.equal(m.extraArtifacts.length, 1);
 });
+
+test('executor authority snapshot: clean latest-generation holder passes manifest validation', () => {
+  const generatedAt = '2026-01-01T00:00:00.000Z';
+  const now = Date.parse(generatedAt);
+  const m = goodManifest({
+    generatedAt,
+    executorAuthority: {
+      input: {
+        takeovers: [{
+          storeId: 'store-fiction-a', platform: 'douyin-fiction', capability: 'collection',
+          loginGroup: 'lg-fiction-a', executor: '03', primaryExecutor: '02', standbyExecutor: '03',
+          generation: 2, leaseUntilMs: now + 900000, status: 'active', updatedAtMs: now,
+          inFlightTask: '', submissionUnknown: false,
+        }],
+      },
+    },
+  });
+  const r = validateManifest(m, {});
+  assert.deepEqual(r.errors.filter((e) => e.includes('executor.authority')), []);
+  assert.equal(r.checks.find((c) => c.id === 'executor.authority')?.ok, true);
+});
+
+test('executor authority snapshot: dual latest-generation holder fails deployment validation', () => {
+  const generatedAt = '2026-01-01T00:00:00.000Z';
+  const now = Date.parse(generatedAt);
+  const base = {
+    storeId: 'store-fiction-a', platform: 'douyin-fiction', capability: 'collection',
+    loginGroup: 'lg-fiction-a', generation: 2, leaseUntilMs: now + 900000,
+    status: 'active', updatedAtMs: now, inFlightTask: '', submissionUnknown: false,
+  };
+  const m = goodManifest({
+    generatedAt,
+    executorAuthority: {
+      input: {
+        takeovers: [
+          { ...base, executor: '03', primaryExecutor: '02', standbyExecutor: '03' },
+          { ...base, executor: '02', primaryExecutor: '02', standbyExecutor: '' },
+        ],
+      },
+    },
+  });
+  const r = validateManifest(m, {});
+  assert.ok(r.errors.some((e) => e.includes('executor.authority')));
+  assert.equal(r.checks.find((c) => c.id === 'executor.authority')?.ok, false);
+});
+
+test('release precheck CLI consumes --executor-authority and exits nonzero on denied authority', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const root = fixture(SOURCE_FILES);
+  const generatedAt = '2026-01-01T00:00:00.000Z';
+  const now = Date.parse(generatedAt);
+  const m = goodManifest({ generatedAt });
+  const manifestPath = join(root, 'manifest.json');
+  const authorityPath = join(root, 'authority.json');
+  writeFileSync(manifestPath, JSON.stringify(m));
+  const row = {
+    storeId: 'store-fiction-a', platform: 'douyin-fiction', capability: 'collection',
+    loginGroup: 'lg-fiction-a', executor: '03', primaryExecutor: '02', standbyExecutor: '03',
+    generation: 2, leaseUntilMs: now + 900000, status: 'active', updatedAtMs: now,
+    inFlightTask: '', submissionUnknown: false,
+  };
+  writeFileSync(authorityPath, JSON.stringify({ takeovers: [row] }));
+  const cli = fileURLToPath(new URL('../scripts/prism-release-precheck.mjs', import.meta.url));
+  const pass = spawnSync(process.execPath, [cli, '--root', root, '--manifest', manifestPath, '--executor-authority', authorityPath], { encoding: 'utf8' });
+  assert.equal(pass.status, 0, pass.stdout + pass.stderr);
+  assert.ok(pass.stdout.includes('executor.authority'));
+
+  writeFileSync(authorityPath, JSON.stringify({ takeovers: [row, { ...row, executor: '02', primaryExecutor: '02', standbyExecutor: '' }] }));
+  const fail = spawnSync(process.execPath, [cli, '--root', root, '--manifest', manifestPath, '--executor-authority', authorityPath], { encoding: 'utf8' });
+  assert.equal(fail.status, 1, fail.stdout + fail.stderr);
+  assert.ok(fail.stdout.includes('executor.authority'));
+});

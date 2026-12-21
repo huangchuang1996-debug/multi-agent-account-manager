@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
+import { assessExecutorAuthority } from './prism-executor-authority.mjs';
 
 // Version sources that must agree before a release manifest is trustworthy.
 export const VERSION_SOURCES = [
@@ -267,7 +268,9 @@ export function pickPlatformAssets(artifacts) {
 //   version, commit, branch, dirty, productName, identifier,
 //   buildInputs: {path: sha256|null}, artifacts: [{path,filename,platform,kind,sha256,size}],
 //   baseUrl, tag, notes, pubDate, previousVersion, dataDirStrategy,
-//   extraInputs: [paths already hashed into buildInputs]
+//   extraInputs: [paths already hashed into buildInputs],
+//   executorAuthority: optional offline executor-authority snapshot/wrapper
+//     ({requireFleet,input}) embedded for cloud-machine deployment precheck
 // }
 export function buildManifest(opts) {
   const {
@@ -286,6 +289,7 @@ export function buildManifest(opts) {
     previousVersion = null,
     dataDirStrategy = 'keep',
     generatedAt = null,
+    executorAuthority = undefined,
   } = opts;
 
   const releaseTag = tag ?? `v${cleanVersion(version)}`;
@@ -356,6 +360,7 @@ export function buildManifest(opts) {
       size: a.size,
       path: a.path,
     })),
+    ...(executorAuthority === undefined ? {} : { executorAuthority }),
     rollback: {
       previousVersion,
       // Rollback = reinstall the previous published artifact; the updater
@@ -475,6 +480,31 @@ export function validateManifest(manifest, { root = null, sourceVersions = null 
       `strategy=${strategy} but bundleIdentifier unchanged (${currentId})`, 'warning');
     check('identity.dataDir.legacy-preserved', dir !== legacyId || strategy === 'fresh',
       `strategy=${strategy} but dataDir.directory still points at legacy dir`, 'warning');
+  }
+
+  // 7. Optional executor-authority deployment gate. The input is an offline
+  // current-state snapshot (or snapshots collected from endpoints), never a
+  // live device call. When present it must prove one writable latest-generation
+  // holder per key; when absent release precheck remains artifact-only.
+  const ea = manifest?.executorAuthority;
+  if (ea !== undefined) {
+    const input = ea && typeof ea === 'object' && !Array.isArray(ea) && (ea.input || ea.snapshot)
+      ? (ea.input ?? ea.snapshot)
+      : ea;
+    const requireFleet = !!(ea && typeof ea === 'object' && !Array.isArray(ea) && ea.requireFleet === true);
+    const generatedMs = Date.parse(manifest?.generatedAt ?? '');
+    const authority = assessExecutorAuthority(input, {
+      requireFleet,
+      ...(Number.isFinite(generatedMs) ? { now: generatedMs } : {}),
+    });
+    const firstProblems = authority.errors.slice(0, 3).map((e) => `${e.code}=${e.message}`).join('；');
+    check('executor.authority', authority.ok,
+      authority.ok
+        ? `single latest-generation holder proven for ${authority.stats.writableKeys}/${authority.stats.keys} key(s)`
+        : firstProblems || 'executor authority rejected');
+    for (const warning of authority.warnings) {
+      warnings.push(`executor.authority.${warning.code}: ${warning.message}`);
+    }
   }
 
   return { errors, warnings, checks };

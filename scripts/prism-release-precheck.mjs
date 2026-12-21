@@ -11,7 +11,7 @@
 //
 // Usage:
 //   node scripts/prism-release-precheck.mjs [--root DIR] [--manifest FILE]
-//     [--previous-manifest FILE]
+//     [--previous-manifest FILE] [--executor-authority FILE] [--require-executor-fleet]
 // Exit 0 = pass (warnings allowed), 1 = errors.
 
 import { existsSync, readFileSync } from 'node:fs';
@@ -24,7 +24,7 @@ import {
 } from './prism-release-lib.mjs';
 
 function parseArgs(argv) {
-  const opts = { root: process.cwd(), manifest: 'prism-release-manifest.json', previousManifest: null };
+  const opts = { root: process.cwd(), manifest: 'prism-release-manifest.json', previousManifest: null, executorAuthority: null, requireExecutorFleet: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     const next = () => {
@@ -36,6 +36,8 @@ function parseArgs(argv) {
       case '--root': opts.root = resolve(next()); break;
       case '--manifest': opts.manifest = resolve(next()); break;
       case '--previous-manifest': opts.previousManifest = resolve(next()); break;
+      case '--executor-authority': opts.executorAuthority = resolve(next()); break;
+      case '--require-executor-fleet': opts.requireExecutorFleet = true; break;
       case '--help': case '-h':
         console.log('see header comment for usage');
         process.exit(0);
@@ -59,6 +61,34 @@ try {
 } catch (e) {
   console.error(`prism-release-precheck: manifest is not valid JSON: ${e.message}`);
   process.exit(1);
+}
+
+// Optional offline executor-authority input. This file is a local snapshot
+// exported beforehand; the precheck itself never calls a cloud machine.
+if (opts.executorAuthority) {
+  try {
+    const input = JSON.parse(readFileSync(opts.executorAuthority, 'utf8'));
+    manifest = {
+      ...manifest,
+      executorAuthority: {
+        requireFleet: opts.requireExecutorFleet,
+        input,
+      },
+    };
+  } catch (e) {
+    console.error(`prism-release-precheck: executor authority input unreadable: ${e.message}`);
+    process.exit(1);
+  }
+} else if (opts.requireExecutorFleet) {
+  if (manifest?.executorAuthority && typeof manifest.executorAuthority === 'object') {
+    manifest = {
+      ...manifest,
+      executorAuthority: { ...manifest.executorAuthority, requireFleet: true },
+    };
+  } else {
+    console.error('prism-release-precheck: --require-executor-fleet requires --executor-authority or manifest.executorAuthority');
+    process.exit(1);
+  }
 }
 
 // Re-read live sources so the check compares manifest claims against the

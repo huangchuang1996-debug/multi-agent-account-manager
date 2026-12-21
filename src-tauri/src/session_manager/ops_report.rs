@@ -157,6 +157,10 @@ struct OpsTakeover {
   #[serde(default)]
   handover_started_ms: u64,
   executor: String,
+  #[serde(default)]
+  primary_executor: String,
+  #[serde(default)]
+  standby_executor: String,
   generation: u64,
   lease_until_ms: u64,
   status: String,
@@ -492,6 +496,8 @@ fn takeovers_to_sched(records: &[OpsTakeover]) -> Vec<sched::TakeoverRecord> {
       standby_stopped_confirmed_ms: record.standby_stopped_confirmed_ms,
       handover_started_ms: record.handover_started_ms,
       executor: record.executor.clone(),
+      primary_executor: record.primary_executor.clone(),
+      standby_executor: record.standby_executor.clone(),
       generation: record.generation,
       lease_until_ms: record.lease_until_ms,
       status: record.status.clone(),
@@ -523,6 +529,8 @@ fn takeovers_from_sched(records: Vec<sched::TakeoverRecord>) -> Vec<OpsTakeover>
       standby_stopped_confirmed_ms: record.standby_stopped_confirmed_ms,
       handover_started_ms: record.handover_started_ms,
       executor: record.executor,
+      primary_executor: record.primary_executor,
+      standby_executor: record.standby_executor,
       generation: record.generation,
       lease_until_ms: record.lease_until_ms,
       status: record.status,
@@ -725,6 +733,8 @@ fn ensure_takeovers(state: &mut OpsState, now: u64) {
           standby_stopped_confirmed_ms: fresh.standby_stopped_confirmed_ms,
           handover_started_ms: fresh.handover_started_ms,
           executor: fresh.executor,
+          primary_executor: fresh.primary_executor,
+          standby_executor: fresh.standby_executor,
           generation: fresh.generation,
           lease_until_ms: fresh.lease_until_ms,
           status: fresh.status,
@@ -859,6 +869,8 @@ fn takeover_record(record: &OpsTakeover) -> sched::TakeoverRecord {
     capability: record.capability.clone(),
     login_group: record.login_group.clone(),
     executor: record.executor.clone(),
+    primary_executor: record.primary_executor.clone(),
+    standby_executor: record.standby_executor.clone(),
     generation: record.generation,
     lease_until_ms: record.lease_until_ms,
     status: record.status.clone(),
@@ -936,7 +948,7 @@ fn takeover_min_generation(state: &OpsState, store_id: &str, kind: sched::BatchK
 fn ensure_recovery_probes(state: &mut OpsState, now: u64) -> usize {
   let mut added = 0usize;
   for record in &state.takeovers {
-    if record.executor != sched::EXECUTOR_STANDBY || record.status != "active" {
+    if !sched::standby_holds_authority(&takeover_record(record)) || record.status != "active" {
       continue;
     }
     // Only probe when the primary side is demonstrably answering again;
@@ -1042,11 +1054,11 @@ fn advance_takeover_handover(state: &mut OpsState, now: u64) -> Vec<String> {
   // silence is itself the failure evidence, and without this a dead standby
   // would block the primary forever.
   for record in records.iter_mut() {
-    if record.status == "suspended" && record.executor == sched::EXECUTOR_STANDBY {
+    if record.status == "suspended" && sched::standby_holds_authority(record) {
       if sched::reclaim_primary(record, now, sched::TAKEOVER_LEASE_MS) {
         notes.push(format!(
-          "{} {} {} 备用端租约过期失联，执行权已回收至 02（代次 {}）",
-          record.store_id, record.platform, record.capability, record.generation
+          "{} {} {} 备用端租约过期失联，执行权已回收至 {}（代次 {}）",
+          record.store_id, record.platform, record.capability, record.executor, record.generation
         ));
       }
     }
@@ -1063,19 +1075,19 @@ fn advance_takeover_handover(state: &mut OpsState, now: u64) -> Vec<String> {
     if let Ok(generation) = sched::activate_standby_guarded(&mut records, &key, now, sched::TAKEOVER_LEASE_MS) {
       if let Some(record) = records.iter().find(|record| record.key == key) {
         notes.push(format!(
-          "{} {} {} 备用端已激活（代次 {}）：02 租约过期且备用双探测+只读通过",
-          record.store_id, record.platform, record.capability, generation
+          "{} {} {} 备用端 {} 已激活（代次 {}）：回切持有端租约过期且备用双探测+只读通过",
+          record.store_id, record.platform, record.capability, record.executor, generation
         ));
       }
     }
   }
   for record in records.iter_mut() {
     let evidence_ms = evidence.get(&record.key).copied().unwrap_or(0);
-    if record.executor == sched::EXECUTOR_STANDBY && record.status == "active" {
+    if sched::standby_holds_authority(record) && record.status == "active" {
       if sched::handover_ready(record, evidence_ms, now) && sched::begin_handover(record, now) {
         notes.push(format!(
-          "{} {} {} 检测到 02 恢复证据（双探测+只读+新鲜回执），已冻结新任务并进入交还",
-          record.store_id, record.platform, record.capability
+          "{} {} {} 检测到 {} 恢复证据（双探测+只读+新鲜回执），已冻结新任务并进入交还",
+          record.store_id, record.platform, record.capability, sched::return_executor(record)
         ));
       }
       continue;
@@ -1094,14 +1106,14 @@ fn advance_takeover_handover(state: &mut OpsState, now: u64) -> Vec<String> {
     }
     if sched::request_standby_stop(record, now) && record.standby_stop_requested_ms == now {
       notes.push(format!(
-        "{} {} {} 已下发停备用指令（standbyStopRequestedMs={}），等待 Windows 停止确认",
-        record.store_id, record.platform, record.capability, now
+        "{} {} {} 已下发停备用指令（standbyStopRequestedMs={}），等待 {} 停止确认",
+        record.store_id, record.platform, record.capability, now, record.executor
       ));
     }
     match sched::complete_handover(record, now, sched::TAKEOVER_LEASE_MS, evidence_ms) {
       Ok(_) => notes.push(format!(
-        "{} {} {} 交还完成：执行权回到 02，代次 {}，下一周期按新代次唯一派发",
-        record.store_id, record.platform, record.capability, record.generation
+        "{} {} {} 交还完成：执行权回到 {}，代次 {}，下一周期按新代次唯一派发",
+        record.store_id, record.platform, record.capability, record.executor, record.generation
       )),
       Err(_) => {}
     }
@@ -1137,7 +1149,7 @@ fn takeover_tick(state: &mut OpsState, directory: &Path, now: u64) -> TakeoverTi
   let probes_queued = ensure_recovery_probes(state, now);
   let mut notes = advance_takeover_handover(state, now);
   if probes_queued > 0 {
-    notes.push(format!("为 {} 个备用持权渠道补充 02 只读恢复探测（不读写门店）", probes_queued));
+    notes.push(format!("为 {} 个备用持权渠道补充回切持有端只读恢复探测（不读写门店）", probes_queued));
   }
   TakeoverTick { batches, applied, rejected, notes }
 }
@@ -1774,7 +1786,7 @@ fn choose_dispatch(state: &OpsState, parked_groups: &[&str], now: u64) -> (Optio
         // the standby genuinely holds the key; handover/suspended states keep
         // the normal block.
         if task.probe_only
-          && record.executor == sched::EXECUTOR_STANDBY
+          && sched::standby_holds_authority(&takeover_record(record))
           && record.status == "active"
           && sched::lease_ok(&takeover_record(record), now)
         {
@@ -1836,7 +1848,7 @@ fn dispatch_clearance(state: &OpsState, task: &OpsTask, now: u64) -> Result<(), 
     // changed after queueing and the probe must wait or expire.
     return match matching
       .iter()
-      .find(|record| record.executor == sched::EXECUTOR_STANDBY)
+      .find(|record| sched::standby_holds_authority(&takeover_record(record)))
     {
       Some(record)
         if record.status == "active"
@@ -2353,6 +2365,8 @@ fn takeover_status(state: Option<&OpsState>, now: u64) -> Vec<Value> {
         "capability": record.capability,
         "loginGroup": record.login_group,
         "executor": record.executor,
+        "primaryExecutor": record.primary_executor,
+        "standbyExecutor": record.standby_executor,
         "generation": record.generation,
         "status": record.status,
         "leaseUntilMs": record.lease_until_ms,
