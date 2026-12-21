@@ -3109,6 +3109,56 @@
     );
   }
 
+  #[test]
+  fn a09_pause_scopes_latest_active_task_and_never_touches_parallel_task() {
+    let worker = a09_key("00000000-0000-4000-8000-000000000612");
+    let mut u1 = a09_user_message("u-task-a", "任务 A", vec![worker.clone()]);
+    u1.created_at_ms = 100;
+    let mut a1 = a09_assistant_message(
+      "a-task-a",
+      &worker,
+      "",
+      Some("u-task-a"),
+      GroupReplyStatus::Queued,
+    );
+    a1.created_at_ms = 101;
+    let mut u2 = a09_user_message("u-task-b", "任务 B", vec![worker.clone()]);
+    u2.created_at_ms = 102;
+    let mut a2 = a09_assistant_message(
+      "a-task-b",
+      &worker,
+      "",
+      Some("u-task-b"),
+      GroupReplyStatus::Streaming,
+    );
+    a2.created_at_ms = 103;
+    let mut group = a09_group_record(vec![worker.clone()], vec![u1, a1, u2, a2]);
+
+    assert_eq!(
+      SessionManager::latest_active_group_task_root(&group),
+      Some("u-task-b".to_string())
+    );
+    assert_eq!(
+      SessionManager::group_task_stop_message_ids(&group, "u-task-b"),
+      vec!["a-task-b".to_string()]
+    );
+    let scoped = SessionManager::group_task_stop_message_ids(&group, "u-task-a");
+    assert_eq!(scoped, vec!["a-task-a".to_string()]);
+    assert!(!scoped.contains(&"a-task-b".to_string()));
+    assert!(SessionManager::group_task_stop_message_ids(&group, "stale-or-cross-group-root").is_empty());
+
+    group
+      .messages
+      .iter_mut()
+      .find(|m| m.id == "a-task-b")
+      .unwrap()
+      .status = GroupReplyStatus::Done;
+    assert_eq!(
+      SessionManager::latest_active_group_task_root(&group),
+      Some("u-task-a".to_string())
+    );
+  }
+
   #[tokio::test]
   async fn a09_quoted_continue_prompt_includes_original_task_and_excludes_parallel_task() {
     let temp_dir = std::env::temp_dir().join(format!("maam-a09-quote-{}", Uuid::new_v4()));
