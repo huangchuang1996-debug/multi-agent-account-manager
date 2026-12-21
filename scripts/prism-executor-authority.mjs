@@ -99,10 +99,16 @@ export function normalizeTakeoverRow(row, context = {}) {
   const key = text(field(row, "key")) || takeoverKey(storeId, platform, capability);
   const rawExecutor = text(field(row, "executor"));
   const executor = normalizeExecutorId(rawExecutor);
-  const rawPrimary = text(field(row, "primaryExecutor", "primary_executor", "returnExecutor", "return_executor"));
-  const primaryExecutor = normalizeExecutorId(rawPrimary)
-    ?? (executor === STORE_MACHINE_EXECUTOR ? DEFAULT_PRIMARY_EXECUTOR : executor);
   const generation = positiveInt(field(row, "generation"));
+  const rawPrimary = text(field(row, "primaryExecutor", "primary_executor", "returnExecutor", "return_executor"));
+  // Never invent a return holder for a post-failover cloud row that omitted the
+  // role binding. generation=1 records may infer their initial holder; legacy
+  // 02/windows rows may infer the legacy pair. Anything else stays unknown and
+  // fails validation instead of silently weakening handback checks.
+  const primaryExecutor = normalizeExecutorId(rawPrimary)
+    ?? (generation === 1 ? executor
+      : executor === DEFAULT_PRIMARY_EXECUTOR || executor === STORE_MACHINE_EXECUTOR ? DEFAULT_PRIMARY_EXECUTOR
+      : null);
   const leaseUntilMs = finite(field(row, "leaseUntilMs", "lease_until_ms"));
   const updatedAtMs = finite(field(row, "updatedAtMs", "updated_at_ms")) ?? context.snapshotAtMs;
   const status = text(field(row, "status")).toLowerCase();

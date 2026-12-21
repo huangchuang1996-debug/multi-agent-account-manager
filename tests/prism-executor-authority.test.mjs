@@ -7,6 +7,7 @@ import {
   assessExecutorAuthority,
   evaluateExecutorWrite,
   evaluateExecutorWriteClaims,
+  normalizeAuthorityRows,
   normalizeExecutorId,
 } from "../scripts/prism-executor-authority.mjs";
 
@@ -157,6 +158,25 @@ test("snake_case 快照与 camelCase 等价归一；批量写入声明逐条裁�
   ], {now: NOW});
   assert.equal(results[0].status, "granted");
   assert.equal(results[1].reason, "generation_stale");
+});
+
+
+test("部署预检：接管后缺回切端绑定不得被默默当成自持，初始代次可推断自持", () => {
+  const missingPrimary = row({executor: "03", generation: 2});
+  delete missingPrimary.primaryExecutor;
+  const denied = assessExecutorAuthority({takeovers: [missingPrimary]}, {now: NOW});
+  assert.equal(denied.ok, false);
+  assert.ok(denied.errors.some((e) => e.code === "primary-executor-unknown"));
+
+  const initial = row({executor: "05", generation: 1});
+  delete initial.primaryExecutor;
+  const inferred = normalizeAuthorityRows({takeovers: [initial]}).rows[0];
+  assert.equal(inferred.primaryExecutor, "05");
+
+  const legacyWindows = row({executor: "windows", generation: 2});
+  delete legacyWindows.primaryExecutor;
+  const legacy = normalizeAuthorityRows({takeovers: [legacyWindows]}).rows[0];
+  assert.equal(legacy.primaryExecutor, "02");
 });
 
 test("执行端清单：requireFleet 全量同版本通过；缺机、重复、版本不一致阻断", () => {
