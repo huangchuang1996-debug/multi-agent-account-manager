@@ -2998,6 +2998,128 @@ impl SessionManager {
   }
 }
 
+// D02: keep 业务日 / 采集时间 / 交易日 / 来源版本 as four independent fields.
+// Missing metrics stay None — never fill zero. Already-submitted keys are not retransmitted.
+pub const HISTORICAL_710_SAMPLE: &str =
+  "苏杭汇,抖音来客,2026-07-10,2026-07-11T09:15:00+08:00,2026-07-10,hist-r76-v4,128人,6,3";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpsReportStamp {
+  pub business_day: String,
+  pub collected_at: String,
+  pub trade_day: String,
+  pub source_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpsReportSample {
+  pub store: String,
+  pub platform: String,
+  pub stamp: OpsReportStamp,
+  pub exposure: Option<u64>,
+  pub favorites: Option<u64>,
+  pub reviews: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpsReportRetransmit {
+  Hold { reason: &'static str },
+  SkipDuplicate { key: String },
+  Ready { key: String },
+}
+
+pub fn parse_ops_report_metric(raw: &str) -> Option<u64> {
+  let text = raw.trim();
+  if text.is_empty() {
+    return None;
+  }
+  let digits = text.strip_suffix('人').unwrap_or(text);
+  if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    return None;
+  }
+  digits.parse().ok()
+}
+
+fn looks_like_day(value: &str) -> bool {
+  value.len() == 10
+    && value.as_bytes().get(4) == Some(&b'-')
+    && value.as_bytes().get(7) == Some(&b'-')
+    && value.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() })
+}
+
+fn looks_like_collected_at(value: &str) -> bool {
+  value.contains('T') && value.ends_with("+08:00") && value.len() >= 20
+}
+
+pub fn parse_historical_ops_report_row(line: &str) -> Result<OpsReportSample, String> {
+  let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+  if cols.len() != 9 {
+    return Err("历史报表列数不符".into());
+  }
+  if cols[0].is_empty() || cols[1].is_empty() {
+    return Err("门店或平台缺失".into());
+  }
+  if !looks_like_day(cols[2]) {
+    return Err("业务日格式不符".into());
+  }
+  if !looks_like_collected_at(cols[3]) {
+    return Err("采集时间格式不符".into());
+  }
+  if !looks_like_day(cols[4]) {
+    return Err("交易日格式不符".into());
+  }
+  if cols[5].is_empty() {
+    return Err("来源版本缺失".into());
+  }
+  if cols[2] == cols[3] || cols[4] == cols[3] {
+    return Err("业务日、采集时间、交易日不得混用同一字段".into());
+  }
+  Ok(OpsReportSample {
+    store: cols[0].into(),
+    platform: cols[1].into(),
+    stamp: OpsReportStamp {
+      business_day: cols[2].into(),
+      collected_at: cols[3].into(),
+      trade_day: cols[4].into(),
+      source_version: cols[5].into(),
+    },
+    exposure: parse_ops_report_metric(cols[6]),
+    favorites: parse_ops_report_metric(cols[7]),
+    reviews: parse_ops_report_metric(cols[8]),
+  })
+}
+
+pub fn historical_710_identifies_three(sample: &OpsReportSample) -> bool {
+  sample.stamp.business_day == "2026-07-10"
+    && sample.exposure.is_some()
+    && sample.favorites.is_some()
+    && sample.reviews.is_some()
+}
+
+pub fn ops_report_submit_key(sample: &OpsReportSample) -> String {
+  format!(
+    "{}|{}|{}|{}",
+    sample.store, sample.platform, sample.stamp.business_day, sample.stamp.source_version
+  )
+}
+
+pub fn decide_ops_report_retransmit(
+  sample: &OpsReportSample,
+  submitted: &std::collections::BTreeSet<String>,
+) -> OpsReportRetransmit {
+  if sample.exposure.is_none() || sample.favorites.is_none() || sample.reviews.is_none() {
+    return OpsReportRetransmit::Hold {
+      reason: "缺报不填零，三项未齐不得回传",
+    };
+  }
+  let key = ops_report_submit_key(sample);
+  if submitted.contains(&key) {
+    OpsReportRetransmit::SkipDuplicate { key }
+  } else {
+    OpsReportRetransmit::Ready { key }
+  }
+}
+
 #[cfg(test)]
 mod split_rehearsal_tests {
   use super::*;
