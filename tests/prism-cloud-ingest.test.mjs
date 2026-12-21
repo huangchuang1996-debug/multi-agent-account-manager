@@ -41,12 +41,13 @@ function driver(landing="苏杭汇(昆山首创奥特莱斯店)",alias=envSuhang
       container:{scrollTop:0,clientHeight:600,scrollHeight:600},confirm:{top:500,bottom:540,inSameCard:true,visible:true}}};
   },act(a){this.acted.push(a.type+":"+(a.target??""));if(a.target==="merchant")selected=a.index;if(a.target==="confirm")report={merchant:landing,rangeStart:DAY,rangeEnd:DAY,metrics:{people:812,newSaves:9,newReviews:3},evidenceRef:"shot-fake-01"};}};
 }
-const task={requestId:"req-1231",organization:"org-fake",project:"prj-fake",store:"苏杭汇",merchant:TARGET,platform:"抖音来客",businessDay:DAY,accountAlias:"acc-fake-a"};
+const task={requestId:"req-1231",organization:"org-fake",project:"prj-fake",store:"苏杭汇",merchant:TARGET,platform:"抖音来客",businessDay:DAY,accountAlias:"acc-fake-a",authorityStoreId:"store-fiction-a",executor:"cloud-03",generation:3,loginGroup:"lg-fiction-a",capability:"collection"};
+const authority={executorIdentity:"03",checkAuthority:async()=>({granted:true})};
 const chipOf=(html,store,platform)=>(html.match(new RegExp('<li class="is-[a-z]+"><b>'+store+'</b><span>'+platform+'</span>(?:(?!</li>).)*</li>'))||[""])[0];
 test("P0-2 入口到入账：运行器复核行入「环境复核」，旧旁聊同店另一平台与他店仍为「未核身份」，页面分列",async()=>{
   const {s,legacy}=fixture();
   legacy(`苏杭汇,美团经营宝,${DAY},${cap},500,6,2`,`海屿季,抖音来客,${DAY},${cap},300,4,1`);
-  const out=await p.collectCloudRoute(s,driver(),task,clock);
+  const out=await p.collectCloudRoute(s,driver(),task,clock,authority);
   assert.equal(out.result.status,"verified",out.result.reason);
   assert.equal(out.admitted.added.length,1);
   const d=p.readLedger(s);
@@ -82,10 +83,10 @@ test("P0-2 跨环境、错店、路由已不可采集或未经运行器复核的
 });
 test("P0-2 运行器判错店时入口不入账；同一请求重放不重复，数值冲突隔离",async()=>{
   const {s}=fixture();
-  const wrong=await p.collectCloudRoute(s,driver("苏杭汇(上海店)"),task,clock);
+  const wrong=await p.collectCloudRoute(s,driver("苏杭汇(上海店)"),task,clock,authority);
   assert.equal(wrong.result.status,"rejected");assert.equal(wrong.admitted.added.length,0);
   assert.equal((p.readLedger(s).cloudVerified??[]).length,0);
-  const first=await p.collectCloudRoute(s,driver(),task,clock);
+  const first=await p.collectCloudRoute(s,driver(),task,clock,authority);
   assert.equal(first.admitted.added.length,1);
   const replay=p.ingestCloudRouteResult(s,first.result,now);
   assert.equal(replay.added.length,0);assert.equal(replay.replayed,1);
@@ -95,7 +96,7 @@ test("P0-2 运行器判错店时入口不入账；同一请求重放不重复，
 });
 test("P0-2 已核行在环境后续登记为身份冲突时退出展示（冻结），不继续计入环境复核",async()=>{
   const {s}=fixture();
-  await p.collectCloudRoute(s,driver(),task,clock);
+  await p.collectCloudRoute(s,driver(),task,clock,authority);
   const d=p.readLedger(s);d.cloudEnvironments=[{...envSuhang,currentMerchant:"江南公社(昆山店)"},envHaiyu];p.saveLedger(s,p.ledgerKey(s),d);
   const html=p.renderBusiness(s,"overview");
   assert.doesNotMatch(html,/环境复核 1 个渠道/);

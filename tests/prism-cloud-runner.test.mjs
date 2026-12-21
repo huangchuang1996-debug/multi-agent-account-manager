@@ -7,7 +7,8 @@ const p=await import("data:text/javascript;base64,"+Buffer.from(result.outputFil
 const DAY="2025-01-07";
 const TARGET="苏杭汇（昆山首创奥特莱斯店）";
 const envA={alias:"env-suhang-a",persistentId:"persist-suhang-0001",brand:"苏杭汇",reviewStatus:"verified",verifiedAt:1,platformStates:{"抖音来客":"authenticated"},currentMerchant:"苏杭汇(昆山首创奥特莱斯店)"};
-const task={id:"t-suhang-douyin",requestId:"req-0107",seat:"02",organization:"org-fake",project:"prj-fake",store:"苏杭汇",merchant:TARGET,platform:"抖音来客",businessDay:DAY,accountAlias:"acc-fake-a"};
+const task={id:"t-suhang-douyin",requestId:"req-0107",seat:"02",organization:"org-fake",project:"prj-fake",store:"苏杭汇",merchant:TARGET,platform:"抖音来客",businessDay:DAY,accountAlias:"acc-fake-a",authorityStoreId:"store-fiction-a",executor:"cloud-03",generation:3,loginGroup:"lg-fiction-a",capability:"collection"};
+const authorityDeps={authority:{executorIdentity:"03",checkAuthority:async()=>({granted:true})}};
 // 假页面：状态机按动作推进。所有数值均为虚构。
 let t=1_000_000;
 function fakePage(opts={}){
@@ -52,7 +53,7 @@ function fakePage(opts={}){
   };
   return page;
 }
-const run=(page,extra={})=>p.runCloudRoute(page,{task,environment:envA,leases:[],clock:page.clock,...extra});
+const run=(page,extra={})=>p.runCloudRoute(page,{task,environment:envA,leases:[],clock:page.clock,...authorityDeps,...extra});
 test("P0-2 守卫编排走通：乱序窗口按环境定位、原生弹窗取消后一次空格、免费引导两层、唯一全名选中、滚动到同卡确定、落地复核后才产出已核行",async()=>{
   const page=fakePage({dialogs:[{kind:"xdg-open",cancel:{visible:true,focused:true,keyboardTarget:"dialog"},stubborn:true},{kind:"free-intro",layer:1,freeActionVisible:true}]});
   const r=await run(page);
@@ -123,7 +124,7 @@ test("P0-2 新实例持久标识变化、付费弹窗、取消键不可见时停
 });
 test("P0-2 环境未核验或同一持久环境已被占用时不开始操作",async()=>{
   const page=fakePage();
-  const r=await p.runCloudRoute(page,{task,environment:{...envA,reviewStatus:"unverified"},leases:[],clock:page.clock});
+  const r=await p.runCloudRoute(page,{task,environment:{...envA,reviewStatus:"unverified"},leases:[],clock:page.clock,...authorityDeps});
   assert.equal(r.status,"rejected");assert.equal(page.state.acted.length,0);
   const busy={taskId:"other",seat:"02",environmentAlias:envA.alias,persistentId:envA.persistentId,targetStore:"苏杭汇",platform:"美团经营宝",businessDay:DAY,acquiredAt:0,expiresAt:Number.MAX_SAFE_INTEGER,active:true};
   const page2=fakePage();
@@ -159,4 +160,84 @@ test("1354A 报表实际日期口径：前一日/跨日报表一律拒收记日�
   const r3=await run(fakePage({report:same}));
   assert.equal(r3.status,"verified",r3.reason);
   assert.equal(r3.rows.length,1);assert.equal(r3.rows[0].day,DAY);assert.equal(r3.rows[0].people,640);
+});
+
+test("C03 执行端核权: 核权器未接入、端点身份不符或声明不完整时，不观察不动作",async()=>{
+  const page=fakePage();
+  const missing=await p.runCloudRoute(page,{task,environment:envA,leases:[],clock:page.clock});
+  assert.equal(missing.status,"rejected");
+  assert.match(missing.reason,/核权器未接入/);
+  assert.equal(page.state.steps,0,"开始前 fail-closed，连页面观察也不做");
+
+  const wrong=fakePage();
+  const wrongResult=await run(wrong,{authority:{executorIdentity:"cloud-04",checkAuthority:async()=>({granted:true})}});
+  assert.equal(wrongResult.status,"rejected");
+  assert.match(wrongResult.reason,/执行端身份不符/);
+  assert.equal(wrong.state.steps,0);
+
+  const incomplete=fakePage();
+  const badTask={...task,generation:0};
+  const incompleteResult=await run(incomplete,{task:badTask});
+  assert.equal(incompleteResult.status,"rejected");
+  assert.match(incompleteResult.reason,/合法代次|执行权声明/);
+  assert.equal(incomplete.state.steps,0);
+});
+
+test("C03 执行端核权: 旧端复活、旧代次、过期租约和核权不可达均在动作前拒绝",async()=>{
+  for(const [reason,raw] of [
+    ["executor_mismatch",{granted:false,reason:"executor_mismatch"}],
+    ["generation_stale",{granted:false,reason:"generation_stale"}],
+    ["lease_expired",{granted:false,reason:"lease_expired"}],
+    ["authority_unconfirmed",false],
+  ]){
+    const page=fakePage();
+    const r=await run(page,{authority:{executorIdentity:"03",checkAuthority:async()=>raw}});
+    assert.equal(r.status,"rejected",reason);
+    assert.equal(r.gap,"身份冻结");
+    assert.match(r.reason,new RegExp(reason));
+    assert.equal(page.state.steps,0,reason+" 不应观察页面");
+    assert.equal(page.state.acted.length,0,reason+" 不应动作");
+  }
+  const throwing=fakePage();
+  const r=await run(throwing,{authority:{executorIdentity:"03",checkAuthority:async()=>{throw Error("offline")}}});
+  assert.equal(r.status,"rejected");
+  assert.match(r.reason,/authority_query_unavailable/);
+  assert.equal(throwing.state.acted.length,0);
+});
+
+test("C03 执行端核权:  failover 中途失权后下一动作停止，不继续写页面",async()=>{
+  const page=fakePage();
+  const claims=[];
+  const r=await run(page,{authority:{executorIdentity:"03",checkAuthority:async(claim)=>{
+    claims.push(claim);
+    return page.state.acted.length===0?{granted:true}:{granted:false,reason:"generation_stale"};
+  }}});
+  assert.equal(r.status,"rejected");
+  assert.match(r.reason,/generation_stale/);
+  assert.equal(page.state.acted.length,1,"只允许失权前已经发出的那一笔；下一动作必须停止");
+  assert.equal(r.rows.length,0);
+  assert.equal(r.lease.active,false,"失败退出仍释放本 runner 自己的环境租约");
+  assert.ok(claims.some(c=>c.boundary==="action"&&c.executor==="03"&&c.generation===3));
+});
+
+test("C03 执行端核权: verified_output 边界失权时不产出可入账已核行",async()=>{
+  const page=fakePage();
+  const r=await run(page,{authority:{executorIdentity:"03",checkAuthority:async(claim)=>claim.boundary==="verified_output"?{granted:false,reason:"lease_expired"}:{granted:true}}});
+  assert.equal(r.status,"rejected");
+  assert.match(r.reason,/lease_expired/);
+  assert.ok(page.state.acted.includes("click:confirm"),"业务动作已经发生后才失权");
+  assert.equal(r.rows.length,0,"失权后不得把结果作为已核行输出");
+});
+
+test("C03 执行端核权: 云05回切后新持有者按最新代次放行且声明精确绑定键",async()=>{
+  const page=fakePage();
+  const claims=[];
+  const handedBackTask={...task,executor:"cloud-05",generation:4,authorityStoreId:"store-fiction-b",loginGroup:"lg-fiction-b"};
+  const r=await run(page,{task:handedBackTask,authority:{executorIdentity:"05",checkAuthority:async(claim)=>{claims.push(claim);return {granted:true};}}});
+  assert.equal(r.status,"verified",r.reason);
+  assert.ok(claims.length>=4,"start/lease/action/output 多边界重复核权");
+  assert.deepEqual({...claims[0],atMs:undefined,boundary:undefined},{
+    storeId:"store-fiction-b",platform:"抖音来客",capability:"collection",loginGroup:"lg-fiction-b",executor:"05",generation:4,atMs:undefined,boundary:undefined,
+  });
+  assert.ok(claims.every(c=>c.executor==="05"&&c.generation===4&&c.loginGroup==="lg-fiction-b"));
 });

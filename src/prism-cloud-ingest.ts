@@ -4,7 +4,7 @@
 import { ledgerKey, readLedger, saveLedger } from "./prism-business-data";
 import type { PeopleReport } from "./prism-business-advisor";
 import { advisorRouteDecisionFromInventory, partitionFrozenAdvisorRows, selectAdvisorEnvironment } from "./prism-cloud-routes";
-import { runCloudRoute, type CloudDriver, type CloudRouteResult, type CloudRouteTask, type VerifiedPeopleRow } from "./prism-cloud-runner";
+import { runCloudRoute, type CloudDriver, type CloudExecutorAuthority, type CloudRouteResult, type CloudRouteTask, type VerifiedPeopleRow } from "./prism-cloud-runner";
 import { sameMerchant, type CloudEnvironment } from "./prism-cloud-guard";
 import { teamGate } from "./prism-team";
 import type { ManagerSnapshot } from "./types";
@@ -55,6 +55,7 @@ export function ingestCloudRouteResult(s: ManagerSnapshot, result: CloudRouteRes
 
 export async function collectCloudRoute(
   s: ManagerSnapshot, driver: CloudDriver, task: Omit<CloudRouteTask, "id" | "seat">, clock: () => number,
+  authority: CloudExecutorAuthority,
 ): Promise<{result: CloudRouteResult; admitted: Admission}> {
   const d = readLedger(s);
   const selected = selectAdvisorEnvironment(task.store, d.cloudEnvironments ?? [], clock());
@@ -64,7 +65,7 @@ export async function collectCloudRoute(
   }
   const result = await runCloudRoute(driver, {
     task: {...task, id: [task.requestId, task.store, task.platform].join("/"), seat: "02"},
-    environment: selected.environment, leases: d.cloudLeases ?? [], clock,
+    environment: selected.environment, leases: d.cloudLeases ?? [], clock, authority,
   });
   return {result, admitted: ingestCloudRouteResult(s, result, clock())};
 }

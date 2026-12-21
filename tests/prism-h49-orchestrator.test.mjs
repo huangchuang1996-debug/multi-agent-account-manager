@@ -172,6 +172,16 @@ test("执行端核权: cloud-03 与 03 别名归一可通过；订单/端点身�
   assert.match(String(r.stages.takeover.reason), /executor_identity_mismatch/);
 });
 
+
+test("执行端核权: 平台属执行权精确键，空白平台旧行不得顶替当前键", async () => {
+  const rd = readSide();
+  rd.prism_ops_report.takeovers[0].platform = "";
+  const d = await makeDeps({ read: rd });
+  const r = await runH49WorkOrder(fictionOrder(), d);
+  assert.equal(r.status, "blocked");
+  assert.match(String(r.stages.takeover.reason), /no_takeover_record/);
+});
+
 test("执行端核权: 同键双持与在途未核销均 fail-closed", async () => {
   const rd = readSide();
   rd.prism_ops_report.takeovers.push({ ...rd.prism_ops_report.takeovers[0] });

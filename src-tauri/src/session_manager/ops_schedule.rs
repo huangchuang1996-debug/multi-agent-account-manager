@@ -1766,9 +1766,16 @@ pub enum AuthorityDecision {
 
 pub fn authority_query(records: &[TakeoverRecord], query: &AuthorityQuery) -> AuthorityDecision {
   let key = takeover_key(query.store_id, query.platform, query.capability);
-  let Some(record) = records.iter().find(|record| record.key == key) else {
+  let mut matching = records.iter().filter(|record| record.key == key);
+  let Some(record) = matching.next() else {
     return AuthorityDecision::Denied("record_missing");
   };
+  // The persisted authority set is keyed by store|platform|capability. A
+  // duplicate row is corruption even when one row looks stale: choosing the
+  // first match could revive an old owner, so the write fence stays closed.
+  if matching.next().is_some() {
+    return AuthorityDecision::Denied("dual_authority_conflict");
+  }
   if record.login_group != query.login_group {
     return AuthorityDecision::Denied("login_group_mismatch");
   }

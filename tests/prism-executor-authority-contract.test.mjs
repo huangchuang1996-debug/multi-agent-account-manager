@@ -9,6 +9,8 @@ const readRepo = (path) => readFileSync(new URL(`../${path}`, import.meta.url), 
 const report = readRepo("src-tauri/src/session_manager/ops_report.rs");
 const schedule = readRepo("src-tauri/src/session_manager/ops_schedule.rs");
 const orchestrator = readRepo("src/prism-h49-orchestrator.ts");
+const cloudRunner = readRepo("src/prism-cloud-runner.ts");
+const cloudIngest = readRepo("src/prism-cloud-ingest.ts");
 
 const count = (text, re) => (text.match(re) ?? []).length;
 
@@ -36,6 +38,7 @@ test("failover/handback 生产路径不再用 windows 或 02 做持权身份硬�
   }
   assert.ok(count(report, /sched::standby_holds_authority/g) >= 5, "ops_report state machine uses role relation");
   assert.match(schedule, /canonical_executor_id\(nominated\)/);
+  assert.match(schedule, /matching\.next\(\)\.is_some\(\)[\s\S]*?dual_authority_conflict/, "authority_query itself rejects duplicate same-key rows");
   assert.equal(count(schedule, /let target = return_executor\(record\)\.to_string\(\);/g), 2, "reclaim + complete handover return to the persisted return executor");
   assert.match(schedule, /pub const EXECUTOR_FLEET: \[&str; 8\] = \["01", "02", "03", "04", "05", "10", "11", EXECUTOR_STANDBY\]/);
 });
@@ -46,4 +49,12 @@ test("执行端写边界静态契约：runner、outbox、receipt 前都重核 pr
   assert.match(orchestrator, /boundary: "outbox_enqueue"/);
   assert.match(orchestrator, /boundary: "receipt_seal"/);
   assert.ok(count(orchestrator, /await checkAuthority\(\)/g) >= 4, "initial + three write-boundary checks");
+
+  assert.match(cloudRunner, /authorityEnd\("start"\)/, "cloud runner checks before even observing/acting");
+  assert.match(cloudRunner, /authorityEnd\("lease_acquire"\)/, "cloud runner checks before acquiring the environment lease");
+  assert.match(cloudRunner, /authorityEnd\("action"\)[\s\S]*?await driver\.act/, "every UI write action is fenced");
+  assert.match(cloudRunner, /authorityEnd\("verified_output"\)/, "verified rows are fenced before output");
+  assert.match(cloudRunner, /assignedExecutor !== localExecutor/, "cloud runner binds assignment to the local endpoint identity");
+  assert.match(cloudIngest, /authority: CloudExecutorAuthority/, "cloud ingest requires authority injection");
+  assert.match(cloudIngest, /clock, authority,/, "cloud ingest passes the same checker into the runner");
 });

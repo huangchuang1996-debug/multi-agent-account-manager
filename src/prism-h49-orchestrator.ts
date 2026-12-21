@@ -238,11 +238,13 @@ export async function runH49WorkOrder(
   const leases = (ops.takeovers ?? []).filter((t) =>
     t.storeId === order.storeId &&
     t.capability === order.capability &&
-    (!order.platform || !t.platform || t.platform === order.platform),
+    (!order.platform || t.platform === order.platform),
   );
   if (leases.length === 0) return blocked("takeover", "no_takeover_record");
-  const leasePlatforms = new Set(leases.map((t) => cleanText(t.platform)));
-  if (leasePlatforms.size !== leases.length) {
+  const leaseKeys = new Set(leases.map((t) => [
+    cleanText(t.storeId), cleanText(t.platform), cleanText(t.capability),
+  ].join("|")));
+  if (leaseKeys.size !== leases.length) {
     return blocked("takeover", "dual_authority_conflict", { matches: leases.length });
   }
   if (!order.platform && leases.length !== 1) {
