@@ -53,7 +53,7 @@ impl Projects {
       if !p.archived {
         for id in &p.orders {
           if membership.insert(id, &p.id).is_some() {
-            return Err(invalid());
+            return Err("同一工单被多个在用项目领取，已保留原数据".to_string());
           }
         }
       }
