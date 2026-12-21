@@ -105,6 +105,137 @@ pub(super) fn truncate_shared_context(raw: &str, limit: usize, keep_tail: bool) 
   }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GroupDesktopRouteIntent {
+  Discussion,
+  OwnVm,
+  SpecifiedDevice,
+  NeedsClarification,
+}
+
+pub(super) const GROUP_DESKTOP_CLARIFICATION_SECTION: &str = "[电脑目标待澄清]\n用户可能在请求电脑、虚拟机或云设备操作，但本轮没有明确目标设备。请先简短询问要使用本机、成员本人 VM，还是哪台已授权设备；目标明确前不要执行或声称已执行电脑操作，只输出澄清问题。";
+pub(super) const GROUP_DESKTOP_UNAVAILABLE_SECTION: &str = "[电脑目标不可用]\n本轮明确指定电脑/设备操作，但当前成员通道没有可用的授权桌面控制目标。请先确认成员通道、目标设备与本轮授权；不要执行或声称已执行电脑操作。";
+
+fn compact_desktop_route_text(raw: &str) -> String {
+  raw.chars()
+    .filter(|c| c.is_alphanumeric())
+    .flat_map(|c| c.to_lowercase())
+    .collect()
+}
+
+fn contains_ascii_word(text: &str, needle: &str) -> bool {
+  text.match_indices(needle).any(|(start, _)| {
+    let before = text[..start]
+      .chars()
+      .next_back()
+      .is_none_or(|c| !c.is_ascii_alphanumeric());
+    let after = text[start + needle.len()..]
+      .chars()
+      .next()
+      .is_none_or(|c| !c.is_ascii_alphanumeric());
+    before && after
+  })
+}
+
+fn mentions_numbered_cloud_target(compact: &str) -> bool {
+  if compact.contains("cloud") {
+    return true;
+  }
+  let chars: Vec<char> = compact.chars().collect();
+  chars.iter().enumerate().any(|(idx, c)| {
+    *c == '云'
+      && chars.get(idx + 1).is_some_and(|next| {
+        (*next).is_ascii_digit()
+          || matches!(*next, '零' | '一' | '二' | '两' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十')
+      })
+  })
+}
+
+fn mentions_numbered_device(compact: &str) -> bool {
+  ["号电脑", "号主机", "号设备", "号机", "号vm"]
+    .iter()
+    .any(|word| compact.contains(word))
+}
+
+pub(super) fn classify_group_desktop_route_intent(
+  question: &str,
+  remote_hosts: &[(String, String, String)],
+) -> GroupDesktopRouteIntent {
+  let lower = question.trim().to_lowercase();
+  if lower.is_empty() {
+    return GroupDesktopRouteIntent::Discussion;
+  }
+  let compact = compact_desktop_route_text(&lower);
+  if compact.is_empty() {
+    return GroupDesktopRouteIntent::Discussion;
+  }
+
+  let cloud_target = mentions_numbered_cloud_target(&compact);
+  let apple_platform = ["mac", "macos", "macbook", "imac"]
+    .iter()
+    .any(|word| contains_ascii_word(&lower, word))
+    && !compact.contains("mac地址");
+  let platform_mentioned = apple_platform
+    || ["windows", "win", "win10", "win11", "linux", "ubuntu", "debian"]
+      .iter()
+      .any(|word| contains_ascii_word(&lower, word));
+  let surface_mentioned = [
+    "电脑", "计算机", "桌面", "屏幕", "显示器", "文件", "文件夹", "目录", "终端", "命令行", "控制台",
+    "剪贴板", "窗口", "鼠标", "键盘", "浏览器", "网页", "应用", "软件", "虚拟机", "云机", "主机", "设备", "vm",
+  ]
+    .iter()
+    .any(|word| compact.contains(word))
+    || platform_mentioned;
+  let direct_desktop_action = [
+    "截图", "截屏", "点击", "双击", "右键", "拖动", "滚动", "滚屏", "输入文字", "敲键盘", "快捷键",
+    "执行命令", "运行命令", "查看屏幕", "读取文件", "写入文件", "复制文件", "移动文件", "删除文件",
+    "打开文件", "控制电脑", "操作电脑", "远程控制", "desktop",
+  ]
+    .iter()
+    .any(|word| compact.contains(word));
+  let lookup_action = [
+    "查", "查看", "检查", "看", "看下", "看看", "打开", "登录", "登陆", "操作", "控制", "运行", "执行", "读取",
+    "巡检", "核对", "处理", "访问", "进入",
+  ]
+    .iter()
+    .any(|word| compact.contains(word));
+  let has_action_intent = direct_desktop_action
+    || ((surface_mentioned || cloud_target) && lookup_action);
+  if !has_action_intent {
+    return GroupDesktopRouteIntent::Discussion;
+  }
+
+  let own_vm = [
+    "各自vm", "各自的vm", "自己vm", "自己的vm", "本人vm", "本席vm", "本席的vm", "本席位vm", "你的vm", "你们vm", "成员vm", "每台vm",
+    "各自虚拟机", "各自的虚拟机", "自己的虚拟机", "本人虚拟机", "本席虚拟机", "你的虚拟机", "你们自己的虚拟机",
+    "各自云机", "各自的云机", "自己云机", "自己的云机", "本人云机", "本席云机", "你的云机",
+    "各自电脑", "各自的电脑", "自己电脑", "自己的电脑", "本人电脑", "本席电脑", "你的电脑", "你们自己的电脑",
+    "用自己电脑", "用各自电脑", "用自己的电脑", "使用自己的电脑",
+  ]
+    .iter()
+    .any(|word| compact.contains(word));
+  if own_vm {
+    return GroupDesktopRouteIntent::OwnVm;
+  }
+
+  let host_specified = remote_hosts.iter().any(|(id, name, _)| {
+    let compact_id = compact_desktop_route_text(id);
+    let compact_name = compact_desktop_route_text(name);
+    (compact_id.chars().count() >= 4 && compact.contains(&compact_id))
+      || (compact_name.chars().count() >= 2 && compact.contains(&compact_name))
+  });
+  let local_specified = ["本机", "这台电脑", "当前电脑", "本地电脑", "本地主机", "这台设备", "当前设备", "我的电脑", "用户电脑"]
+    .iter()
+    .any(|word| compact.contains(word));
+  if host_specified || platform_mentioned || local_specified || mentions_numbered_device(&compact) {
+    return GroupDesktopRouteIntent::SpecifiedDevice;
+  }
+  if cloud_target {
+    return GroupDesktopRouteIntent::NeedsClarification;
+  }
+  GroupDesktopRouteIntent::NeedsClarification
+}
+
 impl SessionManager {
   pub(crate) fn normalize_group_member_key(raw: &AccountKey) -> Option<AccountKey> {
     if raw.provider_id.is_cue() {
@@ -4308,6 +4439,16 @@ impl SessionManager {
 
     let is_hark = member_key.provider_id.is_hark();
     let stripped_question = Self::strip_routing_mentions(raw_user_content, &member_pairs);
+    let (desktop_route_intent, desktop_target_available) = if !member_key.provider_id.is_external() {
+      let remote_hosts = Self::collect_online_remote_control_hosts(&locked);
+      let local_available = cfg!(desktop) && locked.store.settings.computer_use.enabled;
+      (
+        classify_group_desktop_route_intent(&stripped_question, &remote_hosts),
+        local_available || !remote_hosts.is_empty(),
+      )
+    } else {
+      (GroupDesktopRouteIntent::Discussion, false)
+    };
     let clean_question = {
       #[cfg_attr(not(desktop), allow(unused_mut))]
       let mut q = if is_hark {
@@ -4392,15 +4533,25 @@ impl SessionManager {
     } else {
       None
     };
-    let desktop_requested = super::group_execution::group_user_text_requests_desktop_control(raw_user_content)
-      || stage_instruction.is_some_and(super::group_execution::group_user_text_requests_desktop_control);
-    let desktop_section = if desktop_requested
-      && !member_key.provider_id.is_external()
-      && member_key.provider_id.allows_desktop_control()
-    {
-      Self::build_context_desktop_prompt(&locked, msg_id)
-    } else {
+    let desktop_section = if member_key.provider_id.is_external() {
       None
+    } else {
+      match desktop_route_intent {
+        GroupDesktopRouteIntent::SpecifiedDevice => {
+          if member_key.provider_id.allows_desktop_control() {
+            Self::build_context_desktop_prompt(&locked, msg_id)
+              .or_else(|| Some(GROUP_DESKTOP_UNAVAILABLE_SECTION.to_string()))
+          } else {
+            Some(GROUP_DESKTOP_UNAVAILABLE_SECTION.to_string())
+          }
+        }
+        GroupDesktopRouteIntent::NeedsClarification if desktop_target_available => {
+          Some(GROUP_DESKTOP_CLARIFICATION_SECTION.to_string())
+        }
+        GroupDesktopRouteIntent::Discussion
+        | GroupDesktopRouteIntent::OwnVm
+        | GroupDesktopRouteIntent::NeedsClarification => None,
+      }
     };
 
     let mut cutoff = group

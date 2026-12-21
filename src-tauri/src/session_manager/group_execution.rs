@@ -11,46 +11,6 @@ pub(super) enum GroupPlainSystemPlan {
   Unsupported(String),
 }
 
-pub(super) fn group_user_text_requests_desktop_control(text: &str) -> bool {
-  let q = text
-    .lines()
-    .take_while(|line| {
-      let trimmed = line.trim_start();
-      !trimmed.starts_with("[附件")
-        && !trimmed.starts_with("【只读资料")
-        && !trimmed.starts_with("```")
-    })
-    .take(6)
-    .collect::<Vec<_>>()
-    .join(" ")
-    .to_lowercase();
-  if q.trim().is_empty() {
-    return false;
-  }
-  if ["不要", "禁止", "不得", "无需", "不用", "别动", "do not", "don't"]
-    .iter()
-    .any(|word| q.contains(*word))
-  {
-    return false;
-  }
-  let has_cloud_target = q.contains('云') && q.chars().any(|c| c.is_ascii_digit());
-  let has_target = [
-    "电脑", "桌面", "屏幕", "鼠标", "键盘", "剪贴板", "云机", "云电脑", "虚拟机", "设备", "本机",
-    "vm", "mac", "windows", "desktop", "screen", "keyboard", "mouse", "clipboard",
-  ]
-    .iter()
-    .any(|word| q.contains(*word))
-    || has_cloud_target;
-  let has_action = [
-    "查看", "打开", "截图", "截屏", "读取", "读写", "发送", "执行", "运行", "控制", "操作", "点击",
-    "输入", "下载", "上传", "检查", "列出", "保存", "看下", "看看", "查下", "查一查", "用一下",
-    "capture", "open", "read", "write", "screenshot", "control", "run", "execute",
-  ]
-    .iter()
-    .any(|word| q.contains(*word));
-  has_target && has_action
-}
-
 fn strip_generated_system_boundary(system_section: &str) -> String {
   let trimmed = system_section.trim();
   if trimmed.is_empty() || trimmed == crate::context_guard::BOUNDARY {
@@ -91,23 +51,21 @@ fn drop_system_continuation(system: &str) -> String {
     .to_string()
 }
 
-pub(super) fn plan_group_plain_system_section(system_section: &str, desktop_requested: bool, requires_desktop_section: bool) -> GroupPlainSystemPlan {
+pub(super) fn plan_group_plain_system_section(system_section: &str) -> GroupPlainSystemPlan {
   let core = strip_generated_system_boundary(system_section);
-  let (desktop_section, rest) = take_generated_desktop_section(&core);
-  let rest = drop_system_continuation(&rest);
-  if desktop_requested && requires_desktop_section && desktop_section.is_none() {
+  if core.contains(super::group_chat::GROUP_DESKTOP_UNAVAILABLE_SECTION) {
     return GroupPlainSystemPlan::Unsupported(
       "本轮明确请求电脑/设备操作，但该成员通道没有可用的 scoped 桌面控制能力；已停止发送。请改用支持电脑控制的成员，或先确认目标设备与本轮授权。".to_string(),
     );
   }
+  let (desktop_section, rest) = take_generated_desktop_section(&core);
+  let rest = drop_system_continuation(&rest);
   let mut sections: Vec<String> = Vec::new();
   if !rest.trim().is_empty() {
     sections.push(rest.trim().to_string());
   }
-  if desktop_requested {
-    if let Some(section) = desktop_section {
-      sections.push(section);
-    }
+  if let Some(section) = desktop_section {
+    sections.push(section);
   }
   if sections.is_empty() {
     GroupPlainSystemPlan::UserOnly
@@ -358,10 +316,7 @@ impl SessionManager {
         extra_sections.push(notes.join("\n"));
       }
     }
-    let desktop_requested = group_user_text_requests_desktop_control(raw_user_content)
-      || stage_instruction.is_some_and(group_user_text_requests_desktop_control)
-      || fallback_stage_instruction.is_some_and(group_user_text_requests_desktop_control);
-    let plain_system_plan = plan_group_plain_system_section(&system_section, desktop_requested, true);
+    let plain_system_plan = plan_group_plain_system_section(&system_section);
     let prompt = match compose_group_plain_wire_prompt(
       &plain_system_plan,
       &user_section,
@@ -1702,9 +1657,7 @@ impl SessionManager {
               .collect::<Vec<_>>()
               .join("\n")]
           };
-          let desktop_requested = group_user_text_requests_desktop_control(raw_user_content)
-            || stage_instruction.is_some_and(group_user_text_requests_desktop_control);
-          let plain_system_plan = plan_group_plain_system_section(&system_section, desktop_requested, false);
+          let plain_system_plan = plan_group_plain_system_section(&system_section);
           match compose_group_plain_wire_prompt(
             &plain_system_plan,
             &user_section,
@@ -2096,10 +2049,7 @@ impl SessionManager {
         )
       };
 
-      let desktop_requested = group_user_text_requests_desktop_control(raw_user_content)
-        || stage_instruction.is_some_and(group_user_text_requests_desktop_control)
-        || fallback_stage_instruction.is_some_and(group_user_text_requests_desktop_control);
-      let plain_system_plan = plan_group_plain_system_section(&system_section, desktop_requested, true);
+      let plain_system_plan = plan_group_plain_system_section(&system_section);
       let mut effective_prompt_text = match compose_group_plain_wire_prompt(
         &plain_system_plan,
         &user_section,
@@ -2138,7 +2088,7 @@ impl SessionManager {
               )
               .await
             {
-              let fb_plain_system_plan = plan_group_plain_system_section(&fb_system_section, desktop_requested, true);
+              let fb_plain_system_plan = plan_group_plain_system_section(&fb_system_section);
               match compose_group_plain_wire_prompt(
                 &fb_plain_system_plan,
                 &fb_user_section,
