@@ -2625,7 +2625,7 @@ impl SessionManager {
     } else {
       self.bump_group_stop_version(&group_id);
     }
-    let (snap, stopped_msg_ids, desktop_approval_ids, task_scoped) = {
+    let (snap, stopped_msg_ids, desktop_approval_ids, watcher_msg_ids, task_scoped) = {
       let mut locked = self.inner.lock().await;
       crate::protocol_muse::discard_group_standby(&group_id);
       if locked.active_group_id.as_ref() == Some(&group_id) {
@@ -2643,6 +2643,22 @@ impl SessionManager {
           .into_iter()
           .collect::<HashSet<_>>()
       });
+      let watcher_msg_ids = scoped_root
+        .as_deref()
+        .map(|root| {
+          let group = &locked.store.group_chats[g_idx];
+          group
+            .messages
+            .iter()
+            .filter(|message| {
+              message.role == "assistant"
+                && Self::group_message_task_root(group, message)
+                  .is_some_and(|task_root| task_root == root)
+            })
+            .map(|message| message.id.clone())
+            .collect::<HashSet<_>>()
+        })
+        .unwrap_or_default();
       let prev_messages = locked.store.group_chats[g_idx].messages.clone();
       let prev_cards = locked.store.group_chats[g_idx].task_cards.clone();
       let ts = now_ms();
@@ -2694,6 +2710,7 @@ impl SessionManager {
         Self::snapshot_from_locked(&locked),
         stopped_msg_ids,
         desktop_approval_ids,
+        watcher_msg_ids,
         scoped_root.is_some(),
       )
     };
@@ -2716,9 +2733,8 @@ impl SessionManager {
     #[cfg(not(desktop))]
     let _ = desktop_approval_ids;
     if task_scoped {
-      let scoped_ids: HashSet<String> = stopped_msg_ids.iter().cloned().collect();
-      self.cancel_group_cue_watchers_for_messages(&group_id, &scoped_ids);
-      self.cancel_group_dot_watchers_for_messages(&group_id, &scoped_ids);
+      self.cancel_group_cue_watchers_for_messages(&group_id, &watcher_msg_ids);
+      self.cancel_group_dot_watchers_for_messages(&group_id, &watcher_msg_ids);
     } else {
       self.cancel_group_cue_watchers_for_group(&group_id);
       self.cancel_group_dot_watchers_for_group(&group_id);
