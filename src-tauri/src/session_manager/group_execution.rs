@@ -2627,9 +2627,11 @@ impl SessionManager {
     }
     let (snap, stopped_msg_ids, desktop_approval_ids, watcher_msg_ids, task_scoped) = {
       let mut locked = self.inner.lock().await;
-      crate::protocol_muse::discard_group_standby(&group_id);
-      if locked.active_group_id.as_ref() == Some(&group_id) {
-        locked.group_route_warm_ms.clear();
+      if scoped_root.is_none() {
+        crate::protocol_muse::discard_group_standby(&group_id);
+        if locked.active_group_id.as_ref() == Some(&group_id) {
+          locked.group_route_warm_ms.clear();
+        }
       }
       let g_idx = locked
         .store

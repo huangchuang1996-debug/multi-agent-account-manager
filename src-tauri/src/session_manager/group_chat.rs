@@ -192,13 +192,49 @@ impl SessionManager {
       .map(|m| m.id.clone())
   }
 
+  fn resolve_task_chain_roots(
+    group: &GroupChatRecord,
+    message: &GroupChatMessage,
+  ) -> Vec<String> {
+    let mut roots: Vec<String> = Vec::new();
+    let mut current = message;
+    let mut seen_messages = HashSet::from([message.id.as_str()]);
+    for _ in 0..32 {
+      let Some(root_id) = Self::group_message_task_root(group, current) else {
+        break;
+      };
+      if roots.iter().any(|existing| existing == &root_id) {
+        break;
+      }
+      roots.push(root_id.clone());
+      let Some(root_message) = group
+        .messages
+        .iter()
+        .find(|m| m.id.as_str() == root_id.as_str() && m.role == "user")
+      else {
+        break;
+      };
+      let Some(next_id) = root_message.reply_to_id.as_deref() else {
+        break;
+      };
+      let Some(next) = group.messages.iter().find(|m| m.id == next_id) else {
+        break;
+      };
+      if !seen_messages.insert(next.id.as_str()) {
+        break;
+      }
+      current = next;
+    }
+    roots
+  }
+
   pub(super) fn resolve_quoted_task_root(
     group: &GroupChatRecord,
     user_message: &GroupChatMessage,
   ) -> Option<String> {
     let quoted_id = user_message.reply_to_id.as_deref()?;
     let quoted = group.messages.iter().find(|m| m.id == quoted_id)?;
-    Self::group_message_task_root(group, Self::resolve_quote_anchor(group, quoted))
+    Self::resolve_task_chain_roots(group, quoted).last().cloned()
   }
 
   pub(super) fn resolve_quoted_continuation_targets(
@@ -4639,7 +4675,12 @@ impl SessionManager {
     let has_explicit_quote = user_msg_opt
       .and_then(|um| um.reply_to_id.as_deref())
       .is_some_and(|rid| !rid.trim().is_empty());
-    let quoted_task_root = user_msg_opt.and_then(|um| Self::resolve_quoted_task_root(group, um));
+    let quoted_task_roots = user_msg_opt
+      .and_then(|um| um.reply_to_id.as_deref())
+      .and_then(|rid| group.messages.iter().find(|m| m.id == rid))
+      .map(|quoted| Self::resolve_task_chain_roots(group, quoted))
+      .unwrap_or_default();
+    let quoted_task_root = quoted_task_roots.last().cloned();
     let continuation_root = if continuing {
       quoted_task_root.clone().or_else(|| {
         if has_explicit_quote {
@@ -4657,6 +4698,11 @@ impl SessionManager {
     let mut eligible = HashSet::new();
     let mut scoped_roots: HashSet<String> = HashSet::new();
     scoped_roots.insert(user_msg_id.to_string());
+    if continuing {
+      for root_id in &quoted_task_roots {
+        scoped_roots.insert(root_id.clone());
+      }
+    }
     if let Some(root_id) = continuation_root.as_ref() {
       scoped_roots.insert(root_id.clone());
     }
