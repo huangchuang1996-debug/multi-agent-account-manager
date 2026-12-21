@@ -1896,6 +1896,73 @@ impl SessionManager {
     Ok((best.key.clone(), best.alias.clone()))
   }
 
+
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  fn member_device_hint_locked(locked: &InnerState, member_key: &AccountKey) -> (String, String) {
+    let base_key = base_account_key(member_key);
+    if let Some(entry) = locked.remote_seat_directory.iter().find(|entry| {
+      entry.account == *member_key || base_account_key(&entry.account) == base_key
+    }) {
+      return (entry.host_device_id.clone(), entry.host_device_name.clone());
+    }
+    if let Some(ext) = locked.store.external_agents.iter().find(|ext| {
+      let key = ext.account_key();
+      key == *member_key || base_account_key(&key) == base_key
+    }) {
+      return (
+        ext.host_device_id.clone().unwrap_or_default(),
+        ext.host_device_name.clone().unwrap_or_default(),
+      );
+    }
+    (String::new(), String::new())
+  }
+
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  pub(super) fn resolve_numbered_group_targets_locked(
+    locked: &InnerState,
+    member_numbers: &[String],
+    device: Option<&str>,
+    eligible_members: &[(AccountKey, String)],
+  ) -> Result<Vec<(AccountKey, String)>, String> {
+    let mut selected: Vec<(AccountKey, String)> = Vec::new();
+    for number in member_numbers {
+      let mut candidates: Vec<(AccountKey, String)> = eligible_members
+        .iter()
+        .filter(|(_, alias)| {
+          prism_dispatch::member_number(alias).as_deref() == Some(number.as_str())
+        })
+        .cloned()
+        .collect();
+      if candidates.len() > 1 {
+        if let Some(device) = device {
+          let narrowed: Vec<(AccountKey, String)> = candidates
+            .iter()
+            .filter(|(key, alias)| {
+              let (host_id, host_name) = Self::member_device_hint_locked(locked, key);
+              prism_dispatch::device_matches(device, alias, &host_id, &host_name)
+            })
+            .cloned()
+            .collect();
+          if narrowed.is_empty() {
+            return Err(format!("成员号 {number} 在设备 {device} 上当前不可用，请重新选择"));
+          }
+          candidates = narrowed;
+        }
+      }
+      if candidates.is_empty() {
+        return Err(format!("成员号 {number} 当前未登录或不可用，请重新选择"));
+      }
+      if candidates.len() > 1 {
+        return Err(format!("成员号 {number} 对应多个可用设备，请补充指定设备"));
+      }
+      let (key, alias) = candidates[0].clone();
+      if !selected.iter().any(|(existing, _)| existing == &key) {
+        selected.push((key, alias));
+      }
+    }
+    Ok(selected)
+  }
+
   #[cfg_attr(not(desktop), allow(dead_code))]
   pub(super) fn resolve_group_dispatch_targets_locked(
     locked: &mut InnerState,
@@ -1909,11 +1976,43 @@ impl SessionManager {
     let roles = locked.store.group_chats.iter().find(|g| g.id == group_id)
       .map(|g| g.member_roles.as_slice()).unwrap_or_default();
     let (mention_all, mentioned_keys) = Self::group_mentions(trimmed_content, eligible_members, roles)?;
+    let targeting = prism_dispatch::parse_group_targeting(trimmed_content);
     if mention_all {
       return Ok(
         eligible_members
           .iter()
           .map(|(k, a)| (k.clone(), a.clone(), None))
+          .collect(),
+      );
+    }
+    if targeting.all_members {
+      let mut numbered: Vec<(AccountKey, String)> = eligible_members
+        .iter()
+        .filter(|(_, alias)| prism_dispatch::member_number(alias).is_some())
+        .cloned()
+        .collect();
+      numbered.sort_by_key(|(_, alias)| prism_dispatch::member_number(alias).unwrap_or_default());
+      let mut seen_numbers: Vec<String> = Vec::new();
+      numbered.retain(|(_, alias)| {
+        let Some(number) = prism_dispatch::member_number(alias) else {
+          return false;
+        };
+        if seen_numbers.contains(&number) {
+          false
+        } else {
+          seen_numbers.push(number);
+          true
+        }
+      });
+      let pool = if numbered.is_empty() {
+        eligible_members.to_vec()
+      } else {
+        numbered
+      };
+      return Ok(
+        pool
+          .into_iter()
+          .map(|(k, a)| (k, a, None))
           .collect(),
       );
     }
@@ -1925,19 +2024,27 @@ impl SessionManager {
       .collect();
 
     let has_inline_mentions = !mentioned_keys.is_empty();
-    let explicit_targets: Vec<(AccountKey, String)> = if has_inline_mentions {
-      mentioned_keys
-        .into_iter()
-        .filter_map(|mk| {
-          eligible_members
-            .iter()
-            .find(|(ek, _)| ek == &mk)
-            .cloned()
-        })
-        .collect()
-    } else if !requested_keys.is_empty() {
+    let has_numbered_targets = !targeting.member_numbers.is_empty();
+    let mut explicit_targets: Vec<(AccountKey, String)> = Vec::new();
+    if has_numbered_targets {
+      explicit_targets = Self::resolve_numbered_group_targets_locked(
+        locked,
+        &targeting.member_numbers,
+        targeting.device.as_deref(),
+        eligible_members,
+      )?;
+    }
+    if has_inline_mentions {
+      for mk in mentioned_keys {
+        if let Some(found) = eligible_members.iter().find(|(ek, _)| ek == &mk).cloned() {
+          if !explicit_targets.iter().any(|(existing, _)| existing == &found.0) {
+            explicit_targets.push(found);
+          }
+        }
+      }
+    } else if explicit_targets.is_empty() && !requested_keys.is_empty() {
       let mut seen = Vec::new();
-      requested_keys
+      explicit_targets = requested_keys
         .iter()
         .filter_map(|rk| {
           if seen.contains(&rk) {
@@ -1947,12 +2054,10 @@ impl SessionManager {
           seen.push(rk);
           Some(found)
         })
-        .collect()
-    } else {
-      Vec::new()
-    };
+        .collect();
+    }
 
-    if has_inline_mentions && explicit_targets.is_empty() {
+    if (has_inline_mentions || has_numbered_targets) && explicit_targets.is_empty() {
       return Err("指定的 @成员当前未登录或不可用，请重新选择".to_string());
     }
 
@@ -2251,7 +2356,8 @@ impl SessionManager {
         let has_explicit_targets = target_members.as_ref().is_some_and(|v| !v.is_empty())
           || auto_channels.as_ref().is_some_and(|v| !v.is_empty())
           || mention_all
-          || !mentioned.is_empty();
+          || !mentioned.is_empty()
+          || prism_dispatch::parse_group_targeting(&trimmed).explicit_members();
         let effective_target_members = if let Some(ref tpl) = active_template {
           let step0_member = tpl
             .steps

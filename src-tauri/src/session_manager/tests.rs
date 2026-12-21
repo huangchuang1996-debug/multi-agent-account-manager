@@ -1133,6 +1133,277 @@
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
 
+
+  #[tokio::test]
+  async fn cloud_targeting_routes_member_once_and_everyone_to_nine_seats() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-cloud-targeting-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+
+    let keys: Vec<AccountKey> = (1..=9)
+      .map(|seat| AccountKey {
+        provider_id: ProviderId::muse(),
+        uuid: format!("00000000-0000-4000-8000-0000000007{seat:02}"),
+      })
+      .collect();
+    let dot = AccountKey {
+      provider_id: ProviderId::hark(),
+      uuid: "00000000-0000-4000-8000-000000000800".to_string(),
+    };
+    let mut accounts = Vec::new();
+    for (idx, key) in keys.iter().enumerate() {
+      let seat = idx + 1;
+      let mut account = make_test_account(
+        ProviderId::muse(),
+        &key.uuid,
+        &format!("{seat:02} · 席位"),
+      );
+      account.auth_state = AuthState::Authenticated;
+      accounts.push(account);
+    }
+    let mut dot_account = make_test_account(ProviderId::hark(), &dot.uuid, "Dot");
+    dot_account.auth_state = AuthState::Authenticated;
+    accounts.push(dot_account);
+
+    let mut locked = mgr.inner.lock().await;
+    locked.store.accounts = accounts;
+    let mut members = keys.clone();
+    members.push(dot.clone());
+    locked.store.group_chats.push(GroupChatRecord {
+      id: "g-cloud-targeting".to_string(),
+      name: "云目标测试群".to_string(),
+      members,
+      created_at_ms: 1,
+      messages: Vec::new(),
+      shared_context: String::new(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 2,
+      commander: None,
+      thread_bindings: Vec::new(),
+      cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 3,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: Default::default(),
+    });
+    let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
+    assert_eq!(eligible.len(), 10);
+
+    let single = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-targeting",
+      "02 查云 04",
+      &eligible,
+      None,
+      None,
+      10_000,
+    )
+    .unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(&single[0].0, &keys[1]);
+
+    let everyone = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-targeting",
+      "大家查云 02",
+      &eligible,
+      None,
+      None,
+      10_100,
+    )
+    .unwrap();
+    assert_eq!(everyone.len(), 9);
+    for key in &keys {
+      assert!(everyone.iter().any(|(target, _, _)| target == key));
+    }
+    assert!(!everyone.iter().any(|(target, _, _)| target == &dot));
+
+    let multi = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-targeting",
+      "02、03 查云 04",
+      &eligible,
+      None,
+      None,
+      10_200,
+    )
+    .unwrap();
+    assert_eq!(multi.len(), 2);
+    assert_eq!(&multi[0].0, &keys[1]);
+    assert_eq!(&multi[1].0, &keys[2]);
+
+    let next_round = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-targeting",
+      "查云 04",
+      &eligible,
+      None,
+      None,
+      10_300,
+    )
+    .unwrap();
+    assert_eq!(next_round.len(), eligible.len());
+    assert_ne!(next_round.len(), multi.len());
+
+    let plain_chat = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-targeting",
+      "02 今天谁值班",
+      &eligible,
+      None,
+      None,
+      10_400,
+    )
+    .unwrap();
+    assert_eq!(plain_chat.len(), 1);
+    assert_eq!(&plain_chat[0].0, &keys[1]);
+
+    let unaddressed_chat = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-targeting",
+      "今天谁值班",
+      &eligible,
+      None,
+      None,
+      10_500,
+    )
+    .unwrap();
+    assert_eq!(unaddressed_chat.len(), eligible.len());
+
+    drop(locked);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[tokio::test]
+  async fn cloud_targeting_uses_device_endpoint_without_confusing_target_cloud() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-cloud-device-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+
+    let mac02 = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000901".to_string(),
+    };
+    let win02 = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000902".to_string(),
+    };
+    let cloud04 = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000904".to_string(),
+    };
+    let mut mac_account = make_test_account(ProviderId::muse(), &mac02.uuid, "02 · 门店经营主责");
+    mac_account.auth_state = AuthState::Authenticated;
+    let mut win_account = make_test_account(ProviderId::muse(), &win02.uuid, "02 · 门店经营主责");
+    win_account.auth_state = AuthState::Authenticated;
+    let mut cloud_account = make_test_account(ProviderId::muse(), &cloud04.uuid, "04 · 小红书社媒执行");
+    cloud_account.auth_state = AuthState::Authenticated;
+
+    let mut locked = mgr.inner.lock().await;
+    locked.store.accounts = vec![mac_account, win_account, cloud_account];
+    locked.remote_seat_directory = vec![
+      crate::team_sync::SeatDirectoryEntry {
+        account: mac02.clone(),
+        alias: "02 · 门店经营主责".to_string(),
+        available: true,
+        positions: Vec::new(),
+        member_names: Vec::new(),
+        host_device_id: "mac-dev-0001".to_string(),
+        host_device_name: "Mac 主机".to_string(),
+        updated_at_ms: 1,
+      },
+      crate::team_sync::SeatDirectoryEntry {
+        account: win02.clone(),
+        alias: "02 · 门店经营主责".to_string(),
+        available: true,
+        positions: Vec::new(),
+        member_names: Vec::new(),
+        host_device_id: "win-dev-0001".to_string(),
+        host_device_name: "Windows 主机".to_string(),
+        updated_at_ms: 1,
+      },
+    ];
+    locked.store.group_chats.push(GroupChatRecord {
+      id: "g-cloud-device".to_string(),
+      name: "云设备测试群".to_string(),
+      members: vec![mac02.clone(), win02.clone(), cloud04.clone()],
+      created_at_ms: 1,
+      messages: Vec::new(),
+      shared_context: String::new(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 2,
+      commander: None,
+      thread_bindings: Vec::new(),
+      cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 3,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: Default::default(),
+    });
+    let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
+    assert_eq!(eligible.len(), 3);
+
+    let mac = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-device",
+      "02 用 Mac 查云 04",
+      &eligible,
+      None,
+      None,
+      11_000,
+    )
+    .unwrap();
+    assert_eq!(mac.len(), 1);
+    assert_eq!(&mac[0].0, &mac02);
+
+    let win = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-device",
+      "02 用 Windows 查云 04",
+      &eligible,
+      None,
+      None,
+      11_100,
+    )
+    .unwrap();
+    assert_eq!(win.len(), 1);
+    assert_eq!(&win[0].0, &win02);
+    assert!(win.iter().all(|(target, _, _)| target != &cloud04));
+
+    let ambiguous = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-device",
+      "02 查云 04",
+      &eligible,
+      None,
+      None,
+      11_200,
+    )
+    .unwrap_err();
+    assert!(ambiguous.contains("多个可用设备"));
+
+    let cloud_is_not_member = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-device",
+      "03 查云 04",
+      &eligible,
+      None,
+      None,
+      11_300,
+    )
+    .unwrap_err();
+    assert!(cloud_is_not_member.contains("成员号 03"));
+
+    drop(locked);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
   #[test]
   fn clean_reply_text_and_hark_prompt_adaptation() {
     assert_eq!(
