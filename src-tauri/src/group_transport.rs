@@ -1213,11 +1213,37 @@ enum CliStreamEvent {
 }
 
 #[cfg(desktop)]
-pub async fn execute_local_cli_turn<F>(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalCliTurnOutcome {
+  pub text: String,
+  pub exit_code: Option<i32>,
+  pub stderr: String,
+}
+
+#[cfg(desktop)]
+impl LocalCliTurnOutcome {
+  pub fn terminal_error(&self) -> Option<String> {
+    match self.exit_code {
+      Some(0) => None,
+      Some(code) => {
+        let detail: String = self.stderr.trim().chars().take(240).collect();
+        Some(if detail.is_empty() {
+          format!("本地 CLI 退出码 {code}")
+        } else {
+          format!("CLI 错误({code}): {detail}")
+        })
+      }
+      None => Some("本地 CLI 退出状态不明，未计完成".to_string()),
+    }
+  }
+}
+
+#[cfg(desktop)]
+pub async fn execute_local_cli_turn_with_terminal<F>(
   agent: &ExternalAgentRecord,
   full_prompt: &str,
   mut on_progress: F,
-) -> Result<String, String>
+) -> Result<LocalCliTurnOutcome, String>
 where
   F: FnMut(String),
 {
@@ -1401,27 +1427,42 @@ where
   let final_out = stdout_acc.trim().to_string();
   match exit_result {
     Some(Err(timeout_err)) => Err(timeout_err),
-    Some(Ok(Some(code))) if code != 0 && final_out.is_empty() => {
-      let err_detail: String = stderr_acc.trim().chars().take(240).collect();
-      if err_detail.is_empty() {
-        Err(format!("本地 CLI 退出码 {code}，未返回内容"))
-      } else {
-        Err(format!("CLI 错误({code}): {err_detail}"))
-      }
-    }
-    _ => {
-      if final_out.is_empty() {
-        let err_detail: String = stderr_acc.trim().chars().take(240).collect();
-        if err_detail.is_empty() {
-          Err("本地 CLI 未输出有效内容".to_string())
-        } else {
-          Err(err_detail)
-        }
-      } else {
-        Ok(final_out)
-      }
-    }
+    Some(Ok(exit_code)) => Ok(LocalCliTurnOutcome {
+      text: final_out,
+      exit_code,
+      stderr: stderr_acc.trim().to_string(),
+    }),
+    None => Ok(LocalCliTurnOutcome {
+      text: final_out,
+      exit_code: None,
+      stderr: stderr_acc.trim().to_string(),
+    }),
   }
+}
+
+
+#[cfg(desktop)]
+pub async fn execute_local_cli_turn<F>(
+  agent: &ExternalAgentRecord,
+  full_prompt: &str,
+  on_progress: F,
+) -> Result<String, String>
+where
+  F: FnMut(String),
+{
+  let outcome = execute_local_cli_turn_with_terminal(agent, full_prompt, on_progress).await?;
+  if let Some(error) = outcome.terminal_error() {
+    return Err(error);
+  }
+  if outcome.text.trim().is_empty() {
+    let detail: String = outcome.stderr.trim().chars().take(240).collect();
+    return Err(if detail.is_empty() {
+      "本地 CLI 未输出有效内容".to_string()
+    } else {
+      detail
+    });
+  }
+  Ok(outcome.text)
 }
 
 #[cfg(test)]
@@ -1533,6 +1574,43 @@ mod tests {
     .expect("cli agent should succeed");
     assert_eq!(cli_ok.command, "claude");
     assert_eq!(cli_ok.account_key().provider_id.as_str(), "cli");
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn local_cli_exit_zero_is_the_only_successful_terminal() {
+    let outcome = super::LocalCliTurnOutcome {
+      text: "完成".to_string(),
+      exit_code: Some(0),
+      stderr: String::new(),
+    };
+    assert_eq!(outcome.terminal_error(), None);
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn local_cli_ack_then_exit_255_is_delivery_not_success() {
+    let outcome = super::LocalCliTurnOutcome {
+      text: "收到".to_string(),
+      exit_code: Some(255),
+      stderr: "fatal".to_string(),
+    };
+    assert_eq!(outcome.text, "收到");
+    assert_eq!(outcome.terminal_error().as_deref(), Some("CLI 错误(255): fatal"));
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn local_cli_unknown_exit_state_is_never_success() {
+    let outcome = super::LocalCliTurnOutcome {
+      text: "收到".to_string(),
+      exit_code: None,
+      stderr: String::new(),
+    };
+    assert_eq!(
+      outcome.terminal_error().as_deref(),
+      Some("本地 CLI 退出状态不明，未计完成")
+    );
   }
 
   #[cfg(desktop)]

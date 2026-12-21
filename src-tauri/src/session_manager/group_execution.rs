@@ -1,5 +1,43 @@
 use super::*;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ExternalTurnCompletion {
+  Complete(String),
+  Failed {
+    error: String,
+    delivered_text: Option<String>,
+  },
+}
+
+#[cfg(desktop)]
+pub(super) fn classify_local_cli_turn(
+  outcome: group_transport::LocalCliTurnOutcome,
+) -> ExternalTurnCompletion {
+  if let Some(error) = outcome.terminal_error() {
+    let delivered_text = if outcome.text.trim().is_empty() {
+      None
+    } else {
+      Some(outcome.text)
+    };
+    return ExternalTurnCompletion::Failed {
+      error,
+      delivered_text,
+    };
+  }
+  if outcome.text.trim().is_empty() {
+    let detail: String = outcome.stderr.trim().chars().take(240).collect();
+    return ExternalTurnCompletion::Failed {
+      error: if detail.is_empty() {
+        "本地 CLI 未输出有效内容".to_string()
+      } else {
+        detail
+      },
+      delivered_text: None,
+    };
+  }
+  ExternalTurnCompletion::Complete(outcome.text)
+}
+
 impl SessionManager {
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn try_protocol_member_turn(
@@ -1220,7 +1258,9 @@ impl SessionManager {
             if followup_res.is_some() {
               return followup_res;
             }
+            return None;
           }
+          return None;
         }
       }
       if !member_key.provider_id.is_external() {
@@ -1273,7 +1313,9 @@ impl SessionManager {
             if followup_res.is_some() {
               return followup_res;
             }
+            return None;
           }
+          return None;
         }
       }
     }
@@ -1473,7 +1515,7 @@ impl SessionManager {
                 target_name: String::new(),
               },
             );
-            loop_res
+            loop_res.map(ExternalTurnCompletion::Complete)
           } else {
             group_transport::execute_openai_api_turn_with_attachments(
               agent,
@@ -1485,6 +1527,7 @@ impl SessionManager {
               },
             )
             .await
+            .map(ExternalTurnCompletion::Complete)
           }
         }
         #[cfg(not(desktop))]
@@ -1500,6 +1543,7 @@ impl SessionManager {
             },
           )
           .await
+          .map(ExternalTurnCompletion::Complete)
         }
       }
       ExternalAgentKind::LocalCli => {
@@ -1522,10 +1566,11 @@ impl SessionManager {
               .join("\n");
             format!("{full_prompt}\n\n{file_notes}")
           };
-          group_transport::execute_local_cli_turn(agent, &cli_prompt, |partial| {
+          group_transport::execute_local_cli_turn_with_terminal(agent, &cli_prompt, |partial| {
             let _ = prog_tx.send(partial);
           })
           .await
+          .map(classify_local_cli_turn)
         }
         #[cfg(not(desktop))]
         {
@@ -1539,7 +1584,7 @@ impl SessionManager {
     let _ = fwd_handle.await;
 
     match result {
-      Ok(final_text) => {
+      Ok(ExternalTurnCompletion::Complete(final_text)) => {
         let dummy_pid = ProviderId::parse("api").unwrap_or_else(ProviderId::muse);
         let (clean_text, ext_media) = self
           .process_reply_text_and_media(final_text, Vec::new(), &dummy_pid, None, "")
@@ -1565,6 +1610,37 @@ impl SessionManager {
         } else {
           None
         }
+      }
+      Ok(ExternalTurnCompletion::Failed {
+        error,
+        delivered_text,
+      }) => {
+        let delivered_clean = if let Some(text) = delivered_text {
+          let dummy_pid = ProviderId::parse("api").unwrap_or_else(ProviderId::muse);
+          let (clean_text, ext_media) = self
+            .process_reply_text_and_media(text, Vec::new(), &dummy_pid, None, "")
+            .await;
+          if !ext_media.is_empty() {
+            self
+              .update_group_message_media(app, group_id, msg_id, ext_media)
+              .await;
+          }
+          Some(clean_text)
+        } else {
+          None
+        };
+        self
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Error,
+            delivered_clean,
+            Some(Some(error)),
+            true,
+          )
+          .await;
+        None
       }
       Err(err_msg) => {
         self
@@ -3849,5 +3925,42 @@ impl SessionManager {
       pending_plan =
         crate::group_orchestrator::parse_commander_plan(&synth_reply, &workers, &actual_cmd_key);
     }
+  }
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+  use super::{classify_local_cli_turn, ExternalTurnCompletion};
+
+  #[test]
+  fn g7p_ack_then_exit_255_preserves_delivery_but_fails_completion() {
+    let outcome = crate::group_transport::LocalCliTurnOutcome {
+      text: "收到".to_string(),
+      exit_code: Some(255),
+      stderr: String::new(),
+    };
+    match classify_local_cli_turn(outcome) {
+      ExternalTurnCompletion::Failed {
+        error,
+        delivered_text,
+      } => {
+        assert_eq!(delivered_text.as_deref(), Some("收到"));
+        assert_eq!(error, "本地 CLI 退出码 255");
+      }
+      ExternalTurnCompletion::Complete(_) => panic!("exit 255 must not complete"),
+    }
+  }
+
+  #[test]
+  fn local_cli_exit_zero_with_text_completes() {
+    let outcome = crate::group_transport::LocalCliTurnOutcome {
+      text: "完成".to_string(),
+      exit_code: Some(0),
+      stderr: String::new(),
+    };
+    assert_eq!(
+      classify_local_cli_turn(outcome),
+      ExternalTurnCompletion::Complete("完成".to_string())
+    );
   }
 }

@@ -1,6 +1,13 @@
 use super::team_accounts::audit_team_write_locked;
 use super::*;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GroupReplyChainOutcome {
+  Pending,
+  Failed(String),
+  Complete(String),
+}
+
 /// R3-10: truncate shared_context to `limit` chars without eating
 /// the system region. The auto-team protocol block, paused/temp/
 /// template marks and done marks live in the same string as user
@@ -2782,17 +2789,31 @@ impl SessionManager {
     Ok(())
   }
 
-  fn completed_group_reply_text(group: &GroupChatRecord, message: &GroupChatMessage) -> Option<String> {
+  pub(super) fn group_reply_chain_outcome(
+    group: &GroupChatRecord,
+    message: &GroupChatMessage,
+  ) -> GroupReplyChainOutcome {
     let mut replies = vec![message];
     let mut seen = HashSet::from([message.id.as_str()]);
     let mut next = 0;
+    let mut failure: Option<String> = None;
     while let Some(reply) = replies.get(next).copied() {
-      if matches!(
-        reply.status,
-        GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
-          | GroupReplyStatus::WaitingApproval
-      ) {
-        return None;
+      match reply.status {
+        GroupReplyStatus::Queued
+        | GroupReplyStatus::Sending
+        | GroupReplyStatus::Streaming
+        | GroupReplyStatus::WaitingApproval => return GroupReplyChainOutcome::Pending,
+        GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth if failure.is_none() => {
+          failure = Some(reply.error.clone().unwrap_or_else(|| {
+            (if reply.status == GroupReplyStatus::NeedsAuth {
+              "成员授权未完成"
+            } else {
+              "成员执行失败"
+            })
+            .to_string()
+          }));
+        }
+        _ => {}
       }
       replies.extend(group.messages.iter().filter(|followup| {
         followup.role == "assistant"
@@ -2801,11 +2822,21 @@ impl SessionManager {
       }));
       next += 1;
     }
-    Some(replies.into_iter()
+    if let Some(error) = failure {
+      return GroupReplyChainOutcome::Failed(error);
+    }
+    GroupReplyChainOutcome::Complete(replies.into_iter()
       .filter(|reply| reply.status == GroupReplyStatus::Done && !reply.content.trim().is_empty())
       .map(|reply| reply.content.as_str())
       .collect::<Vec<_>>()
       .join("\n\n"))
+  }
+
+  fn completed_group_reply_text(group: &GroupChatRecord, message: &GroupChatMessage) -> Option<String> {
+    match Self::group_reply_chain_outcome(group, message) {
+      GroupReplyChainOutcome::Complete(text) => Some(text),
+      GroupReplyChainOutcome::Pending | GroupReplyChainOutcome::Failed(_) => None,
+    }
   }
 
   pub(super) fn commander_worker_results(
@@ -2821,12 +2852,12 @@ impl SessionManager {
       }) else {
         continue;
       };
-      let text = Self::completed_group_reply_text(group, message)
-        .ok_or_else(|| "本轮仍有成员在执行或待确认，请处理后再汇总".to_string())?;
-      let result = if message.status == GroupReplyStatus::Done {
-        Ok(text)
-      } else {
-        Err(message.error.clone().unwrap_or_else(|| "成员尚未完成".to_string()))
+      let result = match Self::group_reply_chain_outcome(group, message) {
+        GroupReplyChainOutcome::Pending => {
+          return Err("本轮仍有成员在执行或待确认，请处理后再汇总".to_string());
+        }
+        GroupReplyChainOutcome::Failed(error) => Err(error),
+        GroupReplyChainOutcome::Complete(text) => Ok(text),
       };
       let (slot, label) = task.worker_label.clone().unwrap_or_else(|| {
         (crate::group_orchestrator::slot_label(results.len()), message.sender_name.clone())
@@ -2857,6 +2888,13 @@ impl SessionManager {
       let (task, member) = message.task.as_deref().zip(message.sender.as_ref())
         .filter(|(task, _)| task.has_dispatch && message.status == GroupReplyStatus::Done)
         .ok_or_else(|| "该回复没有待执行的派单".to_string())?;
+      let chain_text = match Self::group_reply_chain_outcome(group, message) {
+        GroupReplyChainOutcome::Complete(text) => text,
+        GroupReplyChainOutcome::Pending => {
+          return Err("该回复仍有后续执行中，请等待终态后再继续指挥".to_string());
+        }
+        GroupReplyChainOutcome::Failed(error) => return Err(error),
+      };
       let next_round = message.hop_depth + 1;
       let mut next_round_tasks = group.messages.iter().filter(|other| other.hop_depth == next_round)
         .filter_map(|other| other.task.as_deref())
@@ -2867,7 +2905,7 @@ impl SessionManager {
       if next_round_tasks.any(|task| task.kind == GroupTaskKind::CommanderWorker) {
         Self::commander_worker_results(group, &task.user_msg_id, next_round)?;
       }
-      (task.clone(), member.clone(), message.content.clone(), message.hop_depth, Self::snapshot_from_locked(&locked))
+      (task.clone(), member.clone(), chain_text, message.hop_depth, Self::snapshot_from_locked(&locked))
     };
     let manager = Arc::clone(self);
     let app = app.clone();
@@ -2902,6 +2940,7 @@ impl SessionManager {
         remaining_jobs: Vec<(usize, AccountKey, String, Option<String>, Option<ProviderId>)>,
       },
       Commander,
+      Hold,
     }
     let action = {
       let locked = self.inner.lock().await;
@@ -2920,12 +2959,18 @@ impl SessionManager {
           }
           let task = message.task.as_ref()?;
           if task.kind == GroupTaskKind::A2aRelay {
+            let text = match Self::group_reply_chain_outcome(group, message) {
+              GroupReplyChainOutcome::Complete(text) => text,
+              GroupReplyChainOutcome::Pending | GroupReplyChainOutcome::Failed(_) => {
+                return Some(ResumeWorkflow::Hold);
+              }
+            };
             return Some(ResumeWorkflow::A2a {
               member: message.sender.clone()?,
               user_msg_id: task.user_msg_id.clone(),
               prompt: task.prompt.clone(),
               hop_depth: message.hop_depth,
-              text: message.content.clone(),
+              text,
             });
           }
           if task.kind == GroupTaskKind::Reply
@@ -2952,9 +2997,15 @@ impl SessionManager {
                 let Some(ref mk) = m.sender else {
                   continue;
                 };
+                let text = match Self::group_reply_chain_outcome(group, m) {
+                  GroupReplyChainOutcome::Complete(text) => text,
+                  GroupReplyChainOutcome::Pending | GroupReplyChainOutcome::Failed(_) => {
+                    return Some(ResumeWorkflow::Hold);
+                  }
+                };
                 let alias = Self::resolve_member_alias_locked(&locked, mk)
                   .unwrap_or_else(|| mk.uuid.chars().take(6).collect());
-                completed.push((alias, m.content.clone()));
+                completed.push((alias, text));
               } else if m.status == GroupReplyStatus::Queued {
                 let Some(ref mk) = m.sender else {
                   continue;
@@ -3014,6 +3065,7 @@ impl SessionManager {
           remaining_jobs,
         ));
       }
+      Some(ResumeWorkflow::Hold) => {}
       _ => {
         let _ = self.continue_group_commander(app, group_id, msg_id).await;
       }
@@ -4976,5 +5028,118 @@ impl SessionManager {
       format!("{system_section}\n\n{user_section}")
     };
     Some((system_section, user_section, full_prompt, fingerprint, context_ids))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn assistant_msg(
+    id: &str,
+    status: GroupReplyStatus,
+    content: &str,
+    reply_to_id: Option<&str>,
+  ) -> GroupChatMessage {
+    GroupChatMessage {
+      id: id.to_string(),
+      role: "assistant".to_string(),
+      sender: None,
+      sender_name: "G7P".to_string(),
+      content: content.to_string(),
+      created_at_ms: 1,
+      status,
+      targets: Vec::new(),
+      error: None,
+      stage_label: None,
+      hop_depth: 0,
+      auto_routed_channel: None,
+      media: Vec::new(),
+      pending_approval: None,
+      remote_id: None,
+      note_actions: Vec::new(),
+      reply_to_id: reply_to_id.map(str::to_string),
+      task: None,
+    }
+  }
+
+  fn group_with(messages: Vec<GroupChatMessage>) -> GroupChatRecord {
+    GroupChatRecord {
+      id: "g".to_string(),
+      name: "completion-test".to_string(),
+      members: Vec::new(),
+      created_at_ms: 1,
+      messages,
+      shared_context: String::new(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 1,
+      commander: None,
+      thread_bindings: Vec::new(),
+      cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 1,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: Default::default(),
+    }
+  }
+
+  fn commander_root() -> GroupChatMessage {
+    let mut root = assistant_msg("root", GroupReplyStatus::Done, "收到", None);
+    root.task = Some(Box::new(GroupReplyTask::new(
+      "u",
+      "run G7P",
+      GroupTaskKind::CommanderWorker,
+    )));
+    root
+  }
+
+  #[test]
+  fn g7p_ack_then_exit_failure_is_not_consumed_as_complete_text() {
+    let mut failed = assistant_msg("follow", GroupReplyStatus::Error, "", Some("root"));
+    failed.error = Some("本地 CLI 退出码 255".to_string());
+    let group = group_with(vec![commander_root(), failed]);
+    let root = group.messages.iter().find(|m| m.id == "root").unwrap();
+    assert_eq!(
+      SessionManager::group_reply_chain_outcome(&group, root),
+      GroupReplyChainOutcome::Failed("本地 CLI 退出码 255".to_string())
+    );
+    assert_eq!(SessionManager::completed_group_reply_text(&group, root), None);
+    let results = SessionManager::commander_worker_results(&group, "u", 0).unwrap();
+    assert_eq!(results.len(), 1);
+    match &results[0].2 {
+      Err(error) => assert_eq!(error.as_str(), "本地 CLI 退出码 255"),
+      Ok(_) => panic!("exit-255 chain must remain an error result"),
+    }
+  }
+
+  #[test]
+  fn complete_chain_aggregates_done_texts_for_commander() {
+    let follow = assistant_msg("follow", GroupReplyStatus::Done, "终稿", Some("root"));
+    let group = group_with(vec![commander_root(), follow]);
+    let root = group.messages.iter().find(|m| m.id == "root").unwrap();
+    assert_eq!(
+      SessionManager::group_reply_chain_outcome(&group, root),
+      GroupReplyChainOutcome::Complete("收到\n\n终稿".to_string())
+    );
+    let results = SessionManager::commander_worker_results(&group, "u", 0).unwrap();
+    match &results[0].2 {
+      Ok(text) => assert_eq!(text.as_str(), "收到\n\n终稿"),
+      Err(_) => panic!("complete chain must remain a success result"),
+    }
+  }
+
+  #[test]
+  fn active_followup_keeps_chain_pending_instead_of_consuming_ack() {
+    let follow = assistant_msg("follow", GroupReplyStatus::Streaming, "处理中", Some("root"));
+    let group = group_with(vec![commander_root(), follow]);
+    let root = group.messages.iter().find(|m| m.id == "root").unwrap();
+    assert_eq!(
+      SessionManager::group_reply_chain_outcome(&group, root),
+      GroupReplyChainOutcome::Pending
+    );
+    assert!(SessionManager::commander_worker_results(&group, "u", 0).is_err());
   }
 }
