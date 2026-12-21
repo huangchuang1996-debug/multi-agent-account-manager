@@ -425,6 +425,33 @@ test("同一 approvalId 的跨上下文动作回执也回填原卡", () => {
   assert.equal(items[0].actionable, false);
 });
 
+test("反例：不同审批请求不得过度合并，纯生命周期事件不凭空出卡", () => {
+  const {approvalInboxItems, approvalInboxTodoCount, approvalInboxTodoRows} = api();
+  const first = approvalEvent({
+    id: "ev-distinct-a",
+    approvalId: "appr-distinct-a",
+    actionKey: "key-distinct-a",
+  });
+  const second = approvalEvent({
+    id: "ev-distinct-b",
+    approvalId: "appr-distinct-b",
+    actionKey: "key-distinct-b",
+    atMs: NOW - 500,
+  });
+  const lifecycleOnly = approvalEvent({
+    id: "ev-lifecycle-only",
+    kind: "grant_revoked",
+    approvalId: "",
+    actionKey: "",
+    atMs: NOW,
+  });
+  const s = snapshot({events: [first, second, lifecycleOnly]});
+  const items = approvalInboxItems(s, NOW);
+  assert.equal(items.length, 2, "不同 approvalId/actionKey 的业务审批不得被归约误合并");
+  assert.equal(approvalInboxTodoCount(s, NOW), 2);
+  assert.equal(rowCount(approvalInboxTodoRows(s, NOW)), 2);
+});
+
 test("反例：例行创建授权和自动单次放行本身不制造统一待办", () => {
   const {approvalInboxItems, approvalInboxTodoCount, approvalInboxTodoRows} = api();
   const s = snapshot({events: [
