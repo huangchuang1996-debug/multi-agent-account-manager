@@ -3705,3 +3705,152 @@
     a.provider_id = ProviderId::cue();
     assert!(!SessionManager::pending_candidate(&a));
   }
+
+
+  #[cfg(desktop)]
+  #[tokio::test]
+  async fn prism1221_a00_member_vm_and_pure_chat_do_not_embed_desktop_protocol() {
+    let u_vm_a = "00000000-0000-4000-8000-00000000a001";
+    let u_vm_b = "00000000-0000-4000-8000-00000000a002";
+    let cases = [
+      (
+        "@VM-A @VM-B 各自 VM 查云 02",
+        "各自 VM 查云 02",
+        "a00-u-vm-02",
+        "a00-r-vm-02",
+      ),
+      (
+        "今天谁值班？",
+        "今天谁值班？",
+        "a00-u-chat",
+        "a00-r-chat",
+      ),
+    ];
+
+    for (raw_input, cleaned_input, user_msg_id, reply_msg_id) in cases {
+      let temp_dir = std::env::temp_dir().join(format!(
+        "maam-a00-prompt-test-{}-{}",
+        reply_msg_id,
+        Uuid::new_v4()
+      ));
+      std::fs::create_dir_all(&temp_dir).unwrap();
+      let store_path = temp_dir.join("accounts.json");
+
+      let mut vm_a = make_test_account(ProviderId::muse(), u_vm_a, "VM-A");
+      vm_a.auth_state = AuthState::Authenticated;
+      let mut vm_b = make_test_account(ProviderId::muse(), u_vm_b, "VM-B");
+      vm_b.auth_state = AuthState::Authenticated;
+      let k_a = AccountKey {
+        provider_id: ProviderId::muse(),
+        uuid: u_vm_a.to_string(),
+      };
+      let k_b = AccountKey {
+        provider_id: ProviderId::muse(),
+        uuid: u_vm_b.to_string(),
+      };
+      let group_id = format!("grp-a00-{reply_msg_id}");
+      let user_message = GroupChatMessage {
+        id: user_msg_id.to_string(),
+        role: "user".to_string(),
+        sender: None,
+        sender_name: "我".to_string(),
+        content: raw_input.to_string(),
+        created_at_ms: 100,
+        status: GroupReplyStatus::Done,
+        targets: vec![k_a.clone(), k_b.clone()],
+        error: None,
+        stage_label: None,
+        hop_depth: 0,
+        auto_routed_channel: None,
+        media: Vec::new(),
+        pending_approval: None,
+        remote_id: None,
+        note_actions: Vec::new(),
+        reply_to_id: None,
+        task: None,
+      };
+      let queued_reply = GroupChatMessage {
+        id: reply_msg_id.to_string(),
+        role: "assistant".to_string(),
+        sender: Some(k_a.clone()),
+        sender_name: "VM-A".to_string(),
+        content: String::new(),
+        created_at_ms: 101,
+        status: GroupReplyStatus::Queued,
+        targets: Vec::new(),
+        error: None,
+        stage_label: None,
+        hop_depth: 0,
+        auto_routed_channel: None,
+        media: Vec::new(),
+        pending_approval: None,
+        remote_id: None,
+        note_actions: Vec::new(),
+        reply_to_id: None,
+        task: None,
+      };
+
+      let mut store = AccountsStoreFile::default();
+      store.settings.computer_use.enabled = true;
+      store.accounts = vec![vm_a, vm_b];
+      store.group_chats.push(GroupChatRecord {
+        id: group_id.clone(),
+        name: "脱敏回归群".to_string(),
+        members: vec![k_a.clone(), k_b.clone()],
+        created_at_ms: 100,
+        messages: vec![user_message, queued_reply],
+        shared_context: String::new(),
+        shared_skills: Vec::new(),
+        member_roles: Vec::new(),
+        workflow_mode: GroupWorkflowMode::Parallel,
+        max_relay_hops: 2,
+        commander: None,
+        thread_bindings: Vec::new(),
+        cross_member_context: true,
+        allow_relay_return: true,
+        max_revisits_per_member: 3,
+        task_cards: Vec::new(),
+        relay_templates: Vec::new(),
+        automation: Default::default(),
+      });
+      save_store_atomic(&store_path, &store).unwrap();
+
+      let mgr = SessionManager::new(temp_dir.clone());
+      let (_, _, full_prompt, _, _) = mgr
+        .build_turn_prompt_for_member(
+          &group_id,
+          &k_a,
+          7,
+          reply_msg_id,
+          user_msg_id,
+          raw_input,
+          None,
+          0,
+        )
+        .await
+        .expect("A00 fixture prompt should build");
+
+      assert!(
+        full_prompt.contains(&format!("问题：\n{cleaned_input}")),
+        "两种输入都必须保留剥离路由点名后的正文"
+      );
+      assert!(
+        !full_prompt.contains("@VM-A") && !full_prompt.contains("@VM-B"),
+        "路由点名不应拼入成员正文"
+      );
+      assert!(
+        !full_prompt.contains("[电脑控制协议]"),
+        "成员 VM 或纯聊天输入不得夹带本机/远程桌面控制协议"
+      );
+      assert!(
+        !full_prompt.contains("diehao-desktop"),
+        "成员 VM 或纯聊天输入不得夹带桌面工具代码块约定"
+      );
+      assert!(
+        !full_prompt.contains("当前可操控的在线电脑设备"),
+        "设备可见性不能替代本轮工具授权"
+      );
+
+      let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+  }
