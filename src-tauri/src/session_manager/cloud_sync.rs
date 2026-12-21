@@ -3026,9 +3026,7 @@ impl SessionManager {
       let mut changed = false;
       let fresh_cursor = locked.store.settings.webdav.sync_events_cursor;
       if fresh_cursor > starting_cursor {
-        decoded.retain(|(seq, event)| {
-          *seq == 0 || *seq > fresh_cursor || !is_remote_control_sync_event(event)
-        });
+        retain_events_after_cursor_refresh(&mut decoded, fresh_cursor);
         applied_count = decoded.len();
       }
 
@@ -4408,6 +4406,15 @@ fn is_remote_control_sync_event(event: &crate::self_hosted_sync::SyncEventPayloa
       | crate::self_hosted_sync::SyncEventPayload::RemoteToolCall { .. }
       | crate::self_hosted_sync::SyncEventPayload::RemoteToolResult { .. }
   )
+}
+
+fn retain_events_after_cursor_refresh(
+  decoded: &mut Vec<(u64, crate::self_hosted_sync::SyncEventPayload)>,
+  fresh_cursor: u64,
+) {
+  decoded.retain(|(seq, event)| {
+    *seq == 0 || *seq > fresh_cursor || !is_remote_control_sync_event(event)
+  });
 }
 
 fn remote_task_instance_key(provider_id: &ProviderId, account_uuid: &str, msg_id: &str) -> String {
