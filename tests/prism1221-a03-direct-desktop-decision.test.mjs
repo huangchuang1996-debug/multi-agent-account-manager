@@ -49,7 +49,11 @@ test("PRISM1221-A03 正向：设备操作注入工具，重试保留同一轮授
     assert.ok(directChat.includes(token), `missing positive/retry assertion: ${token}`);
   }
   assert.ok(directChat.includes("fn dispatch_direct_turn_with_brain_targets_inner"));
-  const retryFn = windowFrom("  pub async fn retry_direct_message(", 8600);
+  const retryStart = directChat.indexOf("  pub async fn retry_direct_message(");
+  const retryEnd = directChat.indexOf("  pub async fn resolve_direct_approval(", retryStart);
+  assert.notEqual(retryStart, -1);
+  assert.ok(retryEnd > retryStart);
+  const retryFn = directChat.slice(retryStart, retryEnd);
   assert.ok(retryFn.includes("self.dispatch_direct_turn_with_brain_targets_inner("));
   assert.ok(retryFn.includes("        true,\n      );"));
 });
