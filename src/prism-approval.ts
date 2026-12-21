@@ -10,6 +10,14 @@ import type {
 import type { PrismUiCtx } from "./prism-ui";
 import { prismEsc as esc, snapshotInvoke, teamGate } from "./prism-team";
 import { createH48ApprovalContract } from "./h48-approval-contract";
+import {
+  approvalReceiptEventsFromRecords,
+  approvalRevokeEventFromGrant,
+  approvalRevokeEventsFromRecords,
+  hiveTaskEventDeviceId,
+  hiveTaskProjectionSummary,
+  queueHiveTaskEventsAndSync,
+} from "./prism-hive-task-events";
 
 const time = (ms: number) => new Date(ms).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
 const grantStatus: Record<string, string> = { active: "生效中", revoked: "已撤销", completed: "已结束" };
@@ -121,6 +129,7 @@ function grantCard(state: ManagerSnapshot, grant: ApprovalGrant, admin: boolean)
       .filter((e) => e.kind === "supplement_required")
       .flatMap((e) => e.supplementDelta),
   ));
+  const taskEventLine = hiveTaskProjectionSummary(grant.workOrderId);
   const remaining = Math.max(0, grant.maxActions - grant.usedActions);
   const expired = grant.expiresAtMs <= Date.now();
   const handoffs = admin && grant.status === "active" ? handoffCandidates(state, grant) : [];
@@ -129,6 +138,7 @@ function grantCard(state: ManagerSnapshot, grant: ApprovalGrant, admin: boolean)
       ${esc(decision?.brief.title || order?.title || grant.workOrderId)} · ${esc(accountLabel(state, grant.account, grant.accountAlias))} · ${esc(grant.seatId)}</div>
     <div class="pc-path">${esc(grant.tools.join("、"))} · ${esc(grant.resources.join("、"))} <span>→</span> ${grant.actions.map((a) => esc(actionName[a] || a)).join("、")}</div>
     <p class="pr-muted">决策号 ${esc(grant.decisionId)} · 规则版本 ${esc(grant.ruleVersion)} · ${grant.storeId ? `门店 ${esc(grant.storeId)} · ` : ""}${grant.platform ? `平台 ${esc(grant.platform)} · ` : ""}${time(grant.validFromMs)} 至 ${time(grant.expiresAtMs)} · 已用 ${grant.usedActions}/${grant.maxActions}，剩余 ${remaining} 次</p>
+    ${taskEventLine ? `<p class="pr-muted">${esc(taskEventLine)}</p>` : ""}
     ${supplementMissing.length ? `<p class="pc-warning">合并待补批：${esc(supplementMissing.join("、"))}。不会自动扩大范围；请按新决策号/规则版本补批。</p>` : ""}
     ${grant.publishAllowed ? '<p class="pc-warning">历史授权包含发布/投放动作，但 H48 自动审批永远不会批准发布。</p>' : ""}
     ${grant.revokeReason ? `<p class="pc-warning">撤销原因：${esc(grant.revokeReason)}</p>` : ""}
@@ -204,6 +214,13 @@ export function bindApprovals(root: HTMLElement, ctx: PrismUiCtx) {
   const approvalContract = createH48ApprovalContract(<T,>(cmd: string, args?: Record<string, unknown>) =>
     snapshotInvoke(ctx, cmd, args).then((result) => result as T),
   );
+  const initialState = ctx.getState();
+  if (initialState) {
+    queueHiveTaskEventsAndSync(ctx, [
+      ...approvalReceiptEventsFromRecords(initialState.approvalActions ?? []),
+      ...approvalRevokeEventsFromRecords(initialState.approvalEvents ?? []),
+    ]);
+  }
   root.querySelectorAll<HTMLButtonElement>("[data-approval-create]").forEach((btn) => btn.onclick = async () => {
     if (btn.disabled) return;
     const state = ctx.getState();
@@ -230,6 +247,15 @@ export function bindApprovals(root: HTMLElement, ctx: PrismUiCtx) {
     try {
       if (command === "revoke") {
         await approvalContract.revokeApprovalGrant({ grantId, reason: "主理人在界面撤销剩余授权" });
+        const state = ctx.getState();
+        const grant = state?.approvalGrants?.find((item) => item.id === grantId);
+        if (grant?.status === "revoked") {
+          const authoritative = approvalRevokeEventsFromRecords((state?.approvalEvents ?? []).filter((item) =>
+            item.kind === "grant_revoked" && item.grantId === grant.id && item.atMs === grant.revokedAtMs
+          ));
+          const events = authoritative.length ? authoritative : [approvalRevokeEventFromGrant(grant, hiveTaskEventDeviceId(state))];
+          queueHiveTaskEventsAndSync(ctx, events, { force: true });
+        }
         ctx.notice("已撤销剩余授权，后续动作转人工处理");
       } else if (command === "complete") {
         await approvalContract.completeApprovalGrant({ grantId, reason: "主理人在界面结束授权" });

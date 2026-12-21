@@ -21,6 +21,34 @@ fn token_ok(s: &str) -> bool {
   !s.is_empty() && s.len() <= 128 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn validate_task_event_write_fields(value: &serde_json::Value) -> Result<(), String> {
+  if value.get("类型").and_then(|x| x.as_str()) != Some(HIVE_TASK_EVENT_TYPE) {
+    return Ok(());
+  }
+  let content = value
+    .get("内容JSON")
+    .and_then(|x| x.as_str())
+    .ok_or_else(|| "任务事件行缺内容JSON字符串".to_string())?;
+  let event: HiveTaskEvent = serde_json::from_str(content)
+    .map_err(|e| format!("任务事件行内容JSON不合法: {e}"))?;
+  validate_task_event(&event)?;
+  let actual_key = value
+    .get("话题编号")
+    .and_then(|x| x.as_str())
+    .ok_or_else(|| "任务事件行缺话题编号字符串".to_string())?;
+  if actual_key != task_event_row_key(&event)? {
+    return Err("任务事件行话题编号与事件内容不符".into());
+  }
+  if value.get("状态").and_then(|x| x.as_str()) != Some(kind_name(event.kind)) {
+    return Err("任务事件行状态与事件类型不符".into());
+  }
+  let expected_at_ms = event.at_ms.to_string();
+  if value.get("创建时间").and_then(|x| x.as_str()) != Some(expected_at_ms.as_str()) {
+    return Err("任务事件行创建时间与事件atMs不符".into());
+  }
+  Ok(())
+}
+
 #[tauri::command]
 pub async fn hive_lark_write(
   base_token: String,
@@ -31,14 +59,15 @@ pub async fn hive_lark_write(
   if !token_ok(&base_token) || !token_ok(&table_id) {
     return Err("base_token/table_id字符集不合法".into());
   }
+  if fields_json.len() > 16 * 1024 {
+    return Err("fields过大".into());
+  }
   // fields_json须为合法JSON对象——解析校验,防拼接注入
   let v: serde_json::Value = serde_json::from_str(&fields_json).map_err(|e| format!("fields非JSON: {e}"))?;
   if !v.is_object() {
     return Err("fields须为JSON对象".into());
   }
-  if fields_json.len() > 16 * 1024 {
-    return Err("fields过大".into());
-  }
+  validate_task_event_write_fields(&v)?;
   // record_id合法集同token约束(飞书rec开头字母数字)——有值才附加,upsert幂等更新
   if let Some(rid) = &record_id {
     if !token_ok(rid) {
@@ -107,6 +136,7 @@ pub async fn hive_lark_list(
   base_token: String,
   table_id: String,
   filter_json: Option<String>,
+  local_task_events_json: Option<String>,
 ) -> Result<String, String> {
   if !token_ok(&base_token) || !token_ok(&table_id) {
     return Err("base_token/table_id字符集不合法".into());
@@ -116,6 +146,9 @@ pub async fn hive_lark_list(
     if !v.is_object() {
       return Err("filter须为JSON对象".into());
     }
+  }
+  if local_task_events_json.as_deref().map(|x| x.len()).unwrap_or(0) > 1024 * 1024 {
+    return Err("本地任务事件输入过大".into());
   }
   let out = tokio::task::spawn_blocking(move || {
     // 真机实证契约:json模式record-list仅首页100条且无翻页参数——必须--output ndjson(lark-cli内部自动翻页)
@@ -153,7 +186,7 @@ pub async fn hive_lark_list(
     let text = text.map_err(|e| format!("读回文件失败(lark-cli 已成功但输出不可读): {e}"))?;
     let (fields, rows, ids, skipped) = reshape_ndjson(&text);
     // 重塑为json模式原生契约——前端parseRows零改动
-    let shaped = serde_json::json!({
+    let mut shaped = serde_json::json!({
       "ok": true,
       "data": {
         "fields": fields,
@@ -162,6 +195,13 @@ pub async fn hive_lark_list(
         "skipped_lines": skipped,
       }
     });
+    if let Some(local_events) = local_task_events_json.as_deref() {
+      let task_events = build_task_event_list_projection(&shaped, local_events)?;
+      let Some(data) = shaped.get_mut("data").and_then(|x| x.as_object_mut()) else {
+        return Err("list输出data对象不完整".into());
+      };
+      data.insert("taskEvents".into(), task_events);
+    }
     Ok(shaped.to_string())
   })
   .await
@@ -348,8 +388,11 @@ fn validate_task_event(event: &HiveTaskEvent) -> Result<(), String> {
   if !id_token_ok(&event.device_id) {
     return Err("deviceId字符集不合法".into());
   }
-  if event.at_ms == 0 {
-    return Err("atMs须为正毫秒时间".into());
+  if event.generation > 9_007_199_254_740_991 {
+    return Err("generation超出跨端JSON安全整数范围".into());
+  }
+  if event.at_ms == 0 || event.at_ms > 9_007_199_254_740_991 {
+    return Err("atMs须为正毫秒时间且不超出跨端JSON安全整数范围".into());
   }
   match event.kind {
     HiveTaskEventKind::Receipt => {
@@ -687,6 +730,39 @@ fn parse_task_events_input(input: &str) -> Result<Vec<HiveTaskEvent>, String> {
   Err("任务事件须为对象或数组".into())
 }
 
+fn parse_task_event_upload_events(input: &str) -> Result<Vec<HiveTaskEvent>, String> {
+  let trimmed = input.trim();
+  if trimmed.is_empty() {
+    return Ok(Vec::new());
+  }
+  let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| format!("任务事件上传输入非JSON: {e}"))?;
+  if value.is_array() {
+    return serde_json::from_value(value).map_err(|e| format!("任务事件数组不合法: {e}"));
+  }
+  if value.is_object() {
+    if value.get("schema").and_then(|x| x.as_str()) == Some(HIVE_TASK_EVENT_SCHEMA) {
+      let board: HiveTaskEventBoard = serde_json::from_value(value).map_err(|e| format!("任务事件板结构不合法: {e}"))?;
+      if !board.conflicts.is_empty() {
+        return Err("任务事件板含冲突，归一化板无法重建各方原文；须上传原始事件数组且不得只传一方".into());
+      }
+      return Ok(board.events);
+    }
+    let event: HiveTaskEvent = serde_json::from_value(value).map_err(|e| format!("任务事件结构不合法: {e}"))?;
+    return Ok(vec![event]);
+  }
+  Err("任务事件上传输入须为对象或数组".into())
+}
+
+fn unique_task_event_uploads(events: Vec<HiveTaskEvent>) -> Result<Vec<(HiveTaskEvent, String)>, String> {
+  let mut unique: BTreeMap<String, HiveTaskEvent> = BTreeMap::new();
+  for event in events {
+    validate_task_event(&event)?;
+    let fingerprint = task_event_fingerprint(&event)?;
+    unique.entry(fingerprint).or_insert(event);
+  }
+  Ok(unique.into_iter().map(|(fingerprint, event)| (event, fingerprint)).collect())
+}
+
 pub fn task_event_row_key(event: &HiveTaskEvent) -> Result<String, String> {
   validate_task_event(event)?;
   let lane_code = match event.lane {
@@ -756,6 +832,8 @@ pub fn decode_task_event_rows(list_json: &str) -> Result<HiveTaskEventRows, Stri
     .iter()
     .position(|f| *f == "话题编号")
     .ok_or_else(|| "list输出缺话题编号列".to_string())?;
+  let status_index = fields.iter().position(|f| *f == "状态");
+  let created_index = fields.iter().position(|f| *f == "创建时间");
   let mut raw_events = Vec::new();
   let mut skipped_non_event_rows = 0usize;
   let mut input_event_rows = 0usize;
@@ -778,6 +856,15 @@ pub fn decode_task_event_rows(list_json: &str) -> Result<HiveTaskEventRows, Stri
     if actual_key != expected_key {
       return Err(format!("list第{}行话题编号与事件内容不符", row_index + 1));
     }
+    let status_index = status_index.ok_or_else(|| format!("list第{}行缺状态列", row_index + 1))?;
+    if cell(status_index) != Some(kind_name(event.kind)) {
+      return Err(format!("list第{}行状态与事件类型不符", row_index + 1));
+    }
+    let created_index = created_index.ok_or_else(|| format!("list第{}行缺创建时间列", row_index + 1))?;
+    let expected_at_ms = event.at_ms.to_string();
+    if cell(created_index) != Some(expected_at_ms.as_str()) {
+      return Err(format!("list第{}行创建时间与事件atMs不符", row_index + 1));
+    }
     raw_events.push(event);
   }
   let board = normalize_task_events(raw_events)?;
@@ -789,6 +876,69 @@ pub fn decode_task_event_rows(list_json: &str) -> Result<HiveTaskEventRows, Stri
     input_event_rows,
     collapsed_rows,
   })
+}
+
+fn board_content_fingerprints(board: &HiveTaskEventBoard) -> Result<BTreeSet<String>, String> {
+  let mut fingerprints = BTreeSet::new();
+  for event in &board.events {
+    fingerprints.insert(task_event_fingerprint(event)?);
+  }
+  for conflict in &board.conflicts {
+    for fingerprint in &conflict.fingerprints {
+      fingerprints.insert(fingerprint.clone());
+    }
+  }
+  Ok(fingerprints)
+}
+
+fn build_task_event_list_projection(
+  shaped_list: &serde_json::Value,
+  local_events_json: &str,
+) -> Result<serde_json::Value, String> {
+  let list_text = shaped_list.to_string();
+  let remote = decode_task_event_rows(&list_text)?;
+  let local_events = parse_task_events_input(local_events_json)?;
+  let local = normalize_task_events(local_events)?;
+  let merged = merge_task_event_boards(&local, &remote.board)?;
+  let projection = project_task_events(&merged)?;
+  let remote_keys: BTreeSet<String> = remote
+    .board
+    .events
+    .iter()
+    .map(|event| task_event_identity(event.lane, &event.event_id))
+    .collect();
+  let remote_fingerprints = board_content_fingerprints(&remote.board)?;
+  let offline_events = local
+    .events
+    .iter()
+    .filter(|event| !remote_keys.contains(&task_event_identity(event.lane, &event.event_id)))
+    .count();
+  let real_events = merged.events.iter().filter(|event| event.lane == HiveTaskLane::Real).count();
+  let simulated_events = merged
+    .events
+    .iter()
+    .filter(|event| event.lane == HiveTaskLane::Simulated)
+    .count();
+  let conflict_count = merged.conflicts.len();
+  let remote_events = remote.board.events.len();
+  let local_event_count = local.events.len();
+  let input_event_rows = remote.input_event_rows;
+  let collapsed_remote_rows = remote.collapsed_rows;
+  Ok(serde_json::json!({
+    "schema": HIVE_TASK_EVENT_SCHEMA,
+    "board": merged,
+    "projection": projection,
+    "remoteEventKeys": remote_keys.into_iter().collect::<Vec<String>>(),
+    "remoteEventFingerprints": remote_fingerprints.into_iter().collect::<Vec<String>>(),
+    "remoteEvents": remote_events,
+    "localEvents": local_event_count,
+    "offlineEvents": offline_events,
+    "inputEventRows": input_event_rows,
+    "collapsedRemoteRows": collapsed_remote_rows,
+    "realEvents": real_events,
+    "simulatedEvents": simulated_events,
+    "conflictCount": conflict_count,
+  }))
 }
 
 #[tauri::command]
@@ -862,6 +1012,7 @@ pub async fn hive_lark_task_event_sync(
     return Err("base_token/table_id字符集不合法".into());
   }
   let local = parse_task_event_board(&local_board_json)?;
+  let upload_events = unique_task_event_uploads(parse_task_event_upload_events(&local_board_json)?)?;
   let filter = serde_json::json!({
     "conjunction": "and",
     "conditions": [{
@@ -871,19 +1022,12 @@ pub async fn hive_lark_task_event_sync(
     }],
   })
   .to_string();
-  let before_text = hive_lark_list(base_token.clone(), table_id.clone(), Some(filter.clone())).await?;
+  let before_text = hive_lark_list(base_token.clone(), table_id.clone(), Some(filter.clone()), None).await?;
   let before = decode_task_event_rows(&before_text)?;
-  let before_keys: BTreeSet<String> = before
-    .board
-    .events
-    .iter()
-    .map(|e| task_event_identity(e.lane, &e.event_id))
-    .collect();
-  let merged = merge_task_event_boards(&local, &before.board)?;
+  let before_fingerprints = board_content_fingerprints(&before.board)?;
   let mut to_upload = Vec::new();
-  for event in &merged.events {
-    let key = task_event_identity(event.lane, &event.event_id);
-    if !before_keys.contains(&key) {
+  for (event, fingerprint) in &upload_events {
+    if !before_fingerprints.contains(fingerprint) {
       to_upload.push(event.clone());
     }
   }
@@ -895,30 +1039,26 @@ pub async fn hive_lark_task_event_sync(
       .map_err(|e| format!("事件{}写入失败(本批已成功{}条，未盲目重发): {}", event.event_id, uploaded, e))?;
     uploaded += 1;
   }
-  let after_text = hive_lark_list(base_token, table_id, Some(filter)).await?;
+  let after_text = hive_lark_list(base_token, table_id, Some(filter), None).await?;
   let after = decode_task_event_rows(&after_text)?;
   let final_board = merge_task_event_boards(&local, &after.board)?;
   let projection = project_task_events(&final_board)?;
-  let after_keys: BTreeSet<String> = after
-    .board
-    .events
-    .iter()
-    .map(|e| task_event_identity(e.lane, &e.event_id))
-    .collect();
-  let missing: Vec<String> = local
-    .events
-    .iter()
-    .filter(|e| !after_keys.contains(&task_event_identity(e.lane, &e.event_id)))
-    .map(|e| e.event_id.clone())
-    .collect();
+  let after_fingerprints = board_content_fingerprints(&after.board)?;
+  let mut missing = Vec::new();
+  for (event, fingerprint) in &upload_events {
+    if !after_fingerprints.contains(fingerprint) {
+      missing.push(task_event_identity(event.lane, &event.event_id));
+    }
+  }
   if !missing.is_empty() {
     return Err(format!("任务事件写入后回读缺事件{}，状态待核且不得重发", missing.join(",")));
   }
-  let already_remote = local
-    .events
-    .iter()
-    .filter(|e| before_keys.contains(&task_event_identity(e.lane, &e.event_id)))
-    .count();
+  let mut already_remote = 0usize;
+  for (_, fingerprint) in &upload_events {
+    if before_fingerprints.contains(fingerprint) {
+      already_remote += 1;
+    }
+  }
   let real_events = final_board
     .events
     .iter()
@@ -1190,6 +1330,11 @@ mod tests {
     bad_id = task_event("evt-control-note", HiveTaskEventKind::Pause, HiveTaskLane::Real, "mac", 3, 100);
     bad_id.note = Some("含\n控制字符".into());
     assert!(validate_task_event(&bad_id).is_err());
+    let mut bad_generation = task_event("evt-generation-too-large", HiveTaskEventKind::Pause, HiveTaskLane::Real, "mac", 9_007_199_254_740_992, 100);
+    assert!(validate_task_event(&bad_generation).is_err());
+    bad_generation.generation = 3;
+    bad_generation.at_ms = 9_007_199_254_740_992;
+    assert!(validate_task_event(&bad_generation).is_err());
   }
 
 
@@ -1227,6 +1372,46 @@ mod tests {
     };
     assert!(decode_task_event_rows(&make_list(serde_json::json!("wrong-key"), 0)).is_err());
     assert!(decode_task_event_rows(&make_list(row["话题编号"].clone(), 1)).is_err());
+    let mut bad_meta = row.clone();
+    bad_meta["状态"] = serde_json::json!("pause");
+    let bad_meta_list = serde_json::json!({
+      "ok": true,
+      "data": {
+        "fields": ["话题编号", "类型", "状态", "创建时间", "内容JSON"],
+        "data": [[bad_meta["话题编号"].clone(), bad_meta["类型"].clone(), bad_meta["状态"].clone(), bad_meta["创建时间"].clone(), bad_meta["内容JSON"].clone()]],
+        "record_id_list": ["rec1"],
+        "skipped_lines": 0,
+      }
+    })
+    .to_string();
+    assert!(decode_task_event_rows(&bad_meta_list).is_err());
+  }
+
+  #[test]
+  fn task_event_sync_upload_facts_keep_conflict_variants() {
+    let first = task_event("evt-upload-conflict", HiveTaskEventKind::Pause, HiveTaskLane::Real, "mac", 3, 100);
+    let mut second = first.clone();
+    second.device_id = "phone".into();
+    second.at_ms = 101;
+    let raw = serde_json::to_string(&vec![first.clone(), first.clone(), second]).unwrap();
+    let uploads = unique_task_event_uploads(parse_task_event_upload_events(&raw).unwrap()).unwrap();
+    assert_eq!(uploads.len(), 2, "精确重复只一条，同号异内容两个变体都必须保留上传");
+    let identities: BTreeSet<String> = uploads.iter().map(|(event, _)| task_event_identity(event.lane, &event.event_id)).collect();
+    assert_eq!(identities.len(), 1);
+    let fingerprints: BTreeSet<String> = uploads.iter().map(|(_, fingerprint)| fingerprint.clone()).collect();
+    assert_eq!(fingerprints.len(), 2);
+  }
+
+  #[test]
+  fn task_event_sync_upload_board_with_conflicts_fails_closed() {
+    let first = task_event("evt-upload-board-conflict", HiveTaskEventKind::Pause, HiveTaskLane::Real, "mac", 3, 100);
+    let mut second = first.clone();
+    second.device_id = "phone".into();
+    second.at_ms = 101;
+    let board = normalize_task_events(vec![first, second]).unwrap();
+    assert_eq!(board.conflicts.len(), 1);
+    let raw = serde_json::to_string(&board).unwrap();
+    assert!(parse_task_event_upload_events(&raw).is_err(), "归一化冲突板不得静默只上传 canonical 一方");
   }
 
   #[test]
@@ -1256,6 +1441,128 @@ mod tests {
     assert_eq!(decoded.board.events, vec![event]);
   }
 
+  fn shaped_task_event_list(events: &[HiveTaskEvent]) -> serde_json::Value {
+    let rows: Vec<Vec<serde_json::Value>> = events
+      .iter()
+      .map(|event| {
+        let row = encode_task_event_row(event).unwrap();
+        vec![
+          row["话题编号"].clone(),
+          row["类型"].clone(),
+          row["状态"].clone(),
+          row["创建时间"].clone(),
+          row["内容JSON"].clone(),
+        ]
+      })
+      .collect();
+    serde_json::json!({
+      "ok": true,
+      "data": {
+        "fields": ["话题编号", "类型", "状态", "创建时间", "内容JSON"],
+        "data": rows,
+        "record_id_list": events.iter().enumerate().map(|(index, _)| format!("rec{}", index + 1)).collect::<Vec<String>>(),
+        "skipped_lines": 0,
+      }
+    })
+  }
+
+  #[test]
+  fn task_event_write_validation_accepts_canonical_row() {
+    let event = receipt_event("evt-write-valid", HiveTaskLane::Real, "mac", 3, 100, "rcp-write-valid");
+    let row = encode_task_event_row(&event).unwrap();
+    validate_task_event_write_fields(&row).unwrap();
+    let non_event = serde_json::json!({
+      "话题编号": "daily-key",
+      "类型": "实验室-日报",
+      "状态": "已同步",
+      "创建时间": "1",
+      "内容JSON": "{}"
+    });
+    validate_task_event_write_fields(&non_event).unwrap();
+  }
+
+  #[test]
+  fn task_event_write_validation_rejects_inconsistent_row() {
+    let event = receipt_event("evt-write-negative", HiveTaskLane::Real, "mac", 3, 100, "rcp-write-negative");
+    let row = encode_task_event_row(&event).unwrap();
+    let mut bad_key = row.clone();
+    bad_key["话题编号"] = serde_json::json!("tev1_r_wrong");
+    assert!(validate_task_event_write_fields(&bad_key).is_err());
+    let mut bad_status = row.clone();
+    bad_status["状态"] = serde_json::json!("pause");
+    assert!(validate_task_event_write_fields(&bad_status).is_err());
+    let mut bad_time = row.clone();
+    bad_time["创建时间"] = serde_json::json!("101");
+    assert!(validate_task_event_write_fields(&bad_time).is_err());
+    let mut bad_content = row.clone();
+    bad_content["内容JSON"] = serde_json::json!("{}");
+    assert!(validate_task_event_write_fields(&bad_content).is_err());
+  }
+
+  #[test]
+  fn list_projection_merges_offline_pause_remote_revoke_and_receipt_on_same_task() {
+    let local_pause = task_event("evt-c04-local-pause", HiveTaskEventKind::Pause, HiveTaskLane::Real, "mac", 3, 100);
+    let remote_revoke = task_event("evt-c04-remote-revoke", HiveTaskEventKind::Revoke, HiveTaskLane::Real, "phone", 3, 120);
+    let remote_receipt = receipt_event("evt-c04-remote-receipt", HiveTaskLane::Real, "phone", 3, 121, "rcp-c04-same-task");
+    let shaped = shaped_task_event_list(&[remote_revoke, remote_receipt]);
+    let local_json = serde_json::to_string(&vec![local_pause]).unwrap();
+    let meta = build_task_event_list_projection(&shaped, &local_json).unwrap();
+    assert_eq!(meta["remoteEvents"].as_u64(), Some(2));
+    assert_eq!(meta["localEvents"].as_u64(), Some(1));
+    assert_eq!(meta["offlineEvents"].as_u64(), Some(1));
+    assert_eq!(meta["conflictCount"].as_u64(), Some(0));
+    let keys = meta["remoteEventKeys"].as_array().unwrap();
+    assert!(keys.iter().any(|key| key.as_str() == Some("real|evt-c04-remote-revoke")));
+    assert!(!keys.iter().any(|key| key.as_str() == Some("real|evt-c04-local-pause")));
+    assert_eq!(meta["remoteEventFingerprints"].as_array().map(|items| items.len()), Some(2));
+    let projection = meta["projection"].as_array().unwrap();
+    assert_eq!(projection.len(), 1);
+    assert_eq!(projection[0]["taskId"].as_str(), Some("task-c04"));
+    assert_eq!(projection[0]["lifecycle"].as_str(), Some("revoked"));
+    assert_eq!(projection[0]["receiptState"].as_str(), Some("receipted"));
+    assert_eq!(projection[0]["receiptIds"].as_array().unwrap()[0].as_str(), Some("rcp-c04-same-task"));
+    let devices = projection[0]["devices"].as_array().unwrap();
+    assert!(devices.iter().any(|device| device.as_str() == Some("mac")));
+    assert!(devices.iter().any(|device| device.as_str() == Some("phone")));
+  }
+
+  #[test]
+  fn list_projection_fail_closed_on_offline_remote_conflict_and_bad_local_fact() {
+    let mut local_pause = task_event("evt-c04-conflicting-pause", HiveTaskEventKind::Pause, HiveTaskLane::Real, "mac", 3, 100);
+    let mut remote_pause = local_pause.clone();
+    remote_pause.device_id = "phone".into();
+    remote_pause.at_ms = 101;
+    let shaped = shaped_task_event_list(&[remote_pause]);
+    let local_json = serde_json::to_string(&vec![local_pause.clone()]).unwrap();
+    let meta = build_task_event_list_projection(&shaped, &local_json).unwrap();
+    assert_eq!(meta["conflictCount"].as_u64(), Some(1));
+    assert_eq!(meta["projection"][0]["lifecycle"].as_str(), Some("conflict"));
+
+    local_pause.kind = HiveTaskEventKind::Receipt;
+    let bad_json = serde_json::to_string(&vec![local_pause]).unwrap();
+    assert!(build_task_event_list_projection(&shaped, &bad_json).is_err());
+  }
+
+  #[test]
+  fn list_projection_remote_fingerprints_keep_conflict_variants() {
+    let mac = task_event("evt-c04-remote-conflict", HiveTaskEventKind::Pause, HiveTaskLane::Real, "mac", 3, 100);
+    let mut phone = mac.clone();
+    phone.device_id = "phone".into();
+    phone.at_ms = 101;
+    let shaped = shaped_task_event_list(&[mac, phone]);
+    let meta = build_task_event_list_projection(&shaped, "[]").unwrap();
+    assert_eq!(meta["inputEventRows"].as_u64(), Some(2));
+    assert_eq!(meta["collapsedRemoteRows"].as_u64(), Some(1));
+    assert_eq!(meta["conflictCount"].as_u64(), Some(1));
+    assert_eq!(meta["remoteEvents"].as_u64(), Some(1), "投影板只保留canonical事件");
+    assert_eq!(
+      meta["remoteEventFingerprints"].as_array().map(|items| items.len()),
+      Some(2),
+      "同号异内容两种远端变体都必须暴露内容指纹，前端才不会误判已同步"
+    );
+    assert_eq!(meta["projection"][0]["lifecycle"].as_str(), Some("conflict"));
+  }
+
   #[tokio::test]
   async fn integration_real_lark_roundtrip() {
     // 真实集成:会向真实蜂巢话题表写测试行——H51Z2 起默认不跑,
@@ -1270,7 +1577,7 @@ mod tests {
     }
     let base = "ZTJobBRt5aT7uMsjYUucQwCBnbc".to_string();
     let table = "tblo9YA2MNwyqBLj".to_string();
-    let out = super::hive_lark_list(base.clone(), table.clone(), None).await.expect("list须成功——真实lark-cli真实base");
+    let out = super::hive_lark_list(base.clone(), table.clone(), None, None).await.expect("list须成功——真实lark-cli真实base");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     let rows = v["data"]["data"].as_array().expect("须含data.data数组").clone();
     let fields = v["data"]["fields"].as_array().expect("须含fields").clone();
@@ -1286,7 +1593,7 @@ mod tests {
     let mut found = false;
     for _ in 0..3 {
       let filter = serde_json::json!({"conjunction":"and","conditions":[{"field_name":"话题编号","operator":"is","value":key}]}).to_string();
-      let lo = super::hive_lark_list(base.clone(), table.clone(), Some(filter)).await.unwrap();
+      let lo = super::hive_lark_list(base.clone(), table.clone(), Some(filter), None).await.unwrap();
       let lv: serde_json::Value = serde_json::from_str(&lo).unwrap();
       if lv["data"]["data"].as_array().map(|a| !a.is_empty()).unwrap_or(false) { found = true; break; }
       tokio::time::sleep(std::time::Duration::from_secs(2)).await;

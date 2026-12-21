@@ -23,6 +23,15 @@ import type {
   WorkOrder,
   WorkOrderStatus,
 } from "./types";
+import {
+  approvalReceiptEventsFromRecords,
+  approvalRevokeEventsFromRecords,
+  hiveTaskEventDeviceId,
+  hiveTaskProjectionSummary,
+  lifecycleKindForWorkOrderTransition,
+  queueHiveTaskEventsAndSync,
+  workOrderLifecycleEventFromOrder,
+} from "./prism-hive-task-events";
 
 export function prismEsc(s: string): string {
   return s
@@ -434,9 +443,13 @@ ctx: SnapshotCtx,
 cmd: string,
 args: Record<string, unknown> = {}
 ): Promise<unknown> {
+const watchedOrderId = cmd === "update_work_order" && typeof args.id === "string" ? args.id : "";
+const beforeStatus = watchedOrderId ? ctx.getState()?.workOrders?.find((item) => item.id === watchedOrderId)?.status : undefined;
 const result = await ctx.invoke<unknown>(cmd, args);
 if (isSnapshotLike(result)) {
 ctx.setState(result);
+queueApprovalTaskEventsFromSnapshot(ctx, result);
+if (watchedOrderId) queueWorkOrderLifecycleEventAfterUpdate(ctx, watchedOrderId, beforeStatus);
 return result;
 }
 const cur = ctx.getState();
@@ -451,7 +464,24 @@ if (cmd === "save_activity_prefs") ctx.setState({...cur, activityPrefs: result a
 else if (cmd === "save_project_card_prefs") ctx.setState({...cur, projectCardPrefs: result as ProjectCardPrefs});
 }
 }
+if (watchedOrderId) queueWorkOrderLifecycleEventAfterUpdate(ctx, watchedOrderId, beforeStatus);
 return result;
+}
+
+function queueApprovalTaskEventsFromSnapshot(ctx: SnapshotCtx, state: ManagerSnapshot): void {
+const events = [
+...approvalReceiptEventsFromRecords(state.approvalActions ?? []),
+...approvalRevokeEventsFromRecords(state.approvalEvents ?? []),
+];
+if (events.length) queueHiveTaskEventsAndSync(ctx, events);
+}
+
+function queueWorkOrderLifecycleEventAfterUpdate(ctx: SnapshotCtx, id: string, beforeStatus: WorkOrderStatus | undefined): void {
+const state = ctx.getState();
+const order = state?.workOrders?.find((item) => item.id === id);
+const kind = lifecycleKindForWorkOrderTransition(beforeStatus, order?.status);
+if (!state || !order || !kind) return;
+queueHiveTaskEventsAndSync(ctx, [workOrderLifecycleEventFromOrder(order, kind, hiveTaskEventDeviceId(state))], { force: true });
 }
 
 // ---------------- 撤销 Toast（替代确认框：删除直接执行，5 秒内可撤销） ----------------
@@ -1616,6 +1646,7 @@ export function renderWorkOrderBoard(state: ManagerSnapshot): string {
     .join("");
   const rows = shown
     .map((o) => {
+      const taskEventLine = hiveTaskProjectionSummary(o.id);
       const ops: string[] = [];
       if (gate.canWrite) {
         ops.push(`<button class="mini-btn" data-prism-wo-edit="${prismEsc(o.id)}" type="button">编辑</button>`);
@@ -1652,6 +1683,7 @@ export function renderWorkOrderBoard(state: ManagerSnapshot): string {
             <div class="skill-card-ops">${ops.join("")}</div>
           </div>
           <div class="skill-card-desc">${WORK_ORDER_STATUS_LABEL[o.status]} · ${o.sourceKind === "group" ? "群发" : "单发"} · ${prismEsc(groupName(o))}${(() => { const pid = workOrderPositionId(state, o); return pid ? ` · <span class="pr-position-tag">${prismEsc(teamPositionName(state, pid))}</span>` : ""; })()}${o.workflowMode ? ` · ${prismEsc(o.workflowMode)}` : ""} · ${fmtTime(o.updatedAtMs)}${o.lastError ? ` · ${prismEsc(o.lastError)}` : ""}</div>
+          ${taskEventLine ? `<div class="skill-card-desc">${prismEsc(taskEventLine)}</div>` : ""}
           <div class="skill-card-desc">${prismEsc(o.content.slice(0, 160))}</div>
           ${editForm}
         </div>`;
@@ -2073,7 +2105,20 @@ export function bindPrismEvents(ctx: PrismCtx): void {
       const id = btn.dataset.prismWoId;
       const status = btn.dataset.prismWoStatus as WorkOrderStatus | undefined;
       if (!id || !status) return;
-      await ctx.callCommand("set_work_order_status", { id, status });
+      const beforeOrder = ctx.getState()?.workOrders?.find((item) => item.id === id);
+      const ok = await ctx.callCommand("set_work_order_status", { id, status });
+      if (ok) {
+        const state = ctx.getState();
+        const order = state?.workOrders?.find((item) => item.id === id);
+        const kind = lifecycleKindForWorkOrderTransition(beforeOrder?.status, order?.status);
+        if (order && kind) {
+          queueHiveTaskEventsAndSync(ctx, [workOrderLifecycleEventFromOrder(
+            order,
+            kind,
+            hiveTaskEventDeviceId(state),
+          )], { force: true });
+        }
+      }
       ctx.rerender();
     });
   });
