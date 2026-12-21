@@ -451,6 +451,10 @@
   background:var(--pr-card);cursor:pointer;flex:none;padding:0}
 .pr-checkbox-btn:hover{border-color:var(--pr-primary);background:var(--pr-primary-soft)}
 .pr-checkbox-btn:disabled{cursor:default;opacity:.5}
+.pr-approval-inbox-dot{width:17px;height:17px;border-radius:50%;flex:none;display:inline-flex;align-items:center;justify-content:center;
+  background:#fff4e5;color:#b54708;border:1px solid #f3d0a0;font-size:11px;font-weight:800}
+.pr-approval-inbox-row.is-terminal .pr-approval-inbox-dot{background:var(--pr-soft);color:var(--pr-muted);border-color:var(--pr-border-strong)}
+.pr-approval-inbox-row.is-terminal .pr-todo-title{color:var(--pr-ink-2)}
 .pr-channel-wrap{display:flex;align-items:center;position:relative}
 .pr-channel-wrap .pr-nav-item{flex:1;min-width:0}
 .pr-channel-wrap .pr-menu-wrap{opacity:0}
