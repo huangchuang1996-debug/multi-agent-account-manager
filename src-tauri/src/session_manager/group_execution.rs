@@ -2579,9 +2579,53 @@ impl SessionManager {
     app: &AppHandle,
     group_id: String,
   ) -> Result<ManagerSnapshot, String> {
+    self.stop_group_relay_impl(app, group_id, None).await
+  }
+
+  pub async fn stop_group_relay_task(
+    &self,
+    app: &AppHandle,
+    group_id: String,
+    root_user_msg_id: String,
+  ) -> Result<ManagerSnapshot, String> {
+    self
+      .stop_group_relay_impl(app, group_id, Some(root_user_msg_id))
+      .await
+  }
+
+  async fn stop_group_relay_impl(
+    &self,
+    app: &AppHandle,
+    group_id: String,
+    root_user_msg_id: Option<String>,
+  ) -> Result<ManagerSnapshot, String> {
     self.require_team_project_access("停止群接力", &group_id, true).await?;
-    self.bump_group_stop_version(&group_id);
-    let (snap, stopped_msg_ids, desktop_approval_ids) = {
+    let scoped_root = root_user_msg_id
+      .map(|value| value.trim().to_string())
+      .filter(|value| !value.is_empty());
+    if let Some(root) = scoped_root.as_deref() {
+      let root_exists = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .group_chats
+          .iter()
+          .find(|group| group.id == group_id)
+          .is_some_and(|group| {
+            group
+              .messages
+              .iter()
+              .any(|message| message.id == root && message.role == "user")
+          })
+      };
+      if !root_exists {
+        return Err("未找到要停止的原任务，已放弃操作，避免误停其他任务".to_string());
+      }
+      self.bump_group_task_stop_version(&group_id, root);
+    } else {
+      self.bump_group_stop_version(&group_id);
+    }
+    let (snap, stopped_msg_ids, desktop_approval_ids, task_scoped) = {
       let mut locked = self.inner.lock().await;
       crate::protocol_muse::discard_group_standby(&group_id);
       if locked.active_group_id.as_ref() == Some(&group_id) {
@@ -2593,13 +2637,24 @@ impl SessionManager {
         .iter()
         .position(|g| g.id == group_id)
         .ok_or_else(|| "未找到对应的群聊".to_string())?;
+      let scoped_msg_ids = scoped_root.as_deref().map(|root| {
+        let group = &locked.store.group_chats[g_idx];
+        Self::group_task_stop_message_ids(group, root)
+          .into_iter()
+          .collect::<HashSet<_>>()
+      });
       let prev_messages = locked.store.group_chats[g_idx].messages.clone();
       let prev_cards = locked.store.group_chats[g_idx].task_cards.clone();
       let ts = now_ms();
+      let stop_text = "已手动停止接力";
       let mut stopped_msg_ids: Vec<String> = Vec::new();
       let mut desktop_approval_ids: Vec<String> = Vec::new();
       for msg in &mut locked.store.group_chats[g_idx].messages {
-        if msg.role == "assistant"
+        let in_scope = scoped_msg_ids
+          .as_ref()
+          .is_none_or(|ids| ids.contains(&msg.id));
+        if in_scope
+          && msg.role == "assistant"
           && matches!(
             msg.status,
             GroupReplyStatus::Queued
@@ -2615,14 +2670,17 @@ impl SessionManager {
             }
           }
           msg.status = GroupReplyStatus::Error;
-          msg.error = Some("已手动停止接力".to_string());
+          msg.error = Some(stop_text.to_string());
           msg.pending_approval = None;
         }
       }
       for card in &mut locked.store.group_chats[g_idx].task_cards {
-        if card.status == GroupTaskCardStatus::InProgress {
+        let in_scope = scoped_root
+          .as_deref()
+          .is_none_or(|root| card.root_user_msg_id.as_deref() == Some(root));
+        if in_scope && card.status == GroupTaskCardStatus::InProgress {
           card.status = GroupTaskCardStatus::Blocked;
-          card.last_error = Some("已手动停止接力".to_string());
+          card.last_error = Some(stop_text.to_string());
           card.updated_at_ms = ts;
         }
       }
@@ -2632,7 +2690,12 @@ impl SessionManager {
         return Err(err);
       }
       self.mark_store_dirty();
-      (Self::snapshot_from_locked(&locked), stopped_msg_ids, desktop_approval_ids)
+      (
+        Self::snapshot_from_locked(&locked),
+        stopped_msg_ids,
+        desktop_approval_ids,
+        scoped_root.is_some(),
+      )
     };
     if let Ok(mut map) = self.group_webview_interactions.lock() {
       for mid in &stopped_msg_ids {
@@ -2652,8 +2715,14 @@ impl SessionManager {
     }
     #[cfg(not(desktop))]
     let _ = desktop_approval_ids;
-    self.cancel_group_cue_watchers_for_group(&group_id);
-    self.cancel_group_dot_watchers_for_group(&group_id);
+    if task_scoped {
+      let scoped_ids: HashSet<String> = stopped_msg_ids.iter().cloned().collect();
+      self.cancel_group_cue_watchers_for_messages(&group_id, &scoped_ids);
+      self.cancel_group_dot_watchers_for_messages(&group_id, &scoped_ids);
+    } else {
+      self.cancel_group_cue_watchers_for_group(&group_id);
+      self.cancel_group_dot_watchers_for_group(&group_id);
+    }
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -2839,9 +2908,10 @@ impl SessionManager {
     jobs: Vec<(usize, AccountKey, String, Option<String>, Option<ProviderId>)>,
   ) {
     let stop_ver = self.group_stop_version(&group_id);
+    let task_stop_ver = self.group_task_stop_version(&group_id, &user_msg_id);
     let mut completed: Vec<(String, String)> = initial_completed;
     for (pos, (_, member_key, msg_id, stage_label, auto_ch)) in jobs.iter().enumerate() {
-      if self.group_stop_version(&group_id) != stop_ver {
+      if self.group_or_task_stop_changed(&group_id, &user_msg_id, stop_ver, task_stop_ver) {
         break;
       }
       let (stage_inst, fallback_stage_inst, attachment) =
@@ -2916,6 +2986,7 @@ impl SessionManager {
   ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
     let stop_ver = self.group_stop_version(&group_id);
+    let task_stop_ver = self.group_task_stop_version(&group_id, &user_msg_id);
     let (task_instruction, auto_ch) = {
       let locked = self.inner.lock().await;
       let msg = locked
@@ -2955,7 +3026,7 @@ impl SessionManager {
       {
         Some(reply) => reply,
         None => {
-          if self.group_stop_version(&group_id) != stop_ver {
+          if self.group_or_task_stop_changed(&group_id, &user_msg_id, stop_ver, task_stop_ver) {
             return;
           }
           let snap_opt = {
@@ -3027,7 +3098,7 @@ impl SessionManager {
       }
     };
 
-    if self.group_stop_version(&group_id) != stop_ver {
+    if self.group_or_task_stop_changed(&group_id, &user_msg_id, stop_ver, task_stop_ver) {
       return;
     }
 
@@ -3043,7 +3114,7 @@ impl SessionManager {
 
     let outcome = {
       let mut locked = self.inner.lock().await;
-      if self.group_stop_version(&group_id) != stop_ver {
+      if self.group_or_task_stop_changed(&group_id, &user_msg_id, stop_ver, task_stop_ver) {
         return;
       }
       let Some(g_idx) = locked
@@ -3488,7 +3559,7 @@ impl SessionManager {
         self.emit_snapshot(&app, &snap);
       }
       Some(NextHopOutcome::Spawn { snap, spawned }) => {
-        if self.group_stop_version(&group_id) != stop_ver {
+        if self.group_or_task_stop_changed(&group_id, &user_msg_id, stop_ver, task_stop_ver) {
           return;
         }
         self.emit_snapshot(&app, &snap);
@@ -3573,6 +3644,7 @@ impl SessionManager {
     };
     let Ok(_run_guard) = run_lock.try_lock() else { return };
     let stop_ver = self.group_stop_version(&group_id);
+    let task_stop_ver = self.group_task_stop_version(&group_id, &user_msg_id);
     let (max_rounds, commander_alias, workers, saved_instruction) = {
       let mut locked = self.inner.lock().await;
       let Some(group_index) = locked.store.group_chats.iter().position(|group| group.id == group_id)
@@ -3639,7 +3711,7 @@ impl SessionManager {
       crate::group_orchestrator::parse_commander_plan(&first_reply, &workers, &actual_cmd_key);
 
     for round in start_round..=max_rounds {
-      if self.group_stop_version(&group_id) != stop_ver {
+      if self.group_or_task_stop_changed(&group_id, &user_msg_id, stop_ver, task_stop_ver) {
         break;
       }
       let tasks = match pending_plan {
@@ -3753,7 +3825,7 @@ impl SessionManager {
 
       let (synth_msg_id, synth_inst) = {
         let mut locked = self.inner.lock().await;
-        if self.group_stop_version(&group_id) != stop_ver {
+        if self.group_or_task_stop_changed(&group_id, &user_msg_id, stop_ver, task_stop_ver) {
           return;
         }
         let Some(g_idx) = locked

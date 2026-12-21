@@ -1081,8 +1081,8 @@ pub struct SessionManager {
     std::sync::Mutex<HashMap<(ProviderId, String, String), tokio::sync::oneshot::Sender<()>>>,
   cue_listeners: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
   pub(crate) cue_account_turn_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-  group_cue_watchers: std::sync::Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>,
-  dot_followup_watchers: std::sync::Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>,
+  group_cue_watchers: std::sync::Mutex<HashMap<String, (String, String, tokio::sync::watch::Sender<bool>)>>,
+  dot_followup_watchers: std::sync::Mutex<HashMap<String, (String, String, tokio::sync::watch::Sender<bool>)>>,
   group_webview_interactions:
     std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<(String, Option<String>)>>>,
   remote_tool_waiters:
@@ -1097,6 +1097,7 @@ pub struct SessionManager {
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
   pub(crate) local_gateway: Arc<crate::prism_team::LocalGatewayRuntime>,
   group_stop_versions: std::sync::Mutex<HashMap<String, u64>>,
+  group_task_stop_versions: std::sync::Mutex<HashMap<(String, String), u64>>,
   pub(crate) inner: Mutex<InnerState>,
 }
 
@@ -1275,6 +1276,7 @@ impl SessionManager {
       self_hosted_rt,
       local_gateway,
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
+      group_task_stop_versions: std::sync::Mutex::new(HashMap::new()),
       inner: Mutex::new(InnerState {
         storage: loaded.storage,
         app_data_dir,
@@ -1359,6 +1361,38 @@ impl SessionManager {
     let next = map.get(group_id).copied().unwrap_or(0).saturating_add(1);
     map.insert(group_id.to_string(), next);
     next
+  }
+
+  pub(super) fn group_task_stop_version(&self, group_id: &str, user_msg_id: &str) -> u64 {
+    self
+      .group_task_stop_versions
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .get(&(group_id.to_string(), user_msg_id.to_string()))
+      .copied()
+      .unwrap_or(0)
+  }
+
+  pub(super) fn bump_group_task_stop_version(&self, group_id: &str, user_msg_id: &str) -> u64 {
+    let key = (group_id.to_string(), user_msg_id.to_string());
+    let mut map = self
+      .group_task_stop_versions
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    let next = map.get(&key).copied().unwrap_or(0).saturating_add(1);
+    map.insert(key, next);
+    next
+  }
+
+  pub(super) fn group_or_task_stop_changed(
+    &self,
+    group_id: &str,
+    user_msg_id: &str,
+    group_version: u64,
+    task_version: u64,
+  ) -> bool {
+    self.group_stop_version(group_id) != group_version
+      || self.group_task_stop_version(group_id, user_msg_id) != task_version
   }
 
   pub(crate) async fn lock_muse_turn(&self, key: &AccountKey) -> Option<tokio::sync::OwnedMutexGuard<()>> {

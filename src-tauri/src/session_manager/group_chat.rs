@@ -125,6 +125,214 @@ impl SessionManager {
     }
   }
 
+  pub(super) fn is_group_continuation_question(clean_question: &str) -> bool {
+    let trimmed = clean_question.trim();
+    ["继续","接上","接着","刚才","上次","上一条","前面","再改","刚刚"].iter()
+      .any(|word| trimmed.starts_with(word))
+      || matches!(trimmed, "请看下" | "帮我看看" | "请看一下")
+      || trimmed.contains("说的合理吗")
+  }
+
+  pub(super) fn validate_group_reply_target<'a>(
+    group: &'a GroupChatRecord,
+    reply_to_id: Option<&str>,
+  ) -> Result<Option<&'a GroupChatMessage>, String> {
+    let Some(raw) = reply_to_id.map(str::trim).filter(|s| !s.is_empty()) else {
+      return Ok(None);
+    };
+    group
+      .messages
+      .iter()
+      .find(|m| m.id == raw && !m.content.trim().is_empty())
+      .map(Some)
+      .ok_or_else(|| "引用的原消息已不存在或不在当前群聊，请重新选择引用".to_string())
+  }
+
+  fn resolve_quote_anchor<'a>(
+    group: &'a GroupChatRecord,
+    quoted: &'a GroupChatMessage,
+  ) -> &'a GroupChatMessage {
+    let mut anchor = quoted;
+    let mut seen = HashSet::from([quoted.id.as_str()]);
+    for _ in 0..32 {
+      if anchor.role != "user" {
+        break;
+      }
+      let Some(next_id) = anchor.reply_to_id.as_deref() else {
+        break;
+      };
+      let Some(next) = group.messages.iter().find(|m| m.id == next_id) else {
+        break;
+      };
+      if !seen.insert(next.id.as_str()) {
+        break;
+      }
+      anchor = next;
+    }
+    anchor
+  }
+
+  pub(super) fn group_message_task_root(
+    group: &GroupChatRecord,
+    message: &GroupChatMessage,
+  ) -> Option<String> {
+    if message.role == "user" {
+      return Some(message.id.clone());
+    }
+    if let Some(root) = message.task.as_ref().map(|task| task.user_msg_id.as_str()) {
+      if group.messages.iter().any(|m| m.id == root && m.role == "user") {
+        return Some(root.to_string());
+      }
+    }
+    let pos = group.messages.iter().position(|m| m.id == message.id)?;
+    group.messages[..pos]
+      .iter()
+      .rev()
+      .find(|m| m.role == "user")
+      .map(|m| m.id.clone())
+  }
+
+  pub(super) fn resolve_quoted_task_root(
+    group: &GroupChatRecord,
+    user_message: &GroupChatMessage,
+  ) -> Option<String> {
+    let quoted_id = user_message.reply_to_id.as_deref()?;
+    let quoted = group.messages.iter().find(|m| m.id == quoted_id)?;
+    Self::group_message_task_root(group, Self::resolve_quote_anchor(group, quoted))
+  }
+
+  pub(super) fn resolve_quoted_continuation_targets(
+    group: &GroupChatRecord,
+    quoted: &GroupChatMessage,
+    eligible_members: &[(AccountKey, String)],
+  ) -> Result<Vec<AccountKey>, String> {
+    let anchor = Self::resolve_quote_anchor(group, quoted);
+    if anchor.role == "assistant" {
+      let sender = anchor
+        .sender
+        .as_ref()
+        .ok_or_else(|| "引用消息缺少原成员身份，已停止发送，避免误投".to_string())?;
+      if let Some((key, _)) = eligible_members.iter().find(|(key, _)| key == sender) {
+        return Ok(vec![key.clone()]);
+      }
+      return Err("引用的成员已离开群聊或当前不可用，已停止发送，避免误投".to_string());
+    }
+    if anchor.role == "user" {
+      let mut keys: Vec<AccountKey> = Vec::new();
+      for target in &anchor.targets {
+        if keys.iter().any(|existing| existing == target) {
+          continue;
+        }
+        if eligible_members.iter().any(|(key, _)| key == target) {
+          keys.push(target.clone());
+        }
+      }
+      if keys.is_empty() {
+        return Err("引用原任务的成员已离开群聊或当前不可用，已停止发送，避免误投".to_string());
+      }
+      return Ok(keys);
+    }
+    Err("引用消息缺少可绑定的原任务成员，已停止发送，避免误投".to_string())
+  }
+
+  fn group_user_message_targets_member(message: &GroupChatMessage, member_key: &AccountKey) -> bool {
+    message.targets.is_empty() || message.targets.iter().any(|key| key == member_key)
+  }
+
+  pub(super) fn select_continuation_root(
+    group: &GroupChatRecord,
+    user_msg_id: &str,
+    member_key: &AccountKey,
+  ) -> Option<String> {
+    let root_pos = group.messages.iter().position(|m| m.id == user_msg_id && m.role == "user")?;
+    let targeted: Vec<&GroupChatMessage> = group.messages[..root_pos]
+      .iter()
+      .filter(|m| m.role == "user" && Self::group_user_message_targets_member(m, member_key))
+      .collect();
+    if targeted.is_empty() {
+      return None;
+    }
+
+    let mut inferred_root: Option<&str> = None;
+    let mut active_roots: HashSet<String> = HashSet::new();
+    for message in &group.messages {
+      if message.role == "user" {
+        inferred_root = Some(message.id.as_str());
+        continue;
+      }
+      if message.role != "assistant"
+        || !matches!(
+          message.status,
+          GroupReplyStatus::Queued
+            | GroupReplyStatus::Sending
+            | GroupReplyStatus::Streaming
+            | GroupReplyStatus::WaitingApproval
+        )
+      {
+        continue;
+      }
+      if let Some(root) = message
+        .task
+        .as_ref()
+        .map(|task| task.user_msg_id.as_str())
+        .or(inferred_root)
+      {
+        active_roots.insert(root.to_string());
+      }
+    }
+
+    let active_targeted: Vec<&&GroupChatMessage> = targeted
+      .iter()
+      .filter(|message| active_roots.contains(&message.id))
+      .collect();
+    match active_targeted.len() {
+      1 => Some(active_targeted[0].id.clone()),
+      0 => targeted.last().map(|message| message.id.clone()),
+      _ => None,
+    }
+  }
+
+  pub(super) fn latest_active_group_task_root(group: &GroupChatRecord) -> Option<String> {
+    group
+      .messages
+      .iter()
+      .rev()
+      .find(|message| {
+        message.role == "assistant"
+          && matches!(
+            message.status,
+            GroupReplyStatus::Queued
+              | GroupReplyStatus::Sending
+              | GroupReplyStatus::Streaming
+              | GroupReplyStatus::WaitingApproval
+          )
+      })
+      .and_then(|message| Self::group_message_task_root(group, message))
+  }
+
+  pub(super) fn group_task_stop_message_ids(
+    group: &GroupChatRecord,
+    root_user_msg_id: &str,
+  ) -> Vec<String> {
+    group
+      .messages
+      .iter()
+      .filter(|message| {
+        message.role == "assistant"
+          && matches!(
+            message.status,
+            GroupReplyStatus::Queued
+              | GroupReplyStatus::Sending
+              | GroupReplyStatus::Streaming
+              | GroupReplyStatus::WaitingApproval
+          )
+          && Self::group_message_task_root(group, message)
+            .is_some_and(|root| root == root_user_msg_id)
+      })
+      .map(|message| message.id.clone())
+      .collect()
+  }
+
   pub(super) fn find_group_member_account_locked<'a>(
     locked: &'a InnerState,
     key: &AccountKey,
@@ -2248,10 +2456,30 @@ impl SessionManager {
           None
         };
         let (mention_all, mentioned) = Self::group_mentions(&trimmed, &eligible_members, &locked.store.group_chats[g_idx].member_roles)?;
-        let has_explicit_targets = target_members.as_ref().is_some_and(|v| !v.is_empty())
+        let has_user_selected_route = target_members.as_ref().is_some_and(|v| !v.is_empty())
           || auto_channels.as_ref().is_some_and(|v| !v.is_empty())
           || mention_all
           || !mentioned.is_empty();
+        let (valid_reply_to_id, quoted_continue_targets) = {
+          let group = &locked.store.group_chats[g_idx];
+          let quoted = Self::validate_group_reply_target(group, reply_to_id.as_deref())?;
+          let intent_text = Self::strip_routing_mentions(&trimmed, &eligible_members);
+          let targets = if active_template.is_none()
+            && !has_user_selected_route
+            && Self::is_group_continuation_question(&intent_text)
+          {
+            quoted
+              .map(|quoted_message| {
+                Self::resolve_quoted_continuation_targets(group, quoted_message, &eligible_members)
+              })
+              .transpose()?
+              .unwrap_or_default()
+          } else {
+            Vec::new()
+          };
+          (quoted.map(|message| message.id.clone()), targets)
+        };
+        let has_explicit_targets = has_user_selected_route || !quoted_continue_targets.is_empty();
         let effective_target_members = if let Some(ref tpl) = active_template {
           let step0_member = tpl
             .steps
@@ -2260,8 +2488,10 @@ impl SessionManager {
             .filter(|m| eligible_members.iter().any(|(em, _)| em == m))
             .ok_or_else(|| "接力模板第 1 步成员当前不可用或已离开群聊，请检查登录状态或更新模板".to_string())?;
           Some(vec![step0_member])
-        } else {
+        } else if quoted_continue_targets.is_empty() {
           target_members
+        } else {
+          Some(quoted_continue_targets.clone())
         };
         let (resolved_targets, resolved_auto_channels) = if active_template.is_some() {
           (effective_target_members, None)
@@ -2294,17 +2524,6 @@ impl SessionManager {
         } else {
           locked.store.group_chats[g_idx].workflow_mode
         };
-        let valid_reply_to_id = reply_to_id
-          .as_deref()
-          .map(str::trim)
-          .filter(|s| !s.is_empty())
-          .filter(|rid| {
-            locked.store.group_chats[g_idx]
-              .messages
-              .iter()
-              .any(|m| m.id == *rid && !m.content.trim().is_empty())
-          })
-          .map(ToString::to_string);
         let user_id = Uuid::new_v4().hyphenated().to_string();
         let target_keys: Vec<AccountKey> =
           target_accounts.iter().map(|(k, _, _)| k.clone()).collect();
@@ -2576,6 +2795,7 @@ impl SessionManager {
     auto_channel: Option<&ProviderId>,
   ) -> Option<(AccountKey, String)> {
     let stop_ver = self.group_stop_version(group_id);
+    let task_stop_ver = self.group_task_stop_version(group_id, user_msg_id);
     let prepared = {
       let mut locked = self.inner.lock().await;
       let message = locked.store.group_chats.iter_mut().find(|group| group.id == group_id)?
@@ -2647,7 +2867,7 @@ impl SessionManager {
         else {
           return None;
         };
-        let can_failover = self.group_stop_version(group_id) == stop_ver
+        let can_failover = !self.group_or_task_stop_changed(group_id, user_msg_id, stop_ver, task_stop_ver)
           && locked.store.group_chats[g_idx]
             .messages
             .iter()
@@ -4415,21 +4635,35 @@ impl SessionManager {
     // The transcript contains parallel work, prior tasks and removed members.
     // Context must belong to this turn, except for explicit quotes or follow-ups.
     let root_pos = group.messages.iter().position(|m| m.id == user_msg_id && m.role == "user");
-    let continuing = stage_clean.is_none() && (
-      ["继续","接上","接着","刚才","上次","上一条","前面","再改","刚刚"].iter()
-        .any(|word| clean_question.trim_start().starts_with(word))
-        || matches!(clean_question.trim(), "请看下" | "帮我看看" | "请看一下")
-        || clean_question.contains("说的合理吗"));
-    let previous = root_pos.filter(|_|continuing)
-      .and_then(|pos| group.messages[..pos].iter().rev().find(|m|m.role=="user"));
+    let continuing = stage_clean.is_none() && Self::is_group_continuation_question(&clean_question);
+    let has_explicit_quote = user_msg_opt
+      .and_then(|um| um.reply_to_id.as_deref())
+      .is_some_and(|rid| !rid.trim().is_empty());
+    let quoted_task_root = user_msg_opt.and_then(|um| Self::resolve_quoted_task_root(group, um));
+    let continuation_root = if continuing {
+      quoted_task_root.clone().or_else(|| {
+        if has_explicit_quote {
+          None
+        } else {
+          Self::select_continuation_root(group, user_msg_id, member_key)
+        }
+      })
+    } else {
+      None
+    };
     // Old local rows may not have a task link. Infer their root once, without a
     // second scan for each historical message.
     let mut root = None;
     let mut eligible = HashSet::new();
+    let mut scoped_roots: HashSet<String> = HashSet::new();
+    scoped_roots.insert(user_msg_id.to_string());
+    if let Some(root_id) = continuation_root.as_ref() {
+      scoped_roots.insert(root_id.clone());
+    }
     for message in &group.messages[..cutoff] {
       if message.role=="user" { root=Some(message.id.as_str()); }
       let origin=message.task.as_ref().map(|t|t.user_msg_id.as_str()).or(root);
-      if root_pos.is_some() && origin.is_some_and(|id|id==user_msg_id || previous.is_some_and(|m|m.id==id))
+      if root_pos.is_some() && origin.is_some_and(|id| scoped_roots.contains(id))
         && (message.role=="user" || message.sender.as_ref().is_some_and(|key|group.members.contains(key)))
       {
         eligible.insert(message.id.as_str());
@@ -4531,6 +4765,32 @@ impl SessionManager {
     if quoted_block.is_some() {
       context_ids.extend(quoted_msg_opt.map(|message| message.id.clone()));
     }
+
+    let continuation_root_context = if continuing {
+      continuation_root
+        .as_deref()
+        .filter(|root_id| *root_id != user_msg_id)
+        .and_then(|root_id| {
+          group
+            .messages
+            .iter()
+            .find(|m| m.id == root_id && m.role == "user")
+        })
+        .filter(|root_msg| {
+          quoted_msg_opt.is_none_or(|qm| qm.id.as_str() != root_msg.id.as_str())
+        })
+        .and_then(|root_msg| {
+          let stripped = Self::strip_routing_mentions(&root_msg.content, &member_pairs);
+          let snip: String = stripped.trim().chars().take(800).collect();
+          if snip.is_empty() {
+            None
+          } else {
+            Some((root_msg.id.clone(), format!("原任务提问：\n{snip}")))
+          }
+        })
+    } else {
+      None
+    };
 
     let my_work_note = group
       .member_roles
@@ -4700,7 +4960,12 @@ impl SessionManager {
       let mut user_sections = references;
       if let Some(ref qb) = quoted_block {
         user_sections.push(crate::context_guard::reference("引用消息", qb));
-      } else if group.cross_member_context {
+      }
+      if let Some((ref root_id, ref root_context)) = continuation_root_context {
+        context_ids.push(root_id.clone());
+        user_sections.push(crate::context_guard::reference("原任务定位", root_context));
+      }
+      if quoted_block.is_none() && group.cross_member_context {
         for mb in &mentioned_blocks {
           user_sections.push(crate::context_guard::reference("提及回复", mb));
         }
@@ -4901,7 +5166,12 @@ impl SessionManager {
     let mut user_sections = references;
     if let Some(ref qb) = quoted_block {
       user_sections.push(crate::context_guard::reference("引用消息", qb));
-    } else {
+    }
+    if let Some((ref root_id, ref root_context)) = continuation_root_context {
+      context_ids.push(root_id.clone());
+      user_sections.push(crate::context_guard::reference("原任务定位", root_context));
+    }
+    if quoted_block.is_none() {
       for mb in &mentioned_blocks {
         user_sections.push(crate::context_guard::reference("提及回复", mb));
       }

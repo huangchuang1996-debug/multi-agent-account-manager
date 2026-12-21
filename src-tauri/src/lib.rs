@@ -3884,12 +3884,20 @@ async fn stop_group_relay(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   group_id: String,
+  root_user_msg_id: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   mgr.require_team_command("stop_group_relay").await?;
   if webview.label() != "manager" {
     return Err("仅账号管理页可以停止群聊接力".to_string());
   }
-  mgr.stop_group_relay(&app, group_id).await
+  let root_user_msg_id = root_user_msg_id
+    .map(|value| value.trim().to_string())
+    .filter(|value| !value.is_empty());
+  if let Some(root) = root_user_msg_id {
+    mgr.stop_group_relay_task(&app, group_id, root).await
+  } else {
+    mgr.stop_group_relay(&app, group_id).await
+  }
 }
 
 #[tauri::command]

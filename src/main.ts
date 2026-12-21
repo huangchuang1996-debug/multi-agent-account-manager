@@ -14421,10 +14421,42 @@ function hasActiveGroupRelay(group: GroupChatRecord): boolean {
   );
 }
 
+function groupMessageTaskRootId(group: GroupChatRecord, message: GroupChatMessage): string | null {
+  if (message.role === "user") return message.id;
+  const taskRoot = message.task?.userMsgId;
+  if (taskRoot && group.messages.some((m) => m.id === taskRoot && m.role === "user")) {
+    return taskRoot;
+  }
+  const index = group.messages.findIndex((m) => m.id === message.id);
+  for (let i = index - 1; i >= 0; i -= 1) {
+    if (group.messages[i].role === "user") return group.messages[i].id;
+  }
+  return null;
+}
+
+function latestActiveGroupTaskRootId(group: GroupChatRecord): string | null {
+  for (let i = group.messages.length - 1; i >= 0; i -= 1) {
+    const message = group.messages[i];
+    if (
+      message.role === "assistant" &&
+      (message.status === "queued" ||
+        message.status === "sending" ||
+        message.status === "streaming" ||
+        message.status === "waiting_approval")
+    ) {
+      return groupMessageTaskRootId(group, message);
+    }
+  }
+  return null;
+}
+
 function renderGroupStopButtonHtml(group: GroupChatRecord, inline = false): string {
   if (!hasActiveGroupRelay(group)) return "";
+  const rootUserMsgId = latestActiveGroupTaskRootId(group);
+  if (!rootUserMsgId) return "";
   const stopping = groupStoppingId === group.id;
-  return `<button ${inline ? 'data-stop-group-relay="1"' : 'id="group-stop-relay-btn"'} class="wx-toolbar-chip danger" type="button" title="${tHtml("立即中止当前群聊所有进行中与排队接力")}" ${stopping ? "disabled" : ""}>${stopping ? tHtml("停止中...") : tHtml("停止")}</button>`;
+  const rootAttr = `data-stop-root-user-msg-id="${escapeHtml(rootUserMsgId)}"`;
+  return `<button ${inline ? 'data-stop-group-relay="1"' : 'id="group-stop-relay-btn"'} ${rootAttr} class="wx-toolbar-chip danger" type="button" title="${tHtml("仅停止当前任务，不影响群内其他并行任务")}" ${stopping ? "disabled" : ""}>${stopping ? tHtml("停止中...") : tHtml("停止")}</button>`;
 }
 
 function renderGroupTaskSummaryBarHtml(state: ManagerSnapshot, group: GroupChatRecord): string {
@@ -15889,7 +15921,8 @@ function bindGroupLiveStatusEvents(): void {
 
   document.querySelectorAll<HTMLButtonElement>("#group-stop-relay-btn, [data-stop-group-relay]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      if (groupStoppingId === gid) return;
+      const rootUserMsgId = btn.dataset.stopRootUserMsgId || null;
+      if (!rootUserMsgId || groupStoppingId === gid) return;
       groupStoppingId = gid;
       if (snapshot && activeGroup) {
         const liveSlot = document.querySelector<HTMLElement>("#group-live-status-slot");
@@ -15899,7 +15932,7 @@ function bindGroupLiveStatusEvents(): void {
         bindGroupLiveStatusEvents();
       }
       try {
-        await callCommand("stop_group_relay", { groupId: gid });
+        await callCommand("stop_group_relay", { groupId: gid, rootUserMsgId });
       } finally {
         if (groupStoppingId === gid) {
           groupStoppingId = "";
