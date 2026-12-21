@@ -143,6 +143,13 @@ struct DirectDesktopDecision {
   reset_session: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectDesktopTurnKind {
+  NewUser,
+  Retry,
+  ToolFollowup,
+}
+
 fn normalize_direct_desktop_text(raw: &str) -> String {
   raw
     .chars()
@@ -235,7 +242,8 @@ fn direct_desktop_text_intent(raw: &str, hosts: &[(String, String, String)]) -> 
     return true;
   }
   if direct_desktop_host_mentioned(&text, hosts) && any_direct_desktop_term(&text, &[
-    "操作", "控制", "登录", "打开", "连接", "进入", "执行", "运行", "截图", "截屏",
+    "查", "查看", "查询", "检查", "看", "看下", "看看", "操作", "控制", "登录", "登陆",
+    "打开", "连接", "进入", "访问", "执行", "运行", "读取", "巡检", "核对", "处理", "截图", "截屏",
   ]) {
     return true;
   }
@@ -254,11 +262,12 @@ fn direct_desktop_tool_followup(prompt: &str) -> bool {
 fn direct_desktop_turn_decision(
   user_text: &str,
   remote_hosts: &[(String, String, String)],
-  tool_followup: bool,
+  turn_kind: DirectDesktopTurnKind,
 ) -> DirectDesktopDecision {
   DirectDesktopDecision {
-    include_tools: tool_followup || direct_desktop_text_intent(user_text, remote_hosts),
-    reset_session: !tool_followup,
+    include_tools: turn_kind == DirectDesktopTurnKind::ToolFollowup
+      || direct_desktop_text_intent(user_text, remote_hosts),
+    reset_session: turn_kind == DirectDesktopTurnKind::NewUser,
   }
 }
 
@@ -741,10 +750,10 @@ impl SessionManager {
   fn decide_direct_desktop_turn(
     locked: &InnerState,
     user_text: &str,
-    tool_followup: bool,
+    turn_kind: DirectDesktopTurnKind,
   ) -> DirectDesktopDecision {
     let remote_hosts = Self::collect_online_remote_control_hosts(locked);
-    direct_desktop_turn_decision(user_text, &remote_hosts, tool_followup)
+    direct_desktop_turn_decision(user_text, &remote_hosts, turn_kind)
   }
 
   pub(super) fn build_muse_direct_prompt(messages: &[GroupChatMessage], latest_user_content: &str) -> Option<String> {
@@ -1925,7 +1934,7 @@ impl SessionManager {
       }
       if !key.provider_id.is_external() && key.provider_id.allows_desktop_control() {
         let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
-        let desktop_decision = Self::decide_direct_desktop_turn(&locked, &content, false);
+        let desktop_decision = Self::decide_direct_desktop_turn(&locked, &content, DirectDesktopTurnKind::NewUser);
         if desktop_decision.reset_session {
           crate::desktop_tools::reset_chat_desktop_session(&chat_key);
         }
@@ -2429,6 +2438,46 @@ impl SessionManager {
     allow_read_followup: bool,
     daily_origin: Option<(String, u64)>,
   ) {
+    self.dispatch_direct_turn_with_brain_targets_inner(
+      app,
+      key,
+      proxy_url,
+      timezone,
+      external_agent,
+      brain_targets,
+      content,
+      attachments,
+      bound_thread_url,
+      last_remote_event_id,
+      context_prompt,
+      user_msg_id,
+      assistant_msg_id,
+      allow_read_followup,
+      daily_origin,
+      false,
+    );
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn dispatch_direct_turn_with_brain_targets_inner(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: AccountKey,
+    proxy_url: Option<Url>,
+    timezone: Option<String>,
+    external_agent: Option<ExternalAgentRecord>,
+    brain_targets: Vec<ResolvedBrainTarget>,
+    content: String,
+    attachments: Vec<crate::protocol_client::DirectUploadAttachment>,
+    bound_thread_url: Option<String>,
+    last_remote_event_id: Option<String>,
+    context_prompt: Option<String>,
+    user_msg_id: Option<String>,
+    assistant_msg_id: String,
+    allow_read_followup: bool,
+    daily_origin: Option<(String, u64)>,
+    direct_desktop_retry: bool,
+  ) {
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
     {
       if let Ok(mut map) = self.direct_inflight_cancels.lock() {
@@ -2526,10 +2575,16 @@ impl SessionManager {
         });
 
         let base_prompt = context_prompt.clone().unwrap_or_else(|| content.clone());
-        let tool_followup = user_msg_id.is_none() && direct_desktop_tool_followup(&base_prompt);
+        let turn_kind = if user_msg_id.is_none() && direct_desktop_tool_followup(&base_prompt) {
+          DirectDesktopTurnKind::ToolFollowup
+        } else if direct_desktop_retry {
+          DirectDesktopTurnKind::Retry
+        } else {
+          DirectDesktopTurnKind::NewUser
+        };
         let (desktop_decision, cu_prefix_for_proto) = {
           let locked = mgr.inner.lock().await;
-          let decision = Self::decide_direct_desktop_turn(&locked, &content, tool_followup);
+          let decision = Self::decide_direct_desktop_turn(&locked, &content, turn_kind);
           let prefix = if decision.include_tools {
             Self::build_context_desktop_prompt(&locked, &assistant_msg_id)
           } else {
@@ -4059,7 +4114,7 @@ impl SessionManager {
       }
       if !key.provider_id.is_external() && key.provider_id.allows_desktop_control() {
         let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
-        let desktop_decision = Self::decide_direct_desktop_turn(&locked, &prompt, false);
+        let desktop_decision = Self::decide_direct_desktop_turn(&locked, &prompt, DirectDesktopTurnKind::Retry);
         if desktop_decision.reset_session {
           crate::desktop_tools::reset_chat_desktop_session(&chat_key);
         }
@@ -4143,7 +4198,7 @@ impl SessionManager {
     }
     self.emit_snapshot(app, &snap);
     if remote_target_device_id.is_none() {
-      self.dispatch_direct_turn_with_brain_targets(
+      self.dispatch_direct_turn_with_brain_targets_inner(
         app,
         key,
         proxy_url,
@@ -4159,6 +4214,7 @@ impl SessionManager {
         msg_id.to_string(),
         true,
         None,
+        true,
       );
     }
     Ok(snap)
@@ -5651,15 +5707,15 @@ mod direct_desktop_decision_tests {
 
   #[test]
   fn explicit_desktop_request_includes_tools_and_resets_turn() {
-    let decision = direct_desktop_turn_decision("请打开电脑上的微信并截图", &hosts(), false);
+    let decision = direct_desktop_turn_decision("请打开电脑上的微信并截图", &hosts(), DirectDesktopTurnKind::NewUser);
     assert!(decision.include_tools);
     assert!(decision.reset_session);
   }
 
   #[test]
   fn named_host_or_gui_request_includes_tools() {
-    for text in ["请在云 02 上截图", "把这张图发到微信"] {
-      let decision = direct_desktop_turn_decision(text, &hosts(), false);
+    for text in ["请在云 02 上截图", "用云 02 查一下", "把这张图发到微信"] {
+      let decision = direct_desktop_turn_decision(text, &hosts(), DirectDesktopTurnKind::NewUser);
       assert!(decision.include_tools, "{text}");
       assert!(decision.reset_session, "{text}");
     }
@@ -5677,7 +5733,7 @@ mod direct_desktop_decision_tests {
       "远程电脑多少钱",
       "远程控制安全吗",
     ] {
-      let decision = direct_desktop_turn_decision(text, &hosts(), false);
+      let decision = direct_desktop_turn_decision(text, &hosts(), DirectDesktopTurnKind::NewUser);
       assert!(!decision.include_tools, "{text}");
       assert!(decision.reset_session, "{text}");
     }
@@ -5685,9 +5741,23 @@ mod direct_desktop_decision_tests {
 
   #[test]
   fn capture_request_needs_imperative_context() {
-    assert!(direct_desktop_turn_decision("帮我截图", &hosts(), false).include_tools);
-    assert!(direct_desktop_turn_decision("请截图", &hosts(), false).include_tools);
-    assert!(!direct_desktop_turn_decision("这张截图很好看", &hosts(), false).include_tools);
+    assert!(direct_desktop_turn_decision("帮我截图", &hosts(), DirectDesktopTurnKind::NewUser).include_tools);
+    assert!(direct_desktop_turn_decision("请截图", &hosts(), DirectDesktopTurnKind::NewUser).include_tools);
+    assert!(!direct_desktop_turn_decision("这张截图很好看", &hosts(), DirectDesktopTurnKind::NewUser).include_tools);
+  }
+
+  #[test]
+  fn retrying_same_turn_preserves_scoped_session_but_rechecks_intent() {
+    let desktop_retry = direct_desktop_turn_decision(
+      "请打开电脑上的微信并截图",
+      &hosts(),
+      DirectDesktopTurnKind::Retry,
+    );
+    assert!(desktop_retry.include_tools);
+    assert!(!desktop_retry.reset_session);
+    let casual_retry = direct_desktop_turn_decision("今天谁值班", &hosts(), DirectDesktopTurnKind::Retry);
+    assert!(!casual_retry.include_tools);
+    assert!(!casual_retry.reset_session);
   }
 
   #[test]
@@ -5695,7 +5765,7 @@ mod direct_desktop_decision_tests {
     assert!(direct_desktop_tool_followup("前缀\n[本机桌面控制执行结果]\n工具输出"));
     assert!(direct_desktop_tool_followup("[远程电脑执行结果]\n工具输出"));
     assert!(!direct_desktop_tool_followup("普通回复"));
-    let decision = direct_desktop_turn_decision("现在闲聊", &hosts(), true);
+    let decision = direct_desktop_turn_decision("现在闲聊", &hosts(), DirectDesktopTurnKind::ToolFollowup);
     assert!(decision.include_tools);
     assert!(!decision.reset_session);
   }
