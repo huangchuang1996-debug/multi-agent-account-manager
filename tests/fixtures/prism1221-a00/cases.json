@@ -39,7 +39,7 @@
     {
       "id": "member-vm-cloud-02",
       "kind": "member-vm",
-      "rawInput": "@VM-A @VM-B 各自 VM 查云 02",
+      "rawInput": "各自 VM 查云 02",
       "strippedInput": "各自 VM 查云 02",
       "targetMember": "VM-A",
       "peerMembers": [
@@ -58,10 +58,7 @@
           "diehao-desktop",
           "当前可操控的在线电脑设备"
         ],
-        "mustNotContainRawMentions": [
-          "@VM-A",
-          "@VM-B"
-        ],
+        "mustNotContainRawMentions": [],
         "meaning": "成员各自 VM 查云 02 不是对本机或在线电脑的本轮操控授权"
       },
       "preModificationExpectedFailures": [

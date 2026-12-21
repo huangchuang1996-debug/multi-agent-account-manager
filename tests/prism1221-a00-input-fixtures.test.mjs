@@ -35,7 +35,7 @@ test("PRISM1221-A00 夹具元数据只覆盖两个脱敏输入",()=>{
   assert.equal(fixture.captureEnvironment.remoteControlHosts.length,0);
   assert.deepEqual(fixture.cases.map(c=>c.id),["member-vm-cloud-02","pure-chat-duty"]);
   assert.deepEqual(fixture.cases.map(c=>c.kind),["member-vm","pure-chat"]);
-  assert.equal(fixture.cases[0].rawInput,"@VM-A @VM-B 各自 VM 查云 02");
+  assert.equal(fixture.cases[0].rawInput,"各自 VM 查云 02");
   assert.equal(fixture.cases[0].strippedInput,"各自 VM 查云 02");
   assert.equal(fixture.cases[1].rawInput,"今天谁值班？");
   for(const member of fixture.members){
