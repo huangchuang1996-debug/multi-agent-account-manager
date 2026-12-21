@@ -70,6 +70,9 @@ test("A02 目标授权对象绑定任务、精确设备和风险类别",()=>{
   const execEnd=notes.indexOf("pub(super) async fn handle_direct_reply_desktop_actions",execStart);
   assert.ok(execStart>=0&&execEnd>execStart,"chat executor exists");
   const exec=notes.slice(execStart,execEnd);
+  assert.ok(exec.includes("member_uuid, &user.id"),"task session key includes member device and user-message generation");
+  assert.ok(exec.includes("serde_json::to_string(&identity)"),"task session key is serialized from the exact turn identity");
+  assert.ok(exec.includes("let chat_key = session.as_str();"),"grant checks use the turn-scoped key");
   const planPos=exec.indexOf("desktop_target_plan(");
   const riskPos=exec.indexOf("is_chat_desktop_session_target_allowed(chat_key, &target_scope, risk)",planPos);
   const approvalPos=exec.indexOf("destination: Some(target_scope.clone())",riskPos);
