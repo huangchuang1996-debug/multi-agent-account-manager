@@ -56,9 +56,10 @@ export class IsolatedCollectQueues {
 
   tick(nowMs: number, memory: MemorySnapshot): TickResult {
     const result: TickResult = { started: [], continued: [], blocked: [], isolatedTimeouts: [] };
+    this.advanceQueue(this.tenMinuteIncremental, nowMs, result);
     if (!Number.isFinite(memory.availableGib) || memory.availableGib < MEMORY_RESERVE_GIB) {
       const reason = `资源不足：可用内存 ${memory.availableGib}GiB，须预留 ${MEMORY_RESERVE_GIB}GiB，未启动采集`;
-      for (const job of [...this.timeoutRecapture, ...this.tenMinuteIncremental]) {
+      for (const job of this.timeoutRecapture) {
         if (job.status === "queued" || job.status === "running") {
           job.status = "blocked";
           job.reason = reason;
@@ -67,8 +68,6 @@ export class IsolatedCollectQueues {
       }
       return result;
     }
-
-    this.advanceQueue(this.tenMinuteIncremental, nowMs, result);
     this.advanceQueue(this.timeoutRecapture, nowMs, result);
     return result;
   }
@@ -99,6 +98,13 @@ export class IsolatedCollectQueues {
       }
     }
   }
+}
+
+export function classifyCollectQueue(lastStatus: string, notExecuted?: boolean): QueueKind {
+  if (lastStatus === "BROWSER_MEMORY_HELD" || lastStatus === "timeout" || lastStatus === "needs_recheck" || notExecuted === true) {
+    return "timeout_recapture";
+  }
+  return "ten_minute_incremental";
 }
 
 export function queuesAreIsolated(queues: IsolatedCollectQueues): boolean {

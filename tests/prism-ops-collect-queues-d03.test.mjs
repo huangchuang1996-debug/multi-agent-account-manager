@@ -80,7 +80,7 @@ test("D03 断点可续", () => {
 
 test("D03 资源不足有原因且不真跑采集", () => {
   const queues = new IsolatedCollectQueues();
-  queues.enqueue(job({ id: "need-mem", storeId: "S5", routeId: "S5-dy", kind: "ten_minute_incremental" }));
+  queues.enqueue(job({ id: "need-mem", storeId: "S5", routeId: "S5-dy", kind: "timeout_recapture" }));
   const tick = queues.tick(1, { availableGib: MEMORY_RESERVE_GIB - 1 });
   assert.equal(tick.started.length, 0);
   assert.equal(tick.blocked.length, 1);
