@@ -6,7 +6,9 @@
 
 export type MobileBoot = {deviceSerial:string; model:string; seat:string; at:number};
 export type MobileAttach = {deviceSerial:string; at:number; controlChannel:string};
-export type MobileAct = {type:"act"; at:number; action:string};
+import { applyFrameAction, type FrameState } from "./prism-mobile-frame.js";
+
+export type MobileAct = {type:"act"; at:number; action:string; frameVersion?:number; currentFrameVersion?:number; pageKind?:FrameState["pageKind"]; pageId?:string; connected?:boolean};
 export type MobileReceipt = {type:"receipt"; at:number; evidenceRef:string};
 export type MobileStep = MobileAct|MobileReceipt;
 
@@ -38,7 +40,23 @@ export function mobileCollectSequence(prelude:{status:string}[],...steps:MobileS
   if(prelude.length<2||prelude.some(s=>s.status!=="ok"))return {status:"rejected",reason:"启动或接入未完成，不得操作"};
   let acted=false;
   for(const step of steps){
-    if(step.type==="act")acted=true;
+    if(step.type==="act"){
+      if (step.frameVersion !== undefined) {
+        const current: FrameState = {
+          frameVersion: step.currentFrameVersion ?? step.frameVersion,
+          pageKind: step.pageKind ?? "unknown",
+          pageId: step.pageId ?? "unknown",
+          connected: step.connected !== false,
+        };
+        const gated = applyFrameAction(
+          current,
+          { actionId: `${step.at}:${step.action}`, frameVersion: step.frameVersion, kind: "click", target: step.action },
+          { ...current, frameVersion: step.frameVersion + 1, pageId: `${current.pageId}-next` },
+        );
+        if (gated.status !== "accepted") return {status:"rejected", reason: gated.reason};
+      }
+      acted=true;
+    }
     if(step.type==="receipt"){
       if(!acted)return {status:"rejected",reason:"回执先于页面操作，顺序无效"};
       if(!id(step.evidenceRef))return {status:"rejected",reason:"回执缺证据引用"};

@@ -59,3 +59,36 @@ export function applyFrameAction(state: FrameState, action: FrameAction, returne
 export function disconnectFrame(state: FrameState): FrameState {
   return { ...state, connected: false };
 }
+
+export function gateDesktopFrameAction(args: {
+  frameVersion?: number;
+  currentFrameVersion?: number;
+  pageKind?: PageKind;
+  connected?: boolean;
+  actionId?: string;
+  target?: string;
+}): FrameResult | { status: "pass"; reason: string; replay: false; transmit: true } {
+  if (args.frameVersion === undefined) {
+    return { status: "pass", reason: "无画面版本，不拦截普通点击", replay: false, transmit: true };
+  }
+  return applyFrameAction(
+    {
+      frameVersion: args.currentFrameVersion ?? -1,
+      pageKind: args.pageKind ?? "unknown",
+      pageId: "device-frame",
+      connected: args.connected !== false,
+    },
+    {
+      actionId: args.actionId ?? "desktop-click",
+      frameVersion: args.frameVersion,
+      kind: "click",
+      target: args.target ?? "mouse",
+    },
+    {
+      frameVersion: (args.currentFrameVersion ?? -1) + 1,
+      pageKind: args.pageKind ?? "unknown",
+      pageId: "device-frame-next",
+      connected: true,
+    },
+  );
+}

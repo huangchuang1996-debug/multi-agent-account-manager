@@ -3188,6 +3188,25 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
     }
   }
 
+  fn gate_desktop_frame_action(args: &Value) -> Result<(), String> {
+    let Some(frame_version) = args.get("frameVersion").and_then(|v| v.as_u64()) else {
+      return Ok(());
+    };
+    let current = args.get("currentFrameVersion").and_then(|v| v.as_u64()).unwrap_or(0);
+    let page_kind = args.get("pageKind").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let connected = args.get("connected").and_then(|v| v.as_bool()).unwrap_or(true);
+    if !connected {
+      return Err("断线不重放".into());
+    }
+    if page_kind != "public" {
+      return Err("隐私或未知页面停传".into());
+    }
+    if frame_version != current {
+      return Err("旧帧点击被拒".into());
+    }
+    Ok(())
+  }
+
   pub async fn execute_desktop_tool(
     name: &str,
     args: &Value,
@@ -3195,6 +3214,9 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
   ) -> Result<DesktopToolOutput, String> {
     if is_emergency_stopped() {
       return Err("已触发急停，中止执行".to_string());
+    }
+    if name == "desktop_mouse" {
+      gate_desktop_frame_action(args)?;
     }
     if name == "desktop_browser" {
       return execute_browser_tool(args).await;
