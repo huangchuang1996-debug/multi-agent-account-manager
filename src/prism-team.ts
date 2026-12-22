@@ -993,19 +993,20 @@ workNoteUpdatedAtMs: existing?.workNoteUpdatedAtMs?? 0,
 }
 return existing?? { member: account, role: "", cueAgentUid: null, workNote: "", workNoteUpdatedAtMs: 0};
 });
-// 团队 V2：绑进群的席位人设按判定注入 sharedContext（含去重标记；临时招募不注入）。
-const baseContext = opts.sharedContext?? after.sharedContext?? "";
+// 团队 V2（H08-R1）：人设正文改为逐席位播种进本人 workNote（项目级持久化、
+// 逐成员注入）；不再把静态摘录写进 sharedContext。sharedContext 原样透传，
+// 暂停标记等系统区不受成员变更影响；已存在的正文段（含用户编辑）绝不覆盖。
 const library = effectivePrismMembers(ctx.getState()?? ({} as ManagerSnapshot));
 const personaBindings = roleBindings.map((b) => {
 const lib = library.find((m) => m.id === b.slot.roleId);
-return { roleId: b.slot.roleId, methodEnabled: lib? lib.methodEnabled!== false : true, temporary: b.temporary};
+return { accountKey: accountKeyId(b.account), roleId: b.slot.roleId, methodEnabled: lib? lib.methodEnabled!== false : true, temporary: b.temporary};
 });
-const composed = composeGroupPersonaContext(baseContext, personaBindings, groupId);
+const composed = composeGroupPersonaContext(personaBindings, memberRoles, groupId);
 await snapshotInvoke(ctx, "update_group_knowledge", {
 groupId,
-sharedContext: composed.context,
+sharedContext: opts.sharedContext?? after.sharedContext?? "",
 sharedSkills: after.sharedSkills?? [],
-memberRoles,
+memberRoles: composed.memberRoles,
 });
 }
 

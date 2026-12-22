@@ -119,6 +119,7 @@ import {
   submitNativeMobileApprovalDecision,
   type MobileTaskBridgeHost,
 } from "./prism-mobile-task-bridge";
+import { collectPersonaReadbackIssues, detectPersonaNoteConflicts, validatePersonaBodyDrafts } from "./prism-team-v2";
 import type {
   AccountKey,
   AccountRecord,
@@ -25832,6 +25833,52 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       try {
         // 防伪（R2-F01）：自由文本编辑不能新造系统标记/lead 标签，原有系统行保留
         const originalGroup = snapshot?.groupChats.find((g) => g.id === currentModal.group.id);
+        // H08-R1：人设正文段校验——本次改动过的条目必须可解析、id 已登记、
+        // 在 4000 码点帽内；坏数据显式报错整批拒绝，绝不让后端静默截断。
+        const personaDraftIssues = validatePersonaBodyDrafts(
+          currentModal.rolesDraft.map((r) => ({
+            memberKey: `${r.member.providerId}:${r.member.uuid}`,
+            workNote: (r.workNote ?? "").trim(),
+          })),
+          (key) => {
+            const orig = (originalGroup?.memberRoles ?? []).find(
+              (x) => `${x.member.providerId}:${x.member.uuid}` === key
+            );
+            return (orig?.workNote ?? "").trim();
+          },
+        );
+        if (personaDraftIssues.length) {
+          currentModal.saving = false;
+          currentModal.error = `人设正文段未通过校验，已整批拒绝保存：${personaDraftIssues.map((i) => i.reason).join("；")}`;
+          render();
+          return;
+        }
+        // H08-R1：静默覆盖防线——编辑基准以模态框打开时的群为准，
+        // 落库前与实时快照比对；涉及人设段的条目被他处改动即整批拒绝。
+        const personaConflicts = detectPersonaNoteConflicts(
+          currentModal.rolesDraft.map((r) => ({
+            memberKey: `${r.member.providerId}:${r.member.uuid}`,
+            workNote: (r.workNote ?? "").trim(),
+          })),
+          (key) => {
+            const atOpen = (currentModal.group.memberRoles ?? []).find(
+              (x) => `${x.member.providerId}:${x.member.uuid}` === key
+            );
+            return (atOpen?.workNote ?? "").trim();
+          },
+          (key) => {
+            const live = (originalGroup?.memberRoles ?? []).find(
+              (x) => `${x.member.providerId}:${x.member.uuid}` === key
+            );
+            return (live?.workNote ?? "").trim();
+          },
+        );
+        if (personaConflicts.length) {
+          currentModal.saving = false;
+          currentModal.error = `保存被拒绝：${personaConflicts.map((i) => i.reason).join("；")}`;
+          render();
+          return;
+        }
         const knowledgeOk = await callCommand("update_group_knowledge", {
           groupId: currentModal.group.id,
           sharedContext: sanitizeSharedContextEdit(
@@ -25855,6 +25902,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             .filter((r) => r.role.length > 0 || Boolean(r.cueAgentUid) || r.workNote.length > 0),
         });
         if (!knowledgeOk) {
+          return;
+        }
+        // H08-R1：保存后回读——callCommand 已把全局 snapshot 刷为返回值，
+        // 逐段验证人设正文；缺段/截断/不符不冒功，显式留框报错。
+        const readbackIssues = collectPersonaReadbackIssues(
+          currentModal.rolesDraft.map((r) => ({
+            memberKey: `${r.member.providerId}:${r.member.uuid}`,
+            workNote: (r.workNote ?? "").trim(),
+          })),
+          snapshot?.groupChats.find((g) => g.id === currentModal.group.id)?.memberRoles ?? [],
+        );
+        if (readbackIssues.length) {
+          currentModal.saving = false;
+          currentModal.error = `保存后回读不符（未冒功）：${readbackIssues.map((i) => i.reason).join("；")}`;
+          render();
           return;
         }
         saved = true;
