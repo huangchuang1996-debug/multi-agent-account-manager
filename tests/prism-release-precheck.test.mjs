@@ -22,7 +22,7 @@ function fixture(files) {
 const SOURCE_FILES = {
   'package.json': JSON.stringify({ version: '1.2.3' }),
   'src-tauri/tauri.conf.json': JSON.stringify({
-    productName: '叠号', version: '1.2.3', identifier: 'com.ldjx.accountmanager',
+    productName: '折光', version: '1.2.3', identifier: 'com.ldjx.accountmanager',
   }),
   'src-tauri/Cargo.toml': '[package]\nversion = "1.2.3"\n',
 };
@@ -32,7 +32,7 @@ function goodManifest(overrides = {}) {
     version: '1.2.3',
     commit: 'abc',
     identifier: 'com.ldjx.accountmanager',
-    productName: '叠号',
+    productName: '折光',
     buildInputs: {},
     artifacts: [
       { filename: 'a.app.tar.gz', platform: 'macos', kind: 'app-tar-gz', sha256: SHA_A, size: 10, path: null },
@@ -54,6 +54,15 @@ test('clean manifest passes with no errors', async () => {
   const { versions } = await sourceVersionsFor(root);
   const r = validateManifest(goodManifest(), { root, sourceVersions: { versions } });
   assert.deepEqual(r.errors, []);
+});
+
+test('legacy productName in a release manifest fails the 折光 identity gate', async () => {
+  const root = fixture(SOURCE_FILES);
+  const { versions } = await sourceVersionsFor(root);
+  const m = goodManifest();
+  m.app.productName = '叠号';
+  const r = validateManifest(m, { root, sourceVersions: { versions } });
+  assert.ok(r.errors.some((e) => e.includes('identity.productName')));
 });
 
 test('manifest version disagreeing with sources fails', async () => {

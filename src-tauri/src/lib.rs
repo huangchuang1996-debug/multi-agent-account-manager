@@ -1886,8 +1886,8 @@ fn localize_mac_menu(app: &AppHandle, english: bool) -> tauri::Result<()> {
       ("Zoom", "缩放"), ("Toggle Full Screen", "切换全屏幕"), ("Undo", "撤销"),
       ("Redo", "重做"), ("Cut", "剪切"), ("Copy", "拷贝"), ("Paste", "粘贴"),
       ("Select All", "全选"), ("Services", "服务"), ("Hide Others", "隐藏其他应用"),
-      ("Show All", "全部显示"), ("About 叠号", "关于叠号"), ("Hide 叠号", "隐藏叠号"),
-      ("Quit 叠号", "退出叠号"),
+      ("Show All", "全部显示"), ("About 折光", "关于折光"), ("Hide 折光", "隐藏折光"),
+      ("Quit 折光", "退出折光"),
     ];
     labels.into_iter().find_map(|(en, zh)| {
       if english { (name == zh).then_some(en) } else { (name == en).then_some(zh) }
@@ -1933,9 +1933,9 @@ async fn set_app_language(
   #[cfg(desktop)]
   {
     let (toggle, quit, tooltip) = if english {
-      ("Show / Hide Window", "Quit 叠号", "叠号 · AI Account Manager")
+      ("Show / Hide Window", "Quit 折光", "折光 · AI Account Manager")
     } else {
-      ("显示 / 隐藏窗口", "退出叠号", "叠号 · AI 助手账号切换器")
+      ("显示 / 隐藏窗口", "退出折光", "折光 · AI 助手账号切换器")
     };
     let items = app.state::<TrayItems>();
     items.toggle.set_text(toggle).map_err(|err| err.to_string())?;
@@ -4816,7 +4816,7 @@ pub fn run() {
 
         let toggle_item = MenuItem::with_id(app, "tray_toggle", "显示 / 隐藏窗口", true, None::<&str>)?;
         let sep_item = PredefinedMenuItem::separator(app)?;
-        let quit_item = MenuItem::with_id(app, "tray_quit", "退出叠号", true, None::<&str>)?;
+        let quit_item = MenuItem::with_id(app, "tray_quit", "退出折光", true, None::<&str>)?;
         let tray_menu = Menu::with_items(app, &[&toggle_item, &sep_item, &quit_item])?;
         let tray_icon = match app.default_window_icon().cloned() {
           Some(icon) => icon,
@@ -4825,7 +4825,7 @@ pub fn run() {
         let _tray = TrayIconBuilder::with_id("main-tray")
           .icon(tray_icon)
           .menu(&tray_menu)
-          .tooltip("叠号 · AI 助手账号切换器")
+          .tooltip("折光 · AI 助手账号切换器")
           .show_menu_on_left_click(false)
           .on_menu_event(|app_handle, event| match event.id().as_ref() {
             "tray_toggle" => SessionManager::toggle_main_window(app_handle),

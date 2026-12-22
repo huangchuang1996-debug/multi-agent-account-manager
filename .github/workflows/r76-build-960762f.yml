@@ -1,0 +1,547 @@
+name: R76-BUILD candidate immutable package gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: 'Full lowercase 40-hex candidate commit SHA; copy it from the reviewed private branch head'
+        required: true
+        default: ''
+      tree:
+        description: 'Full lowercase 40-hex tree SHA for that exact commit; independently copy it from git rev-parse COMMIT^{tree}'
+        required: true
+        default: ''
+      authorization_confirmation:
+        description: 'Type AUTHORIZED-NO-EXTRA-COST only after the owner verifies existing authorized runner capacity and no additional paid usage'
+        required: true
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: r76-build-0915-${{ inputs.commit }}
+  cancel-in-progress: false
+
+env:
+  EXPECTED_REPOSITORY: 'huangchuang1996-debug/prism-brain'
+  NODE_VERSION: '22.20.0'
+  RUST_VERSION: '1.92.0'
+  GO_VERSION: '1.25.0'
+  XCODEGEN_VERSION: '2.49.1'
+  XCODEGEN_SHA256: '85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b'
+  XCODEGEN_URL: 'https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip'
+  XCODE_PATH: '/Applications/Xcode_16.4.app'
+  CI: 'true'
+
+jobs:
+  preflight:
+    name: 00-authorization-and-immutable-source-gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.gate.outputs.commit }}
+      tree: ${{ steps.gate.outputs.tree }}
+    steps:
+      - name: Validate one-time authorization gate
+        id: gate
+        shell: bash
+        env:
+          INPUT_COMMIT: ${{ inputs.commit }}
+          INPUT_TREE: ${{ inputs.tree }}
+          INPUT_CONFIRMATION: ${{ inputs.authorization_confirmation }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$EVENT_NAME" = "workflow_dispatch"
+          test "$REPOSITORY" = "$EXPECTED_REPOSITORY"
+          printf '%s' "$INPUT_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
+          printf '%s' "$INPUT_TREE" | grep -Eq '^[0-9a-f]{40}$'
+          test "$INPUT_CONFIRMATION" = "AUTHORIZED-NO-EXTRA-COST"
+          printf 'authorized one-time build gate passed for commit=%s tree=%s\n' "$INPUT_COMMIT" "$INPUT_TREE"
+          echo "commit=$INPUT_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "tree=$INPUT_TREE" >> "$GITHUB_OUTPUT"
+
+  validate:
+    name: 01-rust-ts-types-and-regression
+    needs: preflight
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout exact authorized candidate commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4.4.0
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Verify immutable checkout
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ needs.preflight.outputs.commit }}
+          EXPECTED_TREE: ${{ needs.preflight.outputs.tree }}
+        run: |
+          set -euo pipefail
+          head_sha=$(git rev-parse HEAD)
+          tree_sha=$(git rev-parse 'HEAD^{tree}')
+          status_before_write=$(git status --porcelain)
+          status_before_write_lines=$(printf '%s\n' "$status_before_write" | sed '/^$/d' | wc -l | tr -d ' ')
+          test "$head_sha" = "$EXPECTED_COMMIT"
+          test "$tree_sha" = "$EXPECTED_TREE"
+          test -z "$status_before_write"
+          mkdir -p evidence
+          {
+            echo "head=$head_sha"
+            echo "tree=$tree_sha"
+            echo "status_porcelain=$status_before_write_lines"
+          } | tee evidence/immutable-checkout-validation.txt
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # actions/setup-node v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          {
+            rustc -vV
+            cargo -vV
+            node --version
+            npm --version
+          } | tee evidence/toolchain-validation.txt
+
+      - name: Install Node dependencies from lockfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund 2>&1 | tee evidence/npm-ci-validation.log
+
+      - name: TypeScript typecheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./node_modules/.bin/tsc --noEmit --pretty false 2>&1 | tee evidence/typescript-typecheck.log
+
+      - name: Frontend production build validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run build 2>&1 | tee evidence/frontend-build-validation.log
+
+      - name: Full Node regression serial run
+        shell: bash
+        run: |
+          set -u
+          mkdir -p evidence
+          : > evidence/node-regression.log
+          files=0
+          failed=0
+          for f in tests/*.test.mjs; do
+            files=$((files + 1))
+            echo "===== $f =====" | tee -a evidence/node-regression.log
+            if node --test "$f" >> evidence/node-regression.log 2>&1; then
+              echo "RESULT rc=0 $f" | tee -a evidence/node-regression.log
+            else
+              rc=$?
+              echo "RESULT rc=$rc $f" | tee -a evidence/node-regression.log
+              failed=$((failed + 1))
+            fi
+          done
+          echo "node_regression_files=$files failed_files=$failed" | tee -a evidence/node-regression.log evidence/node-regression-summary.txt
+          test "$failed" -eq 0
+
+      - name: Rust regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --all-targets 2>&1 | tee evidence/rust-regression.log
+
+      - name: Upload validation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact v4.6.2
+        with:
+          name: r76-candidate-validation-evidence
+          path: evidence/
+          retention-days: 1
+          if-no-files-found: warn
+
+  macos-dmg:
+    name: 02-macos-universal-dmg-compile-package
+    needs: [preflight, validate]
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout exact authorized candidate commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4.4.0
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Verify immutable checkout
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ needs.preflight.outputs.commit }}
+          EXPECTED_TREE: ${{ needs.preflight.outputs.tree }}
+        run: |
+          set -euo pipefail
+          head_sha=$(git rev-parse HEAD)
+          tree_sha=$(git rev-parse 'HEAD^{tree}')
+          status_before_write=$(git status --porcelain)
+          test "$head_sha" = "$EXPECTED_COMMIT"
+          test "$tree_sha" = "$EXPECTED_TREE"
+          test -z "$status_before_write"
+          mkdir -p evidence artifacts/macos
+          printf 'immutable checkout ok: %s\n' "$head_sha" | tee evidence/immutable-checkout-macos.txt
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # actions/setup-node v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install pinned Rust universal macOS targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          rustup target add --toolchain "$RUST_VERSION" x86_64-apple-darwin aarch64-apple-darwin
+          {
+            rustc -vV
+            cargo -vV
+            rustup target list --installed
+          } | tee evidence/toolchain-macos.txt
+
+      - name: Install Node dependencies from lockfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund 2>&1 | tee evidence/npm-ci-macos.log
+
+      - name: Build unsigned local-validation macOS DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run tauri -- build --target universal-apple-darwin --bundles dmg 2>&1 | tee evidence/tauri-macos-dmg-build.log
+
+      - name: Collect and hash macOS DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=$(find src-tauri/target -type f -path '*/release/bundle/dmg/*.dmg' | wc -l | tr -d ' ')
+          test "$count" -gt 0
+          find src-tauri/target -type f -path '*/release/bundle/dmg/*.dmg' | sort | tee evidence/macos-dmg-source-files.txt
+          while IFS= read -r f; do cp "$f" artifacts/macos/; done < evidence/macos-dmg-source-files.txt
+          for f in artifacts/macos/*.dmg; do shasum -a 256 "$f"; done | tee evidence/macos-dmg-sha256.txt
+
+      - name: Audit macOS signature and installability
+        shell: bash
+        run: |
+          set -u
+          set +e
+          app=$(find src-tauri/target -type d -name '*.app' -path '*/release/bundle/macos/*' | sort | head -n 1)
+          dmg=$(find artifacts/macos -type f -name '*.dmg' | sort | head -n 1)
+          : > evidence/macos-signature-audit.txt
+          echo "app=$app" | tee -a evidence/macos-signature-audit.txt
+          echo "dmg=$dmg" | tee -a evidence/macos-signature-audit.txt
+          if [ -n "$app" ]; then
+            echo '--- codesign -dv app' | tee -a evidence/macos-signature-audit.txt
+            codesign -dv --verbose=4 "$app" >> evidence/macos-signature-audit.txt 2>&1
+            csinfo_rc=$?
+            echo "codesign_info_rc=$csinfo_rc" | tee -a evidence/macos-signature-audit.txt
+            echo '--- codesign --verify app' | tee -a evidence/macos-signature-audit.txt
+            codesign --verify --deep --strict --verbose=4 "$app" >> evidence/macos-signature-audit.txt 2>&1
+            csverify_rc=$?
+            echo "codesign_verify_rc=$csverify_rc" | tee -a evidence/macos-signature-audit.txt
+            echo '--- spctl assessment app' | tee -a evidence/macos-signature-audit.txt
+            spctl --assess --type execute -vv "$app" >> evidence/macos-signature-audit.txt 2>&1
+            spctl_rc=$?
+            echo "spctl_rc=$spctl_rc" | tee -a evidence/macos-signature-audit.txt
+          else
+            echo 'app_missing=1' | tee -a evidence/macos-signature-audit.txt
+            spctl_rc=1
+          fi
+          if [ -n "$dmg" ]; then
+            echo '--- codesign -dv dmg' | tee -a evidence/macos-signature-audit.txt
+            codesign -dv --verbose=4 "$dmg" >> evidence/macos-signature-audit.txt 2>&1
+            dmgcs_rc=$?
+            echo "dmg_codesign_info_rc=$dmgcs_rc" | tee -a evidence/macos-signature-audit.txt
+          fi
+          if [ "${spctl_rc:-1}" -eq 0 ]; then
+            echo 'installable_by_gatekeeper=true' | tee evidence/macos-installability.txt
+          else
+            echo 'installable_by_gatekeeper=false unsigned_or_unnotarized_cannot_count_as_installable' | tee evidence/macos-installability.txt
+          fi
+
+      - name: Upload macOS package and evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact v4.6.2
+        with:
+          name: r76-candidate-macos-dmg-private-short-retention
+          path: |
+            artifacts/macos/
+            evidence/
+          retention-days: 1
+          if-no-files-found: warn
+
+  windows-nsis:
+    name: 03-windows-nsis-compile-package
+    needs: [preflight, validate]
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Checkout exact authorized candidate commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4.4.0
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Verify immutable checkout
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ needs.preflight.outputs.commit }}
+          EXPECTED_TREE: ${{ needs.preflight.outputs.tree }}
+        run: |
+          set -euo pipefail
+          head_sha=$(git rev-parse HEAD)
+          tree_sha=$(git rev-parse 'HEAD^{tree}')
+          status_before_write=$(git status --porcelain)
+          test "$head_sha" = "$EXPECTED_COMMIT"
+          test "$tree_sha" = "$EXPECTED_TREE"
+          test -z "$status_before_write"
+          mkdir -p evidence artifacts/windows
+          printf 'immutable checkout ok: %s\n' "$head_sha" | tee evidence/immutable-checkout-windows.txt
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # actions/setup-node v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          {
+            rustc -vV
+            cargo -vV
+          } | tee evidence/toolchain-windows.txt
+
+      - name: Install Node dependencies from lockfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund 2>&1 | tee evidence/npm-ci-windows.log
+
+      - name: Build unsigned local-validation Windows NSIS installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run tauri -- build --bundles nsis 2>&1 | tee evidence/tauri-windows-nsis-build.log
+
+      - name: Collect and hash Windows NSIS installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=$(find src-tauri/target -type f -path '*/release/bundle/nsis/*.exe' | wc -l | tr -d ' ')
+          test "$count" -gt 0
+          find src-tauri/target -type f -path '*/release/bundle/nsis/*.exe' | sort | tee evidence/windows-nsis-source-files.txt
+          while IFS= read -r f; do cp "$f" artifacts/windows/; done < evidence/windows-nsis-source-files.txt
+          for f in artifacts/windows/*.exe; do sha256sum "$f"; done | tee evidence/windows-nsis-sha256.txt
+
+      - name: Audit Windows Authenticode signature and installability
+        shell: bash
+        run: |
+          set -u
+          set +e
+          : > evidence/windows-authenticode-audit.txt
+          valid_count=0
+          total_count=0
+          for f in artifacts/windows/*.exe; do
+            [ -e "$f" ] || continue
+            total_count=$((total_count + 1))
+            winpath=$(cygpath -w "$f" 2>/dev/null || printf '%s' "$f")
+            status=$(powershell.exe -NoProfile -Command "(Get-AuthenticodeSignature -FilePath '$winpath').Status.ToString()" 2>/dev/null | tr -d '\r' | head -n 1)
+            signer=$(powershell.exe -NoProfile -Command "\$s=Get-AuthenticodeSignature -FilePath '$winpath'; if (\$null -ne \$s.SignerCertificate) { \$s.SignerCertificate.Subject } else { 'none' }" 2>/dev/null | tr -d '\r' | head -n 1)
+            echo "file=$f status=${status:-unknown} signer=${signer:-unknown}" | tee -a evidence/windows-authenticode-audit.txt
+            if [ "$status" = "Valid" ]; then valid_count=$((valid_count + 1)); fi
+          done
+          echo "windows_signature_valid_count=$valid_count total_count=$total_count" | tee -a evidence/windows-authenticode-audit.txt
+          if [ "$total_count" -gt 0 ] && [ "$valid_count" -eq "$total_count" ]; then
+            echo 'installable_by_authenticode=maybe_valid_signature_present_smartscreen_reputation_still_separate' | tee evidence/windows-installability.txt
+          else
+            echo 'installable_by_authenticode=false unsigned_cannot_count_as_installable' | tee evidence/windows-installability.txt
+          fi
+
+      - name: Upload Windows package and evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact v4.6.2
+        with:
+          name: r76-candidate-windows-nsis-private-short-retention
+          path: |
+            artifacts/windows/
+            evidence/
+          retention-days: 1
+          if-no-files-found: warn
+
+  ios-device:
+    name: 04-ios-device-compile-package-unsigned-audit
+    needs: [preflight, validate]
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout exact authorized candidate commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4.4.0
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Verify immutable checkout
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ needs.preflight.outputs.commit }}
+          EXPECTED_TREE: ${{ needs.preflight.outputs.tree }}
+        run: |
+          set -euo pipefail
+          head_sha=$(git rev-parse HEAD)
+          tree_sha=$(git rev-parse 'HEAD^{tree}')
+          status_before_write=$(git status --porcelain)
+          test "$head_sha" = "$EXPECTED_COMMIT"
+          test "$tree_sha" = "$EXPECTED_TREE"
+          test -z "$status_before_write"
+          mkdir -p evidence artifacts/ios
+          printf 'immutable checkout ok: %s\n' "$head_sha" | tee evidence/immutable-checkout-ios.txt
+
+      - name: Select pinned Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d "$XCODE_PATH"
+          sudo xcode-select --switch "$XCODE_PATH/Contents/Developer"
+          xcodebuild -version | tee evidence/xcode-version.txt
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # actions/setup-node v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # actions/setup-go v5.6.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Install pinned Rust iOS target
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          rustup target add --toolchain "$RUST_VERSION" aarch64-apple-ios
+          {
+            rustc -vV
+            cargo -vV
+            go version
+          } | tee evidence/toolchain-ios.txt
+
+      - name: Install pinned XcodeGen with SHA-256 verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/xcodegen-dist"
+          mkdir -p "$dist"
+          curl -fL --retry 3 --connect-timeout 15 --max-time 120 -o "$dist/xcodegen.zip" "$XCODEGEN_URL"
+          echo "$XCODEGEN_SHA256  $dist/xcodegen.zip" | shasum -a 256 -c - | tee evidence/xcodegen-sha256.txt
+          unzip -q "$dist/xcodegen.zip" -d "$dist/unpacked"
+          chmod +x "$dist/unpacked/xcodegen/bin/xcodegen"
+          xattr -dr com.apple.quarantine "$dist/unpacked/xcodegen" 2>/dev/null || true
+          "$dist/unpacked/xcodegen/bin/xcodegen" --version | tee evidence/xcodegen-version.txt
+          echo "$dist/unpacked/xcodegen/bin" >> "$GITHUB_PATH"
+
+      - name: Install Node dependencies from lockfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund 2>&1 | tee evidence/npm-ci-ios.log
+
+      - name: Audit exact-source iOS signing-strip behavior before build
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo 'exact_source_script=scripts/build-ios-ipa.sh'
+            echo 'required finding: script intentionally disables signing and removes _CodeSignature; output is compile evidence only, never installable evidence'
+            grep -nE 'CODE_SIGNING_ALLOWED=NO|CODE_SIGNING_REQUIRED=NO|CODE_SIGN_IDENTITY=""|DEVELOPMENT_TEAM=""|_CodeSignature' scripts/build-ios-ipa.sh
+          } | tee evidence/ios-signing-strip-script-audit.txt
+          test "$(grep -c 'CODE_SIGNING_ALLOWED=NO' scripts/build-ios-ipa.sh)" -eq 1
+          test "$(grep -c 'CODE_SIGNING_REQUIRED=NO' scripts/build-ios-ipa.sh)" -eq 1
+          test "$(grep -c 'rm -rf "$PAYLOAD_DIR/$APP_BASENAME/_CodeSignature"' scripts/build-ios-ipa.sh)" -eq 1
+
+      - name: Build iOS device unsigned IPA compile artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/build-ios-ipa.sh 2>&1 | tee evidence/ios-device-build.log
+
+      - name: Collect hash and audit iOS IPA signature
+        shell: bash
+        run: |
+          set -u
+          set +e
+          ipa='src-tauri/target/ios/account-manager-ios-unsigned.ipa'
+          if ! test -f "$ipa"; then
+            echo "missing_expected_ipa=$ipa" | tee evidence/ios-ipa-missing.txt
+            exit 1
+          fi
+          cp "$ipa" artifacts/ios/ || exit 1
+          shasum -a 256 "artifacts/ios/account-manager-ios-unsigned.ipa" | tee evidence/ios-ipa-sha256.txt || exit 1
+          unzip -l artifacts/ios/account-manager-ios-unsigned.ipa > evidence/ios-ipa-contents.txt 2>&1 || exit 1
+          rm -rf evidence/ios-inspect
+          mkdir -p evidence/ios-inspect
+          unzip -q artifacts/ios/account-manager-ios-unsigned.ipa -d evidence/ios-inspect || exit 1
+          app=$(find evidence/ios-inspect/Payload -maxdepth 1 -type d -name '*.app' | head -n 1)
+          {
+            echo "app=$app"
+            if unzip -l artifacts/ios/account-manager-ios-unsigned.ipa | grep -q '_CodeSignature'; then
+              echo 'codesignature_directory=present_unexpected'
+            else
+              echo 'codesignature_directory=absent_expected_from_exact_source_script'
+            fi
+            if unzip -l artifacts/ios/account-manager-ios-unsigned.ipa | grep -q 'embedded.mobileprovision'; then
+              echo 'embedded_mobileprovision=present_unexpected'
+            else
+              echo 'embedded_mobileprovision=absent_expected_unsigned'
+            fi
+            echo '--- codesign -dv app'
+            if [ -n "$app" ]; then
+              codesign -dv --verbose=4 "$app" 2>&1
+              echo "codesign_info_rc=$?"
+            else
+              echo 'app_missing=1'
+            fi
+          } > evidence/ios-signature-audit.txt
+          cat evidence/ios-signature-audit.txt
+          echo 'installable_on_ios_device=false unsigned_ipa_cannot_count_as_installable_requires_authorized_external_signing' | tee evidence/ios-installability.txt
+
+      - name: Upload iOS package and evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact v4.6.2
+        with:
+          name: r76-candidate-ios-device-unsigned-private-short-retention
+          path: |
+            artifacts/ios/
+            evidence/
+          retention-days: 1
+          if-no-files-found: warn
