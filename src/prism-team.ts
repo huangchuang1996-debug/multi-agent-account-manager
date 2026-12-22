@@ -1,6 +1,7 @@
 // 折光团队 Top3+四项前端模块：角色/群组模板/岗位方法/工单板/工具注册表/网关上游/防串号。
 // 数据来源 prism-brain feat/v04-cognition-runtime；方法 78 项由 methods-ref.tsv 生成（勿手改数组）。
 // 渲染贴合 main.ts 现有 modal/skill-card/mini-btn 模式；事件在 bindPrismEvents 内统一委托绑定。
+import { composeGroupPersonaContext } from "./prism-team-v2";
 import type {
   AccountKey,
   AccountRecord,
@@ -992,9 +993,17 @@ workNoteUpdatedAtMs: existing?.workNoteUpdatedAtMs?? 0,
 }
 return existing?? { member: account, role: "", cueAgentUid: null, workNote: "", workNoteUpdatedAtMs: 0};
 });
+// 团队 V2：绑进群的席位人设按判定注入 sharedContext（含去重标记；临时招募不注入）。
+const baseContext = opts.sharedContext?? after.sharedContext?? "";
+const library = effectivePrismMembers(ctx.getState()?? ({} as ManagerSnapshot));
+const personaBindings = roleBindings.map((b) => {
+const lib = library.find((m) => m.id === b.slot.roleId);
+return { roleId: b.slot.roleId, methodEnabled: lib? lib.methodEnabled!== false : true, temporary: b.temporary};
+});
+const composed = composeGroupPersonaContext(baseContext, personaBindings, groupId);
 await snapshotInvoke(ctx, "update_group_knowledge", {
 groupId,
-sharedContext: opts.sharedContext?? after.sharedContext?? "",
+sharedContext: composed.context,
 sharedSkills: after.sharedSkills?? [],
 memberRoles,
 });
