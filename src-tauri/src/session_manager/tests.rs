@@ -97,6 +97,7 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: crate::storage::GroupAutomationConfig::default(),
+      persona_configs: Vec::new(),
     };
     mgr.inner.lock().await.store.group_chats.push(group);
 
@@ -761,6 +762,7 @@
           task: None,
         },
       ],
+    persona_configs: Vec::new(),
     };
 
     let initial = AccountsStoreFile {
@@ -1067,6 +1069,7 @@
         task_cards: Vec::new(),
         relay_templates: Vec::new(),
         automation: Default::default(),
+        persona_configs: Vec::new(),
       });
     }
 
@@ -1231,6 +1234,7 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      persona_configs: Vec::new(),
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -1363,6 +1367,7 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      persona_configs: Vec::new(),
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -1460,6 +1465,7 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      persona_configs: Vec::new(),
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
     assert_eq!(eligible.len(), 10);
@@ -1617,6 +1623,7 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      persona_configs: Vec::new(),
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
     assert_eq!(eligible.len(), 3);
@@ -1768,6 +1775,7 @@
         task_cards: Vec::new(),
         relay_templates: Vec::new(),
         automation: Default::default(),
+        persona_configs: Vec::new(),
       }],
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
@@ -2309,6 +2317,7 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      persona_configs: Vec::new(),
     });
 
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
@@ -2417,6 +2426,7 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      persona_configs: Vec::new(),
     });
 
     // 撤销 append 恢复原文
@@ -3325,6 +3335,7 @@
           task: None,
         },
       ],
+    persona_configs: Vec::new(),
     };
 
     let initial = AccountsStoreFile {
@@ -3549,6 +3560,7 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      persona_configs: Vec::new(),
     }
   }
 
@@ -4680,6 +4692,7 @@
         task_cards: Vec::new(),
         relay_templates: Vec::new(),
         automation: Default::default(),
+        persona_configs: Vec::new(),
       });
       save_store_atomic(&store_path, &store).unwrap();
 
@@ -4725,4 +4738,106 @@
 
       let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+  // H08-R3：人设配置命令级 roundtrip——保存/冲突/编辑/撤销/重开持久化，
+  // 全部使用合成内容，未授权门在非团队模式放行（team_accounts.rs:338）。
+  #[tokio::test]
+  async fn persona_config_save_conflict_revoke_and_reload_roundtrip() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-persona-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-00000000c301".into(),
+    };
+    let other = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-00000000c302".into(),
+    };
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.group_chats.push(GroupChatRecord {
+        id: "g-persona-cmd".into(),
+        name: "人设命令测试群".into(),
+        members: vec![key.clone(), other.clone()],
+        created_at_ms: 1,
+        messages: Vec::new(),
+        shared_context: String::new(),
+        shared_skills: Vec::new(),
+        member_roles: Vec::new(),
+        workflow_mode: GroupWorkflowMode::Parallel,
+        max_relay_hops: 2,
+        commander: None,
+        thread_bindings: Vec::new(),
+        cross_member_context: true,
+        allow_relay_return: true,
+        max_revisits_per_member: 3,
+        task_cards: Vec::new(),
+        relay_templates: Vec::new(),
+        automation: Default::default(),
+        persona_configs: Vec::new(),
+      });
+    }
+    // 非成员拒绝（matching group/member）
+    let outsider = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-00000000c399".into(),
+    };
+    let err = mgr
+      .update_group_persona_config("g-persona-cmd".into(), outsider, "linlan".into(), "x".repeat(20), String::new())
+      .await
+      .unwrap_err();
+    assert!(err.contains("不在本项目群"), "非成员须拒绝：{err}");
+
+    // 保存 + 回读
+    let body = "合成运营总监人设正文，三百字省略号填充".repeat(30);
+    mgr.update_group_persona_config("g-persona-cmd".into(), key.clone(), "linlan".into(), body.clone(), String::new())
+      .await
+      .unwrap();
+    let snap = mgr.get_snapshot().await;
+    let group = snap.group_chats.iter().find(|g| g.id == "g-persona-cmd").unwrap();
+    assert_eq!(group.persona_configs.len(), 1);
+    assert_eq!(group.persona_configs[0].body, body, "保存后正文逐字节");
+    assert_eq!(group.persona_configs[0].persona_id, "linlan");
+
+    // 冲突：过期基准拒绝且不覆盖
+    let err = mgr
+      .update_group_persona_config("g-persona-cmd".into(), key.clone(), "linlan".into(), "他处编辑".into(), "过期基准".into())
+      .await
+      .unwrap_err();
+    assert!(err.contains("拒绝静默覆盖") || err.contains("已被他处修改"), "过期基准须冲突：{err}");
+    let snap = mgr.get_snapshot().await;
+    let group = snap.group_chats.iter().find(|g| g.id == "g-persona-cmd").unwrap();
+    assert_eq!(group.persona_configs[0].body, body, "冲突时绝不静默覆盖");
+
+    // 正确基准编辑成功
+    mgr.update_group_persona_config("g-persona-cmd".into(), key.clone(), "linlan".into(), "编辑后正文".into(), body.clone())
+      .await
+      .unwrap();
+
+    // 撤销 + 缺席撤销报错
+    mgr.revoke_group_persona_config("g-persona-cmd".into(), key.clone()).await.unwrap();
+    let snap = mgr.get_snapshot().await;
+    let group = snap.group_chats.iter().find(|g| g.id == "g-persona-cmd").unwrap();
+    assert!(group.persona_configs.is_empty(), "撤销后配置缺席");
+    assert!(mgr
+      .revoke_group_persona_config("g-persona-cmd".into(), key.clone())
+      .await
+      .is_err());
+
+    // 重开持久化：重存一份 → drop → SessionManager::new 同目录 → 逐字节在场
+    mgr.update_group_persona_config("g-persona-cmd".into(), key.clone(), "strategy-dot".into(), body.clone(), String::new())
+      .await
+      .unwrap();
+    drop(mgr);
+    let mgr2 = SessionManager::new(temp_dir.clone());
+    let snap2 = mgr2.get_snapshot().await;
+    let group2 = snap2.group_chats.iter().find(|g| g.id == "g-persona-cmd").unwrap();
+    assert_eq!(group2.persona_configs.len(), 1, "重开后配置仍在");
+    assert_eq!(group2.persona_configs[0].body, body, "重开后正文逐字节保留");
+    assert_eq!(group2.persona_configs[0].persona_id, "strategy-dot");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
   }

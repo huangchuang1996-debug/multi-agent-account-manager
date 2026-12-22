@@ -1102,6 +1102,8 @@ impl SessionManager {
         task_cards: Vec::new(),
         relay_templates: Vec::new(),
         automation: Default::default(),
+        // H08-R3：新群从零开始，不继承任何来源的人设配置。
+        persona_configs: Vec::new(),
       };
       let new_id = record.id.clone();
       let group_payload = Self::group_metadata_event_payload(&record);
@@ -1183,6 +1185,7 @@ impl SessionManager {
       let prev_roles = locked.store.group_chats[idx].member_roles.clone();
       let prev_bindings = locked.store.group_chats[idx].thread_bindings.clone();
       let prev_commander = locked.store.group_chats[idx].commander.clone();
+      let prev_persona_configs = locked.store.group_chats[idx].persona_configs.clone();
       locked.store.group_chats[idx].name = clean_name.to_string();
       locked.store.group_chats[idx].members = valid_members.clone();
       locked.store.group_chats[idx]
@@ -1191,6 +1194,11 @@ impl SessionManager {
       locked.store.group_chats[idx]
         .thread_bindings
         .retain(|tb| valid_members.contains(&tb.member));
+      // H08-R3：成员被移出即失去其配置——跨成员变更不继承；
+      // 重新加回从零开始，须所有者重新显式授权。
+      locked.store.group_chats[idx]
+        .persona_configs
+        .retain(|c| valid_members.contains(&c.member));
       if locked.store.group_chats[idx]
         .commander
         .as_ref()
@@ -1204,6 +1212,7 @@ impl SessionManager {
         locked.store.group_chats[idx].member_roles = prev_roles;
         locked.store.group_chats[idx].thread_bindings = prev_bindings;
         locked.store.group_chats[idx].commander = prev_commander;
+        locked.store.group_chats[idx].persona_configs = prev_persona_configs;
         return Err(err);
       }
 
@@ -1366,6 +1375,138 @@ impl SessionManager {
       .group_member_context_ids
       .retain(|(gid, _), _| gid != &group_id);
 
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  /// H08-R2：保存项目（群）级岗位人设配置——隔离存储、所有者授权、冲突显式拒绝。
+  /// 硬规则：
+  /// - member 必须仍在群内（matching group/member）；同群同成员至多一条配置（upsert）；
+  /// - persona_id 只允许 1-64 位小写字母/数字/连字符；body 非空且不超过 6000 字符，
+  ///   超限显式拒绝，绝不截断；
+  /// - expected_body 是调用方编辑基准（空串=此前无配置），与现值不符即冲突，
+  ///   绝不静默覆盖；
+  /// - 本通道只写 persona_configs，不触碰 shared_context/member_roles/work_note，
+  ///   不重启任何暂停排班，不改变任何权限。
+  pub async fn update_group_persona_config(
+    &self,
+    group_id: String,
+    member: AccountKey,
+    persona_id: String,
+    body: String,
+    expected_body: String,
+  ) -> Result<ManagerSnapshot, String> {
+    self
+      .require_team_project_access("配置项目岗位人设", &group_id, true)
+      .await?;
+    let persona_id = persona_id.trim().to_string();
+    if persona_id.is_empty()
+      || persona_id.chars().count() > 64
+      || !persona_id
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+      return Err("人设 id 须为 1-64 位小写字母/数字/连字符".to_string());
+    }
+    let body_len = body.trim().chars().count();
+    if body_len == 0 {
+      return Err("人设正文不能为空；不再使用请撤销配置".to_string());
+    }
+    if body_len > 6000 {
+      return Err(format!(
+        "人设正文 {} 字符超出 6000 上限，显式拒绝而非截断",
+        body_len
+      ));
+    }
+    let Some(member) = Self::normalize_group_member_key(&member) else {
+      return Err("成员账号键无效".to_string());
+    };
+
+    let mut locked = self.inner.lock().await;
+    let idx = locked
+      .store
+      .group_chats
+      .iter()
+      .position(|g| g.id == group_id)
+      .ok_or_else(|| "未找到对应的群聊".to_string())?;
+    if !locked.store.group_chats[idx].members.iter().any(|m| *m == member) {
+      return Err("该成员不在本项目群内，拒绝配置（matching group/member）".to_string());
+    }
+    let prev_configs = locked.store.group_chats[idx].persona_configs.clone();
+    let current_body = prev_configs
+      .iter()
+      .find(|c| c.member == member)
+      .map(|c| c.body.clone())
+      .unwrap_or_default();
+    if current_body != expected_body {
+      return Err(
+        "人设配置在编辑期间已被他处修改，拒绝静默覆盖；请重新打开最新内容再编辑".to_string(),
+      );
+    }
+
+    let entry = GroupPersonaConfig {
+      member: member.clone(),
+      persona_id,
+      body: body.trim().to_string(),
+      updated_at_ms: now_ms(),
+    };
+    let mut next: Vec<GroupPersonaConfig> = prev_configs
+      .iter()
+      .filter(|c| c.member != member)
+      .cloned()
+      .collect();
+    next.push(entry);
+    locked.store.group_chats[idx].persona_configs = next;
+    if let Err(err) = locked.persist_metadata() {
+      locked.store.group_chats[idx].persona_configs = prev_configs;
+      return Err(err);
+    }
+    locked
+      .group_context_synced
+      .retain(|(gid, _), _| gid != &group_id);
+    locked
+      .group_member_context_ids
+      .retain(|(gid, _), _| gid != &group_id);
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  /// H08-R2：撤销项目岗位人设配置（显式删除，不作废标记、不留复活钩）。
+  pub async fn revoke_group_persona_config(
+    &self,
+    group_id: String,
+    member: AccountKey,
+  ) -> Result<ManagerSnapshot, String> {
+    self
+      .require_team_project_access("撤销项目岗位人设", &group_id, true)
+      .await?;
+    let Some(member) = Self::normalize_group_member_key(&member) else {
+      return Err("成员账号键无效".to_string());
+    };
+    let mut locked = self.inner.lock().await;
+    let idx = locked
+      .store
+      .group_chats
+      .iter()
+      .position(|g| g.id == group_id)
+      .ok_or_else(|| "未找到对应的群聊".to_string())?;
+    let prev_configs = locked.store.group_chats[idx].persona_configs.clone();
+    if !prev_configs.iter().any(|c| c.member == member) {
+      return Err("该成员在本项目群内没有人设配置可撤销".to_string());
+    }
+    locked.store.group_chats[idx].persona_configs = prev_configs
+      .iter()
+      .filter(|c| c.member != member)
+      .cloned()
+      .collect();
+    if let Err(err) = locked.persist_metadata() {
+      locked.store.group_chats[idx].persona_configs = prev_configs;
+      return Err(err);
+    }
+    locked
+      .group_context_synced
+      .retain(|(gid, _), _| gid != &group_id);
+    locked
+      .group_member_context_ids
+      .retain(|(gid, _), _| gid != &group_id);
     Ok(Self::snapshot_from_locked(&locked))
   }
 
@@ -1862,6 +2003,8 @@ impl SessionManager {
       group.members.retain(|m| m != &removed_key);
       group.member_roles.retain(|mr| mr.member != removed_key);
       group.thread_bindings.retain(|tb| tb.member != removed_key);
+      // H08-R3：账号离系统即撤销其在各群的人设配置，不残留可复活钩。
+      group.persona_configs.retain(|c| c.member != removed_key);
     }
 
     if let Err(err) = locked.persist_metadata() {
@@ -5159,6 +5302,16 @@ impl SessionManager {
       None
     };
 
+    // H08-R2：项目岗位人设——所有者显式授权的受信配置，仅按执行成员精确匹配；
+    // 原生 cue 角色设定在场时存而不注（尊重原生，不叠加双重角色指令）；
+    // 笔记/标记/用户文本/导入数据永不进入此通道。
+    let my_persona_config = group
+      .persona_configs
+      .iter()
+      .find(|c| &c.member == member_key)
+      .filter(|c| !c.body.trim().is_empty())
+      .filter(|_| cue_agent_role_prompt.is_none());
+
     let enabled_skills: Vec<&GroupSharedSkill> =
       group.shared_skills.iter().filter(|s| s.enabled).collect();
     let prism_group = group.shared_context.lines().any(|l| l.trim() == "[prism-auto-team-protocol v1]");
@@ -5534,6 +5687,9 @@ impl SessionManager {
         if let Some(ref cue_rp) = cue_agent_role_prompt {
           sys_sections.push(format!("[角色设定]\n{cue_rp}"));
         }
+        if let Some(cfg) = my_persona_config {
+          sys_sections.push(format!("[项目岗位人设 · {}]\n{}", cfg.persona_id, cfg.body.trim()));
+        }
         if has_shared_ctx {
           let ctx_snip = if is_hark {
             Self::sanitize_shared_context_for_hark(&background)
@@ -5724,6 +5880,9 @@ impl SessionManager {
       }
       if let Some(ref cue_rp) = cue_agent_role_prompt {
         sys_sections.push(format!("[角色设定]\n{cue_rp}"));
+      }
+      if let Some(cfg) = my_persona_config {
+        sys_sections.push(format!("[项目岗位人设 · {}]\n{}", cfg.persona_id, cfg.body.trim()));
       }
       if has_shared_ctx {
         let ctx_snip = if is_hark {
@@ -6031,6 +6190,7 @@ mod group_desktop_route_tests {
         task_cards: Vec::new(),
         relay_templates: Vec::new(),
         automation: Default::default(),
+        persona_configs: Vec::new(),
       });
     }
 
@@ -6184,6 +6344,7 @@ mod tests {
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      persona_configs: Vec::new(),
     }
   }
 

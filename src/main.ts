@@ -94,6 +94,8 @@ import {
   renderWorkOrderBoard,
   sanitizeRoleTextEdit,
   sanitizeSharedContextEdit,
+  saveGroupPersonaConfig,
+  revokeGroupPersonaConfig,
   ScopeGuard,
   stripSystemMarks,
   type PrismCtx,
@@ -119,7 +121,7 @@ import {
   submitNativeMobileApprovalDecision,
   type MobileTaskBridgeHost,
 } from "./prism-mobile-task-bridge";
-import { collectPersonaReadbackIssues, detectPersonaNoteConflicts, validatePersonaBodyDrafts } from "./prism-team-v2";
+import { computePersonaActiveState, personaConfigFor, TEAM_V2_PERSONAS } from "./prism-team-v2";
 import type {
   AccountKey,
   AccountRecord,
@@ -9491,6 +9493,64 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               `
               : `<div class="role-thread-row"><span class="thread-unbound-tag">${tHtml("首次发消息时自动创建专属会话（不污染日常聊天）")}</span></div>`;
 
+          // H08-R2：项目岗位人设编辑器——受信配置通道（与上面的用户笔记彻底分离）；
+          // active-vs-stored 状态逐因如实标注，存而不注绝不说成生效。
+          const personaMemberKey = `${m.providerId}:${m.uuid}`;
+          const personaStored = personaConfigFor(latestGroup, personaMemberKey);
+          const personaNativeRp =
+            !meta.isExternal && meta.acc?.providerId === "cue"
+              ? Boolean(
+                  curCueAgentUid &&
+                    (meta.acc?.cueAgents ?? []).find((a) => a.agentUid === curCueAgentUid)?.rolePrompt?.trim()
+                )
+              : false;
+          const personaState = computePersonaActiveState({
+            group: latestGroup,
+            memberKey: personaMemberKey,
+            hasNativeRolePrompt: personaNativeRp,
+          });
+          const personaBadge =
+            personaState.status === "active"
+              ? `<span class="pr-v2-persona-badge is-active">${tHtml("生效中")}</span>`
+              : personaState.status === "inactive"
+                ? `<span class="pr-v2-persona-badge is-inactive">${tHtml("存而不注")}</span>`
+                : `<span class="pr-v2-persona-badge is-absent">${tHtml("未配置")}</span>`;
+          const personaStateLine =
+            personaState.status === "active"
+              ? tHtml("生效中：装配时以受信系统段注入本人上下文；已存 {0} 字", String((personaState.config.body ?? "").length))
+              : personaState.status === "inactive"
+                ? tHtml("存而不注：{0}", personaState.reasons.join("；"))
+                : tHtml("未配置：保存后以受信系统段注入本人上下文；笔记与标记永不升级为指令");
+          const personaIdOptions = [`<option value="">${tHtml("选择人设…")}</option>`]
+            .concat(
+              TEAM_V2_PERSONAS.filter((p) => p.channels.includes("group")).map(
+                (p) =>
+                  `<option value="${escapeHtml(p.id)}" ${personaStored?.personaId === p.id ? "selected" : ""}>${escapeHtml(p.defaultName)} · ${escapeHtml(p.defaultTitle)}</option>`
+              )
+            )
+            .join("");
+          const personaEditorHtml = `
+              <details class="pr-v2-persona" ${personaStored ? "" : ""}>
+                <summary class="pr-v2-persona-summary">${tHtml("项目岗位人设")} ${personaBadge}</summary>
+                <div class="pr-v2-persona-panel">
+                  <div class="pr-v2-persona-status">${escapeHtml(personaStateLine)}</div>
+                  <select class="modal-input modal-select pr-v2-persona-id" data-persona-id-provider="${escapeHtml(m.providerId)}" data-persona-id-uuid="${escapeHtml(m.uuid)}" ${saving ? "disabled" : ""}>${personaIdOptions}</select>
+                  <textarea
+                    class="modal-textarea pr-v2-persona-editor"
+                    rows="6"
+                    data-persona-editor-provider="${escapeHtml(m.providerId)}"
+                    data-persona-editor-uuid="${escapeHtml(m.uuid)}"
+                    placeholder="${tHtml("所有者授权的岗位人设正文（仅本项目本成员生效；空=未配置）")}"
+                    ${saving ? "disabled" : ""}
+                  >${escapeHtml(personaStored?.body ?? "")}</textarea>
+                  <div class="pr-v2-persona-ops">
+                    <button class="mini-btn" data-persona-save-provider="${escapeHtml(m.providerId)}" data-persona-save-uuid="${escapeHtml(m.uuid)}" type="button" ${saving ? "disabled" : ""}>${tHtml("保存人设")}</button>
+                    ${personaStored ? `<button class="mini-btn danger-text" data-persona-revoke-provider="${escapeHtml(m.providerId)}" data-persona-revoke-uuid="${escapeHtml(m.uuid)}" type="button" ${saving ? "disabled" : ""}>${tHtml("撤销人设")}</button>` : ""}
+                    <span class="pr-v2-persona-dirty" data-persona-dirty-provider="${escapeHtml(m.providerId)}" data-persona-dirty-uuid="${escapeHtml(m.uuid)}"></span>
+                  </div>
+                </div>
+              </details>`;
+
           return `
             <div class="role-row">
               <div class="role-member-meta">
@@ -9518,6 +9578,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               >${escapeHtml(curWorkNote)}</textarea>
               ${cueRoleSelectHtml}
               ${bindingHtml}
+              ${personaEditorHtml}
             </div>
           `;
         })
@@ -24338,6 +24399,110 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  // H08-R2：人设编辑器绑定——保存/撤销走受信配置命令（与笔记保存完全分离）；
+  // 输入时对比已存正文给出脏标记（active-vs-stored 指示的一部分）。
+  document.querySelectorAll<HTMLTextAreaElement>("[data-persona-editor-provider]").forEach((ta) => {
+    ta.addEventListener("input", () => {
+      if (modal.kind !== "group-knowledge") return;
+      const pid = ta.dataset.personaEditorProvider;
+      const uuid = ta.dataset.personaEditorUuid;
+      if (!pid || !uuid) return;
+      const key = `${pid}:${uuid}`;
+      const grp = snapshot?.groupChats.find((g) => g.id === (modal as { group: { id: string } }).group.id);
+      const stored = grp ? personaConfigFor(grp, key) : undefined;
+      const dirty = ta.value !== (stored?.body ?? "");
+      const mark = document.querySelector<HTMLSpanElement>(
+        `[data-persona-dirty-provider="${CSS.escape(pid)}"][data-persona-dirty-uuid="${CSS.escape(uuid)}"]`
+      );
+      if (mark) mark.textContent = dirty ? "未保存修改" : "";
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-persona-save-provider]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "group-knowledge" || modal.saving) return;
+      const pid = btn.dataset.personaSaveProvider;
+      const uuid = btn.dataset.personaSaveUuid;
+      if (!pid || !uuid) return;
+      const key = `${pid}:${uuid}`;
+      const ta = document.querySelector<HTMLTextAreaElement>(
+        `[data-persona-editor-provider="${CSS.escape(pid)}"][data-persona-editor-uuid="${CSS.escape(uuid)}"]`
+      );
+      const sel = document.querySelector<HTMLSelectElement>(
+        `[data-persona-id-provider="${CSS.escape(pid)}"][data-persona-id-uuid="${CSS.escape(uuid)}"]`
+      );
+      if (!ta || !sel) return;
+      const draftBody = ta.value;
+      const draftPersonaId = sel.value;
+      const grpBefore = snapshot?.groupChats.find((g) => g.id === modal.group.id);
+      const expectedBody = grpBefore ? personaConfigFor(grpBefore, key)?.body ?? null : null;
+      const currentModal = modal;
+      currentModal.saving = true;
+      currentModal.error = undefined;
+      render();
+      try {
+        const personaCtx = {
+          invoke: <T,>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args),
+          getState: () => snapshot,
+          setState: (s: ManagerSnapshot) => {
+            snapshot = s;
+          },
+        };
+        const result = await saveGroupPersonaConfig(personaCtx, {
+          groupId: currentModal.group.id,
+          memberKey: key,
+          personaId: draftPersonaId,
+          body: draftBody,
+          expectedBody,
+        });
+        if (!result.ok) {
+          if (result.readback?.mismatch) {
+            currentModal.error = `保存后回读不一致：${result.readback.mismatch}，请重试`;
+          } else if (result.conflict) {
+            currentModal.error = `冲突：${result.conflict}（已按服务端现状显示，请核对后再保存）`;
+          }
+        }
+      } catch (err) {
+        currentModal.error = String(err);
+      } finally {
+        currentModal.saving = false;
+        render();
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-persona-revoke-provider]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "group-knowledge" || modal.saving) return;
+      const pid = btn.dataset.personaRevokeProvider;
+      const uuid = btn.dataset.personaRevokeUuid;
+      if (!pid || !uuid) return;
+      const key = `${pid}:${uuid}`;
+      const currentModal = modal;
+      currentModal.saving = true;
+      currentModal.error = undefined;
+      render();
+      try {
+        const personaCtx = {
+          invoke: <T,>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args),
+          getState: () => snapshot,
+          setState: (s: ManagerSnapshot) => {
+            snapshot = s;
+          },
+        };
+        const result = await revokeGroupPersonaConfig(personaCtx, { groupId: currentModal.group.id, memberKey: key });
+        if (!result.ok) {
+          currentModal.error = "撤销后未能回读到配置移除，请重试";
+        }
+      } catch (err) {
+        currentModal.error = String(err);
+      } finally {
+        currentModal.saving = false;
+        render();
+      }
+    });
+  });
+
   document.querySelector<HTMLInputElement>("#modal-tpl-name-input")?.addEventListener("input", (ev) => {
     if (modal.kind === "group-knowledge") modal.tplNameDraft = (ev.currentTarget as HTMLInputElement).value;
   });
@@ -25833,52 +25998,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       try {
         // 防伪（R2-F01）：自由文本编辑不能新造系统标记/lead 标签，原有系统行保留
         const originalGroup = snapshot?.groupChats.find((g) => g.id === currentModal.group.id);
-        // H08-R1：人设正文段校验——本次改动过的条目必须可解析、id 已登记、
-        // 在 4000 码点帽内；坏数据显式报错整批拒绝，绝不让后端静默截断。
-        const personaDraftIssues = validatePersonaBodyDrafts(
-          currentModal.rolesDraft.map((r) => ({
-            memberKey: `${r.member.providerId}:${r.member.uuid}`,
-            workNote: (r.workNote ?? "").trim(),
-          })),
-          (key) => {
-            const orig = (originalGroup?.memberRoles ?? []).find(
-              (x) => `${x.member.providerId}:${x.member.uuid}` === key
-            );
-            return (orig?.workNote ?? "").trim();
-          },
-        );
-        if (personaDraftIssues.length) {
-          currentModal.saving = false;
-          currentModal.error = `人设正文段未通过校验，已整批拒绝保存：${personaDraftIssues.map((i) => i.reason).join("；")}`;
-          render();
-          return;
-        }
-        // H08-R1：静默覆盖防线——编辑基准以模态框打开时的群为准，
-        // 落库前与实时快照比对；涉及人设段的条目被他处改动即整批拒绝。
-        const personaConflicts = detectPersonaNoteConflicts(
-          currentModal.rolesDraft.map((r) => ({
-            memberKey: `${r.member.providerId}:${r.member.uuid}`,
-            workNote: (r.workNote ?? "").trim(),
-          })),
-          (key) => {
-            const atOpen = (currentModal.group.memberRoles ?? []).find(
-              (x) => `${x.member.providerId}:${x.member.uuid}` === key
-            );
-            return (atOpen?.workNote ?? "").trim();
-          },
-          (key) => {
-            const live = (originalGroup?.memberRoles ?? []).find(
-              (x) => `${x.member.providerId}:${x.member.uuid}` === key
-            );
-            return (live?.workNote ?? "").trim();
-          },
-        );
-        if (personaConflicts.length) {
-          currentModal.saving = false;
-          currentModal.error = `保存被拒绝：${personaConflicts.map((i) => i.reason).join("；")}`;
-          render();
-          return;
-        }
         const knowledgeOk = await callCommand("update_group_knowledge", {
           groupId: currentModal.group.id,
           sharedContext: sanitizeSharedContextEdit(
@@ -25902,21 +26021,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             .filter((r) => r.role.length > 0 || Boolean(r.cueAgentUid) || r.workNote.length > 0),
         });
         if (!knowledgeOk) {
-          return;
-        }
-        // H08-R1：保存后回读——callCommand 已把全局 snapshot 刷为返回值，
-        // 逐段验证人设正文；缺段/截断/不符不冒功，显式留框报错。
-        const readbackIssues = collectPersonaReadbackIssues(
-          currentModal.rolesDraft.map((r) => ({
-            memberKey: `${r.member.providerId}:${r.member.uuid}`,
-            workNote: (r.workNote ?? "").trim(),
-          })),
-          snapshot?.groupChats.find((g) => g.id === currentModal.group.id)?.memberRoles ?? [],
-        );
-        if (readbackIssues.length) {
-          currentModal.saving = false;
-          currentModal.error = `保存后回读不符（未冒功）：${readbackIssues.map((i) => i.reason).join("；")}`;
-          render();
           return;
         }
         saved = true;

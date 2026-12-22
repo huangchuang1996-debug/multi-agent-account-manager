@@ -1,7 +1,7 @@
 // 折光团队 Top3+四项前端模块：角色/群组模板/岗位方法/工单板/工具注册表/网关上游/防串号。
 // 数据来源 prism-brain feat/v04-cognition-runtime；方法 78 项由 methods-ref.tsv 生成（勿手改数组）。
 // 渲染贴合 main.ts 现有 modal/skill-card/mini-btn 模式；事件在 bindPrismEvents 内统一委托绑定。
-import { composeGroupPersonaContext } from "./prism-team-v2";
+import { personaConfigFor, validatePersonaConfigInput, validatePersonaConfigReadback } from "./prism-team-v2";
 import type {
   AccountKey,
   AccountRecord,
@@ -993,21 +993,65 @@ workNoteUpdatedAtMs: existing?.workNoteUpdatedAtMs?? 0,
 }
 return existing?? { member: account, role: "", cueAgentUid: null, workNote: "", workNoteUpdatedAtMs: 0};
 });
-// 团队 V2（H08-R1）：人设正文改为逐席位播种进本人 workNote（项目级持久化、
-// 逐成员注入）；不再把静态摘录写进 sharedContext。sharedContext 原样透传，
-// 暂停标记等系统区不受成员变更影响；已存在的正文段（含用户编辑）绝不覆盖。
-const library = effectivePrismMembers(ctx.getState()?? ({} as ManagerSnapshot));
-const personaBindings = roleBindings.map((b) => {
-const lib = library.find((m) => m.id === b.slot.roleId);
-return { accountKey: accountKeyId(b.account), roleId: b.slot.roleId, methodEnabled: lib? lib.methodEnabled!== false : true, temporary: b.temporary};
-});
-const composed = composeGroupPersonaContext(personaBindings, memberRoles, groupId);
+// H08-R2：人设走隔离的 persona_configs 受信通道（save/revokeGroupPersonaConfig），
+// 成员变更漏斗不再向 workNote 播种任何内容；sharedContext 原样透传，
+// 暂停标记等系统区不受成员变更影响，用户笔记全程只是数据。
 await snapshotInvoke(ctx, "update_group_knowledge", {
 groupId,
 sharedContext: opts.sharedContext?? after.sharedContext?? "",
 sharedSkills: after.sharedSkills?? [],
-memberRoles: composed.memberRoles,
+memberRoles,
 });
+}
+
+// ---------------- 项目岗位人设配置（H08-R2 受信通道封装） ----------------
+/** 保存项目级人设配置：前端校验 → 后端冲突比对落库 → 回读验证，异常如实抛出。 */
+export async function saveGroupPersonaConfig(
+ctx: SnapshotCtx,
+args: { groupId: string; member: AccountKey; personaId: string; body: string}
+): Promise<void> {
+const check = validatePersonaConfigInput({ personaId: args.personaId, body: args.body});
+if (check.status !== "ok") throw new Error(check.reason);
+const live = ctx.getState()?.groupChats.find((g) => g.id === args.groupId);
+if (!live) throw new Error("群聊不存在或已删除");
+const memberKey = accountKeyId(args.member);
+if (!(live.members?? []).some((m) => accountKeyId(m) === memberKey)) {
+throw new Error("该成员不在本项目群内，拒绝配置");
+}
+const expectedBody = personaConfigFor(live, memberKey)?.body?? "";
+const snap = await snapshotInvoke(ctx, "update_group_persona_config", {
+groupId: args.groupId,
+member: args.member,
+personaId: args.personaId.trim(),
+body: args.body,
+expectedBody,
+});
+const after = (snap as ManagerSnapshot | undefined)?.groupChats?.find((g) => g.id === args.groupId)?? ctx.getState()?.groupChats.find((g) => g.id === args.groupId);
+const rb = validatePersonaConfigReadback({
+group: after?? { personaConfigs: []},
+memberKey,
+expectedPersonaId: args.personaId.trim(),
+expectedBody: args.body,
+});
+if (rb.status!== "verified") {
+throw new Error(`保存后回读不符（未冒功）：${rb.reason}`);
+}
+}
+
+/** 撤销项目级人设配置：显式删除并回读确认缺席。 */
+export async function revokeGroupPersonaConfig(
+ctx: SnapshotCtx,
+args: { groupId: string; member: AccountKey}
+): Promise<void> {
+const memberKey = accountKeyId(args.member);
+const snap = await snapshotInvoke(ctx, "revoke_group_persona_config", {
+groupId: args.groupId,
+member: args.member,
+});
+const after = (snap as ManagerSnapshot | undefined)?.groupChats?.find((g) => g.id === args.groupId)?? ctx.getState()?.groupChats.find((g) => g.id === args.groupId);
+if (after && personaConfigFor(after, memberKey)) {
+throw new Error("撤销后回读仍见配置（未冒功）");
+}
 }
 
 export async function createWorkOrderFor(

@@ -723,6 +723,14 @@ export interface GroupChatMessage {
   };
 }
 
+/** H08-R2：项目（群）级岗位人设配置——隔离存储的所有者受信配置，与成员笔记彻底分离。 */
+export interface GroupPersonaConfig {
+  member: AccountKey;
+  personaId: string;
+  body: string;
+  updatedAtMs?: number;
+}
+
 export interface GroupChatRecord {
   id: string;
   name: string;
@@ -732,6 +740,7 @@ export interface GroupChatRecord {
   sharedContext: string;
   sharedSkills: GroupSharedSkill[];
   memberRoles: GroupMemberRole[];
+  personaConfigs?: GroupPersonaConfig[];
   workflowMode?: GroupWorkflowMode;
   maxRelayHops?: number;
   commander?: AccountKey | null;

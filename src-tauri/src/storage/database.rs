@@ -247,6 +247,9 @@ impl Writer<'_> {
         task_cards: group.task_cards.clone(),
         relay_templates: group.relay_templates.clone(),
         automation: group.automation.clone(),
+        // H08-R3：人设配置是小型授权元数据，随头持久化——save/reopen 不丢；
+        // 与成员/消息不同，不拆分到子集合。
+        persona_configs: group.persona_configs.clone(),
         members: Vec::new(), messages: Vec::new(),
       };
       self.put("groups", "", &group.id, position, &head)?;
@@ -885,6 +888,7 @@ mod tests {
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      persona_configs: Vec::new(),
     }
   }
 
@@ -963,6 +967,56 @@ mod tests {
     assert_eq!(restored.approval_grants, store.approval_grants);
     assert_eq!(restored.approval_actions, store.approval_actions);
     assert_eq!(restored.approval_events, store.approval_events);
+  }
+
+  // H08-R3：人设配置随元数据头持久化——save/reopen 逐字节保留；
+  // 成员与消息拆分存储不影响配置；空配置群重开仍为空。
+  #[test]
+  fn persona_configs_survive_sqlite_restart() {
+    let dir = TempDir::new("persona-roundtrip");
+    let legacy = dir.0.join("accounts.json");
+    let (mut db, mut store, _) = AccountStorage::open(&legacy);
+    let member = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-00000000pc01".into(),
+    };
+    let mut group = make_group("g-persona", vec![make_msg("m1", "user", "你好", GroupReplyStatus::Done)]);
+    group.members = vec![member.clone()];
+    group.persona_configs = vec![crate::storage::GroupPersonaConfig {
+      member: member.clone(),
+      persona_id: "linlan".into(),
+      body: "合成人设正文【含转义字符】<>@`\n第二行".into(),
+      updated_at_ms: 1_800_000_000_000,
+    }];
+    let mut empty_group = make_group("g-empty", Vec::new());
+    empty_group.members = vec![member.clone()];
+    store.group_chats = vec![group.clone(), empty_group];
+    db.save(&mut store, MessageWrites::All).unwrap();
+    drop(db);
+
+    let (reopened, restored, notice) = AccountStorage::open(&legacy);
+    assert!(notice.is_none());
+    assert!(reopened.error().is_none());
+    let restored_group = restored
+      .group_chats
+      .iter()
+      .find(|g| g.id == "g-persona")
+      .expect("群须在重开后存在");
+    assert_eq!(
+      restored_group.persona_configs, group.persona_configs,
+      "人设配置须随元数据头逐字节保留（save/reopen 不丢）"
+    );
+    assert_eq!(restored_group.members, group.members, "成员拆分重挂不受影响");
+    assert_eq!(restored_group.messages.len(), 1, "消息拆分重挂不受影响");
+    let restored_empty = restored
+      .group_chats
+      .iter()
+      .find(|g| g.id == "g-empty")
+      .expect("空配置群须在重开后存在");
+    assert!(
+      restored_empty.persona_configs.is_empty(),
+      "新群/无配置群重开后配置仍为空，绝不无中生有"
+    );
   }
 
   #[test]
