@@ -85,19 +85,30 @@ function makeKnowledgeFixture(initialRows = []) {
 }
 
 function invokeFixture(routes) {
-  return async (cmd) => {
+  const loginGroupOf = (route) => `lg-fixture-${route.store}-${route.platform}`;
+  return async (cmd, args = {}) => {
     if (cmd === "prism_ops_report") {
       return {
         takeovers: routes.map((route) => ({
           storeId: route.store,
           platform: route.platform,
           capability: "collection",
+          loginGroup: loginGroupOf(route),
           executor: "windows",
           generation: 7,
           status: "active",
           leaseUntilMs: NOW + 60_000,
         })),
       };
+    }
+    if (cmd === "prism_ops_authority") {
+      const route = routes.find((item) => item.store === args.storeId && item.platform === args.platform);
+      const granted = !!route
+        && args.capability === "collection"
+        && args.loginGroup === loginGroupOf(route)
+        && args.executor === "windows"
+        && args.generation === 7;
+      return {granted, reason: granted ? "" : "fixture_authority_mismatch"};
     }
     if (cmd === "get_manager_state") {
       return {
@@ -1260,4 +1271,55 @@ test("independent states A has one held route, B empty", async (t) => {
   const bOnly=await host.recoverH49CollectSlots(other.config,injectB);
   console.log("A_count",a.terminal.length,"B_concurrent",b.terminal.length,"B_standalone",bOnly.terminal.length,"B_coalesced",b.coalesced);
   assert.equal(a.terminal.length,1);assert.equal(b.terminal.length,bOnly.terminal.length);
+});
+
+test("F03 宿主补采隔离：内存达标但磁盘余量低于 40GiB 时不执行，显式留队", async (t) => {
+  const host = await loadHost();
+  const f = await makeFixture(t);
+  f.config.controller.recoverMaxTicks = 3;
+  const job = {
+    orderId: ROUTE_A.orderId, store: ROUTE_A.store, storeId: ROUTE_A.store,
+    platform: ROUTE_A.platform, channel: ROUTE_A.platform,
+    accountAlias: ROUTE_A.accountAlias, businessDay: DAY,
+    reportType: "ops-daily", metricVersion: "mv-test-1",
+  };
+  await writeJson(path.join(f.stateDir, "slots.json"), {schema: "h49-collect-slots-v1", items: {
+    [`collect|${ROUTE_A.orderId}`]: {
+      businessKey: `collect|${ROUTE_A.orderId}`, storeId: ROUTE_A.store, channel: ROUTE_A.platform,
+      module: "daily", businessDay: DAY, lastStatus: "BROWSER_MEMORY_HELD", notExecuted: true,
+      at: NOW - 60_000, job,
+    },
+  }});
+  let runs = 0;
+  const report = await host.recoverH49CollectSlots(f.config, {
+    ...fakeClock(),
+    memoryProbe: () => ({...OK_MEM, diskFreeMb: 8 * 1024, capturedAtMs: NOW}),
+    invoke: invokeFixture([ROUTE_A]),
+    knowledgeHost: makeKnowledgeFixture(),
+    collectorExecutor: async () => { runs++; return {rc: 0, receipt: formalBatch([ROUTE_A])}; },
+  });
+  assert.equal(runs, 0, "磁盘余量不足不得把内存达标误当补采资源达标");
+  assert.equal(report.status, "pending", JSON.stringify(report));
+  assert.deepEqual(report.pending, [`collect|${ROUTE_A.orderId}`]);
+});
+
+test("F03 宿主容量等待行为：持续低内存最多候 300 秒，超时显式未执行", async (t) => {
+  const host = await loadHost();
+  const f = await makeFixture(t);
+  f.config.controller.maxWaitMs = 300_000;
+  f.config.controller.stepPollMs = 1_000;
+  let clock = NOW;
+  let runs = 0;
+  const report = await host.runH49CollectPlan(f.config, planFor([ROUTE_A]), {
+    now: () => clock,
+    sleep: async (ms) => { clock += ms; },
+    memoryProbe: () => ({availableMb: 700, commitHeadroomMb: 900, capturedAtMs: clock}),
+    invoke: invokeFixture([ROUTE_A]),
+    knowledgeHost: makeKnowledgeFixture(),
+    collectorExecutor: async () => { runs++; return {rc: 0, receipt: formalBatch([ROUTE_A])}; },
+  });
+  assert.equal(runs, 0);
+  assert.equal(clock - NOW, 300_000, `等待必须恰好触顶而不越过：${clock - NOW}`);
+  assert.equal(report.results[0].notExecuted, true);
+  assert.match(report.results[0].reason, /resource_wait_timeout|awaiting_stable/);
 });

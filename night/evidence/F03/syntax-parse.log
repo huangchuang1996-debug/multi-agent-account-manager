@@ -1,0 +1,5 @@
+node_check scripts/h49-collect-host.mjs rc=0
+node_check scripts/h49-exec-queue-cli.mjs rc=0
+node_check scripts/prism-collect.mjs rc=0
+rustfmt_parse ops_report.rs rc=0
+rustfmt_parse ops_schedule.rs rc=0

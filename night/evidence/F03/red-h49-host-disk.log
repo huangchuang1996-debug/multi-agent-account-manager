@@ -1,0 +1,62 @@
+✔ 宿主装配导出生产接线 API (5.83525ms)
+✔ 缺渠道原件时经 step 稳定门采集：真实回执 enrichment、回读确认、队列不落明文 (127.14325ms)
+✔ 原件已稳定存在时 already_present：缺渠道才采，执行器零调用 (3.836333ms)
+✔ 原件查不清时不补采：unknown/changing 按未核实阻断，执行器零调用 (3.613958ms)
+✔ 持续低内存不启动采集：step 只在连续稳定后放行，超时如实 notExecuted (5.962584ms)
+✔ 跨进程锁被持有时 capacity_busy：不启动执行器 (5.654083ms)
+✔ 两个缺渠道顺序执行：同一时刻最多一个执行器，业务顺序可审计 (21.973041ms)
+✔ 模拟、preview 或错日回执不得当生产：阻断且不写经营事实 (11.173042ms)
+✔ 兼容 H50K business-formal-batch-v1 正式批次记录，不另造平行采集格式 (8.859292ms)
+✔ 缺执行器时如实阻断，不把 preview 或模拟当生产 (5.155666ms)
+✔ invoke 返回模拟标记即使带有有效接管也 fail-closed，执行器零调用 (3.483708ms)
+✔ 宿主执行事件队列与 h49-exec-queue-cli 使用同一密钥语义，pending 可读且不解密失败 (135.362666ms)
+✔ collect 配置缺真实探针/桥接时返回结构化 blocked，不把异常当采集结果 (4.64425ms)
+✔ 冻结的江南公社路由即使列入计划也不执行采集 (4.312791ms)
+✔ done 持久投影跨宿主实例阻止未知结果盲重跑 (9.382333ms)
+✔ install 命令缺少 --dir 必须阻断，不得隐式写入当前目录 (52.818792ms)
+✔ diagnose 命令指出缺执行器与低稳定配置，退出码为阻断 (109.514375ms)
+✔ install 生成主线装配入口与 Windows 内存探针模板；rollback 给安全回退顺序 (156.848916ms)
+✔ 退出2部分成功：本渠道有效记录单渠道恢复，缺失渠道落待核账本，不当成功 (11.797875ms)
+✔ 未知回执先只读核：原件缺席而旧工件含本渠道有效记录，不调执行器从工件恢复并清账 (10.089917ms)
+✔ 未知回执只读核：原件已稳定存在即清账 already_present；原件 changing 保持待核且执行器零调用 (6.4035ms)
+✔ 账本未决且原件缺席、无工件=证实未产出才重采；仍经稳定门，低内存不放行并记 HELD (8.142375ms)
+✔ recheck 只读核验：不调执行器、不建队列、不写状态，逐渠道给出可恢复/证实未产出/待核 (7.088042ms)
+✔ 对上 E ebc2e54(H51E1/H51E2)：HELD 投影恢复，未知先只读核证实未产出转单路续跑，已采不重跑，每键至多一次 (25.985541ms)
+✔ 部分行补缺：未知退出部分批——有效行工件回放零执行补缺，缺行证实未产出才单路补采 (15.550583ms)
+✔ 内存恢复单路续跑：多路 HELD 恢复严格串行，低水位不放行，水位回升逐路补齐 (19.730209ms)
+✔ 旧作业防重：旧营业日 HELD 出队不执行不覆写，已采键不重跑，仅当日缺路补采 (7.555416ms)
+✔ C05 内存探针契约：分页文件不得冒充物理可用，注入探针同样归一拦截 (6.1635ms)
+✔ recover 重复唤醒合并：在途恢复未完结时共用同一轮，不双驱动采集管道 (10.188583ms)
+✔ health：桌面任务 Ready+3221225786+无进程=受控退出不可用；采集退出2=待只读核，不是崩溃；后台存活不等于可承接 (4.504541ms)
+✔ health：桥接不依赖桌面且租约有效、无待核时才可独立承接；租约过期或缺采集任务即阻断 (2.997625ms)
+✔ health CLI 只读离线：同一输入可复现，阻断退出 2；install 生成只读部署状态采集脚本 (183.396584ms)
+A_count 1 B_concurrent 0 B_standalone 0 B_coalesced undefined
+✔ independent states A has one held route, B empty (12.37125ms)
+✖ F03 宿主补采隔离：内存达标但磁盘余量低于 40GiB 时不执行，显式留队 (7.679166ms)
+ℹ tests 34
+ℹ suites 0
+ℹ pass 33
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1083.815333
+
+✖ failing tests:
+
+test at tests/h49-collect-host.test.mjs:1276:1
+✖ F03 宿主补采隔离：内存达标但磁盘余量低于 40GiB 时不执行，显式留队 (7.679166ms)
+  AssertionError [ERR_ASSERTION]: 磁盘余量不足不得把内存达标误当补采资源达标
+  
+  1 !== 0
+  
+      at TestContext.<anonymous> (file:///private/tmp/prism-f03-work/patched/tests/h49-collect-host.test.mjs:1301:10)
+      at async Test.run (node:internal/test_runner/test:1404:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:969:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 1,
+    expected: 0,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }

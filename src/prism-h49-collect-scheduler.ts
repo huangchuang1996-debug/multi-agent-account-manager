@@ -62,7 +62,8 @@ export interface CollectSchedulerDeps {
   persistOutcome?: (o: CollectOutcome) => void | Promise<void>; // 终态幂等落账(契约义务 4)
   expectedDay?: () => string | undefined;                       // 期望营业日供给(as_of-1)
   isDone?: (businessKey: string) => boolean;                    // H51E2 已核键(与控制器共享 done 集)
-  availableGib?: () => number;                                  // D03: 补采队列 40GiB 预留；缺省不额外拦截既有调度
+  freeDiskGib?: () => number;                                   // D03/F03: 补采队列 40GiB 磁盘预留探针；缺省不额外拦截既有调度
+  availableGib?: () => number;                                  // 兼容旧调用名：语义同 freeDiskGib，绝不可用浏览器内存冒充
   now?: () => number;
 }
 
@@ -245,7 +246,8 @@ export class H49CollectScheduler {
       const started = this.startedAt.get(job.id);
       if (started) job.elapsedSecs = Math.max(0, Math.floor((now - started) / 1000));
     }
-    const availableGib = this.deps.availableGib?.();
+    const freeDiskGib = this.deps.freeDiskGib?.();
+    const availableGib = freeDiskGib !== undefined ? freeDiskGib : this.deps.availableGib?.();
     const queueTick = availableGib === undefined
       ? { started: [] as string[], continued: [] as string[], blocked: [] as Array<{ id: string; reason: string }>, isolatedTimeouts: [] as string[] }
       : this.queues.tick(now, { availableGib });
@@ -313,6 +315,7 @@ export interface CollectHostBinding {
   minStableMs?: number;                                         // 义务2: 按抖动窗
   waitPollMs?: number;
   waitTimeoutMs?: number;
+  freeDiskGib?: () => number;                                   // 可选真实磁盘余量探针；缺省绝不把 8GB 内存当 40GiB 磁盘
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -348,10 +351,7 @@ export function wireCollectScheduler(binding: CollectHostBinding): WiredCollect 
     expectedDay,
     isDone: (k) => done.has(k),
     now: binding.now,
-    availableGib: () => {
-      const snap = binding.probe();
-      return snap && Number.isFinite(snap.availableMb) ? snap.availableMb / 1024 : 0;
-    },
+    freeDiskGib: binding.freeDiskGib,
   });
   return { controller, scheduler, expectedDay };
 }

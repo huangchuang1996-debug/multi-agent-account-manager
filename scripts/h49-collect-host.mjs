@@ -435,6 +435,7 @@ export function normalizeHostMemorySnapshot(raw, fallbackCapturedAtMs) {
     throw new Error("memory_available_exceeds_physical");
   }
   const physicalAvailableMb = physical ?? available;
+  const diskRaw = raw.diskFreeMb !== undefined ? raw.diskFreeMb : raw.systemDriveFreeMb;
   return {
     availableMb: physicalAvailableMb,
     physicalAvailableMb,
@@ -442,6 +443,7 @@ export function normalizeHostMemorySnapshot(raw, fallbackCapturedAtMs) {
     pageFileFreeMb,
     pageFileTotalMb: finiteMb(raw.pageFileTotalMb),
     pageFileUsedMb: finiteMb(raw.pageFileUsedMb),
+    diskFreeMb: diskRaw === undefined || diskRaw === null ? undefined : finiteMb(diskRaw),
     capturedAtMs: Number.isFinite(Number(raw.capturedAtMs)) ? Number(raw.capturedAtMs) : fallbackCapturedAtMs,
   };
 }
@@ -835,6 +837,15 @@ export async function createH49CollectHost(config, injections = {}) {
       if (modules.frozenAdvisorRoute?.(store, platform)) frozenRoutes.add(modules.collectRouteKey(store, platform));
     } catch {}
   }
+  const waitTimeoutMs = Number(ctrlCfg.waitTimeoutMs ?? ctrlCfg.maxWaitMs ?? 120_000);
+  const configuredMaxWaitMs = Number(ctrlCfg.maxWaitMs ?? 120_000);
+  // F03: 浏览器容量等待硬封顶 300 秒。超出配置不得静默放宽，宿主装配 fail-closed。
+  if (!Number.isFinite(waitTimeoutMs) || waitTimeoutMs <= 0 || waitTimeoutMs > 300_000) {
+    throw new Error("controller_waitTimeoutMs_exceeds_300s_cap");
+  }
+  if (!Number.isFinite(configuredMaxWaitMs) || configuredMaxWaitMs <= 0 || configuredMaxWaitMs > 300_000) {
+    throw new Error("controller_maxWaitMs_exceeds_300s_cap");
+  }
   const memoryProbe = wrapHostMemoryProbe(injections.memoryProbe ?? makeMemoryProbe(config, now), now);
   const vopts = receiptValidationOptions(modules, now);
   const lastDetail = new Map();
@@ -887,7 +898,7 @@ export async function createH49CollectHost(config, injections = {}) {
     now,
     sleep,
     waitPollMs: Number(ctrlCfg.stepPollMs ?? 1_000),
-    waitTimeoutMs: Number(ctrlCfg.waitTimeoutMs ?? ctrlCfg.maxWaitMs ?? 120_000),
+    waitTimeoutMs,
     minRecoveryProbes: Number(ctrlCfg.minRecoveryProbes ?? 2),
     minStableMs: Number(ctrlCfg.minStableMs ?? 1_000),
     probeMaxAgeMs: Number(ctrlCfg.probeMaxAgeMs ?? 5_000),
@@ -895,6 +906,13 @@ export async function createH49CollectHost(config, injections = {}) {
     done,
     frozenRoutes,
     asOf: () => beijingDate(now()),
+    // F03/D03：40GiB 是磁盘/卷余量隔离门，绝不把 8GB 五店机内存折算进去。
+    // 探针未报送磁盘字段时保持未接线不拦截；报送低余量则 fail-closed 留队。
+    freeDiskGib: () => {
+      let snap;
+      try { snap = memoryProbe(); } catch { return undefined; }
+      return Number.isFinite(snap?.diskFreeMb) ? snap.diskFreeMb / 1024 : undefined;
+    },
     persistOutcome: (outcome) => {
       const job = slots.get(outcome.businessKey)?.job;
       if (job) recordOutcome(job, outcome);
@@ -938,7 +956,7 @@ export async function createH49CollectHost(config, injections = {}) {
 
   async function submitViaStep(job) {
     const start = now();
-    const maxWaitMs = Number(ctrlCfg.maxWaitMs ?? 120_000);
+    const maxWaitMs = Math.min(configuredMaxWaitMs, 300_000);
     const pollMs = Number(ctrlCfg.stepPollMs ?? 1_000);
     for (;;) {
       const outcome = await controller.step(job);
@@ -1633,6 +1651,10 @@ async function validateConfigForDiagnose(config, plan) {
   if (!(typeof ctrl.minStableMs === "number" && ctrl.minStableMs > 0)) problems.push(problem("controller_minStableMs_invalid", "生产宿主 minStableMs 必须 >0"));
   if (!(typeof ctrl.stepPollMs === "number" && ctrl.stepPollMs > 0)) problems.push(problem("controller_stepPollMs_invalid", "stepPollMs 必须 >0"));
   if (!(typeof ctrl.maxWaitMs === "number" && ctrl.maxWaitMs > 0)) problems.push(problem("controller_maxWaitMs_invalid", "maxWaitMs 必须 >0"));
+  else if (ctrl.maxWaitMs > 300_000) problems.push(problem("controller_maxWaitMs_exceeds_cap", "浏览器容量等待最多 300 秒，maxWaitMs 不得超出"));
+  if (ctrl.waitTimeoutMs !== undefined && (!(typeof ctrl.waitTimeoutMs === "number" && ctrl.waitTimeoutMs > 0) || ctrl.waitTimeoutMs > 300_000)) {
+    problems.push(problem("controller_waitTimeoutMs_exceeds_cap", "浏览器容量等待最多 300 秒，waitTimeoutMs 必须为正且不得超出"));
+  }
   if (!(typeof ctrl.probeMaxAgeMs === "number" && ctrl.probeMaxAgeMs > 0)) problems.push(problem("controller_probeMaxAgeMs_invalid", "probeMaxAgeMs 必须 >0"));
   if (modules && !plan) {
     const missing = (modules.advisorRoutes ?? [])
@@ -1671,6 +1693,13 @@ $os = Get-CimInstance Win32_OperatingSystem
 $mem = Get-CimInstance Win32_PerfRawData_PerfOS_Memory
 $headroom = [math]::Floor(([double]$mem.CommitLimit - [double]$mem.CommittedBytes) / 1MB)
 $physicalMb = [math]::Floor([double]$os.FreePhysicalMemory / 1024)
+try {
+  $systemDrive = [string]$env:SystemDrive
+  $disk = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='" + $systemDrive + "'") -ErrorAction Stop
+  $diskFreeMb = [math]::Floor([double]$disk.FreeSpace / 1MB)
+} catch {
+  $diskFreeMb = $null
+}
 $pageTotalMb = [math]::Floor([double]$os.SizeStoredInPagingFiles / 1024)
 $pageFreeMb = [math]::Floor([double]$os.FreeSpaceInPagingFiles / 1024)
 [pscustomobject]@{
@@ -1680,6 +1709,7 @@ $pageFreeMb = [math]::Floor([double]$os.FreeSpaceInPagingFiles / 1024)
   pageFileTotalMb = $pageTotalMb
   pageFileFreeMb = $pageFreeMb
   pageFileUsedMb = [math]::Max(0, $pageTotalMb - $pageFreeMb)
+  diskFreeMb = $diskFreeMb
   capturedAtMs = [int64][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 } | ConvertTo-Json -Compress
 `;
@@ -1787,7 +1817,7 @@ export async function installH49CollectHost(dir, options = {}) {
       minStableMs: 5000,
       stepPollMs: 1000,
       waitTimeoutMs: 10000,
-      maxWaitMs: 600000,
+      maxWaitMs: 300000,
       probeMaxAgeMs: 5000,
       recoverMaxTicks: 600,
     },

@@ -1119,6 +1119,82 @@ pub fn coverage_digest(receipts: &[ReceiptSummary], _now: u64) -> String {
   parts.join("；")
 }
 
+// F03 稳定事实指纹：与 coverage_digest 使用同一组 ReceiptSummary，但只保留
+// 会影响经营判断的事实字段。检查时间、任务号、平台更新时刻等易变元数据一律
+// 不参与；同一事实反复核验不得造成“假变化”，任一开播/投放/评价事实或覆盖
+// 状态变化则必须变化。仅供 unchanged_no_model_call 闸门比较，不替代展示摘要。
+pub fn coverage_fingerprint(receipts: &[ReceiptSummary]) -> String {
+  let mut returned: Vec<&str> = Vec::new();
+  let mut negative: Vec<&str> = Vec::new();
+  for store in STORES {
+    let store_rows = receipts.iter().filter(|row| row.store_id == store.id).collect::<Vec<_>>();
+    if !store_rows.is_empty() {
+      returned.push(store.id);
+      if store_rows.iter().any(|row| row.has_negative) {
+        negative.push(store.id);
+      }
+    }
+  }
+  let missing = STORES
+    .iter()
+    .filter(|store| !returned.contains(&store.id))
+    .map(|store| store.id)
+    .collect::<Vec<_>>();
+  let mut parts = vec![
+    "ops-facts-v1".to_string(),
+    format!("已回{}/6", returned.len()),
+    format!("未回{}", missing.join("、")),
+    format!("负面{}", if negative.is_empty() { "无".into() } else { negative.join("、") }),
+  ];
+  let mut partial = receipts
+    .iter()
+    .filter(|row| row.complete_channels < row.expected_channels)
+    .map(|row| format!("{}:{}/{}", row.store_id, row.complete_channels, row.expected_channels))
+    .collect::<Vec<_>>();
+  partial.sort();
+  if !partial.is_empty() {
+    parts.push(format!("缺项{}", partial.join(";")));
+  }
+  let mut facts = receipts
+    .iter()
+    .flat_map(|row| row.channels.iter().map(move |ch| (row.store_id.as_str(), ch)))
+    .map(|(store, ch)| {
+      format!(
+        "{store}|{}|直播{}|投放{}|负面{}|入口{}|缺因{}",
+        ch.platform, ch.live, ch.ads, ch.negative, ch.entrance, ch.omission
+      )
+    })
+    .collect::<Vec<_>>();
+  facts.sort();
+  if !facts.is_empty() {
+    parts.push(format!("渠道{}", facts.join(";")));
+  }
+  let mut evaluation_facts = receipts
+    .iter()
+    .flat_map(|row| row.evaluations.iter().map(move |eval| (row.store_id.as_str(), eval)))
+    .map(|(store, eval)| {
+      format!(
+        "{store}|{}|待{}|拟{}|展{}|人工{}|审{}|核{}|败{}|转{}|阻{}",
+        eval.platform,
+        eval.pending,
+        eval.drafted,
+        eval.displayed,
+        eval.manual,
+        eval.review,
+        eval.needs_check,
+        eval.failed,
+        eval.carry_next,
+        eval.blocker,
+      )
+    })
+    .collect::<Vec<_>>();
+  evaluation_facts.sort();
+  if !evaluation_facts.is_empty() {
+    parts.push(format!("评价{}", evaluation_facts.join(";")));
+  }
+  parts.join("|")
+}
+
 pub fn main_bootstrap_prompt() -> String {
   "02经营主聊接入 V1\n本旁聊固定负责五品牌六实体经营统筹。只按折光提供的事实汇总，不直接读取顾客、财务、凭据或其他席位对话；未经事实支持不得补全、填零或推断。职责：跟踪六店旁聊覆盖、缺因、直播、投放建议、负面线索、评价批次进度、待拍板与次日复查；严重异常只内部报告。21:30 评价本轮只拟稿，23:00 按时晚报，次日 09:30 核完整日表。未收到的部分留空并写原因，迟到事实只修订原报告，不冒充当时已知。后续任务只给时间窗、类型和事实摘要，复用本旁聊规则。".to_string()
 }
@@ -2579,5 +2655,56 @@ pub fn is_ops_prompt(text: &str) -> bool {
     "02经营主聊接入 V1" => text.contains("只按折光提供的事实汇总") && text.contains("未收到的部分留空"),
     "02经营主聊任务 V1" => text.contains("事实摘要：") && text.contains("不读财务") && text.contains("没有事实的字段留空"),
     _ => false,
+  }
+}
+
+#[cfg(test)]
+mod coverage_fingerprint_tests {
+  use super::*;
+
+  fn summary(captured_label: &str, live: &str, needs_check: &str) -> ReceiptSummary {
+    ReceiptSummary {
+      task_id: format!("task-{captured_label}"),
+      store_id: "S1".into(),
+      complete_channels: 1,
+      expected_channels: 1,
+      has_negative: false,
+      captured_label: captured_label.into(),
+      advice: String::new(),
+      channels: vec![ChannelReceipt {
+        platform: "抖音来客".into(),
+        live: live.into(),
+        ads: "无异常".into(),
+        negative: "无新增".into(),
+        entrance: "可读".into(),
+        platform_update: captured_label.into(),
+        omission: String::new(),
+      }],
+      evaluations: vec![EvaluationReceipt {
+        platform: "抖音来客".into(),
+        pending: "2".into(),
+        drafted: "1".into(),
+        displayed: "0".into(),
+        manual: "0".into(),
+        review: "0".into(),
+        needs_check: needs_check.into(),
+        failed: "0".into(),
+        carry_next: "0".into(),
+        blocker: String::new(),
+      }],
+    }
+  }
+
+  #[test]
+  fn f03_coverage_fingerprint_ignores_time_and_task_identity_but_not_facts() {
+    let a = summary("2026-12-22T10:00:00+08:00", "未开播", "0");
+    let b = summary("2026-12-22T10:10:00+08:00", "未开播", "0");
+    assert_eq!(coverage_fingerprint(&[a.clone()]), coverage_fingerprint(&[b.clone()]));
+    assert_ne!(coverage_digest(&[a.clone()], 0), coverage_digest(&[b.clone()], 0), "展示摘要仍可保留检查时间");
+
+    let live_changed = summary("2026-12-22T10:10:00+08:00", "直播中", "0");
+    assert_ne!(coverage_fingerprint(&[a.clone()]), coverage_fingerprint(&[live_changed]));
+    let review_changed = summary("2026-12-22T10:10:00+08:00", "未开播", "2");
+    assert_ne!(coverage_fingerprint(&[a]), coverage_fingerprint(&[review_changed]));
   }
 }

@@ -85,6 +85,7 @@ test("D03 资源不足有原因且不真跑采集", () => {
   assert.equal(tick.started.length, 0);
   assert.equal(tick.blocked.length, 1);
   assert.match(tick.blocked[0].reason, /资源不足/);
+  assert.match(tick.blocked[0].reason, /磁盘/);
   assert.match(tick.blocked[0].reason, /40GiB/);
   assert.equal(queues.collectCalls, 0);
 });

@@ -1,0 +1,36 @@
+✔ D03 超时补采队列与十分钟增量队列隔离 (0.618208ms)
+✔ D03 单路 6300 秒超时不拖住其他店 (0.635292ms)
+✔ D03 断点可续 (0.125666ms)
+✖ D03 资源不足有原因且不真跑采集 (0.573416ms)
+✔ D03 内存恢复后可继续排队，仍不采集 (0.102167ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 4
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 100.715792
+
+✖ failing tests:
+
+test at tests/prism-ops-collect-queues-d03.test.mjs:81:1
+✖ D03 资源不足有原因且不真跑采集 (0.573416ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /磁盘/. Input:
+  
+  '资源不足：可用内存 39GiB，须预留 40GiB，未启动采集'
+  
+      at TestContext.<anonymous> (file:///private/tmp/prism-f03-work/patched/tests/prism-ops-collect-queues-d03.test.mjs:88:10)
+      at Test.runInAsyncScope (node:async_hooks:226:14)
+      at Test.run (node:internal/test_runner/test:1397:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:969:18)
+      at Test.postRun (node:internal/test_runner/test:1537:19)
+      at Test.run (node:internal/test_runner/test:1462:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:969:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: '资源不足：可用内存 39GiB，须预留 40GiB，未启动采集',
+    expected: /磁盘/,
+    operator: 'match',
+    diff: 'simple'
+  }
