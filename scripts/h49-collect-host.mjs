@@ -15,6 +15,13 @@ const REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), "..");
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const TERMINAL_RECEIPT_OK = new Set(["ok", "verified", "confirmed", "success"]);
 const NON_DAILY_WINDOWS = new Set(["live", "livestream", "realtime", "hourly", "weekly", "monthly", "直播", "实时", "周报", "月报"]);
+// F07：午班是合法的班内证据窗口，但天然不是全天日报完成态。
+// 即便采集器退出 0 或 evidence.status 自称 ok，只要 windowKind 属于午班，
+// 也只能按 midday-partial 留在待核/恢复路径，绝不能进经营事实确认。
+const MIDDAY_WINDOWS = new Set(["midday", "noon", "midday-partial", "midday_partial", "午班", "午间", "午班partial", "午班 partial"]);
+export function isMiddayWindowKind(value) {
+  return MIDDAY_WINDOWS.has(cleanText(value).toLowerCase());
+}
 const FORMAL_METRICS_FALLBACK = ["people", "newSaves", "newReviews"];
 let modulePromise;
 
@@ -251,6 +258,7 @@ function formalBatchReceipt(rawInput, job, opts = {}) {
     receipt: {
       schema: "business-formal-batch-v1-record",
       status: "ok",
+      completion: "complete",
       store: job.store,
       platform: job.platform,
       accountAlias: job.accountAlias,
@@ -290,7 +298,9 @@ export function validateWindowsCollectReceipt(rawInput, job, opts = {}) {
   const receipt = receiptEnvelope(rawInput);
   if (!receipt) return {ok: false, problems: ["receipt_missing"]};
   const status = cleanText(receipt.status ?? receipt.state ?? (receipt.ok === true ? "ok" : ""));
-  if (!TERMINAL_RECEIPT_OK.has(status)) problems.push(`status:${status || "missing"}`);
+  // 顶层 partial 只在午班窗口中有意义；先保留判定，待 evidence.windowKind 证实后再决定是否拒绝。
+  const partialShiftStatus = status === "partial";
+  if (!TERMINAL_RECEIPT_OK.has(status) && !partialShiftStatus) problems.push(`status:${status || "missing"}`);
   if (receipt.readonly !== true && receipt.readOnly !== true) problems.push("readonly_attestation_missing");
   const store = cleanText(receipt.store ?? receipt.storeId);
   const platform = cleanText(receipt.platform ?? receipt.channel);
@@ -317,6 +327,7 @@ export function validateWindowsCollectReceipt(rawInput, job, opts = {}) {
   }
   if (!keys.some((key) => metrics[key] !== null)) problems.push("metrics.allNull");
   const evidence = isRecord(receipt.evidence) ? receipt.evidence : undefined;
+  let middayWindow = false;
   if (!evidence) {
     problems.push("evidence_missing");
   } else {
@@ -327,11 +338,15 @@ export function validateWindowsCollectReceipt(rawInput, job, opts = {}) {
     if (cleanText(evidence.expectedStoreName) && !sameMerchant(cleanText(evidence.expectedStoreName), expectedMerchant)) problems.push("evidence.expectedStoreName.mismatch");
     if (cleanText(evidence.businessDay) !== job.businessDay) problems.push("evidence.businessDay");
     if (!cleanText(evidence.sourceUrl) && !cleanText(evidence.sourceVersion)) problems.push("evidence.source");
-    if (evidence.paginationComplete === false || evidence.status === "partial") problems.push("evidence.paginationIncomplete");
     const windowKind = cleanText(evidence.windowKind).toLowerCase();
+    middayWindow = isMiddayWindowKind(windowKind);
+    // 日报 final 的 partial 仍是不完整；午班 partial 则是班次事实，先保留为恢复证据。
+    // 两类都必须分页完整；直播/实时/周报等永远不得冒充日报。
+    if (evidence.paginationComplete === false || (!middayWindow && evidence.status === "partial")) problems.push("evidence.paginationIncomplete");
+    if (partialShiftStatus && !middayWindow) problems.push(`status:${status}`);
     if (!windowKind) problems.push("evidence.windowKind.missing");
     else if (NON_DAILY_WINDOWS.has(windowKind)) problems.push(`evidence.windowKind.${windowKind}`);
-    else if (!["daily", "day", "日报", "日报窗口"].includes(windowKind)) problems.push(`evidence.windowKind.unknown:${windowKind}`);
+    else if (!middayWindow && !["daily", "day", "日报", "日报窗口"].includes(windowKind)) problems.push(`evidence.windowKind.unknown:${windowKind}`);
     if (metricsKeys.some((key) => metrics[key] === 0) && evidence.zeroEvidence !== true) problems.push("metrics.zeroEvidence");
   }
   const evidenceRef = cleanText(receipt.evidenceRef ?? evidence?.evidenceRef);
@@ -340,6 +355,7 @@ export function validateWindowsCollectReceipt(rawInput, job, opts = {}) {
   const normalized = {
     schema: cleanText(receipt.schema) || "h49-windows-collect-receipt-v1",
     status,
+    completion: middayWindow ? "midday-partial" : "complete",
     store,
     platform,
     accountAlias,
@@ -767,6 +783,9 @@ async function readArtifactForJob(file, job, opts) {
     return {ok: false, reason: `artifact_unreadable:${errorText(error)}`};
   }
   const validation = validateWindowsCollectReceipt(raw, job, opts);
+  if (validation.ok && validation.receipt.completion === "midday-partial") {
+    return {ok: false, reason: "artifact_midday_partial_pending_final", incomplete: true, receipt: validation.receipt};
+  }
   return validation.ok ? {ok: true, receipt: validation.receipt} : {ok: false, reason: `artifact_invalid:${validation.problems.join(",")}`};
 }
 
@@ -789,9 +808,11 @@ async function inspectJob(knowledgeHost, ledger, job, opts) {
   const pending = ledger.get(collectBusinessKey(job));
   if (!pending) return {verdict: "not_pending", snapshot: pre.snapshot};
   const artifact = await readArtifactForJob(pending.artifactFile, job, opts);
-  return artifact.ok
-    ? {verdict: "recoverable_from_artifact", receipt: artifact.receipt, artifactFile: pending.artifactFile, snapshot: pre.snapshot}
-    : {verdict: "verified_not_produced", reason: artifact.reason, snapshot: pre.snapshot};
+  if (artifact.ok) return {verdict: "recoverable_from_artifact", receipt: artifact.receipt, artifactFile: pending.artifactFile, snapshot: pre.snapshot};
+  if (artifact.incomplete) {
+    return {verdict: "verified_incomplete", reason: artifact.reason, artifactFile: pending.artifactFile, receipt: artifact.receipt, snapshot: pre.snapshot};
+  }
+  return {verdict: "verified_not_produced", reason: artifact.reason, snapshot: pre.snapshot};
 }
 
 async function makeKnowledgeHost(config, modules, masterKey, now, injections) {
@@ -1013,6 +1034,20 @@ export async function createH49CollectHost(config, injections = {}) {
       return remember(key, {rc: rc === 0 ? 3 : rc, error, problems: validation.problems, artifactFile});
     }
     validation.artifactFile = artifactFile;
+    // F07：退出码 0 不等于完成。午班回执可以是有效班内证据，但不是全天日报事实；
+    // 先落待核账本与工件，恢复路径核实后只允许补采/续跑，不得进入 ingestBusinessFactChecked。
+    if (validation.receipt.completion === "midday-partial") {
+      return remember(key, {
+        rc: PARTIAL_EXIT_CODE,
+        error: "midday_partial_pending_final",
+        validation,
+        artifactFile,
+        transport: raw.transport || "resultFile",
+        collectorRc: rc,
+        partialExit: rc === PARTIAL_EXIT_CODE ? rc : undefined,
+        middayPartial: true,
+      });
+    }
     return remember(key, {rc: 0, validation, artifactFile, transport: raw.transport || "resultFile", partialExit: rc === PARTIAL_EXIT_CODE ? rc : undefined});
   }
 
@@ -1071,10 +1106,13 @@ export async function createH49CollectHost(config, injections = {}) {
     }
     if (inspected.verdict === "hold_unknown") return {...base, status: "blocked", reason: inspected.reason, readback: inspected.snapshot};
     const fromArtifact = inspected.verdict === "recoverable_from_artifact";
-    if (inspected.verdict === "verified_not_produced") {
-      // E 语义：待核件原件缺席且无可用工件=证实未产出，回查成立才允许重采（仍走稳定门）。
-      ledger.delete(key);
-      saveLedger();
+    if (inspected.verdict === "verified_not_produced" || inspected.verdict === "verified_incomplete") {
+      // E 语义：证实未产出才清账重采。F07 午班 partial 不是未产出也不是完成：
+      // 保留待核账本与工件证据，只解除控制器回查闸，让最终日报仍可经稳定门补采。
+      if (inspected.verdict === "verified_not_produced") {
+        ledger.delete(key);
+        saveLedger();
+      }
       controller.markRechecked(key);
     }
     if (!fromArtifact) {
@@ -1258,13 +1296,16 @@ export async function createH49CollectHost(config, injections = {}) {
         resolutions.push({businessKey: key, verdict: "recoverable_from_artifact", action: r.status === "confirmed" ? "artifact_recovered" : `blocked:${r.reason ?? "unknown"}`});
         continue;
       }
-      if (inspected.verdict === "verified_not_produced" || inspected.verdict === "not_pending") {
-        ledger.delete(key);
-        saveLedger();
+      if (inspected.verdict === "verified_not_produced" || inspected.verdict === "verified_incomplete" || inspected.verdict === "not_pending") {
+        const incomplete = inspected.verdict === "verified_incomplete";
+        if (!incomplete) {
+          ledger.delete(key);
+          saveLedger();
+        }
         controller.markRechecked(key);
         slots.set(key, {...slot, lastStatus: "BROWSER_MEMORY_HELD", notExecuted: true, at: now()});
         saveSlots();
-        resolutions.push({businessKey: key, verdict: inspected.verdict, action: "reprojected_held"});
+        resolutions.push({businessKey: key, verdict: inspected.verdict, action: incomplete ? "reprojected_held_partial_evidence_kept" : "reprojected_held"});
         continue;
       }
       resolutions.push({businessKey: key, verdict: inspected.verdict, action: "held_unknown", reason: inspected.reason});

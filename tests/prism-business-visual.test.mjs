@@ -580,20 +580,23 @@ test("T122 有评价回执时渲染星级分布与主题计数：五星负面单
   // 等位主题至少命中 r2 与 r4 两条
   assert.match(html,/等位|排队/);
 });
-test("T123 有投放回执时渲染近四月非财务活跃时间带：归属待核标明、无财务字段",()=>{
+test("T123/F07 有投放回执时渲染近四月非财务日度网格：归属待核标明、无财务字段",()=>{
   const records=[
     rec("投放","苏杭汇","抖音来客","plan1",{account:"本地推A",verified:true,lastActive:"2025-01-05",state:"在投",numbers:[1000,80,60,20,5]}),
     rec("投放","苏杭汇","抖音来客","plan2",{account:"本地推B",verified:false,lastActive:"2024-08-01",state:"结束",numbers:[500,30,20,5,1]}),
   ];
   const model=p.operationsVisualModel(ledger([],{records}),[],now);
   const html=render(model);
-  assert.match(html,/投放活跃/);
+  assert.match(html,/近四月日度网格/);
   assert.doesNotMatch(html,/投放账号归属未接入/);
   assert.match(html,/本地推A/);
+  assert.match(html,/本地推B/);
+  // F07：历史不再折叠成单一时间带；同一回执业务日按日度格保留逐项事实。
+  assert.match(html,/2025-01-07｜在投｜计划 1 个｜曝光 1,000/);
+  assert.match(html,/2025-01-07｜结束｜计划 1 个｜曝光 500/);
+  assert.match(html,/2024-09/);
   // 归属待核必须标明且不被推荐
-  assert.match(html,/待核/);
-  // 近四月窗口外（2024-08 相对 2025-01）标注或排除说明
-  assert.match(html,/窗口外|近四个月|四个月/);
+  assert.match(html,/账号归属待核/);
   assert.doesNotMatch(html,/消耗|花费|金额|成本|元/);
 });
 test("T123 全未知归属时不做投放建议",()=>{

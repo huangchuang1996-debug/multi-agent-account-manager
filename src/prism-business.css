@@ -107,4 +107,12 @@ a.visual-cell{display:inline-flex;align-items:center;justify-content:center;text
 .visual-ad-track{position:relative;height:10px;border-radius:5px;background:var(--glass);border:1px solid var(--border)}
 .visual-ad-track i{position:absolute;top:1px;width:8px;height:8px;border-radius:50%;background:var(--accent);transform:translateX(-50%)}
 .visual-ad-out{font-size:11px;color:var(--muted);font-style:normal;padding-left:6px}
+.visual-ad-daily{grid-column:1/-1;margin-top:2px}
+.visual-ad-daily summary{cursor:pointer;color:var(--muted);font-size:12px}
+.visual-ad-grid{display:flex;flex-wrap:wrap;gap:2px;align-items:center;margin:6px 0;padding:6px;border:1px solid var(--border);border-radius:8px;background:var(--glass)}
+.visual-ad-month{flex-basis:100%;margin:3px 0 1px;color:var(--muted);font-size:10px;font-style:normal;font-variant-numeric:tabular-nums}
+.visual-ad-day{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;border:1px solid var(--border);border-radius:4px;color:var(--accent);background:var(--bg);font-size:10px;line-height:1;font-variant-numeric:tabular-nums}
+.visual-ad-missing{color:var(--muted);background:transparent;border-color:transparent}
+.visual-ad-partial{border-style:dashed}
+.visual-ad-todos{margin:4px 0 0;padding-left:18px;color:var(--warn);font-size:12px}
 @media (prefers-reduced-motion:reduce){.visual-ad-track i{transition:none}}

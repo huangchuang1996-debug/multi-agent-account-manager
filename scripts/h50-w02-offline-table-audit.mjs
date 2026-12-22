@@ -72,10 +72,14 @@ const USAGE=`PRISM ${AUDIT_ID} · 飞书正式日报原表离线只读审计（�
 `;
 
 class Blocked extends Error{
-  constructor(code,reason){super(reason);this.code=code;}
+  constructor(code,reason,evidence={}){super(reason);this.code=code;this.evidence=evidence;}
 }
-const block=(code,reason)=>{throw new Blocked(code,reason);};
+const block=(code,reason,evidence)=>{throw new Blocked(code,reason,evidence);};
 const isObj=v=>typeof v==="object"&&v!==null&&!Array.isArray(v);
+const INPUT_PATHS={export:null,expect:null,meta:null};
+const artifactOfLabel=label=>/期望/.test(label)?"expect":/元数据|旁证/.test(label)?"meta":/导出|CSV/.test(label)?"export":"input";
+const evidenceFor=(label,extra={})=>({artifact:artifactOfLabel(label),label,...extra});
+const listEvidence=list=>Array.isArray(list)?list.slice(0,120):list;
 const nonEmptyStr=v=>typeof v==="string"&&v.trim().length>0;
 const sameArray=(a,b)=>Array.isArray(a)&&Array.isArray(b)&&a.length===b.length&&a.every((v,i)=>v===b[i]);
 
@@ -99,8 +103,20 @@ function emit(report,code){
   writeSync(1,JSON.stringify(report)+"\n");
   process.exit(code);
 }
-function blockedReport(code,reason){
-  emit({audit:AUDIT_ID,mode:MODE,ok:false,verdict:"blocked",code,reason},2);
+function inferFailureEvidence(code,reason,evidence={}){
+  const detail={...evidence,code,reason};
+  if(!detail.artifact)detail.artifact=artifactOfLabel(reason);
+  if(!detail.path&&INPUT_PATHS[detail.artifact])detail.path=INPUT_PATHS[detail.artifact];
+  const missing=/缺必需取证列：([^（——]+)/.exec(reason);
+  if(missing&&!detail.missingColumns)detail.missingColumns=missing[1].split("、").filter(Boolean);
+  const unknown=/白名单外列：([^（——]+)/.exec(reason);
+  if(unknown&&!detail.unknownColumns)detail.unknownColumns=unknown[1].split("、").filter(Boolean);
+  const row=/第 (\d+) 行/.exec(reason);
+  if(row&&detail.row===undefined)detail.row=Number(row[1]);
+  return detail;
+}
+function blockedReport(code,reason,evidence={}){
+  emit({audit:AUDIT_ID,mode:MODE,ok:false,verdict:"blocked",code,reason,failureEvidence:inferFailureEvidence(code,reason,evidence)},2);
 }
 
 function parseArgs(argv){
@@ -123,36 +139,36 @@ function parseArgs(argv){
 }
 
 function assertLocalPath(p,label){
-  if(!nonEmptyStr(p))block("usage",`${label} 路径缺失`);
+  if(!nonEmptyStr(p))block("usage",`${label} 路径缺失`,evidenceFor(label,{path:typeof p==="string"?p:null}));
   if(/^[a-z][a-z0-9+.-]*:\/\//i.test(p)||p.startsWith("\\\\")||p.startsWith("//"))
-    block("path-not-local",`${label} 仅接受本机文件路径，不接受 URL 或网络共享路径`);
+    block("path-not-local",`${label} 仅接受本机文件路径，不接受 URL 或网络共享路径`,evidenceFor(label,{path:p}));
 }
 
 function readLocalText(file,label){
   let st;
-  try{st=lstatSync(file);}catch(e){block("file-unreadable",`${label} 不可读：${file}（${e?.code??e?.message??"error"}）`);}
-  if(!st.isFile())block("file-unreadable",`${label} 必须是普通本机文件（不接受目录或符号链接）`);
-  if(st.size>MAX_FILE_BYTES)block("file-too-large",`${label} 超过 ${MAX_FILE_BYTES} 字节上限`);
+  try{st=lstatSync(file);}catch(e){block("file-unreadable",`${label} 不可读：${file}（${e?.code??e?.message??"error"}）`,evidenceFor(label,{path:file,systemCode:e?.code??null}));}
+  if(!st.isFile())block("file-unreadable",`${label} 必须是普通本机文件（不接受目录或符号链接）`,evidenceFor(label,{path:file,fileType:"not-regular"}));
+  if(st.size>MAX_FILE_BYTES)block("file-too-large",`${label} 超过 ${MAX_FILE_BYTES} 字节上限`,evidenceFor(label,{path:file,sizeBytes:st.size,maxBytes:MAX_FILE_BYTES}));
   let buf;
-  try{buf=readFileSync(file);}catch(e){block("file-unreadable",`${label} 读取失败（${e?.code??e?.message??"error"}）`);}
+  try{buf=readFileSync(file);}catch(e){block("file-unreadable",`${label} 读取失败（${e?.code??e?.message??"error"}）`,evidenceFor(label,{path:file,systemCode:e?.code??null}));}
   try{return new TextDecoder("utf-8",{fatal:true}).decode(buf);}
-  catch{block("file-encoding",`${label} 不是合法 UTF-8 文本`);}
+  catch{block("file-encoding",`${label} 不是合法 UTF-8 文本`,evidenceFor(label,{path:file,encoding:"utf-8"}));}
 }
 
 function readJsonFile(file,label){
   const text=readLocalText(file,label);
   try{return JSON.parse(text);}
-  catch(e){block("json-invalid",`${label} 不是合法 JSON：${String(e?.message??e).slice(0,80)}`);}
+  catch(e){block("json-invalid",`${label} 不是合法 JSON：${String(e?.message??e).slice(0,80)}`,evidenceFor(label,{path:file,parseError:String(e?.message??e).slice(0,160)}));}
 }
 
 function normalizeIdentity(src,label){
   if(!isObj(src))block("missing-evidence",`${label} 缺少导出元数据对象`);
   if(src.format!==EXPORT_FORMAT)
-    block("export-format",`${label} 格式标识缺失或不符（须为 ${EXPORT_FORMAT}）`);
+    block("export-format",`${label} 格式标识缺失或不符（须为 ${EXPORT_FORMAT}）`,evidenceFor(label,{actualFormat:src.format??null,requiredFormat:EXPORT_FORMAT,availableKeys:Object.keys(src)}));
   const t=src.table;
-  if(!isObj(t))block("missing-evidence",`${label} 缺 table 对象——无法证明表身份`);
+  if(!isObj(t))block("missing-evidence",`${label} 缺 table 对象——无法证明表身份`,evidenceFor(label,{missing:["table"],availableKeys:Object.keys(src)}));
   for(const k of ["tableId","baseToken"])
-    if(!nonEmptyStr(t[k]))block("missing-evidence",`${label} 缺 table.${k}——表身份证据不全`);
+    if(!nonEmptyStr(t[k]))block("missing-evidence",`${label} 缺 table.${k}——表身份证据不全`,evidenceFor(label,{missing:[`table.${k}`],tableKeys:Object.keys(t)}));
   if(t.name!==undefined&&!nonEmptyStr(t.name))
     block("missing-evidence",`${label} table.name 须为非空字符串`);
   if(src.exportedAt===undefined||src.exportedAt===null||src.exportedAt==="")
@@ -177,9 +193,9 @@ function validateFields(fields,label){
     seen.add(f);
   }
   const missing=REQUIRED_COLUMNS.filter(c=>!seen.has(c));
-  if(missing.length)block("missing-column",`${label} 缺必需取证列：${missing.join("、")}`);
+  if(missing.length)block("missing-column",`${label} 缺必需取证列：${missing.join("、")}`,evidenceFor(label,{missingColumns:missing,availableColumns:listEvidence(fields)}));
   const unknown=fields.filter(f=>!ALLOWED_COLUMNS.has(f));
-  if(unknown.length)block("unknown-column",`${label} 存在白名单外列：${unknown.join("、")}`);
+  if(unknown.length)block("unknown-column",`${label} 存在白名单外列：${unknown.join("、")}`,evidenceFor(label,{unknownColumns:unknown,availableColumns:listEvidence(fields)}));
   return [...fields];
 }
 
@@ -647,6 +663,9 @@ function auditExport(exp,expect,nowMs){
 
 function main(){
   const args=parseArgs(process.argv.slice(2));
+  INPUT_PATHS.export=args.export??null;
+  INPUT_PATHS.expect=args.expect??null;
+  INPUT_PATHS.meta=args.meta??null;
   if(args.help){
     writeSync(1,USAGE);
     process.exit(0);
@@ -665,7 +684,7 @@ function main(){
     exp.meta=meta;
   }else if(/\.csv$/i.test(args.export)){
     if(!meta)
-      block("missing-table-identity","CSV 导出缺表身份元数据（须同时提供 --meta 旁证文件）——缺证据不通过");
+      block("missing-table-identity","CSV 导出缺表身份元数据（须同时提供 --meta 旁证文件）——缺证据不通过",{artifact:"meta",label:"元数据",exportPath:args.export,requiredInput:"--meta"});
     const text=readLocalText(args.export,"离线导出");
     const csv=parseCsvText(text);
     exp={identity:meta.identity,fields:csv.fields,rows:csv.rows,rowKind:"csv",meta,recordIdList:null};
@@ -691,6 +710,6 @@ function main(){
 try{
   main();
 }catch(err){
-  if(err instanceof Blocked)blockedReport(err.code,err.message);
-  blockedReport("internal-error",`审计异常：${String(err?.message??err).slice(0,160)}`);
+  if(err instanceof Blocked)blockedReport(err.code,err.message,err.evidence??{});
+  blockedReport("internal-error",`审计异常：${String(err?.message??err).slice(0,160)}`,{artifact:"internal",errorType:err?.constructor?.name??typeof err});
 }

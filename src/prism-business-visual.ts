@@ -6,8 +6,10 @@ const fmtNum=(n:number)=>n.toLocaleString("zh-CN");
 import { coverageHistory, merchantPlatforms } from "./prism-business-coverage";
 import { advisorHistory } from "./prism-business-advisor-history";
 import { latest, storeOnly } from "./prism-business-collector";
-import { currentRecords, reviewAction, adWindow, rankAds } from "./prism-business-records";
+import { currentRecords, reviewAction, adWindow } from "./prism-business-records";
 import type { OpsRecord } from "./prism-business-records";
+import { AD_METRIC_LABELS, LIVE_METRIC_LABELS, buildAdDailySeries, buildLiveDailySeries, buildOpsDailySeries } from "./prism-ops-daily-series";
+import type { AdDailyPoint, AdDailySeries, LiveDailyPoint, LiveDailySeries } from "./prism-ops-daily-series";
 
 export type VisualOptions={store?:string;platform?:string;metric?:string;width?:number;theme?:"light"|"dark";roster?:ActionRoster};
 type CountKey="views"|"saves"|"comments";
@@ -175,7 +177,7 @@ export function operationsVisualModel(d:Ledger,people:PeopleReport[]=[],now=Date
     ranking:rankStores(rows,today.day),rankingTotal:rankStores(rows,today.day).reduce((sum,row)=>sum+row.value,0),
     composition:segments,postPerformance:postPerformance(latest(d.metrics)),attention:incomplete,
     filters:{stores:[...stores],platforms:["抖音来客","美团经营宝","抖音","小红书"],metrics:visualMetricDefs.map(({key,label,unit})=>({key,label:label+" · "+unit}))},
-    perf:{metricRows:d.metrics.length,peopleRows:people.length,stores:stores.size},opsRecords:currentRecords(d.records??[]),
+    perf:{metricRows:d.metrics.length,peopleRows:people.length,stores:stores.size},opsDaily:buildOpsDailySeries(d.records??[],today.day),opsRecords:currentRecords(d.records??[]),
   };
 }
 export function visualCollectionNote(status:string){
@@ -399,26 +401,74 @@ export function renderReviewPanel(records:OpsRecord[],inScope:(row:{store:string
   const themeBits=themes.length?themes.map(row=>`<span class="visual-theme">${esc(row.theme)} <b>${row.count}</b></span>`).join(""):"<span class=visual-theme>无命中既定主题词的评价</span>";
   return `<section class="visual-ops-panel"><h4>评价看板 · 星级分布与问题主题</h4><p class="visual-note">星级分布与主题计数分开；一评可含多个主题，多标签不互斥，主题合计不等于评价总数；数量不代表情感结论。${negativeFive?`五星含负面 ${negativeFive} 条单列。`:""}${window?`只计 ${esc(window.startDay)} 至 ${esc(window.endDay)} 所选窗口内评价；`:""}${windowNote(excluded)}</p><div class="visual-stars">${bars}</div><div class="visual-themes">${themeBits}</div></section>`;
 }
-export function renderAdActivity(records:OpsRecord[],inScope:(row:{store:string;platform:string})=>boolean,today:string){
-  const ads=records.filter((r):r is Extract<OpsRecord,{kind:"投放"}>=>r.kind==="投放"&&inScope(r));
-  if(!ads.length)return "";
-  const since=adWindow(today);
+const metricValueText=(value:number|null)=>value===null?"缺失（非0）":fmtNum(value);
+function adPointTitle(point:AdDailyPoint){
+  if(!point.present)return `${point.day}｜无投放回执；空缺不是 0`;
+  const metrics=AD_METRIC_LABELS.map((label,index)=>`${label} ${metricValueText(point.values[index])}${point.partialMetricIndexes.includes(index)?"·部分下界":""}`).join("，");
+  const conflict=point.conflict?"；同刻回执冲突，需人工核对":"";
+  return `${point.day}｜${point.state||"状态未知"}｜计划 ${point.planCount} 个｜${metrics}${conflict}`;
+}
+function renderAdDailyCells(series:AdDailySeries){
+  const bits=[];let month="";
+  for(const point of series.points){
+    const next=point.day.slice(0,7);
+    if(next!==month){month=next;bits.push(`<em class="visual-ad-month">${esc(month)}</em>`);}
+    const mark=!point.present?"·":point.states.includes("未知")?"?":point.states.includes("在投")?"●":point.states.includes("暂停")?"◐":"○";
+    bits.push(`<span class="visual-ad-day${point.missing?" visual-ad-missing":""}${point.partial?" visual-ad-partial":""}" title="${esc(adPointTitle(point))}">${mark}</span>`);
+  }
+  return bits.join("");
+}
+export function renderAdActivity(records:OpsRecord[],inScope:(row:{store:string;platform:string})=>boolean,today:string,dailySeries?:AdDailySeries[]){
+  const all=dailySeries??buildAdDailySeries(records,today);
+  const grouped=all.filter(series=>series.stores.some(store=>inScope({store,platform:series.platform})));
+  if(!grouped.length)return "";
+  const since=grouped[0]?.since??adWindow(today);
   const span=Math.max(1,Date.parse(today)-Date.parse(since));
   const states=new Map<string,number>();
-  // 与 recordsPanel 同一分组口径：同店同平台同账号只取最新回执，历史回执折叠不混入
-  const grouped=rankAds(ads,today);
   const rows=grouped.map(g=>{
-    const newest=g.group.reduce((a,b)=>a.captured>b.captured||(a.captured===b.captured&&a.day>=b.day)?a:b);
-    states.set(newest.state,(states.get(newest.state)??0)+1);
-    const state=g.windowState;
-    const pos=state==="inside"?Math.min(100,Math.round((Date.parse(g.lastActive)-Date.parse(since))/span*100)):0;
-    const band=state==="inside"?`<i style="left:${pos}%"></i>`:state==="future"?`<em class="visual-ad-out">超出截止日</em>`:state==="unknown"?`<em class="visual-ad-out">窗口未定位</em>`:`<em class="visual-ad-out">窗口外</em>`;
-    const perf=newest.numbers[0]!==null||newest.numbers[1]!==null?`曝光 ${newest.numbers[0]===null?"—":fmtNum(newest.numbers[0])} · 点击 ${newest.numbers[1]===null?"—":fmtNum(newest.numbers[1])}`:"无非财务数值";
-    const collapsed=g.group.length>1?` · 回执 ${g.group.length} 次取最新`:"";
-    return `<div class="visual-ad-row"><span class="visual-ad-label">${esc(g.store)} / ${esc(g.platform)} · ${esc(g.account)}${g.verified?"":' <em class="visual-ad-unverified">归属待核</em>'}</span><span class="visual-ad-track">${band}</span><small>${esc(newest.state)} · 最近活跃 ${esc(g.lastActive||"未知")} · ${perf}${collapsed}</small></div>`;
+    const latest=[...g.points].reverse().find(point=>point.present);
+    const state=latest?.state||"无日度回执";
+    states.set(state,(states.get(state)??0)+1);
+    const windowState=g.windowState;
+    const pos=windowState==="inside"?Math.min(100,Math.round((Date.parse(g.latestActive)-Date.parse(since))/span*100)):0;
+    const band=windowState==="inside"?`<i style="left:${pos}%"></i>`:windowState==="future"?`<em class="visual-ad-out">超出截止日</em>`:windowState==="unknown"?`<em class="visual-ad-out">窗口未定位</em>`:`<em class="visual-ad-out">窗口外</em>`;
+    const perf=latest?`曝光 ${metricValueText(latest.values[0])} · 点击 ${metricValueText(latest.values[1])}`:"无近四月日度回执";
+    const outside=g.outsideRows||g.futureRows?` · 窗口外 ${g.outsideRows} / 未来 ${g.futureRows} 条单列`:"";
+    const todos=g.todos.length?`<ul class="visual-ad-todos" role="list" aria-label="异常待办">${g.todos.map(item=>`<li>${esc(item)}</li>`).join("")}</ul>`:"";
+    const boundaries=g.boundaries.length?`<p class="visual-note">${esc(g.boundaries.join("；"))}</p>`:"";
+    return `<div class="visual-ad-row"><span class="visual-ad-label">${esc(g.storeLabel)} / ${esc(g.platform)} · ${esc(g.account)} <em>${esc(g.product)}</em>${g.verified?"":' <em class="visual-ad-unverified">归属待核</em>'}</span><span class="visual-ad-track">${band}</span><small>${esc(state)} · 最近活跃 ${esc(g.latestActive||"未知")} · ${perf} · 日度 ${g.observedDays}/${g.points.length}${outside}</small><details class="visual-ad-daily"><summary>近四月日度网格 · 缺失保持空值不填 0 · 异常待办 ${g.todos.length}</summary><div class="visual-ad-grid">${renderAdDailyCells(g)}</div>${todos}${boundaries}</details></div>`;
   }).join("");
   const dist=[...states.entries()].map(([state,count])=>`${esc(state)} ${count}`).join(" · ");
-  return `<section class="visual-ops-panel"><h4>投放活跃 · 近四个月非财务时间带</h4><p class="visual-note">窗口 ${esc(since)} 至 ${esc(today)} 含上下界，晚于截止日的实投日不计入；同一账号只取最新回执，历史回执折叠；实投日缺失单列「窗口未定位」，不与窗口外混淆。每店每平台每账号分开，归属待核标明且不做投放建议；不显示财务字段，不操作投放。状态分布：${dist}</p>${rows}</section>`;
+  return `<section class="visual-ops-panel"><h4>投放日度 · 本地推/推广通近四个月分账号网格</h4><p class="visual-note">窗口 ${esc(since)} 至 ${esc(today)} 含上下界。同一平台同一账号为一行；PARTYKING 共享账号只按账号合计展示，不分摊、不复制到单店；同计划同日重复证据去重，不同计划同日才汇总。日度缺失保持空值，不填 0；归属待核、状态未知、回执冲突形成待办；不显示财务字段；只列日度事实，不替代运营记录异常诊断；不做投放建议，不自动调整、消费或发布。状态分布：${dist}</p>${rows}</section>`;
+}
+function livePointTitle(point:LiveDailyPoint){
+  if(!point.present)return `${point.day}｜无直播回执；空缺不是 0`;
+  return `${point.day}｜`+point.sessions.map(session=>{
+    const metrics=LIVE_METRIC_LABELS.map((label,index)=>`${label} ${metricValueText(session.numbers[index])}`).join("，");
+    return `${session.id}｜${session.state}｜${metrics}${session.conflict?"｜同刻回执冲突":""}`;
+  }).join("；");
+}
+function renderLiveDailyCells(series:LiveDailySeries){
+  const bits=[];let month="";
+  for(const point of series.points){
+    const next=point.day.slice(0,7);
+    if(next!==month){month=next;bits.push(`<em class="visual-ad-month">${esc(month)}</em>`);}
+    const mark=!point.present?"·":point.sessions.some(session=>session.state==="开播")?"●":point.sessions.some(session=>session.state==="未知")?"?":"○";
+    bits.push(`<span class="visual-ad-day${point.missing?" visual-ad-missing":""}" title="${esc(livePointTitle(point))}">${mark}</span>`);
+  }
+  return bits.join("");
+}
+export function renderLiveDaily(records:OpsRecord[],inScope:(row:{store:string;platform:string})=>boolean,today:string,dailySeries?:LiveDailySeries[]){
+  const all=dailySeries??buildLiveDailySeries(records,today);
+  const grouped=all.filter(series=>inScope({store:series.store,platform:series.platform}));
+  if(!grouped.length)return "";
+  const since=grouped[0]?.since??adWindow(today);
+  const rows=grouped.map(series=>{
+    const todos=series.todos.length?`<ul class="visual-ad-todos" role="list" aria-label="直播异常待办">${series.todos.map(item=>`<li>${esc(item)}</li>`).join("")}</ul>`:"";
+    const outside=series.outsideRows||series.futureRows?` · 窗口外 ${series.outsideRows} / 未来 ${series.futureRows} 条单列`:"";
+    return `<div class="visual-ad-row"><span class="visual-ad-label">${esc(series.store)} / ${esc(series.platform)} · 直播场次</span><small>日度 ${series.observedDays}/${series.points.length} · 未知状态 ${series.unknownStateDays} 天 · 指标缺口 ${series.metricGapDays} 天${outside}</small><details class="visual-ad-daily"><summary>近四月直播日度网格 · 逐场事实不合计 · 异常待办 ${series.todos.length}</summary><div class="visual-ad-grid">${renderLiveDailyCells(series)}</div>${todos}</details></div>`;
+  }).join("");
+  return `<section class="visual-ops-panel"><h4>直播日度 · 近四个月逐场事实网格</h4><p class="visual-note">窗口 ${esc(since)} 至 ${esc(today)}。直播按门店/平台/场次逐日列原始事实，不合计平均停留，不把无回执日当未开播；缺失保持空值，不填 0；未知或冲突形成待办；不自动消费或发布。</p>${rows}</section>`;
 }
 export function latestValues(series:TrendSeries[]){
   return series.map(item=>{
@@ -602,7 +652,7 @@ export function renderOperationsVisual(model:OperationsVisualModel,options:Visua
     <aside class="visual-side">${renderAttention(scopedAttention)}${sideRanking}</aside></div>
     ${coverageHeatmap?.section??""}
     ${renderPosts(scopedPosts)}
-    ${renderProductFunnels(model.opsRecords,inScope,{startDay:model.window.startDay,endDay:model.window.endDay})}${renderReviewPanel(model.opsRecords,inScope,{startDay:model.window.startDay,endDay:model.window.endDay})}${renderAdActivity(model.opsRecords,inScope,model.day)}
+    ${renderProductFunnels(model.opsRecords,inScope,{startDay:model.window.startDay,endDay:model.window.endDay})}${renderReviewPanel(model.opsRecords,inScope,{startDay:model.window.startDay,endDay:model.window.endDay})}${renderAdActivity(model.opsRecords,inScope,model.day,model.opsDaily.ads)}${renderLiveDaily(model.opsRecords,inScope,model.day,model.opsDaily.live)}
     ${renderDataBoundaries(model.opsRecords.filter(inScope))}
     <div class="visual-actions"><button type="button" data-visual-think data-topic="经营覆盖与增长动作复核" data-evidence="${esc(actionEvidence)}">生成智库草稿</button><div class="visual-action-brief"><span>门店范围：${esc(store||"全部门店")}</span><span>指标口径：${esc(metricLabel)}（${metricDef.unit}）</span><span${roles.executorMissing?' class="visual-action-missing" role="status"':""}>${esc(roles.executor)}</span><span${roles.reviewerMissing?' class="visual-action-missing" role="status"':""}>${esc(roles.reviewer)}</span><span>观察期：${esc(model.window.startDay)} 至 ${esc(model.window.endDay)}</span></div><p>只进入已有智库与待拍板流程；点击图表不会自动派单、改派或外发。</p></div>
     ${coverageHeatmap?.drills??""}
