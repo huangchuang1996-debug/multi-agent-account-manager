@@ -10,7 +10,7 @@ import { bindVerifiedMoney, moneyDelta, parseLiveAdsMoney, type DiagMoney } from
 import { operationsVisualModel, renderOperationsVisual, visualCollectionNote } from "./prism-business-visual";
 import { businessActionRoster } from "./prism-business-roster";
 import { mergeVerifiedPeople } from "./prism-cloud-ingest";
-import { businessFormalLiveStatus, receiveBusinessFormalBatch, renderBusinessFormalStatus } from "./prism-business-formal";
+import { businessFormalLiveStatus, receiveBusinessFormalBatch, renderBusinessFormalStatus, renderFormalIntakeHistory } from "./prism-business-formal";
 import { parseRecords, recordDelta, type OpsRecord } from "./prism-business-records";
 import { analyzeSocial, parseSocial, socialDelta, socialHeader, enrichedSocialHeader, type Social } from "./prism-business-social";
 import { renderMobileCompetitorPanel } from "./prism-competitor-panel";
@@ -122,7 +122,7 @@ function dailyPanel(s:ManagerSnapshot,d:Ledger) {
   });
   const formal=businessFormalLiveStatus(s,{people});
   const formalPanel=renderBusinessFormalStatus(formal);
-  return card(roster.length===5?"五店日报":"门店日报",`${gap?`<p role="status"><b>${esc(gap)}</b></p>`:""}${visual}${peoplePanel}${formalPanel}${coveragePanel(d)}
+  return card(roster.length===5?"五店日报":"门店日报",`${gap?`<p role="status"><b>${esc(gap)}</b></p>`:""}${visual}${peoplePanel}${formalPanel}${renderFormalIntakeHistory(d)}${coveragePanel(d)}
     <p data-biz-feed-state>${esc(feedStatus)}</p>
     ${teamGate(s).teamMode?"":`<div class="biz-daily"><span role="status" data-daily-status>检查本机日报…</span>
       <button class="pr-btn ghost" type="button" data-daily-toggle disabled>定时取数</button></div>`}

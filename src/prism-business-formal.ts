@@ -3,7 +3,7 @@
 // 演练不能产生经营结果。缺字段只标缺口，不猜值；过期恢复信号与时区跨日不串单。
 import { businessDay, dayMs } from "./prism-business-collector";
 import { advisorRoutes } from "./prism-cloud-routes";
-import { FORMAL_BATCH_SCHEMA, ledgerKey, normalizeFormalBatch, notifyFormalBatch, readLedger, saveLedger, upsertFormalBatch } from "./prism-business-data";
+import { FORMAL_BATCH_SCHEMA, ledgerKey, normalizeFormalBatch, notifyFormalBatch, readLedger, saveLedger, upsertFormalBatch, type FormalBatch, type Ledger } from "./prism-business-data";
 import { formalIntakeProbe, operationStatus } from "./prism-business-feed";
 import type { PeopleReport } from "./prism-business-advisor";
 import { prismEsc as esc, teamGate } from "./prism-team";
@@ -591,6 +591,77 @@ export function renderBusinessFormalStatus(status?: BusinessFormalStatus | null)
 }
 export function isBusinessFormalStatus(value: unknown): value is BusinessFormalStatus {
   return isRecord(value) && value.schema === "business-formal-status-v1" && Array.isArray(value.rows) && isRecord(value.summary);
+}
+
+// H07: 已入账历史必须有默认只读回读入口。这里只渲染白名单字段，
+// 不整段倒回未知 JSON；旧业务日仍不参与上方当前目标日实绩。
+const clipText=(value:unknown,max=72)=>{
+  const text=clean(value);
+  return text.length>max?text.slice(0,max-1)+"…":text;
+};
+function formalRecordSummary(item:unknown):string{
+  if(!isRecord(item))return "非对象记录 · 解析阶段已计缺口";
+  const parts:string[]=[];
+  const push=(name:string,value:unknown,max=72)=>{
+    const text=clipText(value,max);
+    if(text)parts.push(name+" "+text);
+  };
+  push("序列",item.series??item.seriesKind,32);
+  push("对象",[clipText(item.store,40),clipText(item.platform,32)].filter(Boolean).join("/")||"",80);
+  push("业务日",item.day,16);
+  push("窗口",item.windowId??item.window,40);
+  push("核验",item.verifyState??item.verify??item.readbackState,24);
+  push("取数",item.captured,32);
+  push("来源",item.sourceKind??item.source,32);
+  for(const key of BUSINESS_FORMAL_METRICS){
+    const value=item[key];
+    if(typeof value==="number"&&Number.isFinite(value))parts.push(BUSINESS_FORMAL_METRIC_LABEL[key]+" "+value);
+  }
+  push("证据",item.evidenceRef??item.receiptId,96);
+  push("缺因",item.reason,96);
+  return parts.join(" · ")||"对象记录 · 无可展示白名单字段";
+}
+function formalMissingSummary(item:unknown):string{
+  if(!isRecord(item))return "非对象缺项";
+  return [clipText(item.store,40),clipText(item.platform,32),clipText(item.reason,96)].filter(Boolean).join(" · ")||"对象缺项 · 无可展示白名单字段";
+}
+function formalBatchHtml(batch:FormalBatch,index:number):string{
+  const at=Number.isFinite(batch.at)?new Date(batch.at).toISOString().slice(0,16).replace("T"," "):"未知时间";
+  const rows=batch.records.slice(0,20).map(item=>`<li>${esc(formalRecordSummary(item))}</li>`).join("");
+  const missing=(batch.missing??[]).slice(0,10).map(item=>`<li>${esc(formalMissingSummary(item))}</li>`).join("");
+  const more=batch.records.length>20?`<li>另有 ${batch.records.length-20} 条记录未展开，仍保留在账本。</li>`:"";
+  const moreMissing=(batch.missing??[]).length>10?`<li>另有 ${(batch.missing??[]).length-10} 条缺项未展开。</li>`:"";
+  return `<details${index===0?" open":""}><summary>${esc([batch.day||"未标业务日","键 "+batch.key,"rev "+batch.revision,batch.source||"来源未标","入账 "+at,"记录 "+batch.records.length,"缺项 "+(batch.missing??[]).length].join(" · "))}</summary>
+    <small>指纹 ${esc((batch.fingerprint??"").slice(0,16)||"—")}。仅展示白名单摘要，不回显未知字段原文。</small>
+    <ul>${rows||"<li>本批无记录。</li>"}${more}</ul>
+    ${missing||moreMissing?`<b>批次缺项</b><ul>${missing}${moreMissing}</ul>`:""}
+  </details>`;
+}
+function formalStatusRowSummary(row:BusinessFormalChannelRow):string{
+  const metrics=[row.people===null?"":"曝光人数 "+row.people,row.newSaves===null?"":"新增收藏 "+row.newSaves,row.newReviews===null?"":"新增评价 "+row.newReviews].filter(Boolean);
+  return [row.series,row.store,row.platform,row.day,row.statusLabel||row.status,row.sourceLabel,...metrics,row.captured?"取数 "+row.captured:"",row.evidenceRef?"证据 "+row.evidenceRef:row.receiptId?"证据 "+row.receiptId:"",row.reason?"缺因 "+row.reason:""].filter(Boolean).join(" · ");
+}
+function formalReportHtml(item:{day:string;report:unknown},index:number):string{
+  if(!isBusinessFormalStatus(item.report))return "";
+  const report=item.report;
+  const rows=report.rows.slice(0,30).map(row=>`<li>${esc(formalStatusRowSummary(row))}</li>`).join("");
+  const more=report.rows.length>30?`<li>另有 ${report.rows.length-30} 行未展开，仍保留在入账快照。</li>`:"";
+  return `<details${index===0?" open":""}><summary>${esc(["状态快照 "+item.day,"实绩完整 "+report.summary.countedComplete,"部分 "+report.summary.countedPartial,"未计 "+report.summary.countedMissing,"记录 "+report.rows.length].join(" · "))}</summary>
+    <ul>${rows||"<li>快照无记录行。</li>"}${more}</ul>
+  </details>`;
+}
+export function renderFormalIntakeHistory(d:Pick<Ledger,"formalBatches"|"formalReports">):string{
+  const allBatches=d.formalBatches??[];
+  const batches=[...allBatches].sort((a,b)=>b.at-a.at||b.day.localeCompare(a.day)||b.revision-a.revision).slice(0,12);
+  const allReports=(d.formalReports??[]).filter(item=>isBusinessFormalStatus(item.report));
+  const reports=allReports.slice(0,5);
+  const batchMore=allBatches.length>batches.length?`<p class="pr-muted">另有 ${allBatches.length-batches.length} 个信封批次保留在账本，未在首屏展开。</p>`:"";
+  const reportMore=allReports.length>reports.length?`<p class="pr-muted">另有 ${allReports.length-reports.length} 份状态快照保留在账本，未在首屏展开。</p>`:"";
+  return `<section class="biz-formal-history" data-formal-intake-history><details open><summary>正式批次入账历史 · 信封 ${allBatches.length} · 状态快照 ${allReports.length}</summary>
+    <p class="pr-muted">这是已入账证据的只读回读入口，按批次与快照分列；旧业务日不冒充当前实绩，不改变上方目标业务日统计。未知字段不整段原文外显。</p>
+    ${batches.length?`<h5>信封批次</h5>${batches.map(formalBatchHtml).join("")}`:"<p>暂无 business-formal-batch-v1 信封批次。</p>"}${batchMore}
+    ${reports.length?`<h5>ingest 状态快照</h5>${reports.map(formalReportHtml).join("")}`:"<p>暂无 ingestBusinessFormalReport 状态快照。</p>"}${reportMore}
+  </details></section>`;
 }
 export function ingestBusinessFormalReport(s: ManagerSnapshot, input: unknown, now = Date.now()): BusinessFormalStatus {
   const gate = teamGate(s);

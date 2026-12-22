@@ -23,6 +23,11 @@ const alias:Check=v=>{
   try{return id(v) && label(v)===v;}catch{return false;}
 };
 const channel={store:id,platform:id,alias};
+const liveAdsMoneyRecord=fields({
+  store:id,platform:one("抖音来客","美团经营宝"),account:optional(v=>v===""||alias(v)),
+  id,day:id,captured:id,proof:id,
+  spend:count,balance:count,gmv:count,redeemAmount:count,verified:flag,
+});
 const ops={store:id,platform:id,day:id,captured:id,proof:id,id,message:messageId};
 const operations:Record<string,Check>={
   评价:fields({...ops,kind:text,stars:v=>integer(v)&&v>=1&&v<=5,issue:id,reply:id,template:id,templateId:text}),
@@ -52,6 +57,7 @@ const ledger=fields({
   social:optional(list(fields({platform:id,id,format:id,topic:id,title:id,published:id,captured:id,likes:count,
     saves:count,comments:count,origin:id,proof:id,opening:optional(text),
     demand:optional(fields({category:id,summary:id,proof:id}))}))),
+  liveAdsMoney:optional(list(liveAdsMoneyRecord)),
   competitorSamples:optional(list(competitorSampleRecord)),
   competitorReviews:optional(list(competitorReviewRecord)),
   rankSamples:optional(list(fields({

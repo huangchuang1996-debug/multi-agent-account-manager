@@ -543,40 +543,84 @@ export function parseLiveAdsMoney(text: string, extra: string[] = [], now = Date
 export function moneyIdentity(m: DiagMoney) {
   return JSON.stringify([m.store, m.platform, m.account ?? "", m.id, m.day, m.captured]);
 }
-export function moneyDelta(existing: DiagMoney[], incoming: DiagMoney[]) {
-  const seen = new Map<string, string>();
-  for (const row of existing.concat(incoming)) {
-    const key = moneyIdentity(row);
-    const value = JSON.stringify({ ...row, proof: undefined });
-    if (seen.has(key) && seen.get(key) !== value) throw Error("同次金额取数冲突，请核对原记录");
-    seen.set(key, value);
-  }
-  const known = new Set(existing.map(moneyIdentity));
-  return incoming.filter(row => {
-    const key = moneyIdentity(row);
-    if (known.has(key)) return false;
-    known.add(key);
-    return true;
+function moneyComparable(m: DiagMoney, includeVerified: boolean) {
+  // 固定字段顺序：同一份手工构造对象即使键顺序不同，也不得被误判成冲突。
+  // proof 不参与数值冲突比较（与原 G04 口径一致），但原始行仍全部留账。
+  const base = [m.store, m.platform, m.account ?? "", m.id, m.day, m.captured, m.spend ?? null, m.balance ?? null, m.gmv ?? null, m.redeemAmount ?? null];
+  return JSON.stringify(includeVerified ? [...base, m.verified] : base);
+}
+function latestMoneyByEntity(rows: DiagMoney[]) {
+  const map = new Map<string, { row: DiagMoney; index: number }>();
+  rows.forEach((row, index) => {
+    const key = moneyKey(row);
+    const old = map.get(key);
+    if (!old || old.row.captured < row.captured || (old.row.captured === row.captured && old.index < index)) map.set(key, { row, index });
   });
+  return [...map.values()].sort((a, b) => a.index - b.index).map(item => item.row);
+}
+export function moneyDelta(existing: DiagMoney[], incoming: DiagMoney[]) {
+  const seen = new Map<string, { core: string; upgradeCore: string; verified: boolean }>();
+  const scan = (row: DiagMoney): "new" | "duplicate" | "upgrade" => {
+    const key = moneyIdentity(row);
+    const current = { core: moneyComparable(row, true), upgradeCore: moneyComparable(row, false), verified: row.verified };
+    const prior = seen.get(key);
+    if (!prior) {
+      seen.set(key, current);
+      return "new";
+    }
+    if (prior.core === current.core) return "duplicate";
+    // 核验状态只能随同一笔金额事实前进：待核 → 已核。
+    // 金额、账号、日期或取数时间变化仍是冲突；已核不得回退。
+    if (prior.upgradeCore === current.upgradeCore && prior.verified === false && current.verified === true) {
+      seen.set(key, current);
+      return "upgrade";
+    }
+    throw Error("同次金额取数冲突，请核对原记录");
+  };
+  for (const row of existing) scan(row);
+  const emitted = new Map<string, number>();
+  const out: DiagMoney[] = [];
+  for (const row of incoming) {
+    const outcome = scan(row);
+    const key = moneyIdentity(row);
+    if (outcome === "new" && !emitted.has(key)) {
+      emitted.set(key, out.length);
+      out.push(row);
+    } else if (outcome === "upgrade") {
+      const prior = emitted.get(key);
+      if (prior === undefined) {
+        emitted.set(key, out.length);
+        out.push(row);
+      } else {
+        // 同批先粘到待核、后粘到已核更正时，预览必须代表最终事实。
+        out[prior] = row;
+      }
+    }
+  }
+  return out;
 }
 export function bindVerifiedMoney(records: OpsRecord[], money: DiagMoney[]): MoneyBind {
   const latest = currentRecords(records.filter(r => r.kind === "投放" || r.kind === "直播"));
   const accepted: DiagMoney[] = [];
   const rejected: MoneyBind["rejected"] = [];
-  for (const row of money) {
+  // 先按业务实体折叠金额历史：待核一旦被同事实已核更正取代，旧待核行不再永久误报；
+  // 同刻后入账的核验更正优先，金额冲突仍由 moneyDelta 在入账前 fail-closed。
+  for (const row of latestMoneyByEntity(money)) {
     const account = row.account ?? "";
     const reject = (reason: string) => rejected.push({ store: row.store, platform: row.platform, account, id: row.id, reason, proof: row.proof });
     if (!row.verified) { reject("金额待核，不参与消耗、余额或 ROI"); continue; }
     if (row.store === PARTY_SHARED) { reject("PARTYKING 共用汇总金额不参与分店归因"); continue; }
-    const match = latest.find(r => r.store === row.store && r.platform === row.platform && r.id === row.id && r.day === row.day);
-    if (!match) { reject("无对应已核直播或投放回执"); continue; }
-    if (match.kind === "投放") {
-      if (!match.verified) { reject("账号归属待核，金额不参与分店归因"); continue; }
-      if (account !== match.account) { reject("账号不符"); continue; }
-    } else if (account && account !== match.id) {
-      reject("账号不符");
+    const candidates = latest.filter(r => r.store === row.store && r.platform === row.platform && r.id === row.id && r.day === row.day);
+    // 投放编号不是全局唯一：同编号异账号必须先按账号匹配，不能只取第一条再误报账号不符。
+    const match = candidates.find(r => r.kind === "投放"
+      ? r.account === account
+      : (!account || account === r.id));
+    if (!match) {
+      if (!candidates.length) reject("无对应已核直播或投放回执");
+      else reject("账号不符");
       continue;
     }
+    if (match.kind === "投放" && !match.verified) { reject("账号归属待核，金额不参与分店归因"); continue; }
     accepted.push({ ...row, account: match.kind === "投放" ? match.account : account });
   }
   return { accepted, rejected };
