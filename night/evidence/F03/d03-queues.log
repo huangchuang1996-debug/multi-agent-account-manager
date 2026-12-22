@@ -1,0 +1,18 @@
+(node:82001) [DEP0205] DeprecationWarning: `module.register()` is deprecated. Use `module.registerHooks()` instead.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+✔ D03 调用路径：wireCollectScheduler → ingest → IsolatedCollectQueues → tick (0.774167ms)
+✔ D03 正例：调度器接入后十分钟增量不被补采内存门拖住 (2.332375ms)
+✔ D03 反例：补采资源不足时调度器不 step 该路 (0.324667ms)
+✔ D03 超时补采队列与十分钟增量队列隔离 (0.631084ms)
+✔ D03 单路 6300 秒超时不拖住其他店 (0.638667ms)
+✔ D03 断点可续 (0.133458ms)
+✔ D03 资源不足有原因且不真跑采集 (0.169125ms)
+✔ D03 内存恢复后可继续排队，仍不采集 (0.10875ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 219.043666

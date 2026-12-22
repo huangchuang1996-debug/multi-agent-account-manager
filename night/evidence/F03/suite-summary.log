@@ -1,0 +1,8 @@
+f03-capacity rc=0 tests=7 pass=7 fail=0
+f03-anomaly-grid rc=0 tests=4 pass=4 fail=0
+f03-runtime-wiring rc=0 tests=6 pass=6 fail=0
+h49-host rc=0 tests=35 pass=35 fail=0
+capacity-base rc=0 tests=59 pass=59 fail=0
+cloud-runner-vmready rc=0 tests=21 pass=21 fail=0
+d03-queues rc=0 tests=8 pass=8 fail=0
+opsui-d01 rc=0 tests=6 pass=6 fail=0

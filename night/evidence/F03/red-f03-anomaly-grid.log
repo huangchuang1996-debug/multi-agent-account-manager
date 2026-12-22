@@ -1,0 +1,38 @@
+✘ [ERROR] Could not resolve "./src/prism-ops-anomaly-grid"
+
+    <stdin>:1:14:
+      1 │ export * from "./src/prism-ops-anomaly-grid";
+        ╵               ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+node:internal/modules/run_main:107
+    triggerUncaughtException(
+    ^
+
+AssertionError [ERR_ASSERTION]: F03 30格异常投影模块必须存在并可打包: Build failed with 1 error:
+<stdin>:1:14: ERROR: Could not resolve "./src/prism-ops-anomaly-grid"
+    at file:///private/tmp/prism-f03-work/patched/tests/prism-ops-anomaly-grid-f03.test.mjs:13:10
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5) {
+  generatedMessage: false,
+  code: 'ERR_ASSERTION',
+  actual: undefined,
+  expected: undefined,
+  operator: 'fail',
+  diff: 'simple'
+}
+
+Node.js v26.7.0
+✖ tests/prism-ops-anomaly-grid-f03.test.mjs (117.577792ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 0
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 125.001792
+
+✖ failing tests:
+
+test at tests/prism-ops-anomaly-grid-f03.test.mjs:1:1
+✖ tests/prism-ops-anomaly-grid-f03.test.mjs (117.577792ms)
+  'test failed'

@@ -1,0 +1,95 @@
+✖ F03 容量门：1536/3072 为硬下限，配置不得下调 (1.069167ms)
+✖ F03 等待上限：容量等待最多 300 秒，超出配置 fail-closed (0.145417ms)
+✖ F03 安装模板：maxWaitMs 不再生成 600 秒，默认封顶 300 秒 (9.257291ms)
+✖ F03 8GB 五店机：2GiB 可用内存不被 40GiB 磁盘预留误判为补采资源不足 (2.574ms)
+✔ F03 反例：800MiB/1000MiB 双门不达标时不执行，显式留队而不是静默丢弃 (0.252583ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 1
+ℹ fail 4
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 137.452708
+
+✖ failing tests:
+
+test at tests/prism-f03-capacity.test.mjs:33:1
+✖ F03 容量门：1536/3072 为硬下限，配置不得下调 (1.069167ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + undefined
+  - 1536
+  
+      at TestContext.<anonymous> (file:///private/tmp/prism-f03-work/patched/tests/prism-f03-capacity.test.mjs:34:10)
+      at Test.runInAsyncScope (node:async_hooks:226:14)
+      at Test.run (node:internal/test_runner/test:1397:25)
+      at Test.start (node:internal/test_runner/test:1257:17)
+      at startSubtestAfterBootstrap (node:internal/test_runner/harness:387:17)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    expected: 1536,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at tests/prism-f03-capacity.test.mjs:41:1
+✖ F03 等待上限：容量等待最多 300 秒，超出配置 fail-closed (0.145417ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + undefined
+  - 300000
+  
+      at TestContext.<anonymous> (file:///private/tmp/prism-f03-work/patched/tests/prism-f03-capacity.test.mjs:42:10)
+      at Test.runInAsyncScope (node:async_hooks:226:14)
+      at Test.run (node:internal/test_runner/test:1397:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:969:18)
+      at Test.postRun (node:internal/test_runner/test:1537:19)
+      at Test.run (node:internal/test_runner/test:1462:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    expected: 300000,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at tests/prism-f03-capacity.test.mjs:47:1
+✖ F03 安装模板：maxWaitMs 不再生成 600 秒，默认封顶 300 秒 (9.257291ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  600000 !== 300000
+  
+      at TestContext.<anonymous> (file:///private/tmp/prism-f03-work/patched/tests/prism-f03-capacity.test.mjs:53:10)
+      at async Test.run (node:internal/test_runner/test:1404:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:969:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 600000,
+    expected: 300000,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at tests/prism-f03-capacity.test.mjs:57:1
+✖ F03 8GB 五店机：2GiB 可用内存不被 40GiB 磁盘预留误判为补采资源不足 (2.574ms)
+  AssertionError [ERR_ASSERTION]: {"tickId":1,"stepped":0,"terminal":[],"requeued":1,"evicted":[],"pendingKeys":["f03-held-8gb"]}
+  
+  0 !== 1
+  
+      at TestContext.<anonymous> (file:///private/tmp/prism-f03-work/patched/tests/prism-f03-capacity.test.mjs:81:10)
+      at async Test.run (node:internal/test_runner/test:1404:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:969:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 0,
+    expected: 1,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }

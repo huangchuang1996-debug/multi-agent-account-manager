@@ -1,0 +1,14 @@
+equal scripts/h49-collect-host.mjs
+equal src/prism-h49-collect-controller.ts
+equal src/prism-h49-collect-scheduler.ts
+equal src/prism-ops-collect-queues.ts
+equal src/prism-ops-schedule.ts
+equal src/prism-ops-anomaly-grid.ts
+equal src-tauri/src/session_manager/ops_report.rs
+equal src-tauri/src/session_manager/ops_schedule.rs
+equal tests/h49-collect-host.test.mjs
+equal tests/prism-ops-collect-queues-d03.test.mjs
+equal tests/prism-f03-capacity.test.mjs
+equal tests/prism-ops-anomaly-grid-f03.test.mjs
+equal tests/prism-f03-runtime-wiring.test.mjs
+object_equality_fail=0

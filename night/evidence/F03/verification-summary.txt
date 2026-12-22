@@ -1,0 +1,18 @@
+f03-capacity rc=0 tests=7 pass=7 fail=0
+f03-anomaly-grid rc=0 tests=4 pass=4 fail=0
+f03-runtime-wiring rc=0 tests=6 pass=6 fail=0
+h49-host rc=0 tests=35 pass=35 fail=0
+capacity-base rc=0 tests=59 pass=59 fail=0
+cloud-runner-vmready rc=0 tests=21 pass=21 fail=0
+d03-queues rc=0 tests=8 pass=8 fail=0
+opsui-d01 rc=0 tests=6 pass=6 fail=0
+host_bundle_bytes=181827
+ops_ui_grid_bundle_bytes=59889
+dependency_src_same=79 mismatch=0 missing_base=0 intentional_changed_or_new=5
+same scripts/h49-exec-queue-cli.mjs
+same scripts/prism-collect.mjs
+node_check scripts/h49-collect-host.mjs rc=0
+node_check scripts/h49-exec-queue-cli.mjs rc=0
+node_check scripts/prism-collect.mjs rc=0
+rustfmt_parse ops_report.rs rc=0
+rustfmt_parse ops_schedule.rs rc=0
