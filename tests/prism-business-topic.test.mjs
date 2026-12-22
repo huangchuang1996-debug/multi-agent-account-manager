@@ -9,7 +9,7 @@ globalThis.localStorage={getItem:k=>memory.get(k)??null,setItem:(k,v)=>memory.se
 const basic="小红书,A1,图文,家庭聚餐,带娃聚餐怎么选,2025-04-02,2025-04-04,80,50,8,授权,凭证甲";
 const extended=basic+",实景展示包间,提问,如何预约包间,评论索引乙";
 const social=p.parseSocial(p.enrichedSocialHeader+"\n"+extended);
-const values={store:"苏杭汇",account:"测试号",owner:"04",visual:"Dot",audience:"周末亲子",trial:"桌椅间距",control:"门店外景",proof:"实拍凭证",intent:"预约咨询",window:"7 天",originChecked:"on",commentChecked:"on",confirmed:"on"};
+const values={store:"苏杭汇",account:"苏杭汇小红书",owner:"04",visual:"Dot",audience:"周末亲子",trial:"桌椅间距",control:"门店外景",proof:"实拍凭证",intent:"预约咨询",window:"7 天",originChecked:"on",commentChecked:"on",confirmed:"on"};
 const get=values=>key=>values[key]??"";
 test("新旧样本可合并导出，首屏与评论依据保真，无评论来源不推断需求",()=>{
   const legacy=p.parseSocial(p.socialHeader+"\n"+basic.replace("A1","A2"));
@@ -45,16 +45,16 @@ test("选题草稿保存与计划锁定走本机表单，防止重复、原作�
     await submit(name,values);
     const asset=p.readLedger(s).assets[0];
     assert.equal(asset.kind,"图文");
-    for(const marker of ["授权","评论索引乙","周末亲子","桌椅间距","门店外景","7 天","反例","实拍凭证","负责人 04","视觉 Dot","独审 03","账号 测试号","观察期 7 天","版本 v1","不得结案","不自动发送","不能推断到店或成交"])assert.ok(asset.body.includes(marker));
+    for(const marker of ["授权","评论索引乙","周末亲子","桌椅间距","门店外景","7 天","反例","实拍凭证","负责人 04","视觉 Dot","独审 03","账号 苏杭汇小红书","观察期 7 天","版本 v1","不得结案","不自动发送","不能推断到店或成交"])assert.ok(asset.body.includes(marker));
     assert.match(p.renderBusiness(s,"assets"),/创意假设/);
     await submit(name,values);assert.match(notices.at(-1),/已保存/);
     await submit(name.replace("04-04","04-05"),values);assert.match(notices.at(-1),/更新/);
     assert.equal(p.readLedger(s).assets.length,1);
     assert.equal(p.readLedger(s).plans.length,0);
-    await submit("plan",{store:"江南公社",platform:"小红书",alias:"测试号",goal:"预约咨询",owner:"测试员",asset:asset.id,review:"2099-04-05T12:00"});
+    await submit("plan",{store:"江南公社",platform:"小红书",alias:"江南公社小红书",goal:"预约咨询",owner:"测试员",asset:asset.id,review:"2099-04-05T12:00"});
     assert.match(notices.at(-1),/草稿不一致/);
     assert.equal(p.readLedger(s).plans.length,0);
-    await submit("plan",{store:values.store,platform:"小红书",alias:"测试号",goal:"预约咨询",owner:"测试员",asset:asset.id,review:"2099-04-05T12:00"});
+    await submit("plan",{store:values.store,platform:"小红书",alias:"苏杭汇小红书",goal:"预约咨询",owner:"测试员",asset:asset.id,review:"2099-04-05T12:00"});
     const plan=p.readLedger(s).plans[0];
     assert.equal(plan.asset,asset.id);
     assert.equal(plan.receipt,undefined);
@@ -62,7 +62,7 @@ test("选题草稿保存与计划锁定走本机表单，防止重复、原作�
   } finally {globalThis.document=originalDoc;globalThis.FormData=originalForm;}
 });
 test("意向回录使用同门店、同账号、同发布时间差和可比曝光，反例与零均保留",()=>{
-  const channel={store:"苏杭汇",platform:"抖音",alias:"测试号"};
+  const channel={store:"苏杭汇",platform:"抖音",alias:"苏杭汇抖音A"};
   const plan=(post,day)=>({...channel,receipt:{actual:Date.parse(day+"T08:30:00+08:00"),post}});
   const a=plan("a","2025-04-03"),b=plan("b","2025-04-01");
   const m={...channel,day:"2025-04-04",post:"a",coverage:"完整",views:100,definition:"日增",source:"甲",captured:"2025-04-05T08:30:00+08:00"};
@@ -77,10 +77,10 @@ test("意向回录使用同门店、同账号、同发布时间差和可比曝�
   assert.throws(()=>p.intentEvidence(d,a,m,get({...input,intentCount:""})));
 });
 test("选题草稿绑定席位、跨店账号、重复交接、版本回退和未到窗口结案",async()=>{
-  assert.equal(p.ownerForSocialRoute("苏杭汇","小红书","测试号"),"04");
-  assert.equal(p.ownerForSocialRoute("江南公社","视频号","江南视频号"),"07");
+  assert.equal(p.ownerForSocialRoute("苏杭汇","小红书","苏杭汇小红书"),"04");
+  assert.equal(p.ownerForSocialRoute("江南公社","视频号","江南公社视频号"),"07");
   assert.throws(()=>p.ownerForSocialRoute("PARTYKING","抖音","PARTYKING抖音"));
-  assert.throws(()=>p.ownerForSocialRoute("苏杭汇","点评","测试号"));
+  assert.throws(()=>p.ownerForSocialRoute("苏杭汇","点评","苏杭汇小红书"));
   const douyin=p.parseSocial(p.enrichedSocialHeader+"\n"+extended.replace("小红书","抖音").replace("图文","视频").replace("A1","D1"));
   const item=p.analyzeSocial(douyin)[0];
   const d=p.blankLedger(); d.social=douyin;
@@ -101,7 +101,7 @@ test("选题草稿绑定席位、跨店账号、重复交接、版本回退和�
   assert.throws(()=>p.assertTopicPlanMatch(draft.body,"海屿季","抖音","海屿季抖音"));
   assert.throws(()=>p.assertTopicPlanMatch(draft.body,"苏杭汇","抖音","其他号"));
   const actual=Date.parse("2025-04-01T08:00:00+08:00");
-  const plan={store:"苏杭汇",platform:"抖音",alias:"测试号",id:"p1",group:"",goal:"观察",owner:"04",asset:draft.id,order:"",publish:actual,review:actual+7*86400000,receipt:{post:"d1",actual,checked:actual+3600000,evidence:"回读",excerpt:"原文"},findings:[]};
+  const plan={store:"苏杭汇",platform:"抖音",alias:"苏杭汇抖音A",id:"p1",group:"",goal:"观察",owner:"04",asset:draft.id,order:"",publish:actual,review:actual+7*86400000,receipt:{post:"d1",actual,checked:actual+3600000,evidence:"回读",excerpt:"原文"},findings:[]};
   assert.throws(()=>p.assertTopicReviewClose(plan,draft.body,"维持",actual+5*86400000));
   p.assertTopicReviewClose(plan,draft.body,"补查",actual+5*86400000);
   p.assertTopicReviewClose(plan,draft.body,"维持",actual+7*86400000);
