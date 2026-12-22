@@ -10,6 +10,7 @@ import { createWarmScheduler } from "./group-warm";
 import { createTimingView, type TimingEvent } from "./group-timing";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
+import { createOpsFiveStoreH48Host, OPS_H47_ENVELOPE_MARKER } from "./prism-ops-fivestore-host";
 
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
   const raw = prov?.name ?? "";
@@ -2297,6 +2298,40 @@ const inFlightGroupApprovals = new Set<string>();
 let snapshotEventSeq = 0;
 
 let snapshot: ManagerSnapshot | null = null;
+
+let opsFiveStoreHost: ReturnType<typeof createOpsFiveStoreH48Host> | null = null;
+let opsFiveStoreHostOwnerKey = "";
+let opsFiveStoreHostQueue: Promise<void> = Promise.resolve();
+
+function queueOpsFiveStoreHostIngest(state: ManagerSnapshot): void {
+  const hasEnvelope = (state.groupChats ?? []).some((group) =>
+    (group.messages ?? []).some((message) => (message.content ?? "").startsWith(OPS_H47_ENVELOPE_MARKER))
+  );
+  if (!hasEnvelope) return;
+  const ownerKey = prismOwnerKey(state);
+  if (opsFiveStoreHost && opsFiveStoreHostOwnerKey !== ownerKey) opsFiveStoreHost = null;
+  if (!opsFiveStoreHost) {
+    try {
+      opsFiveStoreHost = createOpsFiveStoreH48Host({
+        invoke,
+        getSnapshot: () => snapshot
+      });
+      opsFiveStoreHostOwnerKey = ownerKey;
+    } catch (error) {
+      console.warn("五店机经营闭环宿主初始化失败", error);
+      return;
+    }
+  }
+  const host = opsFiveStoreHost;
+  opsFiveStoreHostQueue = opsFiveStoreHostQueue.then(async () => {
+    if (opsFiveStoreHost !== host || opsFiveStoreHostOwnerKey !== ownerKey) return;
+    try {
+      await host.ingestSnapshot(state);
+    } catch (error) {
+      console.warn("五店机经营闭环宿主消费失败", error);
+    }
+  });
+}
 const groupTimings = createTimingView();
 const proLicenseStatus: ProLicenseStatusSnapshot | null = null;
 const proPluginAvailable = false; // 本版本无 Pro 插件：不探活、不按错误文案猜测可用性
@@ -26652,6 +26687,7 @@ async function bootstrap(): Promise<void> {
     snapshotEventSeq += 1;
     const prevSnapshot = snapshot;
     const nextSnapshot = event.payload;
+    queueOpsFiveStoreHostIngest(nextSnapshot);
     if (prevSnapshot && prismOwnerKey(prevSnapshot) !== prismOwnerKey(nextSnapshot)) {
       imeComposing = pendingRenderAfterComposition = pendingFullRenderAfterBlur = false;
       snapshot = nextSnapshot;
@@ -27105,6 +27141,7 @@ async function bootstrap(): Promise<void> {
 
   try {
     snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+    queueOpsFiveStoreHostIngest(snapshot);
   } catch (error) {
     const root = document.getElementById("app");
     const errText = String(error);
