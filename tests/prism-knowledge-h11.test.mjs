@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import {fileURLToPath} from "node:url";
 import {build} from "esbuild";
 
 // PRISM1222-H11：知识库/向量检索/飞书闭环补缺离线正反测试。
@@ -229,7 +230,7 @@ test("H11 宿主向量注入：授权检索可使用获准本地 Embedder；未�
 });
 
 test("H11 只读核验命令接线：citations 参数进入宿主授权原件核验，不变成孤立 helper",async()=>{
-  const script=await fs.readFile(path.join(process.cwd(),"scripts/h49-knowledge-host-verify.mjs"),"utf8");
+  const script=await fs.readFile(fileURLToPath(new URL("../scripts/h49-knowledge-host-verify.mjs",import.meta.url)),"utf8");
   assert.match(script,/--citations/);
   assert.match(script,/verifyAuthorizedKnowledgeCitations\(citations\)/);
   assert.match(script,/citations 缺主线授权 grant/);
