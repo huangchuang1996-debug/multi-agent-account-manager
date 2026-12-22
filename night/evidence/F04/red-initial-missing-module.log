@@ -1,0 +1,27 @@
+✘ [ERROR] Could not resolve "./src/prism-mobile-competitor"
+
+    <stdin>:1:14:
+      1 │ export * from "./src/prism-mobile-competitor";
+        ╵               ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+/Users/huangchuang/Documents/Codex/2026-12-17/codex-2026-12-17-mac-multi/multi-agent-account-manager/node_modules/esbuild/lib/main.js:1467
+  let error = new Error(text);
+              ^
+
+Error: Build failed with 1 error:
+<stdin>:1:14: ERROR: Could not resolve "./src/prism-mobile-competitor"
+    at failureErrorWithLog (/Users/huangchuang/Documents/Codex/2026-12-17/codex-2026-12-17-mac-multi/multi-agent-account-manager/node_modules/esbuild/lib/main.js:1467:15)
+    at /Users/huangchuang/Documents/Codex/2026-12-17/codex-2026-12-17-mac-multi/multi-agent-account-manager/node_modules/esbuild/lib/main.js:926:25
+    at /Users/huangchuang/Documents/Codex/2026-12-17/codex-2026-12-17-mac-multi/multi-agent-account-manager/node_modules/esbuild/lib/main.js:878:52
+    at buildResponseToResult (/Users/huangchuang/Documents/Codex/2026-12-17/codex-2026-12-17-mac-multi/multi-agent-account-manager/node_modules/esbuild/lib/main.js:924:7)
+    at /Users/huangchuang/Documents/Codex/2026-12-17/codex-2026-12-17-mac-multi/multi-agent-account-manager/node_modules/esbuild/lib/main.js:951:16
+    at responseCallbacks.<computed> (/Users/huangchuang/Documents/Codex/2026-12-17/codex-2026-12-17-mac-multi/multi-agent-account-manager/node_modules/esbuild/lib/main.js:603:9)
+    at handleIncomingPacket (/Users/huangchuang/Documents/Codex/2026-12-17/codex-2026-12-17-mac-multi/multi-agent-account-manager/node_modules/esbuild/lib/main.js:658:12)
+    at Socket.readFromStdout (/Users/huangchuang/Documents/Codex/2026-12-17/codex-2026-12-17-mac-multi/multi-agent-account-manager/node_modules/esbuild/lib/main.js:581:7)
+    at Socket.emit (node:events:514:20)
+    at addChunk (node:internal/streams/readable:568:12) {
+  errors: [Getter/Setter],
+  warnings: [Getter/Setter]
+}
+
+Node.js v26.7.0

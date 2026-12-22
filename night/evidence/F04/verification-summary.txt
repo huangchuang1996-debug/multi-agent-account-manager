@@ -1,0 +1,32 @@
+PRISM1221-F04 verification summary
+baseline=960762fb1a909c3acc1384c2b4bdebc9242ea7d1
+test_commit=1b46a0ac47f8ea5b748e7a58ba6557c724c19f7c
+implementation_commit=e83f3210ca35a7e66b79e3fbd115bbbf756e9a2c
+node=v26.7.0
+esbuild=0.25.12
+
+Fresh final offline runs after the session-closure fix:
+1. cd /tmp/prism-f04 && node --test tests/prism-mobile-competitor-f04.test.mjs tests/prism-mobile-competitor-f04-panel-recovery.test.mjs tests/prism-mobile-competitor-f04-devices.test.mjs tests/prism-mobile-competitor-f04-caller.test.mjs
+   result: tests=15 pass=15 fail=0 (final-node-test.log)
+2. cd /tmp/prism-f04-tests && node integration-flow.mjs
+   result: rc=0, output "integration-flow ok" (integration-flow.log)
+   method: read-only integration-baseline Git objects plus the seven F04 candidate files as overlay; no checkout or project copy.
+3. node --check on five committed test files
+   result: 5/5 rc=0 (syntax-check.log)
+4. esbuild offline bundle of prism-mobile-competitor, prism-competitor-panel, prism-devices, prism-recovery
+   result: 4/4 rc=0 (bundle-check.log)
+5. git diff --check baseline implementation_commit
+   result: rc=0, no whitespace errors (diff-check.log)
+6. object equality
+   result: all seven production files and five test files match implementation-commit blobs exactly (object-equality.txt)
+
+Red-green evidence:
+- initial acceptance red: missing production module (red-initial-missing-module.log)
+- operator/direct-USB hardening red before implementation (red-operator-targeted.log)
+- repeated frame version accepted before strict-advance fix, then green (red/green-frame-strict.log)
+- claim-after-boot closure gap accepted before fix, then green (red/green-session-closure.log)
+
+Not performed / not claimed:
+- no real Huawei device, ADB, scrcpy, merchant account, platform page, network operation, credential, login, verification code, or production write
+- no clone, checkout, shared-index write, dependency install, local build, TypeScript typecheck, Rust/cargo check, or full project test-suite run
+- the committed integration test file passes node --check and its exact end-to-end logic was executed through the Git-object overlay script; the repo-local copy was not executed in the restricted partial overlay because baseline dependencies were not copied

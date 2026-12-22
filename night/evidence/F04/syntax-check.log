@@ -1,0 +1,6 @@
+node --check committed test files
+rc=0 tests/prism-mobile-competitor-f04-caller.test.mjs
+rc=0 tests/prism-mobile-competitor-f04-devices.test.mjs
+rc=0 tests/prism-mobile-competitor-f04-integration.test.mjs
+rc=0 tests/prism-mobile-competitor-f04-panel-recovery.test.mjs
+rc=0 tests/prism-mobile-competitor-f04.test.mjs
