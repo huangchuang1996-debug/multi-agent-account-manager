@@ -13,7 +13,7 @@ import {
   type H48LoopPayload,
   type H48SeatTransport,
 } from "./prism-h48-loop";
-import { validateOpsFiveStoreWorkOrder, type OpsFiveStoreExecutionSpec, type OpsFiveStoreExecutionSpecStore, type OpsFiveStoreProfile } from "./prism-ops-fivestore";
+import { normalizeOpsFiveStoreProfile, validateOpsFiveStoreWorkOrder, type OpsFiveStoreExecutionSpec, type OpsFiveStoreExecutionSpecStore, type OpsFiveStoreProfile } from "./prism-ops-fivestore";
 import { createOpsFiveStoreBusinessSink } from "./prism-ops-fivestore-business";
 import type {
   AccountKey,
@@ -382,6 +382,18 @@ export function createOpsFiveStoreGroupTransport(input: {invoke: HostInvoke; get
   };
 }
 
+function isH47Envelope(value: unknown): value is H47Envelope {
+  if (!isObject(value)) return false;
+  return typeof value.schema === "string" && typeof value.messageId === "string" &&
+    typeof value.chatType === "string" && typeof value.chatId === "string" &&
+    (value.threadId === undefined || value.threadId === null || typeof value.threadId === "string") &&
+    Array.isArray(value.seats) && value.seats.every((seat) => typeof seat === "string") &&
+    typeof value.contextKey === "string" && typeof value.text === "string" &&
+    typeof value.createTime === "number" && Number.isFinite(value.createTime) &&
+    typeof value.nonSensitive === "boolean" &&
+    (value.loop === undefined || isObject(value.loop));
+}
+
 export function parseOpsH47EnvelopeLine(content: string): {envelope?: H47Envelope; error?: string} {
   const firstLine = (content ?? "").split(/\r?\n/, 1)[0] ?? "";
   if (!firstLine.startsWith(OPS_H47_ENVELOPE_MARKER)) return {};
@@ -389,7 +401,8 @@ export function parseOpsH47EnvelopeLine(content: string): {envelope?: H47Envelop
   try {
     const parsed = JSON.parse(firstLine.slice(OPS_H47_ENVELOPE_MARKER.length));
     if (!isObject(parsed)) return {error: "H47 信封不是对象"};
-    return {envelope: parsed as H47Envelope};
+    if (!isH47Envelope(parsed)) return {error: "H47 信封缺必需结构或字段类型不符"};
+    return {envelope: parsed};
   } catch (error) {
     return {error: `H47 信封 JSON 解析失败：${errorText(error)}`};
   }
@@ -490,7 +503,8 @@ function isFullSnapshot(value: unknown): value is ManagerSnapshot {
 
 function subtaskProfile(subtask: unknown): OpsFiveStoreProfile | undefined {
   if (!isObject(subtask) || !isObject(subtask.opsProfile)) return undefined;
-  return subtask.opsProfile as OpsFiveStoreProfile;
+  const normalized = normalizeOpsFiveStoreProfile(subtask.opsProfile);
+  return normalized.ok ? normalized.value : undefined;
 }
 
 function buildWorkOrderContent(input: {
@@ -668,7 +682,7 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
     let snapshot = initialSnapshot;
     const boundSubtasks: NonNullable<H48LoopPayload["subtasks"]> = [];
     for (const item of prepared) {
-      const {subtask, seat, profile, endpoint, content} = item;
+      const {subtask, profile, endpoint, content} = item;
       const explicitOrderId = clean(subtask.workOrderId) || (subtasks.length === 1 ? clean(payload.scope?.workOrderId) : "");
       const sameOrder = (order: WorkOrder) =>
         order.sourceKind === "group" && order.groupId === group.id && activeOrder(order) &&

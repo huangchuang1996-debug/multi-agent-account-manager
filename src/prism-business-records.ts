@@ -85,8 +85,8 @@ export function recordDelta(existing:OpsRecord[],incoming:OpsRecord[]){
   }
   return add;
 }
-export function currentRecords(rows:OpsRecord[]){
-  const byId=new Map<string,OpsRecord>();
+export function currentRecords<T extends OpsRecord>(rows:T[]):T[]{
+  const byId=new Map<string,T>();
   for(const row of rows){
     const old=byId.get(identity(row));
     if(!old||old.captured<row.captured)byId.set(identity(row),row);

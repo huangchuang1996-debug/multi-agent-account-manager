@@ -290,7 +290,7 @@ export function rankChanges(rows:RankSample[],bench=""):RankChange[]{
           changes.push({city:gone.city,district:gone.district,platform:gone.platform,category:gone.category,board:gone.board,
             cardKind:gone.cardKind,nativeId:gone.nativeId,shop:gone.shop,benchKind:gone.benchKind,kind:"未知",
             day,detail:consecutive?"本日榜单覆盖不完整或来源未复核，不能判定下榜":"跨缺日且无连续完整覆盖，不能判定下榜",
-            proof:seenToday?.proof||currentProof,prevProof:gone.proof});
+            proof:currentProof,prevProof:gone.proof});
         }
       }
     }

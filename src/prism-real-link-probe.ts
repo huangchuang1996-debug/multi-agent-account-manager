@@ -173,17 +173,6 @@ function assertStore(storeId: unknown): asserts storeId is string {
   }
 }
 
-function emptyCategories(): RealLinkProbeCategorySet {
-  const empty = { count: 0, newestAtMs: 0, digest: "0".repeat(24) };
-  return {
-    task: { ...empty },
-    messageReceipt: { ...empty },
-    approval: { ...empty },
-    fileIndex: { ...empty },
-    memberStatus: { ...empty },
-  };
-}
-
 function validateCategorySet(value: unknown): asserts value is RealLinkProbeCategorySet {
   if (!isRecord(value) || !onlyKeys(value, [...CATEGORY_KEYS])) {
     throw invalid("观测类别不完整或含未知字段");

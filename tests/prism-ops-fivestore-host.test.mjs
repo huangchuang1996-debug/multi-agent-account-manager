@@ -99,6 +99,13 @@ function makeInvoke(state,calls){
     throw new Error(`unexpected command ${cmd}`);
   };
 }
+test("H47 信封缺必需结构时明确拒绝，不按可信信封继续消费",()=>{
+  const line=MARKER+JSON.stringify({schema:"prism-h47-envelope",messageId:"m-incomplete"});
+  const parsed=p.host.parseOpsH47EnvelopeLine(line);
+  assert.equal(parsed.envelope,undefined);
+  assert.match(parsed.error??"",/缺必需结构|字段类型/);
+});
+
 function approvalEnvelope(){
   return {
     schema:"h47-envelope-v1",messageId:"external-approve",chatType:"group",chatId:GROUP,threadId:null,seats:["02"],contextKey:CONTEXT,createTime:BASE,nonSensitive:true,

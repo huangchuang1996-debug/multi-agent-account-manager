@@ -159,7 +159,7 @@ function canonicalJson(value: unknown): string {
 }
 
 function commandSemanticJson(command: MobileTaskCommand): string {
-  const value = { ...(command as Record<string, unknown>) };
+  const value: Partial<MobileTaskCommand> = { ...command };
   delete value.issuedAtMs;
   delete value.expiresAtMs;
   return canonicalJson(value);
