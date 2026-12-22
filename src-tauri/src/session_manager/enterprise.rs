@@ -1074,10 +1074,15 @@ impl SessionManager {
             continue;
           }
           Self::strip_local_path_markers(&mut incoming.messages);
+          // H08-R3：人设配置是所有者显式授权的指令注入依据——备份/导入
+          // 是不可信数据，绝不因此获得指令通道。合并既有群时保留本地已授权
+          // 配置（授权行为发生在本地，非导入所创）；新群一律清空。
+          incoming.persona_configs.clear();
           match store.group_chats.iter_mut().find(|g| g.id == incoming.id) {
             Some(existing) => {
               // Metadata from the backup; messages merged by id
               // (imported copy wins per message, local-only kept).
+              let local_persona_configs = std::mem::take(&mut existing.persona_configs);
               let mut messages = std::mem::take(&mut existing.messages);
               let mut positions: HashMap<String, usize> = messages
                 .iter()
@@ -1098,6 +1103,7 @@ impl SessionManager {
               }
               *existing = GroupChatRecord {
                 messages,
+                persona_configs: local_persona_configs,
                 ..incoming
               };
             }

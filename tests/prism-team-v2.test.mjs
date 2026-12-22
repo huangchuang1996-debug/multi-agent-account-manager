@@ -734,7 +734,7 @@ test("R2 接线：main.ts 编辑器渲染徽标/编辑器/保存撤销，且 act
 });
 
 test("R2 接线：Rust 两路径受信注入 + 命令注册 + 存储隔离字段", () => {
-  const gc = readFileSync(join(here, "..", "rust", "src-tauri", "src", "session_manager", "group_chat.rs"), "utf8");
+  const gc = readFileSync(join(here, "..", "src-tauri", "src", "session_manager", "group_chat.rs"), "utf8");
   const injectHits = (gc.match(/sys_sections\.push\(format!\("\[项目岗位人设 · \{\}\]\\n\{\}", cfg\.persona_id, cfg\.body\.trim\(\)\)\);/g) ?? []).length;
   assert.equal(injectHits, 2, "两条装配路径各有受信注入行");
   assert.match(gc, /pub async fn update_group_persona_config/);
@@ -748,10 +748,10 @@ test("R2 接线：Rust 两路径受信注入 + 命令注册 + 存储隔离字段
   // 笔记仍经 reference 惰性通道（未升格）
   const refHits = (gc.match(/references\.push\(crate::context_guard::reference\("个人工作笔记", wn\)\);/g) ?? []).length;
   assert.equal(refHits, 2, "两条路径笔记仍是惰性数据");
-  const lib = readFileSync(join(here, "..", "rust", "src-tauri", "src", "lib.rs"), "utf8");
+  const lib = readFileSync(join(here, "..", "src-tauri", "src", "lib.rs"), "utf8");
   assert.match(lib, /update_group_persona_config,/);
   assert.match(lib, /revoke_group_persona_config,/);
-  const storage = readFileSync(join(here, "..", "rust", "src-tauri", "src", "storage.rs"), "utf8");
+  const storage = readFileSync(join(here, "..", "src-tauri", "src", "storage.rs"), "utf8");
   assert.match(storage, /pub struct GroupPersonaConfig/);
   assert.match(storage, /pub persona_configs: Vec<GroupPersonaConfig>/);
 });

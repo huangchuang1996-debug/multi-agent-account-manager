@@ -1102,6 +1102,8 @@ impl SessionManager {
         task_cards: Vec::new(),
         relay_templates: Vec::new(),
         automation: Default::default(),
+        // H08-R3：新群从零开始，不继承任何来源的人设配置。
+        persona_configs: Vec::new(),
       };
       let new_id = record.id.clone();
       let group_payload = Self::group_metadata_event_payload(&record);
@@ -1183,6 +1185,7 @@ impl SessionManager {
       let prev_roles = locked.store.group_chats[idx].member_roles.clone();
       let prev_bindings = locked.store.group_chats[idx].thread_bindings.clone();
       let prev_commander = locked.store.group_chats[idx].commander.clone();
+      let prev_persona_configs = locked.store.group_chats[idx].persona_configs.clone();
       locked.store.group_chats[idx].name = clean_name.to_string();
       locked.store.group_chats[idx].members = valid_members.clone();
       locked.store.group_chats[idx]
@@ -1191,6 +1194,11 @@ impl SessionManager {
       locked.store.group_chats[idx]
         .thread_bindings
         .retain(|tb| valid_members.contains(&tb.member));
+      // H08-R3：成员被移出即失去其配置——跨成员变更不继承；
+      // 重新加回从零开始，须所有者重新显式授权。
+      locked.store.group_chats[idx]
+        .persona_configs
+        .retain(|c| valid_members.contains(&c.member));
       if locked.store.group_chats[idx]
         .commander
         .as_ref()
@@ -1204,6 +1212,7 @@ impl SessionManager {
         locked.store.group_chats[idx].member_roles = prev_roles;
         locked.store.group_chats[idx].thread_bindings = prev_bindings;
         locked.store.group_chats[idx].commander = prev_commander;
+        locked.store.group_chats[idx].persona_configs = prev_persona_configs;
         return Err(err);
       }
 
@@ -1994,6 +2003,8 @@ impl SessionManager {
       group.members.retain(|m| m != &removed_key);
       group.member_roles.retain(|mr| mr.member != removed_key);
       group.thread_bindings.retain(|tb| tb.member != removed_key);
+      // H08-R3：账号离系统即撤销其在各群的人设配置，不残留可复活钩。
+      group.persona_configs.retain(|c| c.member != removed_key);
     }
 
     if let Err(err) = locked.persist_metadata() {
@@ -6179,6 +6190,7 @@ mod group_desktop_route_tests {
         task_cards: Vec::new(),
         relay_templates: Vec::new(),
         automation: Default::default(),
+        persona_configs: Vec::new(),
       });
     }
 
@@ -6332,6 +6344,7 @@ mod tests {
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      persona_configs: Vec::new(),
     }
   }
 

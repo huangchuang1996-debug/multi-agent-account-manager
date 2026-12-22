@@ -4345,6 +4345,9 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         task_cards,
         relay_templates,
         automation,
+        // H08-R3：旧格式迁移属不可信导入，人设配置一律从零，
+        // 须所有者在导入后显式重新授权。
+        persona_configs: Vec::new(),
       });
     }
   }
