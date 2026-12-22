@@ -1,6 +1,13 @@
 use super::team_accounts::audit_team_write_locked;
 use super::*;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GroupReplyChainOutcome {
+  Pending,
+  Failed(String),
+  Complete(String),
+}
+
 /// R3-10: truncate shared_context to `limit` chars without eating
 /// the system region. The auto-team protocol block, paused/temp/
 /// template marks and done marks live in the same string as user
@@ -105,6 +112,137 @@ pub(super) fn truncate_shared_context(raw: &str, limit: usize, keep_tail: bool) 
   }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GroupDesktopRouteIntent {
+  Discussion,
+  OwnVm,
+  SpecifiedDevice,
+  NeedsClarification,
+}
+
+pub(super) const GROUP_DESKTOP_CLARIFICATION_SECTION: &str = "[电脑目标待澄清]\n用户可能在请求电脑、虚拟机或云设备操作，但本轮没有明确目标设备。请先简短询问要使用本机、成员本人 VM，还是哪台已授权设备；目标明确前不要执行或声称已执行电脑操作，只输出澄清问题。";
+pub(super) const GROUP_DESKTOP_UNAVAILABLE_SECTION: &str = "[电脑目标不可用]\n本轮明确指定电脑/设备操作，但当前成员通道没有可用的授权桌面控制目标。请先确认成员通道、目标设备与本轮授权；不要执行或声称已执行电脑操作。";
+
+fn compact_desktop_route_text(raw: &str) -> String {
+  raw.chars()
+    .filter(|c| c.is_alphanumeric())
+    .flat_map(|c| c.to_lowercase())
+    .collect()
+}
+
+fn contains_ascii_word(text: &str, needle: &str) -> bool {
+  text.match_indices(needle).any(|(start, _)| {
+    let before = text[..start]
+      .chars()
+      .next_back()
+      .is_none_or(|c| !c.is_ascii_alphanumeric());
+    let after = text[start + needle.len()..]
+      .chars()
+      .next()
+      .is_none_or(|c| !c.is_ascii_alphanumeric());
+    before && after
+  })
+}
+
+fn mentions_numbered_cloud_target(compact: &str) -> bool {
+  if compact.contains("cloud") {
+    return true;
+  }
+  let chars: Vec<char> = compact.chars().collect();
+  chars.iter().enumerate().any(|(idx, c)| {
+    *c == '云'
+      && chars.get(idx + 1).is_some_and(|next| {
+        (*next).is_ascii_digit()
+          || matches!(*next, '零' | '一' | '二' | '两' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十')
+      })
+  })
+}
+
+fn mentions_numbered_device(compact: &str) -> bool {
+  ["号电脑", "号主机", "号设备", "号机", "号vm"]
+    .iter()
+    .any(|word| compact.contains(word))
+}
+
+pub(super) fn classify_group_desktop_route_intent(
+  question: &str,
+  remote_hosts: &[(String, String, String)],
+) -> GroupDesktopRouteIntent {
+  let lower = question.trim().to_lowercase();
+  if lower.is_empty() {
+    return GroupDesktopRouteIntent::Discussion;
+  }
+  let compact = compact_desktop_route_text(&lower);
+  if compact.is_empty() {
+    return GroupDesktopRouteIntent::Discussion;
+  }
+
+  let cloud_target = mentions_numbered_cloud_target(&compact);
+  let apple_platform = ["mac", "macos", "macbook", "imac"]
+    .iter()
+    .any(|word| contains_ascii_word(&lower, word))
+    && !compact.contains("mac地址");
+  let platform_mentioned = apple_platform
+    || ["windows", "win", "win10", "win11", "linux", "ubuntu", "debian"]
+      .iter()
+      .any(|word| contains_ascii_word(&lower, word));
+  let surface_mentioned = [
+    "电脑", "计算机", "桌面", "屏幕", "显示器", "文件", "文件夹", "目录", "终端", "命令行", "控制台",
+    "剪贴板", "窗口", "鼠标", "键盘", "浏览器", "网页", "应用", "软件", "虚拟机", "云机", "主机", "设备", "vm",
+  ]
+    .iter()
+    .any(|word| compact.contains(word))
+    || platform_mentioned;
+  let direct_desktop_action = [
+    "截图", "截屏", "点击", "双击", "右键", "拖动", "滚动", "滚屏", "输入文字", "敲键盘", "快捷键",
+    "执行命令", "运行命令", "查看屏幕", "读取文件", "写入文件", "复制文件", "移动文件", "删除文件",
+    "打开文件", "控制电脑", "操作电脑", "远程控制", "desktop",
+  ]
+    .iter()
+    .any(|word| compact.contains(word));
+  let lookup_action = [
+    "查", "查看", "检查", "看", "看下", "看看", "打开", "登录", "登陆", "操作", "控制", "运行", "执行", "读取",
+    "巡检", "核对", "处理", "访问", "进入",
+  ]
+    .iter()
+    .any(|word| compact.contains(word));
+  let has_action_intent = direct_desktop_action
+    || ((surface_mentioned || cloud_target) && lookup_action);
+  if !has_action_intent {
+    return GroupDesktopRouteIntent::Discussion;
+  }
+
+  let own_vm = [
+    "各自vm", "各自的vm", "自己vm", "自己的vm", "本人vm", "本席vm", "本席的vm", "本席位vm", "你的vm", "你们vm", "成员vm", "每台vm",
+    "各自虚拟机", "各自的虚拟机", "自己的虚拟机", "本人虚拟机", "本席虚拟机", "你的虚拟机", "你们自己的虚拟机",
+    "各自云机", "各自的云机", "自己云机", "自己的云机", "本人云机", "本席云机", "你的云机",
+    "各自电脑", "各自的电脑", "自己电脑", "自己的电脑", "本人电脑", "本席电脑", "你的电脑", "你们自己的电脑",
+    "用自己电脑", "用各自电脑", "用自己的电脑", "使用自己的电脑",
+  ]
+    .iter()
+    .any(|word| compact.contains(word));
+  if own_vm {
+    return GroupDesktopRouteIntent::OwnVm;
+  }
+
+  let host_specified = remote_hosts.iter().any(|(id, name, _)| {
+    let compact_id = compact_desktop_route_text(id);
+    let compact_name = compact_desktop_route_text(name);
+    (compact_id.chars().count() >= 4 && compact.contains(&compact_id))
+      || (compact_name.chars().count() >= 2 && compact.contains(&compact_name))
+  });
+  let local_specified = ["本机", "这台电脑", "当前电脑", "本地电脑", "本地主机", "这台设备", "当前设备", "我的电脑", "用户电脑"]
+    .iter()
+    .any(|word| compact.contains(word));
+  if host_specified || platform_mentioned || local_specified || mentions_numbered_device(&compact) {
+    return GroupDesktopRouteIntent::SpecifiedDevice;
+  }
+  if cloud_target {
+    return GroupDesktopRouteIntent::NeedsClarification;
+  }
+  GroupDesktopRouteIntent::NeedsClarification
+}
+
 impl SessionManager {
   pub(crate) fn normalize_group_member_key(raw: &AccountKey) -> Option<AccountKey> {
     if raw.provider_id.is_cue() {
@@ -123,6 +261,250 @@ impl SessionManager {
         uuid,
       })
     }
+  }
+
+  pub(super) fn is_group_continuation_question(clean_question: &str) -> bool {
+    let trimmed = clean_question.trim();
+    ["继续","接上","接着","刚才","上次","上一条","前面","再改","刚刚"].iter()
+      .any(|word| trimmed.starts_with(word))
+      || matches!(trimmed, "请看下" | "帮我看看" | "请看一下")
+      || trimmed.contains("说的合理吗")
+  }
+
+  pub(super) fn validate_group_reply_target<'a>(
+    group: &'a GroupChatRecord,
+    reply_to_id: Option<&str>,
+  ) -> Result<Option<&'a GroupChatMessage>, String> {
+    let Some(raw) = reply_to_id.map(str::trim).filter(|s| !s.is_empty()) else {
+      return Ok(None);
+    };
+    group
+      .messages
+      .iter()
+      .find(|m| m.id == raw && !m.content.trim().is_empty())
+      .map(Some)
+      .ok_or_else(|| "引用的原消息已不存在或不在当前群聊，请重新选择引用".to_string())
+  }
+
+  fn resolve_quote_anchor<'a>(
+    group: &'a GroupChatRecord,
+    quoted: &'a GroupChatMessage,
+  ) -> &'a GroupChatMessage {
+    let mut anchor = quoted;
+    let mut seen = HashSet::from([quoted.id.as_str()]);
+    for _ in 0..32 {
+      if anchor.role != "user" {
+        break;
+      }
+      let Some(next_id) = anchor.reply_to_id.as_deref() else {
+        break;
+      };
+      let Some(next) = group.messages.iter().find(|m| m.id == next_id) else {
+        break;
+      };
+      if !seen.insert(next.id.as_str()) {
+        break;
+      }
+      anchor = next;
+    }
+    anchor
+  }
+
+  pub(super) fn group_message_task_root(
+    group: &GroupChatRecord,
+    message: &GroupChatMessage,
+  ) -> Option<String> {
+    if message.role == "user" {
+      return Some(message.id.clone());
+    }
+    if let Some(root) = message.task.as_ref().map(|task| task.user_msg_id.as_str()) {
+      if group.messages.iter().any(|m| m.id == root && m.role == "user") {
+        return Some(root.to_string());
+      }
+    }
+    let pos = group.messages.iter().position(|m| m.id == message.id)?;
+    group.messages[..pos]
+      .iter()
+      .rev()
+      .find(|m| m.role == "user")
+      .map(|m| m.id.clone())
+  }
+
+  fn resolve_task_chain_roots(
+    group: &GroupChatRecord,
+    message: &GroupChatMessage,
+  ) -> Vec<String> {
+    let mut roots: Vec<String> = Vec::new();
+    let mut current = message;
+    let mut seen_messages = HashSet::from([message.id.as_str()]);
+    for _ in 0..32 {
+      let Some(root_id) = Self::group_message_task_root(group, current) else {
+        break;
+      };
+      if roots.iter().any(|existing| existing == &root_id) {
+        break;
+      }
+      roots.push(root_id.clone());
+      let Some(root_message) = group
+        .messages
+        .iter()
+        .find(|m| m.id.as_str() == root_id.as_str() && m.role == "user")
+      else {
+        break;
+      };
+      let Some(next_id) = root_message.reply_to_id.as_deref() else {
+        break;
+      };
+      let Some(next) = group.messages.iter().find(|m| m.id == next_id) else {
+        break;
+      };
+      if !seen_messages.insert(next.id.as_str()) {
+        break;
+      }
+      current = next;
+    }
+    roots
+  }
+
+  pub(super) fn resolve_quoted_task_root(
+    group: &GroupChatRecord,
+    user_message: &GroupChatMessage,
+  ) -> Option<String> {
+    let quoted_id = user_message.reply_to_id.as_deref()?;
+    let quoted = group.messages.iter().find(|m| m.id == quoted_id)?;
+    Self::resolve_task_chain_roots(group, quoted).last().cloned()
+  }
+
+  pub(super) fn resolve_quoted_continuation_targets(
+    group: &GroupChatRecord,
+    quoted: &GroupChatMessage,
+    eligible_members: &[(AccountKey, String)],
+  ) -> Result<Vec<AccountKey>, String> {
+    let anchor = Self::resolve_quote_anchor(group, quoted);
+    if anchor.role == "assistant" {
+      let sender = anchor
+        .sender
+        .as_ref()
+        .ok_or_else(|| "引用消息缺少原成员身份，已停止发送，避免误投".to_string())?;
+      if let Some((key, _)) = eligible_members.iter().find(|(key, _)| key == sender) {
+        return Ok(vec![key.clone()]);
+      }
+      return Err("引用的成员已离开群聊或当前不可用，已停止发送，避免误投".to_string());
+    }
+    if anchor.role == "user" {
+      let mut keys: Vec<AccountKey> = Vec::new();
+      for target in &anchor.targets {
+        if keys.iter().any(|existing| existing == target) {
+          continue;
+        }
+        if eligible_members.iter().any(|(key, _)| key == target) {
+          keys.push(target.clone());
+        }
+      }
+      if keys.is_empty() {
+        return Err("引用原任务的成员已离开群聊或当前不可用，已停止发送，避免误投".to_string());
+      }
+      return Ok(keys);
+    }
+    Err("引用消息缺少可绑定的原任务成员，已停止发送，避免误投".to_string())
+  }
+
+  fn group_user_message_targets_member(message: &GroupChatMessage, member_key: &AccountKey) -> bool {
+    message.targets.is_empty() || message.targets.iter().any(|key| key == member_key)
+  }
+
+  pub(super) fn select_continuation_root(
+    group: &GroupChatRecord,
+    user_msg_id: &str,
+    member_key: &AccountKey,
+  ) -> Option<String> {
+    let root_pos = group.messages.iter().position(|m| m.id == user_msg_id && m.role == "user")?;
+    let targeted: Vec<&GroupChatMessage> = group.messages[..root_pos]
+      .iter()
+      .filter(|m| m.role == "user" && Self::group_user_message_targets_member(m, member_key))
+      .collect();
+    if targeted.is_empty() {
+      return None;
+    }
+
+    let mut inferred_root: Option<&str> = None;
+    let mut active_roots: HashSet<String> = HashSet::new();
+    for message in &group.messages {
+      if message.role == "user" {
+        inferred_root = Some(message.id.as_str());
+        continue;
+      }
+      if message.role != "assistant"
+        || !matches!(
+          message.status,
+          GroupReplyStatus::Queued
+            | GroupReplyStatus::Sending
+            | GroupReplyStatus::Streaming
+            | GroupReplyStatus::WaitingApproval
+        )
+      {
+        continue;
+      }
+      if let Some(root) = message
+        .task
+        .as_ref()
+        .map(|task| task.user_msg_id.as_str())
+        .or(inferred_root)
+      {
+        active_roots.insert(root.to_string());
+      }
+    }
+
+    let active_targeted: Vec<&&GroupChatMessage> = targeted
+      .iter()
+      .filter(|message| active_roots.contains(&message.id))
+      .collect();
+    match active_targeted.len() {
+      1 => Some(active_targeted[0].id.clone()),
+      0 => targeted.last().map(|message| message.id.clone()),
+      _ => None,
+    }
+  }
+
+  pub(super) fn latest_active_group_task_root(group: &GroupChatRecord) -> Option<String> {
+    group
+      .messages
+      .iter()
+      .rev()
+      .find(|message| {
+        message.role == "assistant"
+          && matches!(
+            message.status,
+            GroupReplyStatus::Queued
+              | GroupReplyStatus::Sending
+              | GroupReplyStatus::Streaming
+              | GroupReplyStatus::WaitingApproval
+          )
+      })
+      .and_then(|message| Self::group_message_task_root(group, message))
+  }
+
+  pub(super) fn group_task_stop_message_ids(
+    group: &GroupChatRecord,
+    root_user_msg_id: &str,
+  ) -> Vec<String> {
+    group
+      .messages
+      .iter()
+      .filter(|message| {
+        message.role == "assistant"
+          && matches!(
+            message.status,
+            GroupReplyStatus::Queued
+              | GroupReplyStatus::Sending
+              | GroupReplyStatus::Streaming
+              | GroupReplyStatus::WaitingApproval
+          )
+          && Self::group_message_task_root(group, message)
+            .is_some_and(|root| root == root_user_msg_id)
+      })
+      .map(|message| message.id.clone())
+      .collect()
   }
 
   pub(super) fn find_group_member_account_locked<'a>(
@@ -1896,6 +2278,73 @@ impl SessionManager {
     Ok((best.key.clone(), best.alias.clone()))
   }
 
+
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  fn member_device_hint_locked(locked: &InnerState, member_key: &AccountKey) -> (String, String) {
+    let base_key = base_account_key(member_key);
+    if let Some(entry) = locked.remote_seat_directory.iter().find(|entry| {
+      entry.account == *member_key || base_account_key(&entry.account) == base_key
+    }) {
+      return (entry.host_device_id.clone(), entry.host_device_name.clone());
+    }
+    if let Some(ext) = locked.store.external_agents.iter().find(|ext| {
+      let key = ext.account_key();
+      key == *member_key || base_account_key(&key) == base_key
+    }) {
+      return (
+        ext.host_device_id.clone().unwrap_or_default(),
+        ext.host_device_name.clone().unwrap_or_default(),
+      );
+    }
+    (String::new(), String::new())
+  }
+
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  pub(super) fn resolve_numbered_group_targets_locked(
+    locked: &InnerState,
+    member_numbers: &[String],
+    device: Option<&str>,
+    eligible_members: &[(AccountKey, String)],
+  ) -> Result<Vec<(AccountKey, String)>, String> {
+    let mut selected: Vec<(AccountKey, String)> = Vec::new();
+    for number in member_numbers {
+      let mut candidates: Vec<(AccountKey, String)> = eligible_members
+        .iter()
+        .filter(|(_, alias)| {
+          prism_dispatch::member_number(alias).as_deref() == Some(number.as_str())
+        })
+        .cloned()
+        .collect();
+      if candidates.len() > 1 {
+        if let Some(device) = device {
+          let narrowed: Vec<(AccountKey, String)> = candidates
+            .iter()
+            .filter(|(key, alias)| {
+              let (host_id, host_name) = Self::member_device_hint_locked(locked, key);
+              prism_dispatch::device_matches(device, alias, &host_id, &host_name)
+            })
+            .cloned()
+            .collect();
+          if narrowed.is_empty() {
+            return Err(format!("成员号 {number} 在设备 {device} 上当前不可用，请重新选择"));
+          }
+          candidates = narrowed;
+        }
+      }
+      if candidates.is_empty() {
+        return Err(format!("成员号 {number} 当前未登录或不可用，请重新选择"));
+      }
+      if candidates.len() > 1 {
+        return Err(format!("成员号 {number} 对应多个可用设备，请补充指定设备"));
+      }
+      let (key, alias) = candidates[0].clone();
+      if !selected.iter().any(|(existing, _)| existing == &key) {
+        selected.push((key, alias));
+      }
+    }
+    Ok(selected)
+  }
+
   #[cfg_attr(not(desktop), allow(dead_code))]
   pub(super) fn resolve_group_dispatch_targets_locked(
     locked: &mut InnerState,
@@ -1909,11 +2358,43 @@ impl SessionManager {
     let roles = locked.store.group_chats.iter().find(|g| g.id == group_id)
       .map(|g| g.member_roles.as_slice()).unwrap_or_default();
     let (mention_all, mentioned_keys) = Self::group_mentions(trimmed_content, eligible_members, roles)?;
+    let targeting = prism_dispatch::parse_group_targeting(trimmed_content);
     if mention_all {
       return Ok(
         eligible_members
           .iter()
           .map(|(k, a)| (k.clone(), a.clone(), None))
+          .collect(),
+      );
+    }
+    if targeting.all_members {
+      let mut numbered: Vec<(AccountKey, String)> = eligible_members
+        .iter()
+        .filter(|(_, alias)| prism_dispatch::member_number(alias).is_some())
+        .cloned()
+        .collect();
+      numbered.sort_by_key(|(_, alias)| prism_dispatch::member_number(alias).unwrap_or_default());
+      let mut seen_numbers: Vec<String> = Vec::new();
+      numbered.retain(|(_, alias)| {
+        let Some(number) = prism_dispatch::member_number(alias) else {
+          return false;
+        };
+        if seen_numbers.contains(&number) {
+          false
+        } else {
+          seen_numbers.push(number);
+          true
+        }
+      });
+      let pool = if numbered.is_empty() {
+        eligible_members.to_vec()
+      } else {
+        numbered
+      };
+      return Ok(
+        pool
+          .into_iter()
+          .map(|(k, a)| (k, a, None))
           .collect(),
       );
     }
@@ -1925,19 +2406,27 @@ impl SessionManager {
       .collect();
 
     let has_inline_mentions = !mentioned_keys.is_empty();
-    let explicit_targets: Vec<(AccountKey, String)> = if has_inline_mentions {
-      mentioned_keys
-        .into_iter()
-        .filter_map(|mk| {
-          eligible_members
-            .iter()
-            .find(|(ek, _)| ek == &mk)
-            .cloned()
-        })
-        .collect()
-    } else if !requested_keys.is_empty() {
+    let has_numbered_targets = !targeting.member_numbers.is_empty();
+    let mut explicit_targets: Vec<(AccountKey, String)> = Vec::new();
+    if has_numbered_targets {
+      explicit_targets = Self::resolve_numbered_group_targets_locked(
+        locked,
+        &targeting.member_numbers,
+        targeting.device.as_deref(),
+        eligible_members,
+      )?;
+    }
+    if has_inline_mentions {
+      for mk in mentioned_keys {
+        if let Some(found) = eligible_members.iter().find(|(ek, _)| ek == &mk).cloned() {
+          if !explicit_targets.iter().any(|(existing, _)| existing == &found.0) {
+            explicit_targets.push(found);
+          }
+        }
+      }
+    } else if explicit_targets.is_empty() && !requested_keys.is_empty() {
       let mut seen = Vec::new();
-      requested_keys
+      explicit_targets = requested_keys
         .iter()
         .filter_map(|rk| {
           if seen.contains(&rk) {
@@ -1947,12 +2436,10 @@ impl SessionManager {
           seen.push(rk);
           Some(found)
         })
-        .collect()
-    } else {
-      Vec::new()
-    };
+        .collect();
+    }
 
-    if has_inline_mentions && explicit_targets.is_empty() {
+    if (has_inline_mentions || has_numbered_targets) && explicit_targets.is_empty() {
       return Err("指定的 @成员当前未登录或不可用，请重新选择".to_string());
     }
 
@@ -2248,10 +2735,31 @@ impl SessionManager {
           None
         };
         let (mention_all, mentioned) = Self::group_mentions(&trimmed, &eligible_members, &locked.store.group_chats[g_idx].member_roles)?;
-        let has_explicit_targets = target_members.as_ref().is_some_and(|v| !v.is_empty())
+        let has_user_selected_route = target_members.as_ref().is_some_and(|v| !v.is_empty())
           || auto_channels.as_ref().is_some_and(|v| !v.is_empty())
           || mention_all
-          || !mentioned.is_empty();
+          || !mentioned.is_empty()
+          || prism_dispatch::parse_group_targeting(&trimmed).explicit_members();
+        let (valid_reply_to_id, quoted_continue_targets) = {
+          let group = &locked.store.group_chats[g_idx];
+          let quoted = Self::validate_group_reply_target(group, reply_to_id.as_deref())?;
+          let intent_text = Self::strip_routing_mentions(&trimmed, &eligible_members);
+          let targets = if active_template.is_none()
+            && !has_user_selected_route
+            && Self::is_group_continuation_question(&intent_text)
+          {
+            quoted
+              .map(|quoted_message| {
+                Self::resolve_quoted_continuation_targets(group, quoted_message, &eligible_members)
+              })
+              .transpose()?
+              .unwrap_or_default()
+          } else {
+            Vec::new()
+          };
+          (quoted.map(|message| message.id.clone()), targets)
+        };
+        let has_explicit_targets = has_user_selected_route || !quoted_continue_targets.is_empty();
         let effective_target_members = if let Some(ref tpl) = active_template {
           let step0_member = tpl
             .steps
@@ -2260,8 +2768,10 @@ impl SessionManager {
             .filter(|m| eligible_members.iter().any(|(em, _)| em == m))
             .ok_or_else(|| "接力模板第 1 步成员当前不可用或已离开群聊，请检查登录状态或更新模板".to_string())?;
           Some(vec![step0_member])
-        } else {
+        } else if quoted_continue_targets.is_empty() {
           target_members
+        } else {
+          Some(quoted_continue_targets.clone())
         };
         let (resolved_targets, resolved_auto_channels) = if active_template.is_some() {
           (effective_target_members, None)
@@ -2294,17 +2804,6 @@ impl SessionManager {
         } else {
           locked.store.group_chats[g_idx].workflow_mode
         };
-        let valid_reply_to_id = reply_to_id
-          .as_deref()
-          .map(str::trim)
-          .filter(|s| !s.is_empty())
-          .filter(|rid| {
-            locked.store.group_chats[g_idx]
-              .messages
-              .iter()
-              .any(|m| m.id == *rid && !m.content.trim().is_empty())
-          })
-          .map(ToString::to_string);
         let user_id = Uuid::new_v4().hyphenated().to_string();
         let target_keys: Vec<AccountKey> =
           target_accounts.iter().map(|(k, _, _)| k.clone()).collect();
@@ -2576,6 +3075,7 @@ impl SessionManager {
     auto_channel: Option<&ProviderId>,
   ) -> Option<(AccountKey, String)> {
     let stop_ver = self.group_stop_version(group_id);
+    let task_stop_ver = self.group_task_stop_version(group_id, user_msg_id);
     let prepared = {
       let mut locked = self.inner.lock().await;
       let message = locked.store.group_chats.iter_mut().find(|group| group.id == group_id)?
@@ -2586,6 +3086,18 @@ impl SessionManager {
       task.instruction = stage_instruction.map(str::to_owned);
       task.fallback_instruction = fallback_stage_instruction.map(str::to_owned);
       task.attachment = attachment.cloned();
+      let receipt_target = format!("group:{group_id}");
+      if let Some(binding) = task.receipt_binding.as_mut() {
+        binding.rebind_for_dispatch(member_key, &receipt_target);
+      } else {
+        task.receipt_binding = Some(crate::storage::ChatReceiptBinding::new(
+          &task.user_msg_id,
+          member_key,
+          &receipt_target,
+          1,
+          1,
+        ));
+      }
       if previous.as_deref() == Some(&task) {
         Ok(())
       } else {
@@ -2647,7 +3159,7 @@ impl SessionManager {
         else {
           return None;
         };
-        let can_failover = self.group_stop_version(group_id) == stop_ver
+        let can_failover = !self.group_or_task_stop_changed(group_id, user_msg_id, stop_ver, task_stop_ver)
           && locked.store.group_chats[g_idx]
             .messages
             .iter()
@@ -2687,6 +3199,20 @@ impl SessionManager {
           m.status = GroupReplyStatus::Queued;
           m.error = None;
           m.content.clear();
+          let receipt_target = format!("group:{group_id}");
+          if let Some(task) = m.task.as_mut() {
+            if let Some(binding) = task.receipt_binding.as_mut() {
+              binding.rebind_for_dispatch(&next_key, &receipt_target);
+            } else {
+              task.receipt_binding = Some(crate::storage::ChatReceiptBinding::new(
+                &task.user_msg_id,
+                &next_key,
+                &receipt_target,
+                1,
+                1,
+              ));
+            }
+          }
         }
         if let Some(um) = locked.store.group_chats[g_idx]
           .messages
@@ -2747,6 +3273,41 @@ impl SessionManager {
     unconfirmed: bool,
     submitted_prompt: Option<&str>,
   ) -> Result<(), String> {
+    self
+      .store_group_submission_inner(group_id, msg_id, receipt, unconfirmed, submitted_prompt, None)
+      .await
+  }
+
+  pub(super) async fn store_group_submission_for_receipt(
+    &self,
+    group_id: &str,
+    msg_id: &str,
+    receipt: Option<crate::protocol_dot::DotFollowupMeta>,
+    unconfirmed: bool,
+    submitted_prompt: Option<&str>,
+    receipt_binding: &crate::storage::ChatReceiptBinding,
+  ) -> Result<(), String> {
+    self
+      .store_group_submission_inner(
+        group_id,
+        msg_id,
+        receipt,
+        unconfirmed,
+        submitted_prompt,
+        Some(receipt_binding),
+      )
+      .await
+  }
+
+  async fn store_group_submission_inner(
+    &self,
+    group_id: &str,
+    msg_id: &str,
+    receipt: Option<crate::protocol_dot::DotFollowupMeta>,
+    unconfirmed: bool,
+    submitted_prompt: Option<&str>,
+    receipt_binding: Option<&crate::storage::ChatReceiptBinding>,
+  ) -> Result<(), String> {
     let mut locked = self.inner.lock().await;
     let group_index = locked.store.group_chats.iter().position(|group| group.id == group_id)
       .ok_or_else(|| "未找到原任务".to_string())?;
@@ -2763,6 +3324,12 @@ impl SessionManager {
     }
     let task = message.task.as_mut()
       .ok_or_else(|| "未找到原任务".to_string())?;
+    if let Some(incoming) = receipt_binding {
+      let current = task.receipt_binding.as_ref();
+      if !current.is_some_and(|current| incoming.can_update(current)) {
+        return Err("回执尝试已过期，未覆盖新尝试".into());
+      }
+    }
     if task.submission_unconfirmed == unconfirmed && task.dot_receipt == receipt
       && task.submitted_prompt.as_deref() == submitted_prompt
     {
@@ -2782,17 +3349,31 @@ impl SessionManager {
     Ok(())
   }
 
-  fn completed_group_reply_text(group: &GroupChatRecord, message: &GroupChatMessage) -> Option<String> {
+  pub(super) fn group_reply_chain_outcome(
+    group: &GroupChatRecord,
+    message: &GroupChatMessage,
+  ) -> GroupReplyChainOutcome {
     let mut replies = vec![message];
     let mut seen = HashSet::from([message.id.as_str()]);
     let mut next = 0;
+    let mut failure: Option<String> = None;
     while let Some(reply) = replies.get(next).copied() {
-      if matches!(
-        reply.status,
-        GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
-          | GroupReplyStatus::WaitingApproval
-      ) {
-        return None;
+      match reply.status {
+        GroupReplyStatus::Queued
+        | GroupReplyStatus::Sending
+        | GroupReplyStatus::Streaming
+        | GroupReplyStatus::WaitingApproval => return GroupReplyChainOutcome::Pending,
+        GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth if failure.is_none() => {
+          failure = Some(reply.error.clone().unwrap_or_else(|| {
+            (if reply.status == GroupReplyStatus::NeedsAuth {
+              "成员授权未完成"
+            } else {
+              "成员执行失败"
+            })
+            .to_string()
+          }));
+        }
+        _ => {}
       }
       replies.extend(group.messages.iter().filter(|followup| {
         followup.role == "assistant"
@@ -2801,11 +3382,21 @@ impl SessionManager {
       }));
       next += 1;
     }
-    Some(replies.into_iter()
+    if let Some(error) = failure {
+      return GroupReplyChainOutcome::Failed(error);
+    }
+    GroupReplyChainOutcome::Complete(replies.into_iter()
       .filter(|reply| reply.status == GroupReplyStatus::Done && !reply.content.trim().is_empty())
       .map(|reply| reply.content.as_str())
       .collect::<Vec<_>>()
       .join("\n\n"))
+  }
+
+  fn completed_group_reply_text(group: &GroupChatRecord, message: &GroupChatMessage) -> Option<String> {
+    match Self::group_reply_chain_outcome(group, message) {
+      GroupReplyChainOutcome::Complete(text) => Some(text),
+      GroupReplyChainOutcome::Pending | GroupReplyChainOutcome::Failed(_) => None,
+    }
   }
 
   pub(super) fn commander_worker_results(
@@ -2821,12 +3412,12 @@ impl SessionManager {
       }) else {
         continue;
       };
-      let text = Self::completed_group_reply_text(group, message)
-        .ok_or_else(|| "本轮仍有成员在执行或待确认，请处理后再汇总".to_string())?;
-      let result = if message.status == GroupReplyStatus::Done {
-        Ok(text)
-      } else {
-        Err(message.error.clone().unwrap_or_else(|| "成员尚未完成".to_string()))
+      let result = match Self::group_reply_chain_outcome(group, message) {
+        GroupReplyChainOutcome::Pending => {
+          return Err("本轮仍有成员在执行或待确认，请处理后再汇总".to_string());
+        }
+        GroupReplyChainOutcome::Failed(error) => Err(error),
+        GroupReplyChainOutcome::Complete(text) => Ok(text),
       };
       let (slot, label) = task.worker_label.clone().unwrap_or_else(|| {
         (crate::group_orchestrator::slot_label(results.len()), message.sender_name.clone())
@@ -2857,6 +3448,13 @@ impl SessionManager {
       let (task, member) = message.task.as_deref().zip(message.sender.as_ref())
         .filter(|(task, _)| task.has_dispatch && message.status == GroupReplyStatus::Done)
         .ok_or_else(|| "该回复没有待执行的派单".to_string())?;
+      let chain_text = match Self::group_reply_chain_outcome(group, message) {
+        GroupReplyChainOutcome::Complete(text) => text,
+        GroupReplyChainOutcome::Pending => {
+          return Err("该回复仍有后续执行中，请等待终态后再继续指挥".to_string());
+        }
+        GroupReplyChainOutcome::Failed(error) => return Err(error),
+      };
       let next_round = message.hop_depth + 1;
       let mut next_round_tasks = group.messages.iter().filter(|other| other.hop_depth == next_round)
         .filter_map(|other| other.task.as_deref())
@@ -2867,7 +3465,7 @@ impl SessionManager {
       if next_round_tasks.any(|task| task.kind == GroupTaskKind::CommanderWorker) {
         Self::commander_worker_results(group, &task.user_msg_id, next_round)?;
       }
-      (task.clone(), member.clone(), message.content.clone(), message.hop_depth, Self::snapshot_from_locked(&locked))
+      (task.clone(), member.clone(), chain_text, message.hop_depth, Self::snapshot_from_locked(&locked))
     };
     let manager = Arc::clone(self);
     let app = app.clone();
@@ -2902,6 +3500,7 @@ impl SessionManager {
         remaining_jobs: Vec<(usize, AccountKey, String, Option<String>, Option<ProviderId>)>,
       },
       Commander,
+      Hold,
     }
     let action = {
       let locked = self.inner.lock().await;
@@ -2920,12 +3519,18 @@ impl SessionManager {
           }
           let task = message.task.as_ref()?;
           if task.kind == GroupTaskKind::A2aRelay {
+            let text = match Self::group_reply_chain_outcome(group, message) {
+              GroupReplyChainOutcome::Complete(text) => text,
+              GroupReplyChainOutcome::Pending | GroupReplyChainOutcome::Failed(_) => {
+                return Some(ResumeWorkflow::Hold);
+              }
+            };
             return Some(ResumeWorkflow::A2a {
               member: message.sender.clone()?,
               user_msg_id: task.user_msg_id.clone(),
               prompt: task.prompt.clone(),
               hop_depth: message.hop_depth,
-              text: message.content.clone(),
+              text,
             });
           }
           if task.kind == GroupTaskKind::Reply
@@ -2952,9 +3557,15 @@ impl SessionManager {
                 let Some(ref mk) = m.sender else {
                   continue;
                 };
+                let text = match Self::group_reply_chain_outcome(group, m) {
+                  GroupReplyChainOutcome::Complete(text) => text,
+                  GroupReplyChainOutcome::Pending | GroupReplyChainOutcome::Failed(_) => {
+                    return Some(ResumeWorkflow::Hold);
+                  }
+                };
                 let alias = Self::resolve_member_alias_locked(&locked, mk)
                   .unwrap_or_else(|| mk.uuid.chars().take(6).collect());
-                completed.push((alias, m.content.clone()));
+                completed.push((alias, text));
               } else if m.status == GroupReplyStatus::Queued {
                 let Some(ref mk) = m.sender else {
                   continue;
@@ -3014,6 +3625,7 @@ impl SessionManager {
           remaining_jobs,
         ));
       }
+      Some(ResumeWorkflow::Hold) => {}
       _ => {
         let _ = self.continue_group_commander(app, group_id, msg_id).await;
       }
@@ -3514,6 +4126,7 @@ impl SessionManager {
     serde_json::from_str::<serde_json::Value>(&raw).ok()
   }
 
+  #[allow(clippy::too_many_arguments)]
   pub(super) async fn update_group_message_approval_state(
     &self,
     app: &AppHandle,
@@ -3524,6 +4137,62 @@ impl SessionManager {
     error_opt: Option<Option<String>>,
     pending_approval: Option<Option<DirectApprovalRequest>>,
     persist: bool,
+  ) -> bool {
+    self
+      .update_group_message_approval_state_inner(
+        app,
+        group_id,
+        msg_id,
+        status,
+        content_opt,
+        error_opt,
+        pending_approval,
+        persist,
+        None,
+      )
+      .await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn update_group_message_approval_state_for_receipt(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    status: GroupReplyStatus,
+    content_opt: Option<String>,
+    error_opt: Option<Option<String>>,
+    pending_approval: Option<Option<DirectApprovalRequest>>,
+    persist: bool,
+    receipt_binding: &crate::storage::ChatReceiptBinding,
+  ) -> bool {
+    self
+      .update_group_message_approval_state_inner(
+        app,
+        group_id,
+        msg_id,
+        status,
+        content_opt,
+        error_opt,
+        pending_approval,
+        persist,
+        Some(receipt_binding),
+      )
+      .await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn update_group_message_approval_state_inner(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    status: GroupReplyStatus,
+    content_opt: Option<String>,
+    error_opt: Option<Option<String>>,
+    pending_approval: Option<Option<DirectApprovalRequest>>,
+    persist: bool,
+    receipt_binding: Option<&crate::storage::ChatReceiptBinding>,
   ) -> bool {
     let (snap_opt, notify_info) = {
       let mut locked = self.inner.lock().await;
@@ -3549,6 +4218,12 @@ impl SessionManager {
       let m = &mut locked.store.group_chats[group_index].messages[message_index];
       if m.status == GroupReplyStatus::Error && m.error.as_deref() == Some("已手动停止接力") {
         return false;
+      }
+      if let Some(incoming) = receipt_binding {
+        let current = m.task.as_ref().and_then(|task| task.receipt_binding.as_ref());
+        if !current.is_some_and(|current| incoming.can_update(current)) {
+          return false;
+        }
       }
       let prev_status = m.status;
       let text_only = !persist && prev_status == GroupReplyStatus::Streaming && status == prev_status
@@ -3709,6 +4384,121 @@ impl SessionManager {
         persist,
       )
       .await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn update_group_message_state_for_receipt(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    status: GroupReplyStatus,
+    content_opt: Option<String>,
+    error_opt: Option<Option<String>>,
+    persist: bool,
+    receipt_binding: &crate::storage::ChatReceiptBinding,
+  ) -> bool {
+    let clear_ap = if matches!(status, GroupReplyStatus::Done | GroupReplyStatus::Error) {
+      Some(None)
+    } else {
+      None
+    };
+    self
+      .update_group_message_approval_state_for_receipt(
+        app,
+        group_id,
+        msg_id,
+        status,
+        content_opt,
+        error_opt,
+        clear_ap,
+        persist,
+        receipt_binding,
+      )
+      .await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn update_group_message_state_maybe_receipt(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    status: GroupReplyStatus,
+    content_opt: Option<String>,
+    error_opt: Option<Option<String>>,
+    persist: bool,
+    receipt_binding: Option<&crate::storage::ChatReceiptBinding>,
+  ) -> bool {
+    if let Some(binding) = receipt_binding {
+      self
+        .update_group_message_state_for_receipt(
+          app,
+          group_id,
+          msg_id,
+          status,
+          content_opt,
+          error_opt,
+          persist,
+          binding,
+        )
+        .await
+    } else {
+      self
+        .update_group_message_state(
+          app,
+          group_id,
+          msg_id,
+          status,
+          content_opt,
+          error_opt,
+          persist,
+        )
+        .await
+    }
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn update_group_message_approval_state_maybe_receipt(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    status: GroupReplyStatus,
+    content_opt: Option<String>,
+    error_opt: Option<Option<String>>,
+    pending_approval: Option<Option<DirectApprovalRequest>>,
+    persist: bool,
+    receipt_binding: Option<&crate::storage::ChatReceiptBinding>,
+  ) -> bool {
+    if let Some(binding) = receipt_binding {
+      self
+        .update_group_message_approval_state_for_receipt(
+          app,
+          group_id,
+          msg_id,
+          status,
+          content_opt,
+          error_opt,
+          pending_approval,
+          persist,
+          binding,
+        )
+        .await
+    } else {
+      self
+        .update_group_message_approval_state(
+          app,
+          group_id,
+          msg_id,
+          status,
+          content_opt,
+          error_opt,
+          pending_approval,
+          persist,
+        )
+        .await
+    }
   }
 
   #[cfg(desktop)]
@@ -4308,6 +5098,18 @@ impl SessionManager {
 
     let is_hark = member_key.provider_id.is_hark();
     let stripped_question = Self::strip_routing_mentions(raw_user_content, &member_pairs);
+    let desktop_eligible = !member_key.provider_id.is_external()
+      && member_key.provider_id.allows_desktop_control();
+    let (desktop_route_intent, desktop_target_available) = if !member_key.provider_id.is_external() {
+      let remote_hosts = Self::collect_online_remote_control_hosts(&locked);
+      let local_available = cfg!(desktop) && locked.store.settings.computer_use.enabled;
+      (
+        classify_group_desktop_route_intent(&stripped_question, &remote_hosts),
+        local_available || !remote_hosts.is_empty(),
+      )
+    } else {
+      (GroupDesktopRouteIntent::Discussion, false)
+    };
     let clean_question = {
       #[cfg_attr(not(desktop), allow(unused_mut))]
       let mut q = if is_hark {
@@ -4392,12 +5194,25 @@ impl SessionManager {
     } else {
       None
     };
-    let desktop_section = if !member_key.provider_id.is_external()
-      && member_key.provider_id.allows_desktop_control()
-    {
-      Self::build_context_desktop_prompt(&locked, msg_id)
-    } else {
+    let desktop_section = if member_key.provider_id.is_external() {
       None
+    } else {
+      match desktop_route_intent {
+        GroupDesktopRouteIntent::SpecifiedDevice => {
+          if desktop_eligible {
+            Self::build_context_desktop_prompt(&locked, msg_id)
+              .or_else(|| Some(GROUP_DESKTOP_UNAVAILABLE_SECTION.to_string()))
+          } else {
+            Some(GROUP_DESKTOP_UNAVAILABLE_SECTION.to_string())
+          }
+        }
+        GroupDesktopRouteIntent::NeedsClarification if desktop_target_available => {
+          Some(GROUP_DESKTOP_CLARIFICATION_SECTION.to_string())
+        }
+        GroupDesktopRouteIntent::Discussion
+        | GroupDesktopRouteIntent::OwnVm
+        | GroupDesktopRouteIntent::NeedsClarification => None,
+      }
     };
 
     let mut cutoff = group
@@ -4415,21 +5230,45 @@ impl SessionManager {
     // The transcript contains parallel work, prior tasks and removed members.
     // Context must belong to this turn, except for explicit quotes or follow-ups.
     let root_pos = group.messages.iter().position(|m| m.id == user_msg_id && m.role == "user");
-    let continuing = stage_clean.is_none() && (
-      ["继续","接上","接着","刚才","上次","上一条","前面","再改","刚刚"].iter()
-        .any(|word| clean_question.trim_start().starts_with(word))
-        || matches!(clean_question.trim(), "请看下" | "帮我看看" | "请看一下")
-        || clean_question.contains("说的合理吗"));
-    let previous = root_pos.filter(|_|continuing)
-      .and_then(|pos| group.messages[..pos].iter().rev().find(|m|m.role=="user"));
+    let continuing = stage_clean.is_none() && Self::is_group_continuation_question(&clean_question);
+    let has_explicit_quote = user_msg_opt
+      .and_then(|um| um.reply_to_id.as_deref())
+      .is_some_and(|rid| !rid.trim().is_empty());
+    let quoted_task_roots = user_msg_opt
+      .and_then(|um| um.reply_to_id.as_deref())
+      .and_then(|rid| group.messages.iter().find(|m| m.id == rid))
+      .map(|quoted| Self::resolve_task_chain_roots(group, quoted))
+      .unwrap_or_default();
+    let quoted_task_root = quoted_task_roots.last().cloned();
+    let continuation_root = if continuing {
+      quoted_task_root.clone().or_else(|| {
+        if has_explicit_quote {
+          None
+        } else {
+          Self::select_continuation_root(group, user_msg_id, member_key)
+        }
+      })
+    } else {
+      None
+    };
     // Old local rows may not have a task link. Infer their root once, without a
     // second scan for each historical message.
     let mut root = None;
     let mut eligible = HashSet::new();
+    let mut scoped_roots: HashSet<String> = HashSet::new();
+    scoped_roots.insert(user_msg_id.to_string());
+    if continuing {
+      for root_id in &quoted_task_roots {
+        scoped_roots.insert(root_id.clone());
+      }
+    }
+    if let Some(root_id) = continuation_root.as_ref() {
+      scoped_roots.insert(root_id.clone());
+    }
     for message in &group.messages[..cutoff] {
       if message.role=="user" { root=Some(message.id.as_str()); }
       let origin=message.task.as_ref().map(|t|t.user_msg_id.as_str()).or(root);
-      if root_pos.is_some() && origin.is_some_and(|id|id==user_msg_id || previous.is_some_and(|m|m.id==id))
+      if root_pos.is_some() && origin.is_some_and(|id| scoped_roots.contains(id))
         && (message.role=="user" || message.sender.as_ref().is_some_and(|key|group.members.contains(key)))
       {
         eligible.insert(message.id.as_str());
@@ -4531,6 +5370,32 @@ impl SessionManager {
     if quoted_block.is_some() {
       context_ids.extend(quoted_msg_opt.map(|message| message.id.clone()));
     }
+
+    let continuation_root_context = if continuing {
+      continuation_root
+        .as_deref()
+        .filter(|root_id| *root_id != user_msg_id)
+        .and_then(|root_id| {
+          group
+            .messages
+            .iter()
+            .find(|m| m.id == root_id && m.role == "user")
+        })
+        .filter(|root_msg| {
+          quoted_msg_opt.is_none_or(|qm| qm.id.as_str() != root_msg.id.as_str())
+        })
+        .and_then(|root_msg| {
+          let stripped = Self::strip_routing_mentions(&root_msg.content, &member_pairs);
+          let snip: String = stripped.trim().chars().take(800).collect();
+          if snip.is_empty() {
+            None
+          } else {
+            Some((root_msg.id.clone(), format!("原任务提问：\n{snip}")))
+          }
+        })
+    } else {
+      None
+    };
 
     let my_work_note = group
       .member_roles
@@ -4700,7 +5565,12 @@ impl SessionManager {
       let mut user_sections = references;
       if let Some(ref qb) = quoted_block {
         user_sections.push(crate::context_guard::reference("引用消息", qb));
-      } else if group.cross_member_context {
+      }
+      if let Some((ref root_id, ref root_context)) = continuation_root_context {
+        context_ids.push(root_id.clone());
+        user_sections.push(crate::context_guard::reference("原任务定位", root_context));
+      }
+      if quoted_block.is_none() && group.cross_member_context {
         for mb in &mentioned_blocks {
           user_sections.push(crate::context_guard::reference("提及回复", mb));
         }
@@ -4756,7 +5626,7 @@ impl SessionManager {
         ));
       }
 
-      user_sections.push(format!("问题：\n{clean_question}"));
+      user_sections.push(clean_question.clone());
       sys_sections.push(crate::context_guard::BOUNDARY.to_string());
       let system_section = sys_sections.join("\n\n");
       let user_section = user_sections.join("\n\n");
@@ -4901,7 +5771,12 @@ impl SessionManager {
     let mut user_sections = references;
     if let Some(ref qb) = quoted_block {
       user_sections.push(crate::context_guard::reference("引用消息", qb));
-    } else {
+    }
+    if let Some((ref root_id, ref root_context)) = continuation_root_context {
+      context_ids.push(root_id.clone());
+      user_sections.push(crate::context_guard::reference("原任务定位", root_context));
+    }
+    if quoted_block.is_none() {
       for mb in &mentioned_blocks {
         user_sections.push(crate::context_guard::reference("提及回复", mb));
       }
@@ -4961,10 +5836,7 @@ impl SessionManager {
         ));
       }
 
-      user_sections.push(format!(
-        "[当前问题]\n{}\n（请直接回答「当前问题」，不要复述上方方括号标题）",
-        clean_question
-      ));
+      user_sections.push(clean_question.clone());
     }
 
     sys_sections.push(crate::context_guard::BOUNDARY.to_string());
@@ -4976,5 +5848,399 @@ impl SessionManager {
       format!("{system_section}\n\n{user_section}")
     };
     Some((system_section, user_section, full_prompt, fingerprint, context_ids))
+  }
+}
+
+#[cfg(test)]
+mod group_desktop_route_tests {
+  use super::*;
+  #[cfg(desktop)]
+  use crate::providers::ProviderId;
+  #[cfg(desktop)]
+  use crate::session_manager::SessionManager;
+  #[cfg(desktop)]
+  use crate::storage::{
+    AccountKey, AccountRecord, AuthState, GroupChatMessage, GroupChatRecord, GroupReplyStatus,
+    GroupWorkflowMode,
+  };
+  #[cfg(desktop)]
+  use uuid::Uuid;
+
+  #[cfg(desktop)]
+  fn make_route_test_account(provider_id: ProviderId, uuid: &str, alias: &str) -> AccountRecord {
+    AccountRecord {
+      provider_id,
+      uuid: uuid.to_string(),
+      alias: alias.to_string(),
+      created_at_ms: 1,
+      auto_alias: false,
+      proxy_url: None,
+      proxy_via_relay: false,
+      proxy_pool_id: None,
+      proxy_pool_node_id: None,
+      proxy_session_nonce: None,
+      timezone: None,
+      avatar_url: None,
+      quota_text: None,
+      quota_percent: None,
+      quota_detail: None,
+      auth_state: AuthState::Unknown,
+      auth_updated_at_ms: 0,
+      cookie_expires_at_ms: None,
+      cookie_session_only: false,
+      lightweight_chat: false,
+      cue_agents: Vec::new(),
+      active_cue_agent_uid: None,
+    }
+  }
+
+  #[test]
+  fn desktop_route_intent_distinguishes_discussion_own_vm_device_and_clarification() {
+    let remote_hosts = vec![
+      (
+        "dev-mac-02".to_string(),
+        "五店机".to_string(),
+        "macOS".to_string(),
+      ),
+      (
+        "dev-win-01".to_string(),
+        "客服 Windows".to_string(),
+        "Windows".to_string(),
+      ),
+    ];
+
+    assert_eq!(
+      classify_group_desktop_route_intent("今天谁值班", &remote_hosts),
+      GroupDesktopRouteIntent::Discussion
+    );
+    assert_eq!(
+      classify_group_desktop_route_intent("请总结这份方案", &remote_hosts),
+      GroupDesktopRouteIntent::Discussion
+    );
+    assert_eq!(
+      classify_group_desktop_route_intent("各自 VM 查云 02", &remote_hosts),
+      GroupDesktopRouteIntent::OwnVm
+    );
+    assert_eq!(
+      classify_group_desktop_route_intent("用本席 VM 查云 02", &remote_hosts),
+      GroupDesktopRouteIntent::OwnVm
+    );
+    assert_eq!(
+      classify_group_desktop_route_intent("用五店机查云 02", &remote_hosts),
+      GroupDesktopRouteIntent::SpecifiedDevice
+    );
+    assert_eq!(
+      classify_group_desktop_route_intent("在 Mac 上打开云 02", &remote_hosts),
+      GroupDesktopRouteIntent::SpecifiedDevice
+    );
+    assert_eq!(
+      classify_group_desktop_route_intent("用 02 号电脑查云 02", &[]),
+      GroupDesktopRouteIntent::SpecifiedDevice
+    );
+    assert_eq!(
+      classify_group_desktop_route_intent("查一下云 02", &[]),
+      GroupDesktopRouteIntent::NeedsClarification
+    );
+    assert_eq!(
+      classify_group_desktop_route_intent("打开桌面上的文件", &[]),
+      GroupDesktopRouteIntent::NeedsClarification
+    );
+    assert_eq!(
+      classify_group_desktop_route_intent("打开桌面上的文件", &remote_hosts),
+      GroupDesktopRouteIntent::NeedsClarification
+    );
+  }
+
+  #[cfg(desktop)]
+  #[tokio::test]
+  async fn turn_prompt_gates_desktop_section_by_route_intent() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-group-desktop-route-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+
+    let uuid = "00000000-0000-4000-8000-00000000a101";
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: uuid.to_string(),
+    };
+    let mut account = make_route_test_account(ProviderId::muse(), uuid, "Muse1");
+    account.auth_state = AuthState::Authenticated;
+
+    let group_id = "g-desktop-route".to_string();
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.accounts = vec![account];
+      locked.store.settings.computer_use.enabled = true;
+      locked.store.group_chats.push(GroupChatRecord {
+        id: group_id.clone(),
+        name: "桌面路由测试群".to_string(),
+        members: vec![key.clone()],
+        created_at_ms: 1,
+        messages: vec![
+          GroupChatMessage {
+            id: "u-desktop-route".to_string(),
+            role: "user".to_string(),
+            sender: None,
+            sender_name: "我".to_string(),
+            content: "今天谁值班".to_string(),
+            created_at_ms: 1,
+            status: GroupReplyStatus::Done,
+            targets: vec![key.clone()],
+            error: None,
+            stage_label: None,
+            hop_depth: 0,
+            auto_routed_channel: None,
+            media: Vec::new(),
+            pending_approval: None,
+            remote_id: None,
+            note_actions: Vec::new(),
+            reply_to_id: None,
+            task: None,
+          },
+          GroupChatMessage {
+            id: "a-desktop-route".to_string(),
+            role: "assistant".to_string(),
+            sender: Some(key.clone()),
+            sender_name: "Muse1".to_string(),
+            content: String::new(),
+            created_at_ms: 2,
+            status: GroupReplyStatus::Queued,
+            targets: Vec::new(),
+            error: None,
+            stage_label: None,
+            hop_depth: 0,
+            auto_routed_channel: None,
+            media: Vec::new(),
+            pending_approval: None,
+            remote_id: None,
+            note_actions: Vec::new(),
+            reply_to_id: None,
+            task: None,
+          },
+        ],
+        shared_context: String::new(),
+        shared_skills: Vec::new(),
+        member_roles: Vec::new(),
+        workflow_mode: GroupWorkflowMode::Parallel,
+        max_relay_hops: 2,
+        commander: None,
+        thread_bindings: Vec::new(),
+        cross_member_context: false,
+        allow_relay_return: true,
+        max_revisits_per_member: 3,
+        task_cards: Vec::new(),
+        relay_templates: Vec::new(),
+        automation: Default::default(),
+      });
+    }
+
+    for mode in [GroupWorkflowMode::Parallel, GroupWorkflowMode::Review] {
+      {
+        let mut locked = mgr.inner.lock().await;
+        locked.store.group_chats[0].workflow_mode = mode;
+        locked.group_context_synced.clear();
+        locked.group_member_context_ids.clear();
+      }
+
+      let (sys, user, full, _, _) = mgr
+        .build_turn_prompt_for_member(
+          &group_id,
+          &key,
+          1,
+          "a-desktop-route",
+          "u-desktop-route",
+          "今天谁值班",
+          None,
+          0,
+        )
+        .await
+        .unwrap();
+      assert_eq!(sys, "");
+      assert_eq!(user, "今天谁值班");
+      assert_eq!(full, "今天谁值班");
+
+      let (sys, user, full, _, _) = mgr
+        .build_turn_prompt_for_member(
+          &group_id,
+          &key,
+          1,
+          "a-desktop-route",
+          "u-desktop-route",
+          "各自 VM 查云 02",
+          None,
+          0,
+        )
+        .await
+        .unwrap();
+      assert_eq!(sys, "");
+      assert_eq!(user, "各自 VM 查云 02");
+      assert_eq!(full, "各自 VM 查云 02");
+      assert!(!full.contains("[电脑控制协议]"));
+      assert!(!full.contains("```diehao-desktop"));
+
+      let (sys, _, _, _, _) = mgr
+        .build_turn_prompt_for_member(
+          &group_id,
+          &key,
+          1,
+          "a-desktop-route",
+          "u-desktop-route",
+          "用 Mac 查云 02",
+          None,
+          0,
+        )
+        .await
+        .unwrap();
+      assert!(sys.contains("[电脑控制协议]"));
+
+      let (sys, _, full, _, _) = mgr
+        .build_turn_prompt_for_member(
+          &group_id,
+          &key,
+          1,
+          "a-desktop-route",
+          "u-desktop-route",
+          "查一下云 02",
+          None,
+          0,
+        )
+        .await
+        .unwrap();
+      assert!(sys.contains("[电脑目标待澄清]"));
+      assert!(!sys.contains("[电脑控制协议]"));
+      assert!(!full.contains("```diehao-desktop"));
+
+      let (sys, _, full, _, _) = mgr
+        .build_turn_prompt_for_member(
+          &group_id,
+          &key,
+          1,
+          "a-desktop-route",
+          "u-desktop-route",
+          "打开桌面上的文件",
+          None,
+          0,
+        )
+        .await
+        .unwrap();
+      assert!(sys.contains("[电脑目标待澄清]"));
+      assert!(!sys.contains("[电脑控制协议]"));
+      assert!(!full.contains("```diehao-desktop"));
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn assistant_msg(
+    id: &str,
+    status: GroupReplyStatus,
+    content: &str,
+    reply_to_id: Option<&str>,
+  ) -> GroupChatMessage {
+    GroupChatMessage {
+      id: id.to_string(),
+      role: "assistant".to_string(),
+      sender: None,
+      sender_name: "G7P".to_string(),
+      content: content.to_string(),
+      created_at_ms: 1,
+      status,
+      targets: Vec::new(),
+      error: None,
+      stage_label: None,
+      hop_depth: 0,
+      auto_routed_channel: None,
+      media: Vec::new(),
+      pending_approval: None,
+      remote_id: None,
+      note_actions: Vec::new(),
+      reply_to_id: reply_to_id.map(str::to_string),
+      task: None,
+    }
+  }
+
+  fn group_with(messages: Vec<GroupChatMessage>) -> GroupChatRecord {
+    GroupChatRecord {
+      id: "g".to_string(),
+      name: "completion-test".to_string(),
+      members: Vec::new(),
+      created_at_ms: 1,
+      messages,
+      shared_context: String::new(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 1,
+      commander: None,
+      thread_bindings: Vec::new(),
+      cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 1,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: Default::default(),
+    }
+  }
+
+  fn commander_root() -> GroupChatMessage {
+    let mut root = assistant_msg("root", GroupReplyStatus::Done, "收到", None);
+    root.task = Some(Box::new(GroupReplyTask::new(
+      "u",
+      "run G7P",
+      GroupTaskKind::CommanderWorker,
+    )));
+    root
+  }
+
+  #[test]
+  fn g7p_ack_then_exit_failure_is_not_consumed_as_complete_text() {
+    let mut failed = assistant_msg("follow", GroupReplyStatus::Error, "", Some("root"));
+    failed.error = Some("本地 CLI 退出码 255".to_string());
+    let group = group_with(vec![commander_root(), failed]);
+    let root = group.messages.iter().find(|m| m.id == "root").unwrap();
+    assert_eq!(
+      SessionManager::group_reply_chain_outcome(&group, root),
+      GroupReplyChainOutcome::Failed("本地 CLI 退出码 255".to_string())
+    );
+    assert_eq!(SessionManager::completed_group_reply_text(&group, root), None);
+    let results = SessionManager::commander_worker_results(&group, "u", 0).unwrap();
+    assert_eq!(results.len(), 1);
+    match &results[0].2 {
+      Err(error) => assert_eq!(error.as_str(), "本地 CLI 退出码 255"),
+      Ok(_) => panic!("exit-255 chain must remain an error result"),
+    }
+  }
+
+  #[test]
+  fn complete_chain_aggregates_done_texts_for_commander() {
+    let follow = assistant_msg("follow", GroupReplyStatus::Done, "终稿", Some("root"));
+    let group = group_with(vec![commander_root(), follow]);
+    let root = group.messages.iter().find(|m| m.id == "root").unwrap();
+    assert_eq!(
+      SessionManager::group_reply_chain_outcome(&group, root),
+      GroupReplyChainOutcome::Complete("收到\n\n终稿".to_string())
+    );
+    let results = SessionManager::commander_worker_results(&group, "u", 0).unwrap();
+    match &results[0].2 {
+      Ok(text) => assert_eq!(text.as_str(), "收到\n\n终稿"),
+      Err(_) => panic!("complete chain must remain a success result"),
+    }
+  }
+
+  #[test]
+  fn active_followup_keeps_chain_pending_instead_of_consuming_ack() {
+    let follow = assistant_msg("follow", GroupReplyStatus::Streaming, "处理中", Some("root"));
+    let group = group_with(vec![commander_root(), follow]);
+    let root = group.messages.iter().find(|m| m.id == "root").unwrap();
+    assert_eq!(
+      SessionManager::group_reply_chain_outcome(&group, root),
+      GroupReplyChainOutcome::Pending
+    );
+    assert!(SessionManager::commander_worker_results(&group, "u", 0).is_err());
   }
 }

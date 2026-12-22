@@ -1270,7 +1270,7 @@ impl SessionManager {
 
   pub(super) fn cancel_dot_watcher(&self, key: &str) {
     if let Ok(mut map) = self.dot_followup_watchers.lock() {
-      if let Some((_, tx)) = map.remove(key) {
+      if let Some((_, _, tx)) = map.remove(key) {
         let _ = tx.send(true);
       }
     }
@@ -1280,10 +1280,37 @@ impl SessionManager {
     if let Ok(mut map) = self.dot_followup_watchers.lock() {
       let keys_to_remove: Vec<String> = map
         .iter()
-        .filter_map(|(k, (scope, _))| if scope == group_id { Some(k.clone()) } else { None })
+        .filter_map(|(k, (scope, _, _))| if scope == group_id { Some(k.clone()) } else { None })
         .collect();
       for k in keys_to_remove {
-        if let Some((_, tx)) = map.remove(&k) {
+        if let Some((_, _, tx)) = map.remove(&k) {
+          let _ = tx.send(true);
+        }
+      }
+    }
+  }
+
+  pub(super) fn cancel_group_dot_watchers_for_messages(
+    &self,
+    group_id: &str,
+    msg_ids: &HashSet<String>,
+  ) {
+    if msg_ids.is_empty() {
+      return;
+    }
+    if let Ok(mut map) = self.dot_followup_watchers.lock() {
+      let keys_to_remove: Vec<String> = map
+        .iter()
+        .filter_map(|(k, (scope, msg_id, _))| {
+          if scope == group_id && msg_ids.contains(msg_id) {
+            Some(k.clone())
+          } else {
+            None
+          }
+        })
+        .collect();
+      for k in keys_to_remove {
+        if let Some((_, _, tx)) = map.remove(&k) {
           let _ = tx.send(true);
         }
       }
@@ -1305,7 +1332,7 @@ impl SessionManager {
         })
         .collect();
       for k in keys_to_remove {
-        if let Some((_, tx)) = map.remove(&k) {
+        if let Some((_, _, tx)) = map.remove(&k) {
           let _ = tx.send(true);
         }
       }
@@ -1329,7 +1356,7 @@ impl SessionManager {
     let watcher_key = format!("direct:{}", key.uuid);
     let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
     if let Ok(mut map) = self.dot_followup_watchers.lock() {
-      if let Some((_, old_tx)) = map.insert(watcher_key.clone(), (watcher_key.clone(), cancel_tx.clone())) {
+      if let Some((_, _, old_tx)) = map.insert(watcher_key.clone(), (watcher_key.clone(), String::new(), cancel_tx.clone())) {
         let _ = old_tx.send(true);
       }
     }
@@ -1634,7 +1661,7 @@ impl SessionManager {
       }
 
       if let Ok(mut map) = mgr.dot_followup_watchers.lock() {
-        if let Some((_, cur_tx)) = map.get(&watcher_key) {
+        if let Some((_, _, cur_tx)) = map.get(&watcher_key) {
           if cur_tx.same_channel(&cancel_tx) {
             map.remove(&watcher_key);
           }
@@ -1662,7 +1689,7 @@ impl SessionManager {
     let watcher_key = format!("group:{group_id}:{initial_msg_id}:{account_uuid}");
     let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
     if let Ok(mut map) = self.dot_followup_watchers.lock() {
-      if let Some((_, old_tx)) = map.insert(watcher_key.clone(), (group_id.clone(), cancel_tx.clone())) {
+      if let Some((_, _, old_tx)) = map.insert(watcher_key.clone(), (group_id.clone(), initial_msg_id.clone(), cancel_tx.clone())) {
         let _ = old_tx.send(true);
       }
     }
@@ -1961,7 +1988,7 @@ impl SessionManager {
       }
 
       if let Ok(mut map) = mgr.dot_followup_watchers.lock() {
-        if let Some((_, cur_tx)) = map.get(&watcher_key) {
+        if let Some((_, _, cur_tx)) = map.get(&watcher_key) {
           if cur_tx.same_channel(&cancel_tx) {
             map.remove(&watcher_key);
           }
@@ -1972,7 +1999,7 @@ impl SessionManager {
 
   pub(super) fn cancel_group_cue_watcher_for_account(&self, cue_uuid: &str) {
     if let Ok(mut map) = self.group_cue_watchers.lock() {
-      if let Some((_, tx)) = map.remove(cue_uuid) {
+      if let Some((_, _, tx)) = map.remove(cue_uuid) {
         let _ = tx.send(true);
       }
     }
@@ -1982,10 +2009,37 @@ impl SessionManager {
     if let Ok(mut map) = self.group_cue_watchers.lock() {
       let keys_to_remove: Vec<String> = map
         .iter()
-        .filter_map(|(uuid, (gid, _))| if gid == group_id { Some(uuid.clone()) } else { None })
+        .filter_map(|(uuid, (gid, _, _))| if gid == group_id { Some(uuid.clone()) } else { None })
         .collect();
       for uuid in keys_to_remove {
-        if let Some((_, tx)) = map.remove(&uuid) {
+        if let Some((_, _, tx)) = map.remove(&uuid) {
+          let _ = tx.send(true);
+        }
+      }
+    }
+  }
+
+  pub(super) fn cancel_group_cue_watchers_for_messages(
+    &self,
+    group_id: &str,
+    msg_ids: &HashSet<String>,
+  ) {
+    if msg_ids.is_empty() {
+      return;
+    }
+    if let Ok(mut map) = self.group_cue_watchers.lock() {
+      let keys_to_remove: Vec<String> = map
+        .iter()
+        .filter_map(|(uuid, (gid, msg_id, _))| {
+          if gid == group_id && msg_ids.contains(msg_id) {
+            Some(uuid.clone())
+          } else {
+            None
+          }
+        })
+        .collect();
+      for uuid in keys_to_remove {
+        if let Some((_, _, tx)) = map.remove(&uuid) {
           let _ = tx.send(true);
         }
       }
@@ -2011,7 +2065,7 @@ impl SessionManager {
   ) {
     let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
     if let Ok(mut map) = self.group_cue_watchers.lock() {
-      if let Some((_, old_tx)) = map.insert(cue_uuid.clone(), (group_id.clone(), cancel_tx.clone())) {
+      if let Some((_, _, old_tx)) = map.insert(cue_uuid.clone(), (group_id.clone(), initial_msg_id.clone(), cancel_tx.clone())) {
         let _ = old_tx.send(true);
       }
     }
@@ -2235,7 +2289,7 @@ impl SessionManager {
       }
 
       if let Ok(mut map) = mgr.group_cue_watchers.lock() {
-        if let Some((_, cur_tx)) = map.get(&cue_uuid) {
+        if let Some((_, _, cur_tx)) = map.get(&cue_uuid) {
           if cur_tx.same_channel(&cancel_tx) {
             map.remove(&cue_uuid);
           }

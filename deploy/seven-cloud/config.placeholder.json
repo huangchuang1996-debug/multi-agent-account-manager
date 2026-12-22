@@ -1,0 +1,15 @@
+{
+  "vultrExitRef": "ref:vultr-exit",
+  "fiveStoreExitRef": "ref:five-store-exit",
+  "managementChannelRef": "ref:mgmt-channel",
+  "allowDirectFallback": false,
+  "hosts": {
+    "01": {"region": "domestic", "desiredVersion": "pkg-e04-1"},
+    "02": {"region": "domestic", "desiredVersion": "pkg-e04-1"},
+    "03": {"region": "domestic", "desiredVersion": "pkg-e04-1"},
+    "04": {"region": "domestic", "desiredVersion": "pkg-e04-1"},
+    "05": {"region": "domestic", "desiredVersion": "pkg-e04-1"},
+    "10": {"region": "overseas", "desiredVersion": "pkg-e04-1"},
+    "11": {"region": "overseas", "desiredVersion": "pkg-e04-1"}
+  }
+}

@@ -40,6 +40,12 @@ import type {
   SlotJobState,
   SlotJobFactory,
 } from "./prism-h49-collect-controller.js";
+import {
+  IsolatedCollectQueues,
+  MEMORY_RESERVE_GIB,
+  TIMEOUT_SAMPLE_SECS,
+  classifyCollectQueue,
+} from "./prism-ops-collect-queues.js";
 
 export interface TickReport {
   tickId: number;               // 单调递增 tick 序号——重复 tick 合并时同号
@@ -56,6 +62,8 @@ export interface CollectSchedulerDeps {
   persistOutcome?: (o: CollectOutcome) => void | Promise<void>; // 终态幂等落账(契约义务 4)
   expectedDay?: () => string | undefined;                       // 期望营业日供给(as_of-1)
   isDone?: (businessKey: string) => boolean;                    // H51E2 已核键(与控制器共享 done 集)
+  availableGib?: () => number;                                  // D03: 补采队列 40GiB 预留；缺省不额外拦截既有调度
+  now?: () => number;
 }
 
 // 未执行证据确凿、下 tick 续排的态——其余一律终态退休。
@@ -91,6 +99,8 @@ export class H49CollectScheduler {
   private active = new Map<string, { key: string; stepping: boolean }>(); // H51E2 元组→在队/执行中代表
   private tickInflight: Promise<TickReport> | null = null;
   private tickSeq = 0;
+  private queues = new IsolatedCollectQueues();
+  private startedAt = new Map<string, number>();
 
   constructor(deps: CollectSchedulerDeps) {
     this.deps = deps;
@@ -173,6 +183,15 @@ export class H49CollectScheduler {
       this.admitted.add(rep.businessKey);
       this.pending.push(rep);
       this.active.set(t, { key: rep.businessKey, stepping: false });
+      const kind = classifyCollectQueue(rep.lastStatus, rep.notExecuted);
+      this.queues.enqueue({
+        id: rep.businessKey,
+        storeId: rep.storeId,
+        routeId: `${rep.storeId}|${rep.channel}`,
+        kind,
+        checkpoint: this.queues.resume(`${rep.storeId}|${rep.channel}`) ?? "start",
+        elapsedSecs: 0,
+      });
     }
     skip(except, `tuple_${groupClass}:${rep.businessKey}`);
     return out;
@@ -221,6 +240,16 @@ export class H49CollectScheduler {
     const batch = this.pending.splice(0); // 快照: tick 期间的摄入/撤回不扰动本轮
     const terminal: CollectOutcome[] = [];
     let stepped = 0, requeued = 0;
+    const now = this.deps.now?.() ?? Date.now();
+    for (const job of [...this.queues.timeoutRecapture, ...this.queues.tenMinuteIncremental]) {
+      const started = this.startedAt.get(job.id);
+      if (started) job.elapsedSecs = Math.max(0, Math.floor((now - started) / 1000));
+    }
+    const availableGib = this.deps.availableGib?.();
+    const queueTick = availableGib === undefined
+      ? { started: [] as string[], continued: [] as string[], blocked: [] as Array<{ id: string; reason: string }>, isolatedTimeouts: [] as string[] }
+      : this.queues.tick(now, { availableGib });
+    if (availableGib === undefined) this.queues.tick(now, { availableGib: MEMORY_RESERVE_GIB });
     for (const s of batch) {
       const t = collectSlotKey(s);
       const act = this.active.get(t);
@@ -230,6 +259,18 @@ export class H49CollectScheduler {
         evicted.push(this.evictOne(t, s)); // tick 途中营业日翻转
         continue;
       }
+      const queued = [...this.queues.timeoutRecapture, ...this.queues.tenMinuteIncremental].find((job) => job.id === s.businessKey);
+      if (queued?.status === "timed_out" || (queued && queued.elapsedSecs >= TIMEOUT_SAMPLE_SECS)) {
+        this.pending.push(s);
+        requeued++;
+        continue;
+      }
+      if (queued?.kind === "timeout_recapture" && queueTick.blocked.some((item) => item.id === s.businessKey)) {
+        this.pending.push(s);
+        requeued++;
+        continue;
+      }
+      if (!this.startedAt.has(s.businessKey)) this.startedAt.set(s.businessKey, now);
       const f = this.deps.makeJob(s);
       if (!f || typeof f.run !== "function") {
         this.active.delete(t);
@@ -306,6 +347,11 @@ export function wireCollectScheduler(binding: CollectHostBinding): WiredCollect 
     persistOutcome: binding.persistOutcome,
     expectedDay,
     isDone: (k) => done.has(k),
+    now: binding.now,
+    availableGib: () => {
+      const snap = binding.probe();
+      return snap && Number.isFinite(snap.availableMb) ? snap.availableMb / 1024 : 0;
+    },
   });
   return { controller, scheduler, expectedDay };
 }

@@ -800,6 +800,8 @@ pub(crate) fn h49_isolated_preview_core(
     capability: capability.to_string(),
     login_group: ISO_LOGIN_GROUP.into(),
     executor: ISO_EXECUTOR.into(),
+    primary_executor: ISO_EXECUTOR.into(),
+    standby_executor: String::new(),
     generation: ISO_GENERATION,
     lease_until_ms: now_ms.saturating_add(3_600_000),
     status: "active".into(),
@@ -1036,6 +1038,8 @@ pub(crate) fn h49_isolated_preview_core(
       capability: op.capability.clone(),
       login_group: ISO_LOGIN_GROUP.into(),
       executor: ISO_EXECUTOR.into(),
+      primary_executor: ISO_EXECUTOR.into(),
+      standby_executor: String::new(),
       generation: ISO_GENERATION,
       lease_until_ms: now_ms.saturating_add(3_600_000),
       status: "active".into(),
@@ -3884,12 +3888,20 @@ async fn stop_group_relay(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   group_id: String,
+  root_user_msg_id: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   mgr.require_team_command("stop_group_relay").await?;
   if webview.label() != "manager" {
     return Err("仅账号管理页可以停止群聊接力".to_string());
   }
-  mgr.stop_group_relay(&app, group_id).await
+  let root_user_msg_id = root_user_msg_id
+    .map(|value| value.trim().to_string())
+    .filter(|value| !value.is_empty());
+  if let Some(root) = root_user_msg_id {
+    mgr.stop_group_relay_task(&app, group_id, root).await
+  } else {
+    mgr.stop_group_relay(&app, group_id).await
+  }
 }
 
 #[tauri::command]
@@ -4428,6 +4440,18 @@ async fn sync_prism_projects(
   require_manager_webview(&webview)?;
   mgr.require_team_admin("sync_prism_projects").await?;
   mgr.sync_prism_projects(&owner, upload).await
+}
+
+#[tauri::command]
+async fn sync_prism_ops_status(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  owner: String,
+  upload: Option<session_manager::ops_status_sync::Upload>,
+) -> Result<serde_json::Value, String> {
+  require_manager_webview(&webview)?;
+  mgr.require_team_admin("sync_prism_ops_status").await?;
+  mgr.sync_prism_ops_status(&owner, upload).await
 }
 
 #[tauri::command]
@@ -5181,6 +5205,7 @@ pub fn run() {
       delete_work_order,
       save_activity_prefs,
       sync_prism_projects,
+      sync_prism_ops_status,
       save_project_card_prefs,
       update_group_task_card_status,
       save_tool_registry_entry,

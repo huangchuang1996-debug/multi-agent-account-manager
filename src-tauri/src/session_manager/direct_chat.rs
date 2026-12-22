@@ -137,6 +137,140 @@ fn cached_dot_image(dir: &Path, file: &GroupMediaAttachment) -> bool {
   }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirectDesktopDecision {
+  include_tools: bool,
+  reset_session: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectDesktopTurnKind {
+  NewUser,
+  Retry,
+  ToolFollowup,
+}
+
+fn normalize_direct_desktop_text(raw: &str) -> String {
+  raw
+    .chars()
+    .filter(|c| !c.is_whitespace())
+    .flat_map(|c| c.to_lowercase())
+    .collect()
+}
+
+fn direct_desktop_term_present(text: &str, term: &str) -> bool {
+  if term.is_empty() {
+    return false;
+  }
+  if !term.chars().all(|c| c.is_ascii_alphanumeric()) {
+    return text.contains(term);
+  }
+  text.match_indices(term).any(|(idx, _)| {
+    let before = text[..idx].chars().last();
+    let after = text[idx + term.len()..].chars().next();
+    before.is_none_or(|c| !c.is_ascii_alphanumeric())
+      && after.is_none_or(|c| !c.is_ascii_alphanumeric())
+  })
+}
+
+fn any_direct_desktop_term(text: &str, terms: &[&str]) -> bool {
+  terms.iter().any(|term| direct_desktop_term_present(text, term))
+}
+
+fn direct_desktop_host_mentioned(text: &str, hosts: &[(String, String, String)]) -> bool {
+  hosts.iter().any(|(device_id, device_name, _)| {
+    [device_id, device_name].iter().any(|raw| {
+      let normalized = normalize_direct_desktop_text((*raw).as_str());
+      normalized.chars().count() >= 2 && direct_desktop_term_present(text, &normalized)
+    })
+  })
+}
+
+fn direct_desktop_text_intent(raw: &str, hosts: &[(String, String, String)]) -> bool {
+  let text = normalize_direct_desktop_text(raw);
+  if text.is_empty() {
+    return false;
+  }
+  let vm_delegation = any_direct_desktop_term(&text, &["vm", "虚拟机", "云机"])
+    && any_direct_desktop_term(&text, &["各自", "成员", "大家", "分别", "各个"]);
+  if vm_delegation {
+    return false;
+  }
+  let explicit_request = any_direct_desktop_term(&text, &[
+    "帮我", "替我", "帮忙", "请帮", "请你", "麻烦", "直接", "现在", "马上", "立即", "给我",
+  ]);
+  let informational = any_direct_desktop_term(&text, &[
+    "怎么", "如何", "什么是", "为什么", "教程", "教我", "介绍", "解释", "讲讲", "说说",
+    "科普", "原理", "区别", "哪个好", "哪个更",
+  ]);
+  let question_form = informational || any_direct_desktop_term(&text, &[
+    "?", "？", "吗", "么", "呢", "会不会", "能不能", "能否", "是不是", "是否", "哪些",
+    "哪里", "谁", "什么", "为何", "是什么",
+  ]);
+  if question_form && !explicit_request {
+    return false;
+  }
+  if any_direct_desktop_term(&text, &[
+    "电脑控制", "控制电脑", "操作电脑", "电脑操控", "操控电脑", "远程控制", "控制远程电脑",
+    "操作远程电脑", "远程桌面控制", "桌面控制", "控制桌面", "操作桌面", "操作本机", "控制本机",
+    "本机操作", "操作主机", "控制主机",
+  ]) {
+    return true;
+  }
+  let device = any_direct_desktop_term(&text, &[
+    "电脑", "计算机", "本机", "桌面", "屏幕", "主机",
+    "mac", "macbook", "macos", "windows", "win", "linux", "设备",
+  ]);
+  let action = any_direct_desktop_term(&text, &[
+    "查", "打开", "启动", "关闭", "退出", "点击", "输入", "粘贴", "复制", "读取", "查看", "检查",
+    "列出", "新建", "创建", "保存", "写入", "修改", "删除", "移动", "下载", "上传", "发送",
+    "发到", "运行", "执行", "安装", "搜索", "浏览", "访问", "登录", "切换", "拖动", "滚动",
+    "回传", "控制", "操作", "截图", "截屏", "录屏", "抓屏", "截取", "拍摄", "排查", "抓取",
+  ]);
+  if device && action {
+    return true;
+  }
+  let gui_object = any_direct_desktop_term(&text, &[
+    "微信", "浏览器", "应用", "app", "终端", "命令行", "shell", "窗口", "剪贴板", "鼠标",
+    "键盘", "文件管理器", "访达", "资源管理器", "网页", "chrome", "safari", "edge",
+  ]);
+  let gui_action = any_direct_desktop_term(&text, &[
+    "打开", "启动", "点击", "输入", "粘贴", "复制", "运行", "执行", "拖动", "滚动", "切换",
+    "关闭", "登录", "查看", "检查", "搜索", "浏览", "访问", "发送", "发到",
+  ]);
+  if gui_object && gui_action {
+    return true;
+  }
+  if direct_desktop_host_mentioned(&text, hosts) && any_direct_desktop_term(&text, &[
+    "查", "查看", "查询", "检查", "看", "看下", "看看", "操作", "控制", "登录", "登陆",
+    "打开", "连接", "进入", "访问", "执行", "运行", "读取", "巡检", "核对", "处理", "截图", "截屏",
+  ]) {
+    return true;
+  }
+  let capture = any_direct_desktop_term(&text, &["截图", "截屏", "录屏", "抓屏"]);
+  let capture_imperative = text.starts_with("截图") || text.starts_with("截屏")
+    || text.starts_with("录屏") || text.starts_with("抓屏")
+    || text.starts_with("请截图") || text.starts_with("请截屏")
+    || text.starts_with("请录屏") || text.starts_with("请抓屏");
+  capture && (explicit_request || capture_imperative)
+}
+
+fn direct_desktop_tool_followup(prompt: &str) -> bool {
+  prompt.contains("[本机桌面控制执行结果]") || prompt.contains("[远程电脑执行结果]")
+}
+
+fn direct_desktop_turn_decision(
+  user_text: &str,
+  remote_hosts: &[(String, String, String)],
+  turn_kind: DirectDesktopTurnKind,
+) -> DirectDesktopDecision {
+  DirectDesktopDecision {
+    include_tools: turn_kind == DirectDesktopTurnKind::ToolFollowup
+      || direct_desktop_text_intent(user_text, remote_hosts),
+    reset_session: turn_kind == DirectDesktopTurnKind::NewUser,
+  }
+}
+
 impl SessionManager {
   fn is_local_usable_external_agent(store: &AccountsStoreFile, ext: &ExternalAgentRecord) -> bool {
     if cfg!(not(desktop)) && ext.kind == ExternalAgentKind::LocalCli {
@@ -611,6 +745,15 @@ impl SessionManager {
           || (path.starts_with("/c/") && path.len() > 3));
     }
     false
+  }
+
+  fn decide_direct_desktop_turn(
+    locked: &InnerState,
+    user_text: &str,
+    turn_kind: DirectDesktopTurnKind,
+  ) -> DirectDesktopDecision {
+    let remote_hosts = Self::collect_online_remote_control_hosts(locked);
+    direct_desktop_turn_decision(user_text, &remote_hosts, turn_kind)
   }
 
   pub(super) fn build_muse_direct_prompt(messages: &[GroupChatMessage], latest_user_content: &str) -> Option<String> {
@@ -1230,6 +1373,39 @@ impl SessionManager {
     Ok(snap)
   }
 
+  async fn direct_receipt_still_current(
+    &self,
+    key: &AccountKey,
+    msg_id: &str,
+    incoming: Option<&crate::storage::ChatReceiptBinding>,
+  ) -> bool {
+    let Some(incoming) = incoming else {
+      return true;
+    };
+    let locked = self.inner.lock().await;
+    let current = locked
+      .store
+      .cue_direct_chats
+      .iter()
+      .find(|chat| {
+        chat.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+          && chat.account_uuid == key.uuid
+      })
+      .and_then(|chat| {
+        chat
+          .messages
+          .iter()
+          .find(|message| message.id == msg_id)
+          .or_else(|| {
+            chat.archived_topics.iter().find_map(|topic| {
+              topic.messages.iter().find(|message| message.id == msg_id)
+            })
+          })
+      })
+      .and_then(|message| message.task.as_ref().and_then(|task| task.receipt_binding.as_ref()));
+    current.is_some_and(|current| incoming.can_update(current))
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn update_direct_reply(
     self: &Arc<Self>,
@@ -1244,6 +1420,74 @@ impl SessionManager {
     thread_url: Option<String>,
     pending_approval: Option<Option<DirectApprovalRequest>>,
     persist: bool,
+  ) {
+    self
+      .update_direct_reply_inner(
+        app,
+        provider_id,
+        account_uuid,
+        msg_id,
+        status,
+        content,
+        error,
+        media,
+        thread_url,
+        pending_approval,
+        persist,
+        None,
+      )
+      .await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn update_direct_reply_for_receipt(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    provider_id: &ProviderId,
+    account_uuid: &str,
+    msg_id: &str,
+    status: GroupReplyStatus,
+    content: Option<String>,
+    error: Option<Option<String>>,
+    media: Option<Vec<GroupMediaAttachment>>,
+    thread_url: Option<String>,
+    pending_approval: Option<Option<DirectApprovalRequest>>,
+    persist: bool,
+    receipt_binding: Option<&crate::storage::ChatReceiptBinding>,
+  ) {
+    self
+      .update_direct_reply_inner(
+        app,
+        provider_id,
+        account_uuid,
+        msg_id,
+        status,
+        content,
+        error,
+        media,
+        thread_url,
+        pending_approval,
+        persist,
+        receipt_binding,
+      )
+      .await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn update_direct_reply_inner(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    provider_id: &ProviderId,
+    account_uuid: &str,
+    msg_id: &str,
+    status: GroupReplyStatus,
+    content: Option<String>,
+    error: Option<Option<String>>,
+    media: Option<Vec<GroupMediaAttachment>>,
+    thread_url: Option<String>,
+    pending_approval: Option<Option<DirectApprovalRequest>>,
+    persist: bool,
+    receipt_binding: Option<&crate::storage::ChatReceiptBinding>,
   ) {
     let (snap, notify_info) = {
       let mut locked = self.inner.lock().await;
@@ -1316,6 +1560,12 @@ impl SessionManager {
           };
           (m, topic_thread_url)
         };
+      if let Some(incoming) = receipt_binding {
+        let current = msg.task.as_ref().and_then(|task| task.receipt_binding.as_ref());
+        if !current.is_some_and(|current| incoming.can_update(current)) {
+          return;
+        }
+      }
       let text_only = !persist && msg.status == GroupReplyStatus::Streaming && status == msg.status
         && !msg.content.trim().is_empty() && content.as_ref().is_some_and(|text| !text.trim().is_empty())
         && error.is_none() && media.is_none() && pending_approval.is_none()
@@ -1790,17 +2040,22 @@ impl SessionManager {
         ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
       }
       if !key.provider_id.is_external() && key.provider_id.allows_desktop_control() {
-        if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked, &assistant_id) {
-          let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
+        let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
+        let desktop_decision = Self::decide_direct_desktop_turn(&locked, &content, DirectDesktopTurnKind::NewUser);
+        if desktop_decision.reset_session {
           crate::desktop_tools::reset_chat_desktop_session(&chat_key);
-          let base_user = ctx_prompt.take().unwrap_or_else(|| {
-            if content.is_empty() && !atts.is_empty() {
-              "请查看并处理我上传的附件。".to_string()
-            } else {
-              content.clone()
-            }
-          });
-          ctx_prompt = Some(format!("{cu_prefix}\n\n{base_user}"));
+        }
+        if desktop_decision.include_tools {
+          if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked, &assistant_id) {
+            let base_user = ctx_prompt.take().unwrap_or_else(|| {
+              if content.is_empty() && !atts.is_empty() {
+                "请查看并处理我上传的附件。".to_string()
+              } else {
+                content.clone()
+              }
+            });
+            ctx_prompt = Some(format!("{cu_prefix}\n\n{base_user}"));
+          }
         }
       }
       #[cfg(desktop)]
@@ -2290,6 +2545,46 @@ impl SessionManager {
     allow_read_followup: bool,
     daily_origin: Option<(String, u64)>,
   ) {
+    self.dispatch_direct_turn_with_brain_targets_inner(
+      app,
+      key,
+      proxy_url,
+      timezone,
+      external_agent,
+      brain_targets,
+      content,
+      attachments,
+      bound_thread_url,
+      last_remote_event_id,
+      context_prompt,
+      user_msg_id,
+      assistant_msg_id,
+      allow_read_followup,
+      daily_origin,
+      false,
+    );
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn dispatch_direct_turn_with_brain_targets_inner(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: AccountKey,
+    proxy_url: Option<Url>,
+    timezone: Option<String>,
+    external_agent: Option<ExternalAgentRecord>,
+    brain_targets: Vec<ResolvedBrainTarget>,
+    content: String,
+    attachments: Vec<crate::protocol_client::DirectUploadAttachment>,
+    bound_thread_url: Option<String>,
+    last_remote_event_id: Option<String>,
+    context_prompt: Option<String>,
+    user_msg_id: Option<String>,
+    assistant_msg_id: String,
+    allow_read_followup: bool,
+    daily_origin: Option<(String, u64)>,
+    direct_desktop_retry: bool,
+  ) {
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
     {
       if let Ok(mut map) = self.direct_inflight_cancels.lock() {
@@ -2306,6 +2601,29 @@ impl SessionManager {
     let daily_started = daily_origin.as_ref().map(|(_, at)| *at).unwrap_or_else(now_ms);
     tauri::async_runtime::spawn(async move {
       let cancel_key = (key.provider_id.clone(), key.uuid.clone(), assistant_msg_id.clone());
+      let receipt_binding = {
+        let locked = mgr.inner.lock().await;
+        locked
+          .store
+          .cue_direct_chats
+          .iter()
+          .find(|chat| {
+            chat.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+              && chat.account_uuid == key.uuid
+          })
+          .and_then(|chat| {
+            chat
+              .messages
+              .iter()
+              .find(|message| message.id == assistant_msg_id)
+              .or_else(|| {
+                chat.archived_topics.iter().find_map(|topic| {
+                  topic.messages.iter().find(|message| message.id == assistant_msg_id)
+                })
+              })
+          })
+          .and_then(|message| message.task.as_ref().and_then(|task| task.receipt_binding.clone()))
+      };
       let resolved_targets = if !brain_targets.is_empty() {
         brain_targets
       } else if external_agent.is_none() && crate::storage::is_local_brain_channel_key(&key) {
@@ -2387,11 +2705,27 @@ impl SessionManager {
         });
 
         let base_prompt = context_prompt.clone().unwrap_or_else(|| content.clone());
-        let cu_prefix_for_proto = {
+        let turn_kind = if user_msg_id.is_none() && direct_desktop_tool_followup(&base_prompt) {
+          DirectDesktopTurnKind::ToolFollowup
+        } else if direct_desktop_retry {
+          DirectDesktopTurnKind::Retry
+        } else {
+          DirectDesktopTurnKind::NewUser
+        };
+        let (desktop_decision, cu_prefix_for_proto) = {
           let locked = mgr.inner.lock().await;
-          Self::build_context_desktop_prompt(&locked, &assistant_msg_id)
+          let decision = Self::decide_direct_desktop_turn(&locked, &content, turn_kind);
+          let prefix = if decision.include_tools {
+            Self::build_context_desktop_prompt(&locked, &assistant_msg_id)
+          } else {
+            None
+          };
+          (decision, prefix)
         };
         let brain_chat_key = format!("direct:{}:{}", key.provider_id.as_str(), key.uuid);
+        if desktop_decision.reset_session {
+          crate::desktop_tools::reset_chat_desktop_session(&brain_chat_key);
+        }
         let mut final_data: Option<DirectOutcomeData> = None;
         let total_targets = resolved_targets.len();
         let outcome_opt = tokio::select! {
@@ -2432,10 +2766,6 @@ impl SessionManager {
                   let proto_prompt = if let Some(prefix) = cu_prefix_for_proto.as_ref()
                     .filter(|_| t_key.provider_id.allows_desktop_control())
                   {
-                    let is_desktop_followup = base_prompt.contains("[本机桌面控制执行结果]");
-                    if !is_desktop_followup {
-                      crate::desktop_tools::reset_chat_desktop_session(&brain_chat_key);
-                    }
                     if base_prompt.contains(prefix.as_str()) {
                       base_prompt.clone()
                     } else {
@@ -3089,6 +3419,12 @@ impl SessionManager {
         return;
       }
       if ops_prompt {
+        if !mgr
+          .direct_receipt_still_current(&key, &assistant_msg_id, receipt_binding.as_ref())
+          .await
+        {
+          return;
+        }
         // Six-store inspection is a read-only receipt channel. Do not auto-approve,
         // download media, execute action blocks or run read-followup tools locally.
         let (status, text, error) = match outcome_opt.unwrap() {
@@ -3103,8 +3439,8 @@ impl SessionManager {
           crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) =>
             (GroupReplyStatus::Error, String::new(), Some(msg)),
         };
-        mgr.update_direct_reply(&app_handle, &key.provider_id, &key.uuid, &assistant_msg_id,
-          status, Some(text), Some(error), None, None, Some(None), true).await;
+        mgr.update_direct_reply_for_receipt(&app_handle, &key.provider_id, &key.uuid, &assistant_msg_id,
+          status, Some(text), Some(error), None, None, Some(None), true, receipt_binding.as_ref()).await;
         return;
       }
       if identity_prompt {
@@ -3913,17 +4249,22 @@ impl SessionManager {
         ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
       }
       if !key.provider_id.is_external() && key.provider_id.allows_desktop_control() {
-        if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked, msg_id) {
-          let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
+        let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
+        let desktop_decision = Self::decide_direct_desktop_turn(&locked, &prompt, DirectDesktopTurnKind::Retry);
+        if desktop_decision.reset_session {
           crate::desktop_tools::reset_chat_desktop_session(&chat_key);
-          let base_user = ctx_prompt.take().unwrap_or_else(|| {
-            if prompt.is_empty() && !retry_atts.is_empty() {
-              "请查看并处理我上传的附件。".to_string()
-            } else {
-              prompt.clone()
-            }
-          });
-          ctx_prompt = Some(format!("{cu_prefix}\n\n{base_user}"));
+        }
+        if desktop_decision.include_tools {
+          if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked, msg_id) {
+            let base_user = ctx_prompt.take().unwrap_or_else(|| {
+              if prompt.is_empty() && !retry_atts.is_empty() {
+                "请查看并处理我上传的附件。".to_string()
+              } else {
+                prompt.clone()
+              }
+            });
+            ctx_prompt = Some(format!("{cu_prefix}\n\n{base_user}"));
+          }
         }
       }
       #[cfg(desktop)]
@@ -3949,6 +4290,15 @@ impl SessionManager {
       let bound_thread = locked.store.cue_direct_chats[pos].thread_url.clone();
       let last_remote_event_id = locked.store.cue_direct_chats[pos].last_remote_event_id.clone();
       let target_msg = &mut locked.store.cue_direct_chats[pos].messages[msg_idx];
+      if key.provider_id.is_muse() && super::ops_schedule::is_ops_prompt(&prompt) {
+        if let Some(binding) = target_msg
+          .task
+          .as_mut()
+          .and_then(|task| task.receipt_binding.as_mut())
+        {
+          binding.advance_attempt();
+        }
+      }
       target_msg.status = GroupReplyStatus::Sending;
       target_msg.content.clear();
       target_msg.error = None;
@@ -3993,7 +4343,7 @@ impl SessionManager {
     }
     self.emit_snapshot(app, &snap);
     if remote_target_device_id.is_none() {
-      self.dispatch_direct_turn_with_brain_targets(
+      self.dispatch_direct_turn_with_brain_targets_inner(
         app,
         key,
         proxy_url,
@@ -4009,6 +4359,7 @@ impl SessionManager {
         msg_id.to_string(),
         true,
         None,
+        true,
       );
     }
     Ok(snap)
@@ -5488,6 +5839,80 @@ impl SessionManager {
     };
     self.emit_snapshot(app, &snap);
     Ok(snap)
+  }
+}
+
+#[cfg(test)]
+mod direct_desktop_decision_tests {
+  use super::*;
+
+  fn hosts() -> Vec<(String, String, String)> {
+    vec![("cloud-02-id".to_string(), "云 02".to_string(), "Windows".to_string())]
+  }
+
+  #[test]
+  fn explicit_desktop_request_includes_tools_and_resets_turn() {
+    let decision = direct_desktop_turn_decision("请打开电脑上的微信并截图", &hosts(), DirectDesktopTurnKind::NewUser);
+    assert!(decision.include_tools);
+    assert!(decision.reset_session);
+  }
+
+  #[test]
+  fn named_host_or_gui_request_includes_tools() {
+    for text in ["请在云 02 上截图", "用云 02 查一下", "把这张图发到微信"] {
+      let decision = direct_desktop_turn_decision(text, &hosts(), DirectDesktopTurnKind::NewUser);
+      assert!(decision.include_tools, "{text}");
+      assert!(decision.reset_session, "{text}");
+    }
+  }
+
+  #[test]
+  fn casual_chat_and_desktop_discussion_do_not_include_tools_but_reset() {
+    for text in [
+      "今天谁值班",
+      "给我讲个笑话",
+      "各自 VM 查云 02",
+      "帮我写一篇微信软文",
+      "怎么在电脑上截图",
+      "Mac 和 Windows 哪个更适合办公",
+      "远程电脑多少钱",
+      "远程控制安全吗",
+    ] {
+      let decision = direct_desktop_turn_decision(text, &hosts(), DirectDesktopTurnKind::NewUser);
+      assert!(!decision.include_tools, "{text}");
+      assert!(decision.reset_session, "{text}");
+    }
+  }
+
+  #[test]
+  fn capture_request_needs_imperative_context() {
+    assert!(direct_desktop_turn_decision("帮我截图", &hosts(), DirectDesktopTurnKind::NewUser).include_tools);
+    assert!(direct_desktop_turn_decision("请截图", &hosts(), DirectDesktopTurnKind::NewUser).include_tools);
+    assert!(!direct_desktop_turn_decision("这张截图很好看", &hosts(), DirectDesktopTurnKind::NewUser).include_tools);
+  }
+
+  #[test]
+  fn retrying_same_turn_preserves_scoped_session_but_rechecks_intent() {
+    let desktop_retry = direct_desktop_turn_decision(
+      "请打开电脑上的微信并截图",
+      &hosts(),
+      DirectDesktopTurnKind::Retry,
+    );
+    assert!(desktop_retry.include_tools);
+    assert!(!desktop_retry.reset_session);
+    let casual_retry = direct_desktop_turn_decision("今天谁值班", &hosts(), DirectDesktopTurnKind::Retry);
+    assert!(!casual_retry.include_tools);
+    assert!(!casual_retry.reset_session);
+  }
+
+  #[test]
+  fn desktop_tool_followup_keeps_tools_and_preserves_scoped_session() {
+    assert!(direct_desktop_tool_followup("前缀\n[本机桌面控制执行结果]\n工具输出"));
+    assert!(direct_desktop_tool_followup("[远程电脑执行结果]\n工具输出"));
+    assert!(!direct_desktop_tool_followup("普通回复"));
+    let decision = direct_desktop_turn_decision("现在闲聊", &hosts(), DirectDesktopTurnKind::ToolFollowup);
+    assert!(decision.include_tools);
+    assert!(!decision.reset_session);
   }
 }
 

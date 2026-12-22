@@ -6300,6 +6300,27 @@ function resolveGroupMessageSenderName(state: ManagerSnapshot, msg: GroupChatMes
   return msg.senderName;
 }
 
+function groupTimingEvidence(msg: GroupChatMessage): string {
+  const error = (msg.error ?? "").replace(/\s+/g, " ").trim();
+  if (error) return error.slice(0, 160);
+  return msg.content.replace(/\s+/g, " ").trim().slice(0, 160);
+}
+
+function groupTimingSeat(state: ManagerSnapshot, msg: GroupChatMessage) {
+  return {
+    message: msg.id,
+    member: resolveGroupMessageSenderName(state, msg),
+    status: msg.status,
+    evidence: groupTimingEvidence(msg),
+  };
+}
+
+function groupTimingSeats(state: ManagerSnapshot, group: GroupChatRecord, userMsgId: string) {
+  return group.messages
+    .filter((message) => message.role === "assistant" && message.task?.userMsgId === userMsgId)
+    .map((message) => groupTimingSeat(state, message));
+}
+
 function resolveAccountAvatarUrl(
   acc?: { providerId?: string; avatarUrl?: string | null } | null
 ): string | undefined {
@@ -14421,10 +14442,42 @@ function hasActiveGroupRelay(group: GroupChatRecord): boolean {
   );
 }
 
+function groupMessageTaskRootId(group: GroupChatRecord, message: GroupChatMessage): string | null {
+  if (message.role === "user") return message.id;
+  const taskRoot = message.task?.userMsgId;
+  if (taskRoot && group.messages.some((m) => m.id === taskRoot && m.role === "user")) {
+    return taskRoot;
+  }
+  const index = group.messages.findIndex((m) => m.id === message.id);
+  for (let i = index - 1; i >= 0; i -= 1) {
+    if (group.messages[i].role === "user") return group.messages[i].id;
+  }
+  return null;
+}
+
+function latestActiveGroupTaskRootId(group: GroupChatRecord): string | null {
+  for (let i = group.messages.length - 1; i >= 0; i -= 1) {
+    const message = group.messages[i];
+    if (
+      message.role === "assistant" &&
+      (message.status === "queued" ||
+        message.status === "sending" ||
+        message.status === "streaming" ||
+        message.status === "waiting_approval")
+    ) {
+      return groupMessageTaskRootId(group, message);
+    }
+  }
+  return null;
+}
+
 function renderGroupStopButtonHtml(group: GroupChatRecord, inline = false): string {
   if (!hasActiveGroupRelay(group)) return "";
+  const rootUserMsgId = latestActiveGroupTaskRootId(group);
+  if (!rootUserMsgId) return "";
   const stopping = groupStoppingId === group.id;
-  return `<button ${inline ? 'data-stop-group-relay="1"' : 'id="group-stop-relay-btn"'} class="wx-toolbar-chip danger" type="button" title="${tHtml("立即中止当前群聊所有进行中与排队接力")}" ${stopping ? "disabled" : ""}>${stopping ? tHtml("停止中...") : tHtml("停止")}</button>`;
+  const rootAttr = `data-stop-root-user-msg-id="${escapeHtml(rootUserMsgId)}"`;
+  return `<button ${inline ? 'data-stop-group-relay="1"' : 'id="group-stop-relay-btn"'} ${rootAttr} class="wx-toolbar-chip danger" type="button" title="${tHtml("仅停止当前任务，不影响群内其他并行任务")}" ${stopping ? "disabled" : ""}>${stopping ? tHtml("停止中...") : tHtml("停止")}</button>`;
 }
 
 function renderGroupTaskSummaryBarHtml(state: ManagerSnapshot, group: GroupChatRecord): string {
@@ -14564,6 +14617,17 @@ function renderGroupMessagesHtml(
   page = chatPage(state, `group:${activeGroup.id}`, activeGroup.messages, groupSearchQuery.trim().toLowerCase())
 ): string {
   const timingOwner = prismOwnerKey(state);
+  const timingSeatsByOrder = new Map<string, ReturnType<typeof groupTimingSeats>>();
+  for (const message of activeGroup.messages) {
+    const order = message.role === "assistant" ? message.task?.userMsgId : undefined;
+    if (!order) continue;
+    const rows = timingSeatsByOrder.get(order) ?? [];
+    rows.push(groupTimingSeat(state, message));
+    timingSeatsByOrder.set(order, rows);
+  }
+  for (const [order, seats] of timingSeatsByOrder) {
+    groupTimings.syncOrder(timingOwner, activeGroup.id, order, seats);
+  }
   const groupAliasCounts = new Map<string, number>();
   for (const m of activeGroup.members) {
     const meta = resolveMemberMeta(state, m);
@@ -15889,7 +15953,8 @@ function bindGroupLiveStatusEvents(): void {
 
   document.querySelectorAll<HTMLButtonElement>("#group-stop-relay-btn, [data-stop-group-relay]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      if (groupStoppingId === gid) return;
+      const rootUserMsgId = btn.dataset.stopRootUserMsgId || null;
+      if (!rootUserMsgId || groupStoppingId === gid) return;
       groupStoppingId = gid;
       if (snapshot && activeGroup) {
         const liveSlot = document.querySelector<HTMLElement>("#group-live-status-slot");
@@ -15899,7 +15964,7 @@ function bindGroupLiveStatusEvents(): void {
         bindGroupLiveStatusEvents();
       }
       try {
-        await callCommand("stop_group_relay", { groupId: gid });
+        await callCommand("stop_group_relay", { groupId: gid, rootUserMsgId });
       } finally {
         if (groupStoppingId === gid) {
           groupStoppingId = "";
@@ -26534,14 +26599,24 @@ async function bootstrap(): Promise<void> {
   await safeListen<TimingEvent>("group-turn-timing", ({ payload }) => {
     if (!snapshot || !Array.isArray(payload)) return;
     const [group, message] = payload;
-    if (typeof group !== "string" || typeof message !== "string" ||
-        !snapshot.groupChats.some(g => g.id === group)) return;
-    const html = groupTimings.record(prismOwnerKey(snapshot), payload);
-    if (!html || snapshot.activeGroupId !== group) return;
-    const host = document.querySelector<HTMLElement>(
-      `.group-messages[data-chat-scroll-key="group:${CSS.escape(group)}"] .group-msg[data-msg-id="${CSS.escape(message)}"] .turn-time-host`
-    );
-    if (host) {
+    if (typeof group !== "string" || typeof message !== "string") return;
+    const groupRecord = snapshot.groupChats.find((entry) => entry.id === group);
+    if (!groupRecord) return;
+    const seatMessage = groupRecord.messages.find((entry) => entry.id === message);
+    const order = seatMessage?.task?.userMsgId;
+    const updates = groupTimings.recordUpdate(prismOwnerKey(snapshot), payload, {
+      order,
+      member: seatMessage ? resolveGroupMessageSenderName(snapshot, seatMessage) : undefined,
+      status: seatMessage?.status,
+      evidence: seatMessage ? groupTimingEvidence(seatMessage) : undefined,
+      seats: order ? groupTimingSeats(snapshot, groupRecord, order) : undefined,
+    });
+    if (snapshot.activeGroupId !== group) return;
+    for (const [id, html] of updates) {
+      const host = document.querySelector<HTMLElement>(
+        `.group-messages[data-chat-scroll-key="group:${CSS.escape(group)}"] .group-msg[data-msg-id="${CSS.escape(id)}"] .turn-time-host`
+      );
+      if (!host) continue;
       const expanded = !!host.querySelector("details[open]");
       host.innerHTML = html;
       if (expanded) host.querySelector("details")?.setAttribute("open", "");

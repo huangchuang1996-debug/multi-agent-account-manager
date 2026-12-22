@@ -1,6 +1,8 @@
 import type { PrismUiCtx } from "./prism-ui";
 import { ledgerKey } from "./prism-business-data";
+import { opsStatusSyncConfigured, recordOpsStatusProjection, syncStoredOpsStatus } from "./prism-ops-status-sync";
 import { teamGate } from "./prism-team";
+import { consumeOpsReportStatus } from "./prism-ops-report-d02";
 
 type OpsStatus={
   enabled:boolean;
@@ -15,12 +17,175 @@ type OpsStatus={
   expiredTasks?:number;
   parkedTasks?:number;
   parkedBlocking?:string[];
-  takeovers?:{storeId:string;platform?:string;capability:string;loginGroup?:string;executor:string;generation:number;status:string;submissionUnknown?:boolean;inFlightTask?:string}[];
-  eveningReport?:{generatedAt:number;revisedAt:number;revisions:number;missingStores:number;text:string};
+  takeovers?:{storeId:string;platform?:string;capability:string;loginGroup?:string;executor:string;generation:number;status:string;submissionUnknown?:boolean;inFlightTask?:string;updatedAtMs?:number}[];
+  eveningReport?:{generatedAt:number;revisedAt:number;revisions:number;missingStores:number;text:string;businessDay?:string;collectedAt?:string;tradeDay?:string;sourceVersion?:string};
+  historicalRows?:string[];
+  submittedKeys?:string[];
   actualParallelism?:number;
   coverage?:string;
   coverageRisk?:string[];
 };
+
+export type OpsRoute={storeId:string;brand:string;entity:string;platform:string;sharedLogin:string|null};
+export type RouteCoverageAudit={
+  expected:number;
+  present:number;
+  missing:string[];
+  unexpected:string[];
+  sourceKind:"current-ten"|"legacy-nine"|"unknown";
+  alarm:string|null;
+};
+
+// 六实体十路：S1–S4 各抖音来客+美团经营宝，S5/S6 仅抖音来客且共享登录串行。
+export const TEN_ROUTES:OpsRoute[]=[
+  {storeId:"S1",brand:"苏杭汇",entity:"昆山首创奥特莱斯店",platform:"抖音来客",sharedLogin:null},
+  {storeId:"S1",brand:"苏杭汇",entity:"昆山首创奥特莱斯店",platform:"美团经营宝",sharedLogin:null},
+  {storeId:"S2",brand:"江南公社",entity:"奥特莱斯店",platform:"抖音来客",sharedLogin:null},
+  {storeId:"S2",brand:"江南公社",entity:"奥特莱斯店",platform:"美团经营宝",sharedLogin:null},
+  {storeId:"S3",brand:"海屿季",entity:"昆山奥莱店",platform:"抖音来客",sharedLogin:null},
+  {storeId:"S3",brand:"海屿季",entity:"昆山奥莱店",platform:"美团经营宝",sharedLogin:null},
+  {storeId:"S4",brand:"芝小官",entity:"太仓华发广场店",platform:"抖音来客",sharedLogin:null},
+  {storeId:"S4",brand:"芝小官",entity:"太仓华发广场店",platform:"美团经营宝",sharedLogin:null},
+  {storeId:"S5",brand:"PARTYKING",entity:"工业园区星悦里",platform:"抖音来客",sharedLogin:"partyking"},
+  {storeId:"S6",brand:"PARTYKING",entity:"昆山钜潮荟",platform:"抖音来客",sharedLogin:"partyking"},
+];
+
+// 旧调度来源：五品牌九路，PARTYKING 未拆成星悦里/钜潮荟。
+export const LEGACY_NINE_ROUTES:[string,string][]=[
+  ["苏杭汇","抖音来客"],["苏杭汇","美团经营宝"],
+  ["江南公社","抖音来客"],["江南公社","美团经营宝"],
+  ["海屿季","抖音来客"],["海屿季","美团经营宝"],
+  ["芝小官","抖音来客"],["芝小官","美团经营宝"],
+  ["PARTYKING","抖音来客"],
+];
+
+export const PRODUCTION_SCHEDULE_BUTTONS_ENABLED=false;
+
+const STORE_ALIASES:Record<string,string>={
+  S1:"S1",苏杭汇:"S1",昆山首创奥特莱斯店:"S1",
+  S2:"S2",江南公社:"S2",奥特莱斯店:"S2",
+  S3:"S3",海屿季:"S3",昆山奥莱店:"S3",
+  S4:"S4",芝小官:"S4",太仓华发广场店:"S4",
+  S5:"S5",PARTYKING星悦里:"S5",工业园区星悦里:"S5",
+  S6:"S6",PARTYKING钜潮荟:"S6",昆山钜潮荟:"S6",
+};
+
+export function tenRouteInventoryOk(){
+  const entities=new Set(TEN_ROUTES.map(route=>route.entity));
+  const s5=TEN_ROUTES.find(route=>route.storeId==="S5");
+  const s6=TEN_ROUTES.find(route=>route.storeId==="S6");
+  return TEN_ROUTES.length===10
+    && entities.size===6
+    && !!s5 && !!s6
+    && s5.sharedLogin==="partyking"
+    && s6.sharedLogin==="partyking"
+    && s5.platform==="抖音来客"
+    && s6.platform==="抖音来客"
+    && !TEN_ROUTES.some(route=>route.brand==="PARTYKING"&&route.platform==="美团经营宝");
+}
+
+export function s5s6MustSerialize(){
+  const s5=TEN_ROUTES.find(route=>route.storeId==="S5");
+  const s6=TEN_ROUTES.find(route=>route.storeId==="S6");
+  return !!s5 && !!s6 && s5.sharedLogin==="partyking" && s6.sharedLogin==="partyking";
+}
+
+export function canonicalRouteKey(store:string,platform:string){
+  const storeId=STORE_ALIASES[store];
+  if(!storeId)return null;
+  return TEN_ROUTES.some(route=>route.storeId===storeId&&route.platform===platform)?`${storeId}|${platform}`:null;
+}
+
+export function classifyScheduleSource(source:string):RouteCoverageAudit["sourceKind"]{
+  const text=source.trim();
+  if(!text)return "unknown";
+  if(["ops-ten-route","ops_schedule","advisorRoutes","prism-ops-schedule"].includes(text))return "current-ten";
+  const lower=text.toLowerCase();
+  if(["legacy-nine","expectedChannels","advisor-schedule","prism-advisor-schedule","五店九路","九渠道"].includes(text)
+    || lower.includes("advisor-schedule")
+    || lower.includes("expectedchannels")
+    || text.includes("五店九路")
+    || text.includes("九渠道")
+    || text.includes("PARTYKING合并"))return "legacy-nine";
+  return "unknown";
+}
+
+export function auditTenRouteCoverage(observed:[string,string][],source:string):RouteCoverageAudit{
+  const expectedKeys=TEN_ROUTES.map(route=>`${route.storeId}|${route.platform}`);
+  const presentKeys=new Set<string>();
+  const unexpected:string[]=[];
+  let sawLegacyMerged=false;
+  for(const [store,platform] of observed){
+    if(store==="PARTYKING"){
+      sawLegacyMerged=true;
+      unexpected.push(`${store}|${platform}`);
+      continue;
+    }
+    const key=canonicalRouteKey(store,platform);
+    if(key)presentKeys.add(key);
+    else unexpected.push(`${store}|${platform}`);
+  }
+  const missing=expectedKeys.filter(key=>!presentKeys.has(key));
+  const sourceKind=classifyScheduleSource(source);
+  const present=presentKeys.size;
+  const reasons:string[]=[];
+  if(!tenRouteInventoryOk()||!s5s6MustSerialize())reasons.push("现行清单不是六实体十路或 S5/S6 未串行");
+  if(sourceKind==="legacy-nine"||sawLegacyMerged)reasons.push("旧调度来源仍按五店九路/PARTYKING 合并口径，不得替代现行十路");
+  if(present===9&&missing.length===1)reasons.push(`十路漏一：缺 ${missing.join("、")}`);
+  else if(missing.length)reasons.push(`十路缺项：${missing.join("、")}`);
+  if(unexpected.length)reasons.push(`非现行十路：${unexpected.join("、")}`);
+  return {
+    expected:10,
+    present,
+    missing,
+    unexpected,
+    sourceKind,
+    alarm:reasons.length?`十路清单报警：${reasons.join("；")}`:null,
+  };
+}
+
+export function observedRoutesFromStatus(status:{coverage?:string;coverageRisk?:string[];takeovers?:{storeId:string;platform?:string}[]}):[string,string][]{
+  const missingStores=new Set<string>();
+  const coverage=status.coverage??"";
+  const missed=coverage.match(/未回：([^；]*)/);
+  if(missed?.[1]&&missed[1]!=="无"){
+    for(const token of missed[1].split("、")){
+      const storeId=STORE_ALIASES[token.trim()]??token.trim();
+      if(storeId)missingStores.add(storeId);
+    }
+  }
+  for(const store of status.coverageRisk??[]){
+    missingStores.add(STORE_ALIASES[store]??store);
+  }
+  const observed=TEN_ROUTES
+    .filter(route=>!missingStores.has(route.storeId))
+    .map(route=>[route.storeId,route.platform] as [string,string]);
+  const partial=coverage.match(/渠道缺项：([^；]*)/);
+  if(partial?.[1]){
+    for(const item of partial[1].split("、")){
+      const storeId=(STORE_ALIASES[item.trim().slice(0,2)]??item.trim().slice(0,2));
+      const idx=observed.findIndex(row=>row[0]===storeId);
+      if(idx>=0)observed.splice(idx,1);
+    }
+  }
+  if(!coverage && !(status.coverageRisk??[]).length){
+    const fromTakeover=(status.takeovers??[])
+      .filter(row=>row.platform)
+      .map(row=>[row.storeId,row.platform!] as [string,string]);
+    if(fromTakeover.length)return fromTakeover;
+  }
+  return observed;
+}
+
+export function scheduleSourceFromStatus(status:{coverage?:string;summary?:string}){
+  const text=`${status.summary??""} ${status.coverage??""}`;
+  if(/九渠道|五店九路|PARTYKING合并|expectedChannels|advisor-schedule/.test(text))return "legacy-nine";
+  return "ops-ten-route";
+}
+
+export function productionScheduleButtonsEnabled(){
+  return PRODUCTION_SCHEDULE_BUTTONS_ENABLED;
+}
 
 export function bindOpsSchedule(ctx:PrismUiCtx) {
   const node=document.querySelector<HTMLElement>("[data-ops-schedule]");
@@ -28,13 +193,14 @@ export function bindOpsSchedule(ctx:PrismUiCtx) {
   if (!node || !state || teamGate(state).teamMode || !teamGate(state).canAdmin) return;
   const key=ledgerKey(state);
   node.className="biz-daily";
-  node.innerHTML='<span role="status">核对 02 六店巡检…</span><button type="button" class="pr-btn ghost" disabled>查看巡检状态</button><small>仅固定模板只读任务。每 10 分钟排队六店检查；当前云端串行时显式显示等待，不把已发送当已实收。21:30 评价只拟稿。</small>';
+  node.innerHTML='<span role="status">核对 02 六店巡检…</span><button type="button" class="pr-btn ghost" disabled>查看巡检状态</button><small>仅固定模板只读任务。每 10 分钟排队六店检查；当前云端串行时显式显示等待，不把已发送当已实收。21:30 评价只拟稿。生产启用按钮本阶段保持关闭。</small>';
   const button=node.querySelector("button")!;
   const split=document.createElement("button");
   split.type="button";
   split.className="pr-btn ghost";
   split.textContent="启用分店巡检 · 10分钟";
   split.hidden=true;
+  split.disabled=true;
   split.title="02 苏杭汇与 PARTYKING 两店 · 07 江南公社 · 08 海屿季 · 09 芝小官，仅使用各自已登录的环境";
   node.appendChild(split);
   const hint=node.querySelector("span")!;
@@ -43,12 +209,37 @@ export function bindOpsSchedule(ctx:PrismUiCtx) {
     const s=ctx.getState();
     return s && node.isConnected && ledgerKey(s)===key && teamGate(s).canAdmin && !teamGate(s).teamMode;
   };
+  const lockProductionButtons=()=>{
+    split.disabled=true;
+    split.onclick=null;
+    if(!productionScheduleButtonsEnabled()){
+      button.disabled=true;
+    }
+  };
   async function change(action:"status"|"enable_split"|"enable"|"disable"){
     if(!current())return;
+    if(action!=="status" && !productionScheduleButtonsEnabled()){
+      hint.textContent="生产巡检按钮保持关闭，本阶段只核状态与十路清单。";
+      lockProductionButtons();
+      return;
+    }
     button.disabled=true; split.disabled=true;
     try{
       const r=await ctx.invoke<OpsStatus>("prism_ops_report",{action});
       if(!current())return;
+      const live=ctx.getState();
+      if(!live)return;
+      if(action==="status"){
+        try{
+          recordOpsStatusProjection(live,r.takeovers??[]);
+          if(opsStatusSyncConfigured(live))void syncStoredOpsStatus(ctx,live,true);
+        }catch(error){
+          ctx.notice(error instanceof Error?error.message:typeof error==="string"?error:"采集状态本机记录未更新");
+        }
+      }
+      const consumed=consumeOpsReportStatus(r);
+      const clockText=consumed.clocks?`业务日 ${consumed.clocks.businessDay} · 采集 ${consumed.clocks.collectedAt} · 交易日 ${consumed.clocks.tradeDay} · 来源 ${consumed.clocks.sourceVersion}`:"";
+      const histText=consumed.historical.map(item=>item.action==="ready"?"历史样本可回传":item.action==="skip_duplicate"?"已交不重复回传":item.action==="hold"?"缺报不填零":"历史样本拒收").join(" · ");
       const counts=[
         typeof r.activeTasks==="number"?`在途 ${r.activeTasks}`:"",
         typeof r.queuedTasks==="number"?`排队 ${r.queuedTasks}`:"",
@@ -64,9 +255,11 @@ export function bindOpsSchedule(ctx:PrismUiCtx) {
       const parked=r.parkedBlocking?.length?r.parkedBlocking.join("；"):"";
       const standby=(r.takeovers??[]).filter(t=>t.executor!=="02"||t.status!=="active"||t.submissionUnknown);
       const takeover=standby.length?`接管状态 ${standby.map(t=>`${t.storeId}/${t.platform??""}/${t.capability}:${t.executor=== "02"?"主端":"备用"}·代${t.generation}·${t.status}${t.submissionUnknown?"·提交未知":""}`).join("；")}`:"";
+      const inventory=tenRouteInventoryOk()&&s5s6MustSerialize()?"六实体十路，S5/S6 串行":"十路清单异常";
+      const audit=auditTenRouteCoverage(observedRoutesFromStatus(r),scheduleSourceFromStatus(r));
+      const roster=`十路 ${audit.present}/${audit.expected}`;
       split.hidden=!!r.enabled || !!r.splitSeats;
-      split.onclick=()=>{if(window.confirm(split.title+"。将立即开始只读巡检，确认已交接旧任务？"))void change("enable_split")};
-      hint.textContent=[r.splitSeats?split.title:"",r.summary,counts,r.coverage,risk,parked,takeover].filter(Boolean).join(" ｜ ");
+      hint.textContent=[r.splitSeats?split.title:"",r.summary,counts,clockText,histText,r.coverage,risk,parked,takeover,inventory,roster,audit.alarm??""].filter(Boolean).join(" ｜ ");
       let detail=panel.querySelector<HTMLDetailsElement>("details");
       if(r.eveningReport?.text){
         if(!detail){
@@ -82,12 +275,18 @@ export function bindOpsSchedule(ctx:PrismUiCtx) {
       }else detail?.remove();
       button.textContent=r.splitSeats?(r.enabled?"关闭分店巡检":"恢复分店巡检"):r.enabled?"关闭 02 六店巡检":"启用 02 六店巡检 · 10分钟";
       button.onclick=()=>void change(r.enabled?"disable":"enable");
+      button.title="生产巡检按钮本阶段保持关闭";
     }catch(error){
       if(!current())return;
       hint.textContent=typeof error==="string"?error:"未能核对 02 六店巡检状态；不会补发或臆测实收。";
       button.textContent="重新检查";
       button.onclick=()=>void change("status");
-    }finally{button.disabled=false;split.disabled=false}
+    }finally{
+      split.disabled=true;
+      split.onclick=null;
+      if(button.textContent==="重新检查")button.disabled=false;
+      else lockProductionButtons();
+    }
   }
   void change("status");
 }

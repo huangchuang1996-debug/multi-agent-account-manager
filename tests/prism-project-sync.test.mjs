@@ -2,7 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { build } from "esbuild";
 
-const b=await build({stdin:{contents:'export * from "./src/prism-project-sync"; export {portfolio} from "./src/prism-portfolio";',resolveDir:process.cwd()},bundle:true,write:false,platform:"node",format:"esm"});
+const sourceOverride=process.env.PRISM_PROJECT_SYNC_SOURCE_B64?Buffer.from(process.env.PRISM_PROJECT_SYNC_SOURCE_B64,"base64").toString("utf8"):null;
+const plugins=sourceOverride?[{name:"c02-in-memory-project-sync",setup(api){
+  api.onLoad({filter:/prism-project-sync\.ts$/},()=>({contents:sourceOverride,loader:"ts",resolveDir:process.cwd()+"/src"}));
+}}]:[];
+const b=await build({stdin:{contents:'export * from "./src/prism-project-sync"; export {portfolio} from "./src/prism-portfolio";',resolveDir:process.cwd()},bundle:true,write:false,platform:"node",format:"esm",plugins});
 const p=await import("data:text/javascript;base64,"+Buffer.from(b.outputFiles[0].contents).toString("base64"));
 const board=(ids="",edges=[])=>({projects:[...ids].map(id=>({id,title:"项目"+id,goal:"完成",groups:[id],orders:[id+"1",id+"2"],updated:1,archived:false})),dependencies:edges});
 const clone=structuredClone;
@@ -17,8 +21,25 @@ test("三方合并只合并独立改动，拒绝同项目分叉、跨项目抢�
   collision.projects[0].title="异端改名";
   assert.throws(()=>p.mergeProjects(base,here,collision),/均有修改/);
   const stolen=clone(there);stolen.projects[2].orders.push("c2");
-  assert.throws(()=>p.mergeProjects(base,here,stolen),/同一工单/);
+  const resolved=p.mergeProjectsDetailed(base,here,stolen);
+  const owners=resolved.board.projects.filter(x=>!x.archived&&x.orders.includes("c2")).map(x=>x.id);
+  assert.deepEqual(owners,["d"],"云端已写入的一代保留，离线重复领取释放");
+  assert.deepEqual(resolved.releasedClaims,[{order:"c2",project:"c",keptBy:"d"}]);
   assert.throws(()=>p.mergeProjects(base,here,board("a")),/历史项目缺失/);
+});
+
+test("撤销优先：离线并发编辑不能恢复已归档项目，方向互换结果一致",()=>{
+  const base=board("a");
+  const edited=clone(base);edited.projects[0].title="离线继续编辑";
+  const withdrawn=clone(base);withdrawn.projects[0].archived=true;
+  for(const [here,there] of [[edited,withdrawn],[withdrawn,edited]]){
+    const merged=p.mergeProjectsDetailed(base,here,there);
+    assert.equal(merged.board.projects[0].archived,true);
+    assert.equal(merged.cancelledProjects.length,1);
+    assert.equal(merged.releasedClaims.length,0);
+  }
+  const bothEdited=clone(edited);bothEdited.projects[0].goal="另一端也编辑";
+  assert.throws(()=>p.mergeProjects(base,edited,bothEdited),/均有修改/);
 });
 
 function local(){
@@ -124,6 +145,11 @@ test("存量重复与缺省字段先归一再比对，合并幂等且不重复�
   assert.deepEqual(merged.projects[0].orders,["a1","a2"]);
   assert.deepEqual(merged.projects[0].groups,["a"]);
   assert.deepEqual(merged.dependencies,[["a2","a1"]]);
+  // 存量跨项目重复领取也先收敛到唯一在用领取者，再进入三方合并。
+  const legacy=board("ab");
+  legacy.projects[1].orders.push("a1");
+  const healed=p.mergeProjects(board(""),legacy,board(""));
+  assert.deepEqual(healed.projects.filter(x=>!x.archived&&x.orders.includes("a1")).map(x=>x.id),["a"]);
   // 拍板后两端同一组工单编号：合并不重复、不再变化，下游不重复触发。
   const dispatched=board("ab");
   const again=p.mergeProjects(dispatched,clone(dispatched),clone(dispatched));
@@ -234,6 +260,31 @@ test("端到端契约：另一终端抢先合入时 CAS 拒绝并重试收敛，
   await t.sync(srv.invoke,10);
   assert.deepEqual(srv.calls.slice(5),["get"]);
   assert.equal(srv.revision,6);
+});
+test("端到端契约：同单两端离线领取时仅保留云端先写一代",async()=>{
+  const srv=server(board("b"),"admin",4);
+  const t=local();
+  let hijack=true;
+  const wire=async(name,args)=>{
+    const r=await srv.invoke(name,args);
+    if(!args.upload&&hijack){
+      hijack=false;
+      const other=board("bc");
+      other.projects[1].orders.push("a1");
+      srv.write(other);
+    }
+    return r;
+  };
+  await t.sync(wire,10);
+  await sleep(150);
+  assert.equal(srv.revision,6);
+  const active=srv.data.projects.filter(x=>!x.archived);
+  const all=active.flatMap(x=>x.orders);
+  assert.equal(new Set(all).size,all.length,"全板同一工单只有一个在用领取者");
+  assert.deepEqual(active.filter(x=>x.orders.includes("a1")).map(x=>x.id),["c"]);
+  assert.deepEqual(srv.data.projects.find(x=>x.id==="a").orders,["a2"]);
+  assert.equal(t.read().synced.revision,6);
+  assert.equal(p.syncPending(t.read()),false);
 });
 test("端到端契约：云端版本回退持续拒绝，超页规模板单次全量合并不漏项",async()=>{
   const srv=server(board("b"),"admin",4);

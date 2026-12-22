@@ -10,6 +10,12 @@ export interface H49WorkOrder {
   platform?: string;
   capability: string; // "review"|"collect"
   kind: "review_preview" | "collect";
+  // Optional fencing claim carried by the assignment. The authoritative check
+  // compares it with the current holder; stale generations and revived old
+  // executors are denied before the runner is reached.
+  executor?: string;
+  generation?: number;
+  loginGroup?: string;
   payload?: Record<string, unknown>;
 }
 
@@ -44,6 +50,11 @@ export interface H49OrchestratorDeps {
   // 1341M-D: 主线真实授权服务产出的身份 grant——工单自证 actorIdentity 不再作为身份来源;
   // 缺/不全 grant → resolveAuthorizedActorIdentity ok:false,编排如实回落 desktop-local(D 原件门独立拒)。
   authorizedIdentity?: (order: H49WorkOrder) => AuthorizedIdentityGrant | undefined | Promise<AuthorizedIdentityGrant | undefined>;
+  // Local executor identity injected by the endpoint deployment. When both the
+  // order and the endpoint declare identities they must agree; neither is trusted
+  // until prism_ops_authority confirms holder + latest generation + live lease.
+  executorIdentity?: string;
+  loginGroup?: string;
   now?: () => number;
 }
 
@@ -71,8 +82,10 @@ export interface H49RunResult {
 interface TakeoverView {
   storeId: string; platform?: string; capability: string;
   executor: string; generation: number; status: string;
-  submissionUnknown?: boolean; leaseUntilMs?: number;
+  loginGroup?: string; primaryExecutor?: string; standbyExecutor?: string;
+  inFlightTask?: string; submissionUnknown?: boolean; leaseUntilMs?: number;
 }
+interface AuthorityDecisionView { granted?: unknown; reason?: unknown }
 interface OpsStatusView { takeovers?: TakeoverView[] }
 interface ApprovalGrantView {
   id: string; workOrderId: string; storeId: string; platform: string;
@@ -82,7 +95,23 @@ interface ApprovalGrantView {
 interface ManagerSnapshotView { approvalGrants?: ApprovalGrantView[] }
 
 // 白名单读命令——编排器只允许查询,写命令(建授权/改范围/发送)结构上不可达。
-const READ_ONLY_CMDS = new Set(["prism_ops_report", "get_manager_state"]);
+const READ_ONLY_CMDS = new Set(["prism_ops_report", "prism_ops_authority", "get_manager_state"]);
+const cleanText = (v: unknown) => typeof v === "string" ? v.trim() : "";
+// Fold common fleet aliases before comparing order/endpoint claims. Unknown
+// non-fleet isolated executors keep their trimmed identity (matching the Rust
+// authority check); they are never silently admitted as fleet members.
+const executorIdOrSelf = (value: unknown) => {
+  const raw = cleanText(value);
+  if (!raw) return "";
+  if (raw === "五店机") return "windows";
+  const compact = raw.toLowerCase().replace(/[^a-z0-9]/g, "").replace(/^(cloudmachine|cloud|yun|vm)/, "");
+  const aliases: Record<string, string> = {
+    "1": "01", "01": "01", "2": "02", "02": "02", "3": "03", "03": "03",
+    "4": "04", "04": "04", "5": "05", "05": "05", "10": "10", "11": "11",
+    windows: "windows", storemachine: "windows", wudian: "windows", wudianji: "windows",
+  };
+  return aliases[compact] ?? raw;
+};
 
 export function makeH49ReadOnlyInvoke(
   invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>,
@@ -206,12 +235,22 @@ export async function runH49WorkOrder(
 
   // ── 段 1: A 接管核验(只读真判断——不凭空响应/active 放行) ──
   const ops = (await invoked("prism_ops_report", { action: "status" })) as OpsStatusView;
-  const lease = (ops.takeovers ?? []).find((t) =>
+  const leases = (ops.takeovers ?? []).filter((t) =>
     t.storeId === order.storeId &&
     t.capability === order.capability &&
-    (!order.platform || !t.platform || t.platform === order.platform),
+    (!order.platform || t.platform === order.platform),
   );
-  if (!lease) return blocked("takeover", "no_takeover_record");
+  if (leases.length === 0) return blocked("takeover", "no_takeover_record");
+  const leaseKeys = new Set(leases.map((t) => [
+    cleanText(t.storeId), cleanText(t.platform), cleanText(t.capability),
+  ].join("|")));
+  if (leaseKeys.size !== leases.length) {
+    return blocked("takeover", "dual_authority_conflict", { matches: leases.length });
+  }
+  if (!order.platform && leases.length !== 1) {
+    return blocked("takeover", "authority_key_ambiguous", { matches: leases.length });
+  }
+  const lease = leases[0];
   // 真判断: active 不够——还须 generation>0、executor 已指派、无提交未知态
   if (lease.status !== "active") {
     return blocked("takeover", `lease_not_active:${lease.status}`, { generation: lease.generation });
@@ -222,15 +261,67 @@ export async function runH49WorkOrder(
   if (lease.submissionUnknown === true) {
     return blocked("takeover", "submission_unknown_pending_check", { generation: lease.generation });
   }
+  if (cleanText(lease.inFlightTask)) {
+    return blocked("takeover", "in_flight_unresolved", { generation: lease.generation });
+  }
   // 0948M: 执行权过期不得放行——leaseUntilMs 报送且已过期即阻断(缺失=未报送,标注不判)
   if (typeof lease.leaseUntilMs === "number" && lease.leaseUntilMs <= now()) {
     return blocked("takeover", "lease_expired", {
       generation: lease.generation, leaseUntilMs: lease.leaseUntilMs,
     });
   }
+  const orderExecutor = executorIdOrSelf(order.executor);
+  const endpointExecutor = executorIdOrSelf(deps.executorIdentity);
+  if (orderExecutor && endpointExecutor && orderExecutor !== endpointExecutor) {
+    return blocked("takeover", "executor_identity_mismatch", {
+      orderExecutor, endpointExecutor,
+    });
+  }
+  // 兼容旧调用方时以快照持有者作为声明值;真正的防复活/防旧代次仍由后端
+  // prism_ops_authority 在持久化当前快照上重判,不是信任这份可能过期的 status。
+  const claimedExecutor = orderExecutor || endpointExecutor || executorIdOrSelf(lease.executor);
+  const claimedGeneration = Number.isInteger(order.generation) && (order.generation as number) > 0
+    ? order.generation as number
+    : lease.generation;
+  const loginGroup = cleanText(order.loginGroup) || cleanText(deps.loginGroup) || cleanText(lease.loginGroup);
+  if (!claimedExecutor || !loginGroup || !(claimedGeneration > 0)) {
+    return blocked("takeover", "authority_claim_incomplete", {
+      generation: lease.generation,
+      executor: claimedExecutor || "absent",
+    });
+  }
+  const authorityArgs = {
+    storeId: order.storeId,
+    platform: order.platform ?? lease.platform ?? "",
+    capability: order.capability,
+    loginGroup,
+    executor: claimedExecutor,
+    generation: claimedGeneration,
+  };
+  const checkAuthority = async (): Promise<{ ok: true } | { ok: false; reason: string }> => {
+    let decision: AuthorityDecisionView;
+    try {
+      decision = (await invoked("prism_ops_authority", { ...authorityArgs, atMs: now() })) as AuthorityDecisionView;
+    } catch {
+      return { ok: false, reason: "authority_query_unavailable" };
+    }
+    if (decision?.granted !== true) {
+      const reason = cleanText(decision?.reason) || "authority_unconfirmed";
+      return { ok: false, reason: `authority_denied:${reason}` };
+    }
+    return { ok: true };
+  };
+  const authority = await checkAuthority();
+  if (!authority.ok) {
+    return blocked("takeover", authority.reason, {
+      generation: claimedGeneration,
+      executor: claimedExecutor,
+    });
+  }
   result.stages.takeover = {
-    status: "verified", generation: lease.generation, executor: lease.executor,
+    status: "verified", generation: claimedGeneration, executor: claimedExecutor,
     leaseUntilMs: lease.leaseUntilMs ?? "absent",
+    contract: "prism_ops_authority",
   };
 
   // ── 段 1.5: 同单同代次核销查重前移——已核销直接返回,不重复执行 runner ──
@@ -259,7 +350,16 @@ export async function runH49WorkOrder(
 
   // ── 段 3: 唯一原程序预览(未验证绝不算成功) ──
   // 1056M: collect 类工单经 H49CollectController——串行单采+排队退让+资源回升幂等恢复。
-  // 非 collect 走注入 previewRunner;两者缺一即阻断。
+  // 非 collect 走注入 previewRunner;两者缺一即阻断。执行边界再核一次同一
+  // holder+generation+lease: 审批等待期间发生切换/回切或旧端复活时不得落 runner。
+  const authorityAtExecution = await checkAuthority();
+  if (!authorityAtExecution.ok) {
+    return blocked("preview", authorityAtExecution.reason, {
+      generation: claimedGeneration,
+      executor: claimedExecutor,
+      boundary: "execution",
+    });
+  }
   const op = order.kind === "collect" ? "collect" : "review_check";
   let pv: { rc: number; evidence?: Record<string, unknown> };
   if (order.kind === "collect" && deps.collectController) {
@@ -307,6 +407,17 @@ export async function runH49WorkOrder(
   // ── 段 4: D 待回传(正式 buffer.enqueue——持久化确认才算) ──
   if (!deps.replayBuffer) {
     return blocked("outbox", "no_replay_buffer_wired");
+  }
+  // Outbox enqueue is itself a write. Re-check the same fencing tuple immediately
+  // before it so a stale/revived endpoint cannot continue writing after approval
+  // or after the preview runner has completed.
+  const authorityAtOutbox = await checkAuthority();
+  if (!authorityAtOutbox.ok) {
+    return blocked("outbox", authorityAtOutbox.reason, {
+      generation: claimedGeneration,
+      executor: claimedExecutor,
+      boundary: "outbox_enqueue",
+    });
   }
   let enq;
   try {
@@ -409,6 +520,17 @@ export async function runH49WorkOrder(
     result.stages.receipt = { status: "already_sealed", key };
     result.status = "queued_for_replay";
     return result;
+  }
+  // Receipt sealing is the final local write; apply the same latest-generation
+  // fence here as well. A failover during ingest must leave the retry path open
+  // rather than letting the old endpoint write a completion receipt.
+  const authorityAtReceipt = await checkAuthority();
+  if (!authorityAtReceipt.ok) {
+    return blocked("receipt", authorityAtReceipt.reason, {
+      generation: claimedGeneration,
+      executor: claimedExecutor,
+      boundary: "receipt_seal",
+    });
   }
   ledger.add(key);
   result.stages.receipt = { status: "sealed", key };

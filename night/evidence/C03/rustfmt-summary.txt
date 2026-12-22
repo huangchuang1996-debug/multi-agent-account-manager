@@ -1,0 +1,3 @@
+ops_schedule rustfmt_parse_rc=0 (parse/format only; not a build; not typecheck)
+ops_report rustfmt_parse_rc=0 (parse/format only; not a build; not typecheck)
+lib_rs rustfmt not used: standalone module resolution requires source-tree context; edit limited to two added role fields in existing struct literals

@@ -47,6 +47,74 @@ struct OpsChannelEvidence {
   // for recovery judgments (which receipt proved this channel alive).
   #[serde(default)]
   task_id: String,
+  #[serde(default)]
+  attempt: u32,
+  #[serde(default)]
+  receipt_id: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpsReceiptTrack {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  member_key: Option<AccountKey>,
+  #[serde(default)]
+  target: String,
+  #[serde(default)]
+  attempt: u32,
+  #[serde(default)]
+  generation: u64,
+  #[serde(default)]
+  success_attempt: u32,
+  #[serde(default)]
+  success_generation: u64,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  receipt_ids: Vec<String>,
+}
+
+impl OpsReceiptTrack {
+  fn rank(&self) -> (u64, u32) {
+    (self.generation, self.attempt)
+  }
+
+  fn success_rank(&self) -> (u64, u32) {
+    (self.success_generation, self.success_attempt)
+  }
+
+  fn has_receipt(&self, binding: &crate::storage::ChatReceiptBinding) -> bool {
+    let key = binding.receipt_key();
+    self.receipt_ids.iter().any(|seen| seen == &key)
+  }
+
+  fn note_terminal(&mut self, binding: &crate::storage::ChatReceiptBinding) {
+    let key = binding.receipt_key();
+    if !self.receipt_ids.iter().any(|seen| seen == &key) {
+      self.receipt_ids.push(key);
+      if self.receipt_ids.len() > 64 {
+        let excess = self.receipt_ids.len() - 64;
+        self.receipt_ids.drain(0..excess);
+      }
+    }
+    if binding.rank() >= self.rank() {
+      self.generation = binding.generation;
+      self.attempt = binding.attempt;
+    }
+  }
+
+  fn note_success(&mut self, binding: &crate::storage::ChatReceiptBinding) {
+    if binding.rank() >= self.success_rank() {
+      self.success_generation = binding.generation;
+      self.success_attempt = binding.attempt;
+    }
+  }
+
+  fn success_is_stale(&self, binding: &crate::storage::ChatReceiptBinding) -> bool {
+    self.success_attempt > 0 && binding.rank() < self.success_rank()
+  }
+
+  fn failure_is_stale(&self, binding: &crate::storage::ChatReceiptBinding) -> bool {
+    self.success_attempt > 0 && binding.rank() <= self.success_rank()
+  }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +161,8 @@ struct OpsTask {
   channel_generations: String,
   #[serde(default)]
   channel_evidence: Vec<OpsChannelEvidence>,
+  #[serde(default)]
+  receipt: OpsReceiptTrack,
   // Recovery probe tasks are read-only authority checks dispatched to 02
   // while the standby holds the channel. Their receipts feed takeover
   // evidence only — never ops coverage, digests, negative cards or live
@@ -157,6 +227,10 @@ struct OpsTakeover {
   #[serde(default)]
   handover_started_ms: u64,
   executor: String,
+  #[serde(default)]
+  primary_executor: String,
+  #[serde(default)]
+  standby_executor: String,
   generation: u64,
   lease_until_ms: u64,
   status: String,
@@ -200,6 +274,8 @@ struct OpsMainBatch {
   error: String,
   #[serde(default)]
   digest: String,
+  #[serde(default)]
+  receipt: OpsReceiptTrack,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -492,6 +568,8 @@ fn takeovers_to_sched(records: &[OpsTakeover]) -> Vec<sched::TakeoverRecord> {
       standby_stopped_confirmed_ms: record.standby_stopped_confirmed_ms,
       handover_started_ms: record.handover_started_ms,
       executor: record.executor.clone(),
+      primary_executor: record.primary_executor.clone(),
+      standby_executor: record.standby_executor.clone(),
       generation: record.generation,
       lease_until_ms: record.lease_until_ms,
       status: record.status.clone(),
@@ -523,6 +601,8 @@ fn takeovers_from_sched(records: Vec<sched::TakeoverRecord>) -> Vec<OpsTakeover>
       standby_stopped_confirmed_ms: record.standby_stopped_confirmed_ms,
       handover_started_ms: record.handover_started_ms,
       executor: record.executor,
+      primary_executor: record.primary_executor,
+      standby_executor: record.standby_executor,
       generation: record.generation,
       lease_until_ms: record.lease_until_ms,
       status: record.status,
@@ -725,6 +805,8 @@ fn ensure_takeovers(state: &mut OpsState, now: u64) {
           standby_stopped_confirmed_ms: fresh.standby_stopped_confirmed_ms,
           handover_started_ms: fresh.handover_started_ms,
           executor: fresh.executor,
+          primary_executor: fresh.primary_executor,
+          standby_executor: fresh.standby_executor,
           generation: fresh.generation,
           lease_until_ms: fresh.lease_until_ms,
           status: fresh.status,
@@ -859,6 +941,8 @@ fn takeover_record(record: &OpsTakeover) -> sched::TakeoverRecord {
     capability: record.capability.clone(),
     login_group: record.login_group.clone(),
     executor: record.executor.clone(),
+    primary_executor: record.primary_executor.clone(),
+    standby_executor: record.standby_executor.clone(),
     generation: record.generation,
     lease_until_ms: record.lease_until_ms,
     status: record.status.clone(),
@@ -936,7 +1020,7 @@ fn takeover_min_generation(state: &OpsState, store_id: &str, kind: sched::BatchK
 fn ensure_recovery_probes(state: &mut OpsState, now: u64) -> usize {
   let mut added = 0usize;
   for record in &state.takeovers {
-    if record.executor != sched::EXECUTOR_STANDBY || record.status != "active" {
+    if !sched::standby_holds_authority(&takeover_record(record)) || record.status != "active" {
       continue;
     }
     // Only probe when the primary side is demonstrably answering again;
@@ -1005,6 +1089,7 @@ fn ensure_recovery_probes(state: &mut OpsState, now: u64) -> usize {
       generation: 0,
       channel_generations: String::new(),
       channel_evidence: vec![],
+      receipt: OpsReceiptTrack::default(),
       probe_only: true,
     });
     added += 1;
@@ -1042,11 +1127,11 @@ fn advance_takeover_handover(state: &mut OpsState, now: u64) -> Vec<String> {
   // silence is itself the failure evidence, and without this a dead standby
   // would block the primary forever.
   for record in records.iter_mut() {
-    if record.status == "suspended" && record.executor == sched::EXECUTOR_STANDBY {
+    if record.status == "suspended" && sched::standby_holds_authority(record) {
       if sched::reclaim_primary(record, now, sched::TAKEOVER_LEASE_MS) {
         notes.push(format!(
-          "{} {} {} 备用端租约过期失联，执行权已回收至 02（代次 {}）",
-          record.store_id, record.platform, record.capability, record.generation
+          "{} {} {} 备用端租约过期失联，执行权已回收至 {}（代次 {}）",
+          record.store_id, record.platform, record.capability, record.executor, record.generation
         ));
       }
     }
@@ -1063,19 +1148,19 @@ fn advance_takeover_handover(state: &mut OpsState, now: u64) -> Vec<String> {
     if let Ok(generation) = sched::activate_standby_guarded(&mut records, &key, now, sched::TAKEOVER_LEASE_MS) {
       if let Some(record) = records.iter().find(|record| record.key == key) {
         notes.push(format!(
-          "{} {} {} 备用端已激活（代次 {}）：02 租约过期且备用双探测+只读通过",
-          record.store_id, record.platform, record.capability, generation
+          "{} {} {} 备用端 {} 已激活（代次 {}）：回切持有端租约过期且备用双探测+只读通过",
+          record.store_id, record.platform, record.capability, record.executor, generation
         ));
       }
     }
   }
   for record in records.iter_mut() {
     let evidence_ms = evidence.get(&record.key).copied().unwrap_or(0);
-    if record.executor == sched::EXECUTOR_STANDBY && record.status == "active" {
+    if sched::standby_holds_authority(record) && record.status == "active" {
       if sched::handover_ready(record, evidence_ms, now) && sched::begin_handover(record, now) {
         notes.push(format!(
-          "{} {} {} 检测到 02 恢复证据（双探测+只读+新鲜回执），已冻结新任务并进入交还",
-          record.store_id, record.platform, record.capability
+          "{} {} {} 检测到 {} 恢复证据（双探测+只读+新鲜回执），已冻结新任务并进入交还",
+          record.store_id, record.platform, record.capability, sched::return_executor(record)
         ));
       }
       continue;
@@ -1094,14 +1179,14 @@ fn advance_takeover_handover(state: &mut OpsState, now: u64) -> Vec<String> {
     }
     if sched::request_standby_stop(record, now) && record.standby_stop_requested_ms == now {
       notes.push(format!(
-        "{} {} {} 已下发停备用指令（standbyStopRequestedMs={}），等待 Windows 停止确认",
-        record.store_id, record.platform, record.capability, now
+        "{} {} {} 已下发停备用指令（standbyStopRequestedMs={}），等待 {} 停止确认",
+        record.store_id, record.platform, record.capability, now, record.executor
       ));
     }
     match sched::complete_handover(record, now, sched::TAKEOVER_LEASE_MS, evidence_ms) {
       Ok(_) => notes.push(format!(
-        "{} {} {} 交还完成：执行权回到 02，代次 {}，下一周期按新代次唯一派发",
-        record.store_id, record.platform, record.capability, record.generation
+        "{} {} {} 交还完成：执行权回到 {}，代次 {}，下一周期按新代次唯一派发",
+        record.store_id, record.platform, record.capability, record.executor, record.generation
       )),
       Err(_) => {}
     }
@@ -1137,7 +1222,7 @@ fn takeover_tick(state: &mut OpsState, directory: &Path, now: u64) -> TakeoverTi
   let probes_queued = ensure_recovery_probes(state, now);
   let mut notes = advance_takeover_handover(state, now);
   if probes_queued > 0 {
-    notes.push(format!("为 {} 个备用持权渠道补充 02 只读恢复探测（不读写门店）", probes_queued));
+    notes.push(format!("为 {} 个备用持权渠道补充回切持有端只读恢复探测（不读写门店）", probes_queued));
   }
   TakeoverTick { batches, applied, rejected, notes }
 }
@@ -1295,42 +1380,100 @@ fn scan_routed(chat: &CueDirectChatRecord, others: &[CueDirectChatRecord], state
   let mut cards = cards_to_sched(&state.negative_cards);
   let mut sessions = sessions_to_sched(&state.live_sessions);
   for task in &mut state.tasks {
-    if !(active_task(&task.status) || task.status == "timeout") {
+    let terminal_scan = matches!(task.status.as_str(), "error" | "rejected" | "done" | "late_done");
+    if !(active_task(&task.status) || task.status == "timeout" || terminal_scan) {
+      continue;
+    }
+    // Successful legacy tasks predate receipt tracking. Do not revalidate them
+    // at scan time and accidentally freshen old recovery evidence.
+    if terminal_scan && done_task(&task.status) && task.receipt.attempt == 0 {
       continue;
     }
     if task.topic_id != sched::store_topic_id(&task.store_id) {
-      task.status = "error".into();
-      task.error = "旁聊与登记门店不符，未采纳回执".into();
-      changed = true;
+      if !terminal_scan {
+        task.status = "error".into();
+        task.error = "旁聊与登记门店不符，未采纳回执".into();
+        changed = true;
+      }
       continue;
     }
     let Some(messages) = assigned_chat(chat, others, state.store_seats.get(&task.store_id))
       .and_then(|owner| topic_messages(owner, &task.topic_id)) else {
-      task.status = "error".into();
-      task.error = "原旁聊话题不可用".into();
-      changed = true;
+      if !terminal_scan {
+        task.status = "error".into();
+        task.error = "原旁聊话题不可用".into();
+        changed = true;
+      }
       continue;
     };
     let Some(request) = messages.iter().find(|m| m.id == task.request_id) else {
-      task.status = "error".into();
-      task.error = "原请求不可唯一核对".into();
-      changed = true;
+      if !terminal_scan {
+        task.status = "error".into();
+        task.error = "原请求不可唯一核对".into();
+        changed = true;
+      }
       continue;
     };
     let Some(reply) = messages.iter().find(|m| m.id == task.reply_id) else {
-      task.status = "error".into();
-      task.error = "原回执不可唯一核对".into();
-      changed = true;
+      if !terminal_scan {
+        task.status = "error".into();
+        task.error = "原回执不可唯一核对".into();
+        changed = true;
+      }
       continue;
     };
     if reply_to_id(reply) != Some(task.request_id.as_str()) || request.content.rfind(task.id.as_str()).is_none() {
-      task.status = "error".into();
-      task.error = "请求与回执绑定不符".into();
-      changed = true;
+      if !terminal_scan {
+        task.status = "error".into();
+        task.error = "请求与回执绑定不符".into();
+        changed = true;
+      }
       continue;
+    }
+    let Some(reply_member) = reply.sender.clone() else {
+      if !terminal_scan {
+        task.status = "error".into();
+        task.error = "回执缺少成员身份，未采纳".into();
+        changed = true;
+      }
+      continue;
+    };
+    let expected_member = task
+      .receipt
+      .member_key
+      .clone()
+      .unwrap_or_else(|| reply_member.clone());
+    let expected_target = ops_store_receipt_target(&task.store_id, &task.platform, &task.topic_id);
+    let binding = reply_ops_receipt_binding(
+      reply,
+      &task.id,
+      &expected_member,
+      &expected_target,
+      task.generation,
+    );
+    match gate_ops_receipt(&mut task.receipt, &binding, &task.id, &expected_member, &expected_target, terminal_scan) {
+      ReceiptGate::Apply => {}
+      ReceiptGate::Duplicate | ReceiptGate::Stale => continue,
+      ReceiptGate::TaskMismatch | ReceiptGate::MemberMismatch | ReceiptGate::TargetMismatch => {
+        if !terminal_scan {
+          task.status = "error".into();
+          task.error = "回执任务、成员或目标不符，未采纳".into();
+          changed = true;
+        }
+        continue;
+      }
     }
     let was_timeout = task.status == "timeout";
     if active_message(reply.status) {
+      if terminal_scan {
+        task.status = if reply.status == GroupReplyStatus::WaitingApproval {
+          "parked".into()
+        } else {
+          "sent".into()
+        };
+        task.error.clear();
+        changed = true;
+      }
       if reply.status == GroupReplyStatus::WaitingApproval && task.status != "parked" {
         task.status = "parked".into();
         task.error = "需人工批准，系统不代批；独立门店继续串行，共用登录门店显式等待；人工处理后回执只作迟到修订，超时按缺口登记".into();
@@ -1346,6 +1489,10 @@ fn scan_routed(chat: &CueDirectChatRecord, others: &[CueDirectChatRecord], state
     }
     match reply.status {
       GroupReplyStatus::Done if !reply.content.trim().is_empty() => {
+        if task.receipt.success_is_stale(&binding) {
+          continue;
+        }
+        task.receipt.note_terminal(&binding);
         let spec = sched::TaskSpec {
           task_id: task.id.clone(),
           store_id: task.store_id.clone(),
@@ -1359,6 +1506,7 @@ fn scan_routed(chat: &CueDirectChatRecord, others: &[CueDirectChatRecord], state
         // could not read the platform's own business date is never recovery
         // proof — simulated heartbeats, title-only replies and unknown-date
         // rows all fail here by construction.
+        let evidence_receipt_id = binding.receipt_key();
         let dispatched_gens = sched::parse_channel_generations(&task.channel_generations);
         for platform in sched::evidence_receipt_platforms(&spec, &reply.content, now) {
           let Some((_, gen)) = dispatched_gens.iter().find(|(p, _)| *p == platform) else {
@@ -1369,12 +1517,16 @@ fn scan_routed(chat: &CueDirectChatRecord, others: &[CueDirectChatRecord], state
               entry.validated_at_ms = now;
               entry.generation = *gen;
               entry.task_id = task.id.clone();
+              entry.attempt = binding.attempt;
+              entry.receipt_id = evidence_receipt_id.clone();
             }
             None => task.channel_evidence.push(OpsChannelEvidence {
               platform,
               validated_at_ms: now,
               generation: *gen,
               task_id: task.id.clone(),
+              attempt: binding.attempt,
+              receipt_id: evidence_receipt_id.clone(),
             }),
           }
         }
@@ -1444,6 +1596,7 @@ fn scan_routed(chat: &CueDirectChatRecord, others: &[CueDirectChatRecord], state
                 .collect()
             };
             task.validated_at_ms = now;
+            task.receipt.note_success(&binding);
           }
           Err(error) => {
             task.status = "rejected".into();
@@ -1453,11 +1606,19 @@ fn scan_routed(chat: &CueDirectChatRecord, others: &[CueDirectChatRecord], state
         changed = true;
       }
       GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth => {
+        if task.receipt.failure_is_stale(&binding) {
+          continue;
+        }
+        task.receipt.note_terminal(&binding);
         task.status = "error".into();
         task.error = reply.error.clone().unwrap_or_else(|| "02 未确认本轮巡检".into());
         changed = true;
       }
       GroupReplyStatus::Done => {
+        if task.receipt.failure_is_stale(&binding) {
+          continue;
+        }
+        task.receipt.note_terminal(&binding);
         task.status = "error".into();
         task.error = "02 回执为空，未入账".into();
         changed = true;
@@ -1466,37 +1627,91 @@ fn scan_routed(chat: &CueDirectChatRecord, others: &[CueDirectChatRecord], state
     }
   }
   for batch in &mut state.main_batches {
-    if !(active_task(&batch.status) || batch.status == "timeout") {
+    let terminal_scan = matches!(batch.status.as_str(), "error" | "rejected" | "done" | "late_done");
+    if !(active_task(&batch.status) || batch.status == "timeout" || terminal_scan) {
+      continue;
+    }
+    if terminal_scan && done_task(&batch.status) && batch.receipt.attempt == 0 {
       continue;
     }
     let Some(messages) = topic_messages(chat, &batch.topic_id) else {
-      batch.status = "error".into();
-      batch.error = "02 经营主聊话题不可用".into();
-      changed = true;
+      if !terminal_scan {
+        batch.status = "error".into();
+        batch.error = "02 经营主聊话题不可用".into();
+        changed = true;
+      }
       continue;
     };
     let Some(request) = messages.iter().find(|m| m.id == batch.request_id) else {
-      batch.status = "error".into();
-      batch.error = "02 主聊请求不可唯一核对".into();
-      changed = true;
+      if !terminal_scan {
+        batch.status = "error".into();
+        batch.error = "02 主聊请求不可唯一核对".into();
+        changed = true;
+      }
       continue;
     };
     let Some(reply) = messages.iter().find(|m| m.id == batch.reply_id) else {
-      batch.status = "error".into();
-      batch.error = "02 主聊回执不可唯一核对".into();
-      changed = true;
+      if !terminal_scan {
+        batch.status = "error".into();
+        batch.error = "02 主聊回执不可唯一核对".into();
+        changed = true;
+      }
       continue;
     };
     if reply_to_id(reply) != Some(batch.request_id.as_str())
       || !request.content.contains(format!("时间窗：{}", batch.slot).as_str())
     {
-      batch.status = "error".into();
-      batch.error = "02 主聊请求与回执绑定不符".into();
-      changed = true;
+      if !terminal_scan {
+        batch.status = "error".into();
+        batch.error = "02 主聊请求与回执绑定不符".into();
+        changed = true;
+      }
       continue;
+    }
+    let Some(reply_member) = reply.sender.clone() else {
+      if !terminal_scan {
+        batch.status = "error".into();
+        batch.error = "02 主聊回执缺少成员身份，未采纳".into();
+        changed = true;
+      }
+      continue;
+    };
+    let expected_member = batch
+      .receipt
+      .member_key
+      .clone()
+      .unwrap_or_else(|| reply_member.clone());
+    let expected_target = ops_main_receipt_target(&batch.topic_id);
+    let binding = reply_ops_receipt_binding(
+      reply,
+      &batch.request_id,
+      &expected_member,
+      &expected_target,
+      0,
+    );
+    match gate_ops_receipt(&mut batch.receipt, &binding, &batch.request_id, &expected_member, &expected_target, terminal_scan) {
+      ReceiptGate::Apply => {}
+      ReceiptGate::Duplicate | ReceiptGate::Stale => continue,
+      ReceiptGate::TaskMismatch | ReceiptGate::MemberMismatch | ReceiptGate::TargetMismatch => {
+        if !terminal_scan {
+          batch.status = "error".into();
+          batch.error = "02 主聊回执任务、成员或目标不符，未采纳".into();
+          changed = true;
+        }
+        continue;
+      }
     }
     let was_timeout = batch.status == "timeout";
     if active_message(reply.status) {
+      if terminal_scan {
+        batch.status = if reply.status == GroupReplyStatus::WaitingApproval {
+          "parked".into()
+        } else {
+          "sent".into()
+        };
+        batch.error.clear();
+        changed = true;
+      }
       if reply.status == GroupReplyStatus::WaitingApproval && batch.status != "parked" {
         batch.status = "parked".into();
         batch.error = "需人工批准，系统不代批；其余门店与主聊批次继续串行，人工处理后回执只作迟到修订".into();
@@ -1512,11 +1727,16 @@ fn scan_routed(chat: &CueDirectChatRecord, others: &[CueDirectChatRecord], state
     }
     match reply.status {
       GroupReplyStatus::Done if !reply.content.trim().is_empty() => {
+        if batch.receipt.success_is_stale(&binding) {
+          continue;
+        }
+        batch.receipt.note_terminal(&binding);
         match sched::validate_main_receipt(parse_kind(&batch.kind), &batch.slot, &reply.content) {
           Ok(()) => {
             let late = was_timeout || now.saturating_sub(batch.window_start_ms) >= sched::TEN_MINUTES_MS;
             batch.status = if late { "late_done".into() } else { "done".into() };
             batch.error.clear();
+            batch.receipt.note_success(&binding);
           }
           Err(error) => {
             batch.status = "rejected".into();
@@ -1526,11 +1746,19 @@ fn scan_routed(chat: &CueDirectChatRecord, others: &[CueDirectChatRecord], state
         changed = true;
       }
       GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth => {
+        if batch.receipt.failure_is_stale(&binding) {
+          continue;
+        }
+        batch.receipt.note_terminal(&binding);
         batch.status = "error".into();
         batch.error = reply.error.clone().unwrap_or_else(|| "02 主聊未确认".into());
         changed = true;
       }
       GroupReplyStatus::Done => {
+        if batch.receipt.failure_is_stale(&binding) {
+          continue;
+        }
+        batch.receipt.note_terminal(&binding);
         batch.status = "error".into();
         batch.error = "02 主聊回执为空".into();
         changed = true;
@@ -1542,7 +1770,6 @@ fn scan_routed(chat: &CueDirectChatRecord, others: &[CueDirectChatRecord], state
   state.live_sessions = sessions_from_sched(sessions);
   (changed, negative_events)
 }
-
 fn reply_to_id(message: &GroupChatMessage) -> Option<&str> {
   message.reply_to_id.as_deref()
 }
@@ -1668,6 +1895,99 @@ fn ops_message_pair(key: &AccountKey, now: u64, prompt: String) -> (GroupChatMes
   (q, a)
 }
 
+fn ops_store_receipt_target(store_id: &str, platform: &str, topic_id: &str) -> String {
+  let channel = if platform.trim().is_empty() { "all" } else { platform };
+  format!("ops-store:{store_id}|platform:{channel}|topic:{topic_id}")
+}
+
+fn ops_main_receipt_target(topic_id: &str) -> String {
+  format!("ops-main|topic:{topic_id}")
+}
+
+fn attach_ops_receipt_binding(
+  request: &GroupChatMessage,
+  reply: &mut GroupChatMessage,
+  member: &AccountKey,
+  logical_task_id: &str,
+  target: &str,
+  generation: u64,
+  attempt: u32,
+) {
+  let mut task = GroupReplyTask::new(&request.id, &request.content, GroupTaskKind::Reply);
+  task.receipt_binding = Some(crate::storage::ChatReceiptBinding::new(
+    logical_task_id,
+    member,
+    target,
+    generation,
+    attempt,
+  ));
+  reply.task = Some(Box::new(task));
+}
+
+fn reply_ops_receipt_binding(
+  reply: &GroupChatMessage,
+  logical_task_id: &str,
+  member: &AccountKey,
+  target: &str,
+  generation: u64,
+) -> crate::storage::ChatReceiptBinding {
+  reply
+    .task
+    .as_ref()
+    .and_then(|task| task.receipt_binding.clone())
+    .unwrap_or_else(|| {
+      crate::storage::ChatReceiptBinding::new(logical_task_id, member, target, generation, 1)
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReceiptGate {
+  Apply,
+  Duplicate,
+  Stale,
+  TaskMismatch,
+  MemberMismatch,
+  TargetMismatch,
+}
+
+fn gate_ops_receipt(
+  track: &mut OpsReceiptTrack,
+  binding: &crate::storage::ChatReceiptBinding,
+  logical_task_id: &str,
+  member: &AccountKey,
+  target: &str,
+  terminal_scan: bool,
+) -> ReceiptGate {
+  if binding.task_id != logical_task_id {
+    return ReceiptGate::TaskMismatch;
+  }
+  if binding.member_provider != member.provider_id || binding.member_uuid != member.uuid {
+    return ReceiptGate::MemberMismatch;
+  }
+  if binding.target != target {
+    return ReceiptGate::TargetMismatch;
+  }
+  if track.member_key.is_none() {
+    track.member_key = Some(member.clone());
+  }
+  if track.member_key.as_ref() != Some(member) {
+    return ReceiptGate::MemberMismatch;
+  }
+  if track.target.is_empty() {
+    track.target = target.to_string();
+  }
+  if track.target != target {
+    return ReceiptGate::TargetMismatch;
+  }
+  if track.has_receipt(binding) {
+    return ReceiptGate::Duplicate;
+  }
+  if terminal_scan && binding.rank() <= track.rank() {
+    return ReceiptGate::Stale;
+  }
+  ReceiptGate::Apply
+}
+
 struct PendingOpsDispatch {
   key: AccountKey,
   proxy: Option<Url>,
@@ -1774,7 +2094,7 @@ fn choose_dispatch(state: &OpsState, parked_groups: &[&str], now: u64) -> (Optio
         // the standby genuinely holds the key; handover/suspended states keep
         // the normal block.
         if task.probe_only
-          && record.executor == sched::EXECUTOR_STANDBY
+          && sched::standby_holds_authority(&takeover_record(record))
           && record.status == "active"
           && sched::lease_ok(&takeover_record(record), now)
         {
@@ -1836,7 +2156,7 @@ fn dispatch_clearance(state: &OpsState, task: &OpsTask, now: u64) -> Result<(), 
     // changed after queueing and the probe must wait or expire.
     return match matching
       .iter()
-      .find(|record| record.executor == sched::EXECUTOR_STANDBY)
+      .find(|record| sched::standby_holds_authority(&takeover_record(record)))
     {
       Some(record)
         if record.status == "active"
@@ -1978,6 +2298,7 @@ fn queue_store_tasks(state: &mut OpsState, plan: &sched::WindowPlan, now: u64) -
           generation: 0,
           channel_generations: String::new(),
           channel_evidence: vec![],
+          receipt: OpsReceiptTrack::default(),
           probe_only: false,
         });
         added += 1;
@@ -2016,6 +2337,7 @@ fn queue_store_tasks(state: &mut OpsState, plan: &sched::WindowPlan, now: u64) -
       generation: 0,
       channel_generations: String::new(),
       channel_evidence: vec![],
+      receipt: OpsReceiptTrack::default(),
       probe_only: false,
     });
     added += 1;
@@ -2053,6 +2375,7 @@ fn queue_negative_events(state: &mut OpsState, events: Vec<sched::NegativeEvent>
       status: "queued".into(),
       error: String::new(),
       digest: String::new(),
+      receipt: OpsReceiptTrack::default(),
     });
     added += 1;
   }
@@ -2297,6 +2620,7 @@ fn queue_main_batch(state: &mut OpsState, plan: &sched::WindowPlan, now: u64) ->
     status: "queued".into(),
     error: String::new(),
     digest: String::new(),
+    receipt: OpsReceiptTrack::default(),
   });
   true
 }
@@ -2353,11 +2677,14 @@ fn takeover_status(state: Option<&OpsState>, now: u64) -> Vec<Value> {
         "capability": record.capability,
         "loginGroup": record.login_group,
         "executor": record.executor,
+        "primaryExecutor": record.primary_executor,
+        "standbyExecutor": record.standby_executor,
         "generation": record.generation,
         "status": record.status,
         "leaseUntilMs": record.lease_until_ms,
         "inFlightTask": record.in_flight_task,
         "submissionUnknown": record.submission_unknown,
+        "updatedAtMs": record.updated_at_ms,
         "healthProbeStreak": record.health_probe_streak,
         "readonlyVerified": record.readonly_verified,
         "primaryProbeStreak": record.primary_probe_streak,
@@ -2439,13 +2766,20 @@ fn status_json(
     out
   }).unwrap_or_default();
   let evening = state.and_then(|state| {
-    state.evening_reports.last().map(|report| json!({
-      "generatedAt": report.generated_at_ms,
-      "revisedAt": report.revised_at_ms,
-      "revisions": report.revisions,
-      "missingStores": report.missing_stores,
-      "text": report.text,
-    }))
+    state.evening_reports.last().map(|report| {
+      let clock = production_report_clock(report.day_start_ms, report.generated_at_ms, "ops-evening-v1");
+      json!({
+        "generatedAt": report.generated_at_ms,
+        "revisedAt": report.revised_at_ms,
+        "revisions": report.revisions,
+        "missingStores": report.missing_stores,
+        "text": report.text,
+        "businessDay": clock.business_day,
+        "collectedAt": clock.collected_at,
+        "tradeDay": clock.trade_day,
+        "sourceVersion": clock.source_version,
+      })
+    })
   });
   let coverage_risk = state.map(|state| coverage_risk_stores(state, now)).unwrap_or_default();
   let mut queued_wait_seconds = 0u64;
@@ -2487,6 +2821,10 @@ fn status_json(
     "parkedBlocking": parked_blocking,
     "takeovers": takeover_status(state, now),
     "eveningReport": evening,
+    "historicalConsume": consume_historical_ops_reports(
+      &[HISTORICAL_710_SAMPLE],
+      &std::collections::BTreeSet::new(),
+    ),
     "coverage": coverage,
     "coverageRisk": coverage_risk,
     "evaluationMode": "21:30 只拟稿，不对客发送",
@@ -2808,8 +3146,10 @@ impl SessionManager {
               task_prompt
             }
           };
-          let (q, a) = ops_message_pair(&key, now, prompt.clone());
+          let (q, mut a) = ops_message_pair(&key, now, prompt.clone());
           let (user_id, reply_id) = (q.id.clone(), a.id.clone());
+          let receipt_target = ops_main_receipt_target(&topic_id);
+          attach_ops_receipt_binding(&q, &mut a, &key, &user_id, &receipt_target, 0, 1);
           {
             let messages = topic_messages_mut(chat, &topic_id).ok_or("02 经营主聊话题不可用")?;
             messages.extend([q, a]);
@@ -2821,6 +3161,8 @@ impl SessionManager {
             batch.status = "sent".into();
             batch.dispatched_at_ms = now;
             batch.digest = digest;
+            batch.receipt.member_key = Some(key.clone());
+            batch.receipt.target = receipt_target.clone();
           }
           dispatches.push(PendingOpsDispatch {
             key: key.clone(),
@@ -2909,14 +3251,16 @@ impl SessionManager {
               sched::store_platform_task_prompt(store, &task, &platform)
             }
           };
-          let (q, a) = ops_message_pair(&key, now, prompt.clone());
+          let generation = takeover_min_generation(&state, &store_id, kind, &platform);
+          let channel_generations = channel_generations_stamp(&state, &store_id, kind, &platform);
+          let receipt_target = ops_store_receipt_target(&store_id, &platform, &topic_id);
+          let (q, mut a) = ops_message_pair(&key, now, prompt.clone());
+          attach_ops_receipt_binding(&q, &mut a, &key, &task_id, &receipt_target, generation, 1);
           let (user_id, reply_id) = (q.id.clone(), a.id.clone());
           {
             let messages = topic_messages_mut(chat, &topic_id).ok_or("门店旁聊话题不可用")?;
             messages.extend([q, a]);
           }
-          let generation = takeover_min_generation(&state, &store_id, kind, &platform);
-          let channel_generations = channel_generations_stamp(&state, &store_id, kind, &platform);
           {
             let queued = &mut state.tasks[index];
             queued.request_id = user_id.clone();
@@ -2925,6 +3269,8 @@ impl SessionManager {
             queued.dispatched_at_ms = now;
             queued.generation = generation;
             queued.channel_generations = channel_generations;
+            queued.receipt.member_key = Some(key.clone());
+            queued.receipt.target = receipt_target.clone();
           }
           dispatches.push(PendingOpsDispatch {
             key: key.clone(),
@@ -2996,6 +3342,170 @@ impl SessionManager {
     }
     Ok(value)
   }
+}
+
+// D02: keep 业务日 / 采集时间 / 交易日 / 来源版本 as four independent fields.
+// Missing metrics stay None — never fill zero. Already-submitted keys are not retransmitted.
+pub const HISTORICAL_710_SAMPLE: &str =
+  "苏杭汇,抖音来客,2026-07-10,2026-07-11T09:15:00+08:00,2026-07-10,hist-r76-v4,128人,6,3";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpsReportStamp {
+  pub business_day: String,
+  pub collected_at: String,
+  pub trade_day: String,
+  pub source_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpsReportSample {
+  pub store: String,
+  pub platform: String,
+  pub stamp: OpsReportStamp,
+  pub exposure: Option<u64>,
+  pub favorites: Option<u64>,
+  pub reviews: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpsReportRetransmit {
+  Hold { reason: &'static str },
+  SkipDuplicate { key: String },
+  Ready { key: String },
+}
+
+pub fn parse_ops_report_metric(raw: &str) -> Option<u64> {
+  let text = raw.trim();
+  if text.is_empty() {
+    return None;
+  }
+  let digits = text.strip_suffix('人').unwrap_or(text);
+  if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    return None;
+  }
+  digits.parse().ok()
+}
+
+fn looks_like_day(value: &str) -> bool {
+  value.len() == 10
+    && value.as_bytes().get(4) == Some(&b'-')
+    && value.as_bytes().get(7) == Some(&b'-')
+    && value.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() })
+}
+
+fn looks_like_collected_at(value: &str) -> bool {
+  value.contains('T') && value.ends_with("+08:00") && value.len() >= 20
+}
+
+pub fn parse_historical_ops_report_row(line: &str) -> Result<OpsReportSample, String> {
+  let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+  if cols.len() != 9 {
+    return Err("历史报表列数不符".into());
+  }
+  if cols[0].is_empty() || cols[1].is_empty() {
+    return Err("门店或平台缺失".into());
+  }
+  if !looks_like_day(cols[2]) {
+    return Err("业务日格式不符".into());
+  }
+  if !looks_like_collected_at(cols[3]) {
+    return Err("采集时间格式不符".into());
+  }
+  if !looks_like_day(cols[4]) {
+    return Err("交易日格式不符".into());
+  }
+  if cols[5].is_empty() {
+    return Err("来源版本缺失".into());
+  }
+  if cols[2] == cols[3] || cols[4] == cols[3] {
+    return Err("业务日、采集时间、交易日不得混用同一字段".into());
+  }
+  Ok(OpsReportSample {
+    store: cols[0].into(),
+    platform: cols[1].into(),
+    stamp: OpsReportStamp {
+      business_day: cols[2].into(),
+      collected_at: cols[3].into(),
+      trade_day: cols[4].into(),
+      source_version: cols[5].into(),
+    },
+    exposure: parse_ops_report_metric(cols[6]),
+    favorites: parse_ops_report_metric(cols[7]),
+    reviews: parse_ops_report_metric(cols[8]),
+  })
+}
+
+pub fn historical_710_identifies_three(sample: &OpsReportSample) -> bool {
+  sample.stamp.business_day == "2026-07-10"
+    && sample.exposure.is_some()
+    && sample.favorites.is_some()
+    && sample.reviews.is_some()
+}
+
+pub fn ops_report_submit_key(sample: &OpsReportSample) -> String {
+  format!(
+    "{}|{}|{}|{}",
+    sample.store, sample.platform, sample.stamp.business_day, sample.stamp.source_version
+  )
+}
+
+pub fn decide_ops_report_retransmit(
+  sample: &OpsReportSample,
+  submitted: &std::collections::BTreeSet<String>,
+) -> OpsReportRetransmit {
+  if sample.exposure.is_none() || sample.favorites.is_none() || sample.reviews.is_none() {
+    return OpsReportRetransmit::Hold {
+      reason: "缺报不填零，三项未齐不得回传",
+    };
+  }
+  let key = ops_report_submit_key(sample);
+  if submitted.contains(&key) {
+    OpsReportRetransmit::SkipDuplicate { key }
+  } else {
+    OpsReportRetransmit::Ready { key }
+  }
+}
+
+pub fn production_report_clock(day_start_ms: u64, collected_at_ms: u64, source_version: &str) -> OpsReportStamp {
+  let day = sched::bj_label(day_start_ms.saturating_add(60_000));
+  let business_day = day.get(..10).unwrap_or("").to_string();
+  OpsReportStamp {
+    business_day: business_day.clone(),
+    collected_at: sched::bj_label(collected_at_ms),
+    trade_day: business_day,
+    source_version: source_version.to_string(),
+  }
+}
+
+pub fn consume_historical_ops_reports(
+  lines: &[&str],
+  submitted: &std::collections::BTreeSet<String>,
+) -> Vec<serde_json::Value> {
+  lines
+    .iter()
+    .map(|line| match parse_historical_ops_report_row(line) {
+      Err(reason) => json!({"action":"reject","reason":reason}),
+      Ok(sample) => match decide_ops_report_retransmit(&sample, submitted) {
+        OpsReportRetransmit::Hold { reason } => json!({
+          "action":"hold",
+          "reason":reason,
+          "businessDay": sample.stamp.business_day,
+          "collectedAt": sample.stamp.collected_at,
+          "tradeDay": sample.stamp.trade_day,
+          "sourceVersion": sample.stamp.source_version,
+          "exposure": sample.exposure,
+          "favorites": sample.favorites,
+          "reviews": sample.reviews,
+        }),
+        OpsReportRetransmit::SkipDuplicate { key } => json!({"action":"skip_duplicate","key":key}),
+        OpsReportRetransmit::Ready { key } => json!({
+          "action":"ready",
+          "key":key,
+          "identifiedThree": historical_710_identifies_three(&sample),
+        }),
+      },
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -3119,11 +3629,13 @@ mod split_rehearsal_tests {
         sched::store_platform_task_prompt(store, &spec, &platform)
       }
     };
-    let (q, a) = ops_message_pair(&key(), now, prompt);
-    let (user_id, reply_id) = (q.id.clone(), a.id.clone());
-    topic_messages_mut(chat, &topic_id).unwrap().extend([q, a]);
     let generation = takeover_min_generation(state, &store_id, kind, &platform);
     let channel_generations = channel_generations_stamp(state, &store_id, kind, &platform);
+    let receipt_target = ops_store_receipt_target(&store_id, &platform, &topic_id);
+    let (q, mut a) = ops_message_pair(&key(), now, prompt);
+    attach_ops_receipt_binding(&q, &mut a, &key(), &task_id, &receipt_target, generation, 1);
+    let (user_id, reply_id) = (q.id.clone(), a.id.clone());
+    topic_messages_mut(chat, &topic_id).unwrap().extend([q, a]);
     let task = &mut state.tasks[index];
     task.request_id = user_id;
     task.reply_id = reply_id;
@@ -3131,6 +3643,8 @@ mod split_rehearsal_tests {
     task.dispatched_at_ms = now;
     task.generation = generation;
     task.channel_generations = channel_generations;
+    task.receipt.member_key = Some(key());
+    task.receipt.target = receipt_target;
     let _ = created_at;
     Some(task_id)
   }
@@ -3162,6 +3676,148 @@ mod split_rehearsal_tests {
     reply.status = GroupReplyStatus::Done;
     reply.content = content;
     reply.created_at_ms = now;
+  }
+
+  #[test]
+  fn receipt_retry_g7_p2_success_updates_initial_failure_with_evidence() {
+    let t0 = bj_ms(2026, 12, 21, 9, 0);
+    let mut state = make_state(t0);
+    let mut chat = make_chat(&mut state, t0);
+    ensure_takeovers(&mut state, t0);
+    for record in &mut state.takeovers {
+      record.generation = 7;
+    }
+    queue_window(&mut state, t0);
+    let task_id = dispatch_one(&mut state, &mut chat, t0 + 30_000).unwrap();
+    let (topic_id, reply_id, platform, kind) = {
+      let task = state.tasks.iter().find(|task| task.id == task_id).unwrap();
+      (task.topic_id.clone(), task.reply_id.clone(), task.platform.clone(), parse_kind(&task.kind))
+    };
+
+    // P1 fails first. The terminal projection records exactly that attempt.
+    {
+      let messages = topic_messages_mut(&mut chat, &topic_id).unwrap();
+      let reply = messages.iter_mut().find(|message| message.id == reply_id).unwrap();
+      reply.status = GroupReplyStatus::Error;
+      reply.error = Some("首轮传输失败".into());
+      reply.content.clear();
+    }
+    let first_at = t0 + 60_000;
+    let (changed, _) = scan_ops(&chat, &mut state, first_at);
+    assert!(changed);
+    {
+      let task = state.tasks.iter().find(|task| task.id == task_id).unwrap();
+      assert_eq!(task.status, "error");
+      assert_eq!(task.receipt.generation, 7);
+      assert_eq!(task.receipt.attempt, 1);
+      assert_eq!(task.receipt.receipt_ids.len(), 1);
+      assert!(task.channel_evidence.is_empty());
+    }
+    // Replaying the exact same failure receipt is deduplicated.
+    let (changed_again, _) = scan_ops(&chat, &mut state, first_at + 1_000);
+    assert!(!changed_again, "duplicate P1 failure must not be applied twice");
+    assert_eq!(state.tasks.iter().find(|task| task.id == task_id).unwrap().receipt.receipt_ids.len(), 1);
+
+    // The user-visible retry reuses the same request/reply pair but advances P2.
+    let p2_receipt_id = {
+      let messages = topic_messages_mut(&mut chat, &topic_id).unwrap();
+      let reply = messages.iter_mut().find(|message| message.id == reply_id).unwrap();
+      let binding = reply
+        .task
+        .as_mut()
+        .and_then(|task| task.receipt_binding.as_mut())
+        .expect("ops reply carries receipt binding");
+      binding.advance_attempt();
+      assert_eq!(binding.generation, 7);
+      assert_eq!(binding.attempt, 2);
+      reply.status = GroupReplyStatus::Sending;
+      reply.error = None;
+      binding.receipt_key()
+    };
+    let (changed_retry, _) = scan_ops(&chat, &mut state, t0 + 120_000);
+    assert!(changed_retry, "newer in-flight attempt reopens the failed projection");
+    assert_eq!(state.tasks.iter().find(|task| task.id == task_id).unwrap().status, "sent");
+
+    // P2 succeeds: the failed task becomes done and evidence is explicitly G7P2.
+    let success_at = t0 + 5 * 60_000;
+    complete_reply(
+      &mut chat,
+      &state,
+      &task_id,
+      platform_receipt_text(&task_id, &platform, kind, success_at),
+      success_at,
+    );
+    scan_ops(&chat, &mut state, success_at);
+    {
+      let task = state.tasks.iter().find(|task| task.id == task_id).unwrap();
+      assert_eq!(task.status, "done");
+      assert_eq!(task.receipt.success_generation, 7);
+      assert_eq!(task.receipt.success_attempt, 2);
+      let evidence = task
+        .channel_evidence
+        .iter()
+        .find(|entry| entry.platform == platform)
+        .expect("validated platform evidence");
+      assert_eq!(evidence.generation, 7);
+      assert_eq!(evidence.attempt, 2);
+      assert_eq!(evidence.receipt_id, p2_receipt_id);
+    }
+
+    // A distinct late transport copy of the old P1 failure is stale by rank and
+    // cannot erase the newer success or its evidence.
+    {
+      let messages = topic_messages_mut(&mut chat, &topic_id).unwrap();
+      let reply = messages.iter_mut().find(|message| message.id == reply_id).unwrap();
+      let binding = reply
+        .task
+        .as_mut()
+        .and_then(|task| task.receipt_binding.as_mut())
+        .unwrap();
+      binding.attempt = 1;
+      binding.refresh_receipt_id();
+      binding.receipt_id = format!("{}:late-copy", binding.receipt_key());
+      reply.status = GroupReplyStatus::Error;
+      reply.error = Some("旧失败晚到".into());
+      reply.content.clear();
+    }
+    scan_ops(&chat, &mut state, success_at + 60_000);
+    let task = state.tasks.iter().find(|task| task.id == task_id).unwrap();
+    assert_eq!(task.status, "done", "late P1 failure overwrote P2 success");
+    assert_eq!(task.receipt.success_attempt, 2);
+    assert!(task.channel_evidence.iter().any(|entry| entry.generation == 7 && entry.attempt == 2));
+  }
+
+  #[test]
+  fn receipt_wrong_target_is_not_adopted_or_counted_as_evidence() {
+    let t0 = bj_ms(2026, 12, 21, 9, 0);
+    let mut state = make_state(t0);
+    let mut chat = make_chat(&mut state, t0);
+    ensure_takeovers(&mut state, t0);
+    queue_window(&mut state, t0);
+    let task_id = dispatch_one(&mut state, &mut chat, t0 + 30_000).unwrap();
+    let (topic_id, reply_id) = {
+      let task = state.tasks.iter().find(|task| task.id == task_id).unwrap();
+      (task.topic_id.clone(), task.reply_id.clone())
+    };
+    {
+      let messages = topic_messages_mut(&mut chat, &topic_id).unwrap();
+      let reply = messages.iter_mut().find(|message| message.id == reply_id).unwrap();
+      reply
+        .task
+        .as_mut()
+        .and_then(|task| task.receipt_binding.as_mut())
+        .unwrap()
+        .target
+        .push_str("|wrong-target");
+      reply.status = GroupReplyStatus::Error;
+      reply.error = Some("目标不符的失败".into());
+    }
+    scan_ops(&chat, &mut state, t0 + 60_000);
+    let task = state.tasks.iter().find(|task| task.id == task_id).unwrap();
+    assert_eq!(task.status, "error");
+    assert_eq!(task.error, "回执任务、成员或目标不符，未采纳");
+    assert!(task.receipt.receipt_ids.is_empty(), "mismatched receipt must not be deduped as accepted");
+    assert!(task.channel_evidence.is_empty());
   }
 
   #[tokio::test]
@@ -3267,7 +3923,7 @@ mod split_rehearsal_tests {
       error: String::new(), complete_channels: 0, expected_channels: 2, has_negative: false,
       captured_label: String::new(), advice: String::new(), channels: vec![], evaluations: vec![],
       validated_at_ms: 0, generation: 1, channel_generations: String::new(), channel_evidence: vec![],
-      probe_only: false,
+      receipt: OpsReceiptTrack::default(), probe_only: false,
     });
 
     // S1 抖音来客 collection held by standby → only that channel is blocked.

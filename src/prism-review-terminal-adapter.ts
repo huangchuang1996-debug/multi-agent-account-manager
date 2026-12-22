@@ -12,6 +12,7 @@
 //   const term = adaptTerminalStates({verify: out, manualReplies, probes, now});
 //   assertTerminalPlanSafe(term);  // 接线缺口见文件底部注释
 // 红线: 不读正文、不发评价、不重发、不触设备/网络/账号;输入全部宿主脱敏。
+import { draftReviewReply, writeoffBusinessObject } from "./prism-review-writeoff.js";
 
 import { batchHoldReason, verifyReviewBatch } from "./prism-review-batch-verify";
 import type {
@@ -101,6 +102,20 @@ export function adaptTerminalStates(input: TerminalAdaptInput): TerminalAdaptati
   const now = input.now ?? Date.now();
   const rows = input.verify.rows;
   const rejected: TerminalRejection[] = [];
+  for (const row of rows) {
+    const reviewId = typeof row.reviewId === "string" ? row.reviewId : undefined;
+    writeoffBusinessObject({
+      kind: "unresolved_review",
+      objectId: reviewId,
+      submitState: row.category === "unknown" ? "unknown" : "none",
+    });
+    draftReviewReply({
+      reviewId,
+      platform: row.platform,
+      templates: [{ id: "platform-default", source: "platform", body: "感谢评价", platform: row.platform }],
+      submitState: row.category === "unknown" ? "unknown" : "none",
+    });
+  }
 
   // 1. 人工回复索引: 店|平台|评价 —— 跨批次跨版本命中(评价本体已回)
   const manualIndex = new Map<string, ManualReplyRecord[]>();

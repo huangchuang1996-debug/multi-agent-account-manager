@@ -4,7 +4,7 @@
 
 use crate::storage::{
     AccountKey, AccountRecord, AccountsStoreFile, ApprovalActionRecord, ApprovalEvent,
-    ApprovalGrant, DecisionRecord, PrismMember, RoleMethod, TeamTemplate, WorkOrder,
+    ApprovalGrant, DecisionCycle, DecisionRecord, PrismMember, RoleMethod, TeamTemplate, WorkOrder,
 };
 use crate::sync_bundle::SyncBundlePayload;
 use serde::{Deserialize, Serialize};
@@ -302,8 +302,124 @@ pub fn seat_host_status(entry: &SeatDirectoryEntry, now_ms: u64) -> SeatHostStat
   SeatHostStatus { host_online, last_seen_ago_ms: ago, notice }
 }
 
+fn decision_cycle_stamp(record: &DecisionRecord) -> u64 {
+    record.cycle.as_ref().map_or(0, |cycle| cycle.updated_ms)
+}
+
+fn same_decision_cycle_identity(a: &DecisionCycle, b: &DecisionCycle) -> bool {
+    a.actor == b.actor
+        && a.plan == b.plan
+        && a.execution_id == b.execution_id
+        && a.review_id == b.review_id
+}
+
+fn mark_decision_scope_conflict(
+    winner: &mut DecisionCycle,
+    loser_stamp: u64,
+    scope_created_at_ms: u64,
+) {
+    let conflict_at = winner
+        .updated_ms
+        .max(loser_stamp)
+        .max(scope_created_at_ms)
+        .max(1);
+    if let Some(scope) = winner.decision_scope.as_mut() {
+        scope.revoked_at_ms = conflict_at;
+        scope.revoke_reason = "范围副本不一致，已停止继承".into();
+    }
+    winner.grant_ms = 0;
+    winner.updated_ms = winner.updated_ms.max(conflict_at);
+}
+
+fn merge_decision_cycle_scope(winner: &mut DecisionCycle, loser: &DecisionCycle) {
+    if winner.decision_scope.is_none()
+        && loser.decision_scope.is_some()
+        && same_decision_cycle_identity(winner, loser)
+    {
+        winner.decision_scope = loser.decision_scope.clone();
+        winner.grant_ms = loser.grant_ms;
+    }
+    if winner.grant_rule_id.is_empty() && same_decision_cycle_identity(winner, loser) {
+        winner.grant_rule_id = loser.grant_rule_id.clone();
+    }
+    let Some(other) = loser.decision_scope.as_ref() else {
+        return;
+    };
+    let Some((created_at_ms, same_target, same_actions, same_expiry, winner_revoked_at_ms)) = winner
+        .decision_scope
+        .as_ref()
+        .map(|scope| {
+            (
+                scope.created_at_ms,
+                scope.target == other.target,
+                scope.actions == other.actions,
+                scope.expires_at_ms == other.expires_at_ms,
+                scope.revoked_at_ms,
+            )
+        })
+    else {
+        return;
+    };
+    if created_at_ms != other.created_at_ms {
+        // A regrant is legitimate only after the previous unrevoked scope has expired.
+        // Overlapping replicas are not intersected or widened; they fail closed.
+        let winner_is_expired_successor =
+            other.revoked_at_ms == 0 && other.expires_at_ms <= created_at_ms;
+        if !winner_is_expired_successor {
+            mark_decision_scope_conflict(winner, loser.updated_ms, created_at_ms);
+        }
+        return;
+    }
+    let conflict_at = winner
+        .updated_ms
+        .max(loser.updated_ms)
+        .max(created_at_ms)
+        .max(1);
+    if !same_target || !same_actions || !same_expiry {
+        if let Some(scope) = winner.decision_scope.as_mut() {
+            scope.revoked_at_ms = conflict_at;
+            scope.revoke_reason = "范围副本不一致，已停止继承".into();
+        }
+        winner.grant_ms = 0;
+        winner.updated_ms = winner.updated_ms.max(conflict_at);
+        return;
+    }
+    if other.revoked_at_ms != 0
+        && (winner_revoked_at_ms == 0 || other.revoked_at_ms < winner_revoked_at_ms)
+    {
+        if let Some(scope) = winner.decision_scope.as_mut() {
+            scope.revoked_at_ms = other.revoked_at_ms;
+            scope.revoke_reason = other.revoke_reason.clone();
+        }
+    }
+    if winner
+        .decision_scope
+        .as_ref()
+        .is_some_and(|scope| scope.revoked_at_ms != 0)
+    {
+        winner.grant_ms = 0;
+    }
+}
+
+fn merge_decision_record(current: &DecisionRecord, incoming: &DecisionRecord) -> DecisionRecord {
+    let current_key = (current.history.len(), decision_cycle_stamp(current));
+    let incoming_key = (incoming.history.len(), decision_cycle_stamp(incoming));
+    let incoming_wins = incoming_key.0 > current_key.0
+        || (incoming_key.0 == current_key.0 && incoming_key.1 > current_key.1);
+    let (mut winner, loser) = if incoming_wins {
+        (incoming.clone(), current)
+    } else {
+        (current.clone(), incoming)
+    };
+    if let (Some(winner_cycle), Some(loser_cycle)) = (winner.cycle.as_mut(), loser.cycle.as_ref()) {
+        merge_decision_cycle_scope(winner_cycle, loser_cycle);
+    }
+    winner
+}
+
 /// 工作区合并：成员/模板/工单按 updatedAtMs 后写覆盖，岗位方法只补缺不覆盖，
-/// 拍板按历史条数取更完整者；工单按去重键防重；对端为空时本端零变化。
+/// 拍板按历史条数取更完整者，同历史按执行周期更新时间取新；同一免审范围的撤销与冲突副本优先；
+/// 工单按去重键防重；对端为空时本端零变化。
 pub fn merge_team_workspace(
     members: &mut Vec<PrismMember>,
     templates: &mut Vec<TeamTemplate>,
@@ -383,11 +499,13 @@ pub fn merge_team_workspace(
             continue;
         }
         match decisions.iter_mut().find(|x| x.id == d.id) {
-            Some(cur) if d.history.len() > cur.history.len() => {
-                *cur = d;
-                counts.decisions += 1;
+            Some(cur) => {
+                let merged = merge_decision_record(cur, &d);
+                if merged != *cur {
+                    *cur = merged;
+                    counts.decisions += 1;
+                }
             }
-            Some(_) => {}
             None => {
                 decisions.push(d);
                 counts.decisions += 1;
@@ -723,4 +841,98 @@ mod tests {
       );
       assert_eq!(c.decisions, 1);
       assert_eq!(decisions[0].history.len(), 2);
-  }}
+  }
+
+
+  fn scoped_decision(target: &str, updated: u64, revoked: u64) -> DecisionRecord {
+    let grant_ms = if revoked == 0 { 100 } else { 0 };
+    let revoke_reason = if revoked == 0 { "" } else { "主理人撤销" };
+    serde_json::from_value(json!({
+      "id": "d-scope", "groupId": "g", "submittedBy": "02", "createdAtMs": 1,
+      "brief": {"area": "运营", "title": "同范围只读", "proposal": "读取报表", "impact": "", "question": ""},
+      "history": [{"result": "adopt", "by": "主理人", "note": "", "atMs": 2}],
+      "cycle": {
+        "plan": {"groupId": "g", "executor": {"providerId": "muse", "uuid": "1"},
+          "reviewer": {"providerId": "muse", "uuid": "2"}, "metric": "核销率", "baseline": "",
+          "hours": 24, "analysisOnly": true},
+        "actor": "local-operator", "executorLabel": "运营", "reviewerLabel": "主审", "phase": "reviewed",
+        "executionId": "e", "reviewId": "r", "receipt": "范围：甲店", "review": "", "problem": "",
+        "nextId": "", "dueMs": 0, "updatedMs": updated, "grantMs": grant_ms,
+        "automatic": false,
+        "decisionScope": {"target": target, "actions": ["read"], "createdAtMs": 100,
+          "expiresAtMs": 200000, "revokedAtMs": revoked, "revokeReason": revoke_reason}
+      }
+    }))
+    .unwrap()
+  }
+
+  #[test]
+  fn b05_decision_scope_merge_keeps_revocation_and_rejects_scope_conflict() {
+    let mut members: Vec<PrismMember> = Vec::new();
+    let mut templates: Vec<TeamTemplate> = Vec::new();
+    let mut methods: Vec<RoleMethod> = Vec::new();
+    let mut orders: Vec<WorkOrder> = Vec::new();
+    let mut approval_grants: Vec<ApprovalGrant> = Vec::new();
+    let mut approval_actions: Vec<ApprovalActionRecord> = Vec::new();
+    let mut approval_events: Vec<ApprovalEvent> = Vec::new();
+    let mut merge_in = |local: &mut Vec<DecisionRecord>, incoming: DecisionRecord| {
+      merge_team_workspace(
+        &mut members,
+        &mut templates,
+        &mut methods,
+        &mut orders,
+        local,
+        &mut approval_grants,
+        &mut approval_actions,
+        &mut approval_events,
+        TeamWorkspaceSnapshot {
+          decisions: vec![incoming],
+          ..TeamWorkspaceSnapshot::default()
+        },
+      )
+    };
+
+    let active = scoped_decision("甲店", 200, 0);
+    let mut decisions = vec![active.clone()];
+    assert_eq!(merge_in(&mut decisions, scoped_decision("甲店", 300, 300)).decisions, 1);
+    let cycle = decisions[0].cycle.as_ref().unwrap();
+    assert_eq!(cycle.grant_ms, 0);
+    assert_eq!(cycle.decision_scope.as_ref().unwrap().revoked_at_ms, 300);
+    assert_eq!(merge_in(&mut decisions, active).decisions, 0, "stale active replica must not undo revocation");
+    assert_eq!(decisions[0].cycle.as_ref().unwrap().decision_scope.as_ref().unwrap().revoked_at_ms, 300);
+
+    let mut retained = vec![scoped_decision("甲店", 200, 0)];
+    let mut stripped = scoped_decision("甲店", 400, 0);
+    {
+      let cycle = stripped.cycle.as_mut().unwrap();
+      cycle.decision_scope = None;
+      cycle.grant_ms = 0;
+    }
+    assert_eq!(merge_in(&mut retained, stripped).decisions, 1);
+    assert!(retained[0].cycle.as_ref().unwrap().decision_scope.is_some(), "scope metadata must not be erased by a replica");
+
+    let mut overlapping = vec![scoped_decision("甲店", 200, 0)];
+    let mut second_grant = scoped_decision("甲店", 300, 0);
+    {
+      let cycle = second_grant.cycle.as_mut().unwrap();
+      cycle.grant_ms = 150;
+      let scope = cycle.decision_scope.as_mut().unwrap();
+      scope.created_at_ms = 150;
+      scope.expires_at_ms = 200100;
+    }
+    assert_eq!(merge_in(&mut overlapping, second_grant).decisions, 1);
+    assert_ne!(
+      overlapping[0].cycle.as_ref().unwrap().decision_scope.as_ref().unwrap().revoked_at_ms,
+      0,
+      "overlapping grants must fail closed"
+    );
+
+    let mut conflicted = vec![scoped_decision("甲店", 200, 0)];
+    assert_eq!(merge_in(&mut conflicted, scoped_decision("乙店", 300, 0)).decisions, 1);
+    let cycle = conflicted[0].cycle.as_ref().unwrap();
+    let scope = cycle.decision_scope.as_ref().unwrap();
+    assert_eq!(cycle.grant_ms, 0);
+    assert_ne!(scope.revoked_at_ms, 0, "target conflict must fail closed");
+    assert_eq!(scope.revoke_reason, "范围副本不一致，已停止继承");
+  }
+}

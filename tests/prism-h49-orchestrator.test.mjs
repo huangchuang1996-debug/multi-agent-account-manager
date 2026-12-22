@@ -17,6 +17,9 @@ function fictionOrder(over = {}) {
     platform: "douyin-fiction",
     capability: "review",
     kind: "review_preview",
+    executor: "03",
+    generation: 3,
+    loginGroup: "lg-fiction-a",
     // 1116M: 缺数据拒绝入库——正例工单须带完整 metrics/locator(虚构测试数据,非生产兜底)
     payload: {
       metrics: { reviews: 1 },
@@ -35,10 +38,12 @@ function readSide(over = {}) {
       enabled: true,
       takeovers: [{
         storeId: "store-fiction-a", platform: "douyin-fiction",
-        capability: "review", executor: "h49-adapter",
-        generation: 3, status: "active",
+        capability: "review", executor: "03", primaryExecutor: "02", standbyExecutor: "03",
+        generation: 3, status: "active", loginGroup: "lg-fiction-a",
+        leaseUntilMs: NOW + 900000, inFlightTask: "",
       }],
     },
+    "prism_ops_authority": { granted: true, reason: "" },
     "get_manager_state": {
       approvalGrants: [{
         id: "g-fiction-1", workOrderId: "wo-fiction-001",
@@ -133,6 +138,139 @@ test("A 判断不凭 active: submission_unknown→blocked 待查", async () => {
   const r = await runH49WorkOrder(fictionOrder(), d);
   assert.equal(r.status, "blocked");
   assert.match(String(r.stages.takeover.reason), /submission_unknown/);
+});
+
+test("执行端核权: 旧代次/旧端复活/租约过期在 runner 前阻断", async () => {
+  for (const [name, decision, orderOver] of [
+    ["stale", { granted: false, reason: "generation_stale" }, { generation: 2 }],
+    ["revived", { granted: false, reason: "executor_mismatch" }, { executor: "02", generation: 3 }],
+    ["expired", { granted: false, reason: "lease_expired" }, {}],
+  ]) {
+    let ran = 0;
+    const rd = readSide({ prism_ops_authority: decision });
+    const d = await makeDeps({
+      read: rd,
+      previewRunner: async () => { ran += 1; return { rc: 0, evidence: { status: "ok" } }; },
+    });
+    const r = await runH49WorkOrder(fictionOrder(orderOver), d);
+    assert.equal(r.status, "blocked", name);
+    assert.equal(ran, 0, `${name} 不得执行 runner`);
+    assert.match(String(r.stages.takeover.reason), /authority_denied/);
+  }
+});
+
+
+test("执行端核权: cloud-03 与 03 别名归一可通过；订单/端点身份冲突 fail-closed", async () => {
+  let d = await makeDeps();
+  let r = await runH49WorkOrder(fictionOrder({ executor: "cloud-03" }), { ...d, executorIdentity: "03" });
+  assert.equal(r.status, "queued_for_replay");
+  assert.equal(r.stages.takeover.executor, "03");
+
+  d = await makeDeps();
+  r = await runH49WorkOrder(fictionOrder({ executor: "cloud-03" }), { ...d, executorIdentity: "04" });
+  assert.equal(r.status, "blocked");
+  assert.match(String(r.stages.takeover.reason), /executor_identity_mismatch/);
+});
+
+
+test("执行端核权: 平台属执行权精确键，空白平台旧行不得顶替当前键", async () => {
+  const rd = readSide();
+  rd.prism_ops_report.takeovers[0].platform = "";
+  const d = await makeDeps({ read: rd });
+  const r = await runH49WorkOrder(fictionOrder(), d);
+  assert.equal(r.status, "blocked");
+  assert.match(String(r.stages.takeover.reason), /no_takeover_record/);
+});
+
+test("执行端核权: 同键双持与在途未核销均 fail-closed", async () => {
+  const rd = readSide();
+  rd.prism_ops_report.takeovers.push({ ...rd.prism_ops_report.takeovers[0] });
+  let d = await makeDeps({ read: rd });
+  let r = await runH49WorkOrder(fictionOrder(), d);
+  assert.equal(r.status, "blocked");
+  assert.match(String(r.stages.takeover.reason), /dual_authority_conflict/);
+
+  const rd2 = readSide();
+  rd2.prism_ops_report.takeovers[0].inFlightTask = "task-fiction-inflight";
+  d = await makeDeps({ read: rd2 });
+  r = await runH49WorkOrder(fictionOrder(), d);
+  assert.equal(r.status, "blocked");
+  assert.match(String(r.stages.takeover.reason), /in_flight_unresolved/);
+});
+
+test("执行端核权: 审批后执行边界失去授权 → preview blocked 且 runner 不执行", async () => {
+  let calls = 0;
+  const d = await makeDeps({
+    previewRunner: async () => { throw new Error("runner_must_not_run"); },
+  });
+  const baseInvoke = d.invoke;
+  d.invoke = async (cmd, args) => {
+    if (cmd === "prism_ops_authority") {
+      calls += 1;
+      return calls === 1 ? { granted: true } : { granted: false, reason: "generation_stale" };
+    }
+    return baseInvoke(cmd, args);
+  };
+  const r = await runH49WorkOrder(fictionOrder(), d);
+  assert.equal(r.status, "blocked");
+  assert.equal(r.stages.preview.status, "blocked");
+  assert.match(String(r.stages.preview.reason), /generation_stale/);
+  assert.equal(calls, 2);
+});
+
+
+test("执行端核权: outbox 入队前失去授权 → 不写待回传", async () => {
+  let denied = false;
+  let enqueued = 0;
+  const d = await makeDeps({
+    previewRunner: async () => {
+      denied = true; // 执行中发生切换/回切;runner 结束后不得再写 outbox
+      return { rc: 0, evidence: { status: "ok", argv: ["--check"] } };
+    },
+    replayBuffer: { enqueue: async () => { enqueued += 1; return { status: "queued", businessKey: "x" }; } },
+  });
+  const baseInvoke = d.invoke;
+  d.invoke = async (cmd, args) => {
+    if (cmd === "prism_ops_authority") {
+      return denied ? { granted: false, reason: "generation_stale" } : { granted: true };
+    }
+    return baseInvoke(cmd, args);
+  };
+  const r = await runH49WorkOrder(fictionOrder(), d);
+  assert.equal(r.status, "blocked");
+  assert.equal(r.stages.outbox.status, "blocked");
+  assert.match(String(r.stages.outbox.reason), /generation_stale/);
+  assert.equal(r.stages.outbox.boundary, "outbox_enqueue");
+  assert.equal(enqueued, 0);
+});
+
+test("执行端核权: receipt 核销前失去授权 → 不写完成回执", async () => {
+  let denied = false;
+  const ledger = new Set();
+  const d = await makeDeps({
+    sealedReceipts: ledger,
+    knowledge: {
+      ingestBusinessFactChecked: async () => {
+        denied = true; // ingest 期间发生切换;旧代次不得继续写核销
+        return { status: "confirmed" };
+      },
+    },
+  });
+  const baseInvoke = d.invoke;
+  d.invoke = async (cmd, args) => {
+    if (cmd === "prism_ops_authority") {
+      return denied ? { granted: false, reason: "executor_mismatch" } : { granted: true };
+    }
+    return baseInvoke(cmd, args);
+  };
+  const r = await runH49WorkOrder(fictionOrder(), d);
+  assert.equal(r.status, "blocked");
+  assert.equal(r.stages.receipt.status, "blocked");
+  assert.match(String(r.stages.receipt.reason), /executor_mismatch/);
+  assert.equal(r.stages.receipt.boundary, "receipt_seal");
+  assert.equal(ledger.size, 0);
+  const pending = await d.buffer.pending();
+  assert.equal(pending.length, 1, "outbox 已入队但核销未写,恢复后应由幂等/重试路径处理");
 });
 
 test("B 核验: publishAllowed 的 grant 不算覆盖", async () => {

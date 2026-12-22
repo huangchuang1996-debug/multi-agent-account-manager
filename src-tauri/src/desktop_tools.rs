@@ -83,12 +83,21 @@ pub fn resolve_pending_desktop_approval(approval_id: &str, decision: &str) -> bo
   }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(not(desktop), allow(dead_code))]
+struct DesktopTargetGrant {
+  read_only: bool,
+  gui: bool,
+  high_risk: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(not(desktop), allow(dead_code))]
 struct DesktopChatSession {
   step: u8,
   allow_gui: bool,
   allow_high_risk: bool,
+  target_grants: HashMap<String, DesktopTargetGrant>,
 }
 
 static CHAT_DESKTOP_SESSIONS: OnceLock<Mutex<HashMap<String, DesktopChatSession>>> =
@@ -154,6 +163,52 @@ pub fn set_chat_desktop_session_allow(chat_key: &str, high_risk: bool) {
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
+pub fn is_chat_desktop_session_target_allowed(
+  chat_key: &str,
+  target_object: &str,
+  risk: DesktopToolRisk,
+) -> bool {
+  let target = target_object.trim();
+  if target.is_empty() {
+    return false;
+  }
+  let grant = chat_sessions()
+    .lock()
+    .ok()
+    .and_then(|map| {
+      map.get(chat_key)
+        .and_then(|s| s.target_grants.get(target).copied())
+    });
+  match (grant, risk) {
+    (Some(grant), DesktopToolRisk::ReadOnly) => grant.read_only,
+    (Some(grant), DesktopToolRisk::Gui) => grant.gui,
+    (Some(grant), DesktopToolRisk::HighRisk) => grant.high_risk,
+    (None, _) => false,
+  }
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn set_chat_desktop_session_target_allow(
+  chat_key: &str,
+  target_object: &str,
+  risk: DesktopToolRisk,
+) {
+  let target = target_object.trim();
+  if target.is_empty() {
+    return;
+  }
+  if let Ok(mut map) = chat_sessions().lock() {
+    let entry = map.entry(chat_key.to_string()).or_default();
+    let grants = entry.target_grants.entry(target.to_string()).or_default();
+    match risk {
+      DesktopToolRisk::ReadOnly => grants.read_only = true,
+      DesktopToolRisk::Gui => grants.gui = true,
+      DesktopToolRisk::HighRisk => grants.high_risk = true,
+    }
+  }
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
 pub fn push_group_followup_attachments(
   msg_id: String,
   atts: Vec<crate::protocol_client::DirectUploadAttachment>,
@@ -193,55 +248,44 @@ pub fn build_desktop_control_prompt_with_hosts(
   local_os: Option<&str>,
   remote_hosts: &[(String, String, String)],
 ) -> String {
-  let host_os_label = local_os.or_else(|| {
-    remote_hosts
-      .first()
-      .map(|(_, _, p)| p.as_str())
-  }).unwrap_or("macOS / Windows");
   let mut host_lines: Vec<String> = Vec::new();
   if let Some(os) = local_os {
-    host_lines.push(format!("- 本机（{os}）：默认不传 target 即控制本机"));
-  }
-  for (dev_id, dev_name, plat) in remote_hosts {
-    host_lines.push(format!("- {dev_name}（{plat}，target=\"{dev_id}\"）"));
-  }
-  let host_section = if host_lines.is_empty() {
-    format!("当前可用电脑：{host_os_label}。")
+    host_lines.push(format!("- 本机/本席 VM（{os}）：不传 target 时只表示本轮目标选择本机"));
+  } else if cfg!(desktop) {
+    host_lines.push("- 本机/本席 VM：当前未授权或不可用，在线设备不能自动递补".to_string());
   } else {
-    format!(
-      "当前可操控的在线电脑设备：\n{}\n\
-      说明：跨设备操作时在 JSON 中传入 \"target\"（可填设备 ID、设备名或 macOS/Windows）；仅有一台可用电脑时可省略 \"target\"。",
-      host_lines.join("\n")
-    )
-  };
+    host_lines.push("- 当前设备：不能直接执行桌面工具，远程目标也必须逐项核对".to_string());
+  }
+  if !remote_hosts.is_empty() {
+    host_lines.push("- 在线发现（仅表示设备可见，不代表本轮已授权）：".to_string());
+    for (dev_id, dev_name, plat) in remote_hosts {
+      host_lines.push(format!("  - {dev_name}（{plat}，target=\"{dev_id}\"）"));
+    }
+  }
+  let host_section = format!(
+    "电脑控制目标核对（设备可见不等于本轮授权）：\n{}\n\
+    说明：只有用户已明确点名或上下文已唯一锁定设备时才填写 \"target\"；不确定就用自然中文询问，不要猜测，也不要把本机或唯一在线 Mac/Windows 当作默认目标。未明确要求远程设备时只能选择本机/本席 VM；本机不可用或用户明确要求远程设备时，必须在 JSON 中显式填写唯一 target（设备 ID 或完整设备名）。在线设备不能自动递补本席 VM；严禁因为只看到在线 Mac/Windows 就让它替代本席 VM。远程设备即使在线，也必须在本轮执行前按设备和动作核对授权。",
+    host_lines.join("\n")
+  );
   format!(
     "[电脑控制协议]\n\
 {host_section}\n\
-重要：严禁只口头回复「我来看看/我来查一下」就结束！只要用户要求查看或操作电脑，必须在本次回复中直接输出 ```diehao-desktop 代码块，否则叠号不会执行任何工具。\n\
-查看目录或读写文件优先使用 desktop_file，仅在必要时使用与目标系统匹配的 desktop_shell。\n\
-你已连接用户授权的「叠号桌面控制器」，仅当用户明确要求查看或操作电脑时使用。如需调用工具，请在回复中输出一个或多个 ```diehao-desktop 代码块（每块内为 JSON，支持对象或对象数组），系统会自动执行并把结果/截图回传给你继续完成任务；普通问答请勿输出该代码块。\n\
-非侵入优先原则：\n\
-- 能用后台工具（desktop_file、desktop_shell / CLI / AppleScript、desktop_clipboard、desktop_send_file）完成时，优先后台完成，尽量不抢占用户当前窗口焦点、鼠标和键盘。\n\
-- 严禁通过截屏、鼠标或键盘去操作「叠号」自身聊天窗口！需要将电脑文件/图片发回当前对话（或手机端）时，直接调用 desktop_send_file(path=\"...\")。\n\
-- 仅在目标应用无后台/CLI 接口时才调用 desktop_open / desktop_mouse / desktop_keyboard，尽量用最少的快捷键步骤完成操作。\n\
-发送附件/图片说明：\n\
-- 用户的当前消息即明确指令（无需因截图中出现叠号聊天窗口而二次索要确认）。若消息附带 [本地附件文件路径]，表示用户发送的图片/文件已保存在这些绝对路径。\n\
-- 向微信/聊天软件发送图片时：先调用 desktop_clipboard(action=\"write_image\", path=\"本地图片路径\") 将图片写入系统剪贴板，再用 desktop_open 打开应用并用快捷键（如 cmd+f 搜索联系人并回车）进入目标会话，最后粘贴（cmd+v / ctrl+v）并回车发送。\n\
-格式：\n\
+当前通道是纯文本对话，没有结构化工具调用能力。普通问答、闲聊、无法确认目标或超出下列只读范围的请求，都用自然中文直接回复，不要输出控制代码块。\n\
+仅在用户明确要求查看电脑、读取文件或检索网页，并且请求能全部由下列只读能力完成时，才可以输出一个本轮控制块；如果需要点击、输入、打开应用、写文件、执行终端命令、读写剪贴板、回传文件或其他改变状态的操作，不要输出控制块，直接说明当前纯文本通道无法安全执行，并建议改用具备结构化工具能力的通道。\n\
+非侵入与安全原则：\n\
+- 不执行任何写操作、GUI 操作或终端命令；不要把这类操作拆入文件写入、系统命令或其他任意命令。\n\
+- 严禁通过截屏、鼠标或键盘去操作「叠号」自身聊天窗口。\n\
+- 仅使用用户明确授权和当前任务必需的只读能力；涉及敏感路径、凭据、验证码、付款或生产操作时，直接拒绝并说明限制。\n\
+格式（仅在确有必要时；target 填用户明确指定的设备名或 ID）：\n\
 ```diehao-desktop\n\
-{{\"tool\":\"工具名\",\"target\":\"可选目标设备名或ID\",\"args\":{{参数}}}}\n\
+{{\"tool\":\"工具名\",\"target\":\"用户明确指定且本轮授权的设备 ID 或完整设备名\",\"args\":{{参数}}}}
 ```\n\
-可用工具（屏幕坐标统一使用 0..1000 归一化坐标）：\n\
-- desktop_ui_tree: {{\"max_nodes\":60}} — 读取前台窗口控件树与精确坐标（定位按钮前优先用它）\n\
-- desktop_screenshot: {{\"display_index\":0}} — 截取当前屏幕画面\n\
-- desktop_mouse: {{\"action\":\"move|click|double_click|right_click|drag|scroll\",\"x\":500,\"y\":500,\"to_x\":0,\"to_y\":0,\"delta\":3}}\n\
-- desktop_keyboard: {{\"action\":\"type|hotkey\",\"text\":\"...\",\"keys\":[\"cmd\",\"c\"]}}\n\
-- desktop_clipboard: {{\"action\":\"read|write|write_image\",\"text\":\"...\",\"path\":\"/abs/image.png\"}}\n\
-- desktop_open: {{\"target\":\"应用名、文件路径或 https:// 链接\"}}\n\
-- desktop_file: {{\"action\":\"list|read|write\",\"path\":\"~/Desktop\",\"content\":\"...\"}}\n\
-- desktop_send_file: {{\"path\":\"/abs/file.zip\",\"name\":\"可选显示名\"}} — 将目标电脑上的本地文件/图片直接回传到当前聊天（远程时自动加密同步至手机）\n\
-- desktop_shell: {{\"command\":\"...\",\"workdir\":\"...\",\"timeout_secs\":30}}\n\
-- desktop_browser: {{\"action\":\"fetch|search\",\"url\":\"https://...\",\"query\":\"...\",\"render_js\":false}} — 后台检索网页或抓取页面正文，不抢占用户前台浏览器焦点（查网页优先使用此工具）"
+纯文本通道本轮仅开放以下只读工具：\n\
+- desktop_ui_tree — 读取前台窗口控件树与精确坐标，参数 max_nodes 可选。\n\
+- desktop_screenshot — 截取当前屏幕画面，参数 display_index 可选。\n\
+- desktop_file — 仅 action=\"list\" 或 action=\"read\"；不得写入，敏感路径不可用。\n\
+- desktop_browser — 仅 action=\"fetch\" 或 action=\"search\"，用于后台抓取公开网页或检索。\n\
+除上述只读能力外，本通道不提供鼠标、键盘、打开应用、剪贴板、写文件、终端命令或文件回传能力。"
   )
 }
 
@@ -283,8 +327,18 @@ pub fn build_webview_desktop_bridge_js(
     var hosts = {hosts_json};
     var protocolHint = {protocol_json};
     var isDesktop = {desktop_flag};
+    function desktopHostSig(list) {{
+      return JSON.stringify((list || []).map(function(h) {{
+        return [
+          String(h && h.id || ''),
+          String(h && h.name || ''),
+          String(h && h.platform || '')
+        ];
+      }}));
+    }}
     window.__diehaoDesktopHosts = hosts;
     window.__diehaoDesktopProtocolHint = protocolHint;
+    window.__diehaoDesktopProtocolHintHostSig = desktopHostSig(hosts);
     if (window.__diehaoUpdateHosts) {{
       window.__diehaoUpdateHosts(hosts, protocolHint);
       return;
@@ -820,7 +874,14 @@ pub fn build_webview_desktop_bridge_js(
 
     window.__diehaoUpdateHosts = function(newHosts, newHint) {{
       window.__diehaoDesktopHosts = newHosts || [];
-      if (typeof newHint === 'string') window.__diehaoDesktopProtocolHint = newHint;
+      var nextSig = desktopHostSig(window.__diehaoDesktopHosts);
+      if (typeof newHint === 'string') {{
+        window.__diehaoDesktopProtocolHint = newHint;
+        window.__diehaoDesktopProtocolHintHostSig = nextSig;
+      }} else if (window.__diehaoDesktopProtocolHintHostSig !== nextSig) {{
+        window.__diehaoDesktopProtocolHint = '';
+        window.__diehaoDesktopProtocolHintHostSig = nextSig;
+      }}
       ensureBadge();
       scanAll(true);
     }};
@@ -963,11 +1024,29 @@ fn push_parsed_desktop_value(val: Value, out: &mut Vec<ParsedDesktopAction>) {
   }
 }
 
+fn is_plain_text_desktop_action_allowed(tool: &str, args: &Value) -> bool {
+  matches!(
+    tool,
+    "desktop_ui_tree" | "desktop_screenshot" | "desktop_browser" | "desktop_file"
+  ) && classify_tool_risk(tool, args) == DesktopToolRisk::ReadOnly
+}
+
+fn parse_plain_text_desktop_json(raw_json: &str) -> Vec<ParsedDesktopAction> {
+  let parsed = parse_desktop_json(raw_json);
+  if parsed
+    .iter()
+    .any(|action| !is_plain_text_desktop_action_allowed(&action.tool, &action.args))
+  {
+    return Vec::new();
+  }
+  parsed
+}
+
 pub fn parse_desktop_action_json(provider: &ProviderId, raw_json: &str) -> Vec<ParsedDesktopAction> {
   if !provider.allows_desktop_control() {
     return Vec::new();
   }
-  parse_desktop_json(raw_json)
+  parse_plain_text_desktop_json(raw_json)
 }
 
 fn parse_desktop_json(raw_json: &str) -> Vec<ParsedDesktopAction> {
@@ -1022,7 +1101,7 @@ fn desktop_blocks(provider: &ProviderId, reply: &str, turn: Option<&str>) -> Vec
       if matched {body.push_str(content);body.push('\n');}
     }
     if !matched || !closed {continue;}
-    let batch=parse_desktop_json(body.trim());
+    let batch=parse_plain_text_desktop_json(body.trim());
     if batch.is_empty() || batch.iter().any(|a| !is_known_desktop_tool(&a.tool)) {return Vec::new();}
     out.extend(batch);
     if out.len()>=6 {out.truncate(6); break;}
@@ -3188,6 +3267,68 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
     }
   }
 
+  fn gate_desktop_frame_action(args: &Value) -> Result<(), String> {
+    let Some(frame_version) = args.get("frameVersion").and_then(|v| v.as_u64()) else {
+      return Ok(());
+    };
+    let current = args.get("currentFrameVersion").and_then(|v| v.as_u64()).unwrap_or(0);
+    let page_kind = args.get("pageKind").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let connected = args.get("connected").and_then(|v| v.as_bool()).unwrap_or(true);
+    if !connected {
+      return Err("断线不重放".into());
+    }
+    if page_kind != "public" {
+      return Err("隐私或未知页面停传".into());
+    }
+    if frame_version != current {
+      return Err("旧帧点击被拒".into());
+    }
+    Ok(())
+  }
+
+  fn classify_chromium_dialog(title: &str) -> &'static str {
+    let text = title.to_lowercase();
+    if text.contains("xdg-open") || text.contains("外部") || text.contains("external") {
+      "chromium_external"
+    } else if text.contains("升级") || text.contains("upgrade") {
+      "in_site_upgrade"
+    } else if text.contains("授权") || text.contains("authorize") {
+      "authorization"
+    } else if text.contains("整改") || text.contains("rectify") {
+      "business_rectify"
+    } else {
+      "unknown"
+    }
+  }
+
+  fn gate_chromium_dialog_action(args: &Value) -> Result<(), String> {
+    let Some(title) = args.get("dialogTitle").and_then(|v| v.as_str()) else {
+      return Ok(());
+    };
+    if args.get("latestFrame").and_then(|v| v.as_bool()) != Some(true) {
+      return Err("无最新画面，停止".into());
+    }
+    if args.get("humanTakeover").and_then(|v| v.as_bool()) == Some(true) {
+      return Err("已被人接管，停止".into());
+    }
+    let kind = classify_chromium_dialog(title);
+    if kind != "chromium_external" {
+      return Err("未知或非取消类别，停止".into());
+    }
+    if args.get("sensitive").and_then(|v| v.as_bool()) == Some(true)
+      || args.get("identityCheck").and_then(|v| v.as_bool()) == Some(true)
+      || args.get("privilegeExpand").and_then(|v| v.as_bool()) == Some(true)
+    {
+      return Err("敏感、身份验证或扩权必须停".into());
+    }
+    let buttons = args.get("dialogButtons").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let has_cancel = buttons.iter().any(|b| b.as_str() == Some("取消") || b.as_str() == Some("Cancel"));
+    if !has_cancel {
+      return Err("取消按钮不确定，停止".into());
+    }
+    Ok(())
+  }
+
   pub async fn execute_desktop_tool(
     name: &str,
     args: &Value,
@@ -3195,6 +3336,10 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
   ) -> Result<DesktopToolOutput, String> {
     if is_emergency_stopped() {
       return Err("已触发急停，中止执行".to_string());
+    }
+    if name == "desktop_mouse" {
+      gate_desktop_frame_action(args)?;
+      gate_chromium_dialog_action(args)?;
     }
     if name == "desktop_browser" {
       return execute_browser_tool(args).await;
@@ -3365,21 +3510,28 @@ mod tests {
   #[test]
   fn dot_desktop_requests_are_inert_in_chat_and_webview() {
     let dot = ProviderId::dot();
+    let read_only = r#"{"tool":"desktop_ui_tree","args":{}}"#;
+    assert!(parse_desktop_action_json(&dot, read_only).is_empty());
+    assert_eq!(parse_desktop_action_json(&ProviderId::muse(), read_only).len(), 1);
+
     for raw in [
-      r#"{"tool":"desktop_ui_tree","args":{}}"#,
-      r#"[{"name":"desktop_open","target":"test","arguments":{"target":"Calculator"}}]"#,
+      r#"{"tool":"desktop_open","args":{"target":"Calculator"}}"#,
+      r#"{"tool":"desktop_shell","args":{"command":"ls"}}"#,
+      r#"{"tool":"desktop_file","args":{"action":"write","path":"/tmp/a","content":"x"}}"#,
     ] {
       assert!(parse_desktop_action_json(&dot, raw).is_empty());
-      assert_eq!(parse_desktop_action_json(&ProviderId::muse(), raw).len(), 1);
-      for fence in ["diehao-desktop", "DIEHAO_DESKTOP", "json", ""] {
-        let text = format!("附图已生成\n```{fence}\n{raw}\n```");
-        assert!(parse_desktop_action_blocks(&dot, &text).is_empty());
-        for other in [ProviderId::muse(), ProviderId::cue(), ProviderId::hark(), ProviderId::xiaodou()] {
-          assert_eq!(parse_desktop_action_blocks(&other, &text).len(), usize::from(fence.to_lowercase().starts_with("diehao")));
-        }
+      assert!(parse_desktop_action_json(&ProviderId::muse(), raw).is_empty());
+    }
+
+    for fence in ["diehao-desktop", "DIEHAO_DESKTOP", "json", ""] {
+      let text = format!("附图已生成\n```{fence}\n{read_only}\n```");
+      assert!(parse_desktop_action_blocks(&dot, &text).is_empty());
+      for other in [ProviderId::muse(), ProviderId::cue(), ProviderId::hark(), ProviderId::xiaodou()] {
+        assert_eq!(parse_desktop_action_blocks(&other, &text).len(), usize::from(fence.to_lowercase().starts_with("diehao")));
       }
     }
   }
+
 
   #[test]
   fn desktop_actions_require_the_current_turn_and_a_complete_control_fence() {
@@ -3405,8 +3557,8 @@ mod tests {
 也支持数组：
 ```DIEHAO-DESKTOP
 [
-  {"name":"desktop_open","arguments":{"target":"Calculator"}},
-  {"tool":"desktop_shell","args":{"command":"ls ~/Desktop"}}
+  {"name":"desktop_browser","arguments":{"action":"search","query":"Rust"}},
+  {"tool":"desktop_file","args":{"action":"read","path":"/tmp/prism-a07-note.txt"}}
 ]
 ```"#;
     let parsed = parse_desktop_action_blocks(&ProviderId::muse(), text);
@@ -3414,20 +3566,75 @@ mod tests {
     assert_eq!(parsed[0].tool, "desktop_ui_tree");
     assert_eq!(parsed[0].target.as_deref(), Some("Diehao macOS"));
     assert_eq!(parsed[0].args["max_nodes"], 40);
-    assert_eq!(parsed[1].tool, "desktop_open");
+    assert_eq!(parsed[1].tool, "desktop_browser");
     assert_eq!(parsed[1].target, None);
-    assert_eq!(parsed[1].args["target"], "Calculator");
-    assert_eq!(parsed[2].tool, "desktop_shell");
-    assert_eq!(parsed[2].args["command"], "ls ~/Desktop");
+    assert_eq!(parsed[1].args["action"], "search");
+    assert_eq!(parsed[2].tool, "desktop_file");
+    assert_eq!(parsed[2].args["action"], "read");
 
     let flat_text = r#"```diehao-desktop
-{"tool": "desktop_shell", "command": "ls -1 ~/Desktop", "timeout": 15}
+{"tool": "desktop_file", "action": "read", "path": "/tmp/prism-a07-note.txt"}
 ```"#;
     let flat_parsed = parse_desktop_action_blocks(&ProviderId::muse(), flat_text);
     assert_eq!(flat_parsed.len(), 1);
-    assert_eq!(flat_parsed[0].tool, "desktop_shell");
-    assert_eq!(flat_parsed[0].args["command"], "ls -1 ~/Desktop");
-    assert_eq!(flat_parsed[0].args["timeout"], 15);
+    assert_eq!(flat_parsed[0].tool, "desktop_file");
+    assert_eq!(flat_parsed[0].args["action"], "read");
+    assert_eq!(flat_parsed[0].args["path"], "/tmp/prism-a07-note.txt");
+  }
+
+  #[test]
+  fn plain_text_prompt_avoids_forced_blocks_default_local_and_outbound_tutorial() {
+    let hosts = vec![("vm-02".into(), "云 02".into(), "Windows".into())];
+    let prompt = build_desktop_control_prompt_with_hosts(Some("macOS"), &hosts);
+    assert!(prompt.contains("纯文本对话"));
+    assert!(prompt.contains("没有结构化工具调用能力"));
+    assert!(prompt.contains("无法安全执行"));
+    assert!(prompt.contains("仅开放以下只读工具"));
+    assert!(!prompt.contains("严禁只口头回复"));
+    assert!(!prompt.contains("必须在本次回复中直接输出"));
+    assert!(!prompt.contains("默认不传 target"));
+    assert!(!prompt.contains("可省略"));
+    assert!(!prompt.contains("微信/聊天软件"));
+    assert!(!prompt.contains("write_image"));
+    assert!(!prompt.contains("desktop_mouse"));
+    assert!(!prompt.contains("desktop_keyboard"));
+    assert!(!prompt.contains("desktop_shell"));
+    assert!(!prompt.contains("desktop_send_file"));
+  }
+
+  #[test]
+  fn plain_text_desktop_actions_are_degraded_to_necessary_read_only_tools() {
+    let p = ProviderId::muse();
+    for raw in [
+      r#"{"tool":"desktop_ui_tree","args":{"max_nodes":20}}"#,
+      r#"{"tool":"desktop_screenshot","args":{"display_index":0}}"#,
+      r#"{"tool":"desktop_browser","args":{"action":"fetch","url":"https://example.com"}}"#,
+      r#"{"tool":"desktop_file","args":{"action":"read","path":"/tmp/prism-a07-note.txt"}}"#,
+    ] {
+      assert_eq!(parse_desktop_action_json(&p, raw).len(), 1);
+    }
+
+    for raw in [
+      r#"{"tool":"desktop_mouse","args":{"action":"click","x":1,"y":1}}"#,
+      r#"{"tool":"desktop_keyboard","args":{"action":"type","text":"x"}}"#,
+      r#"{"tool":"desktop_clipboard","args":{"action":"read"}}"#,
+      r#"{"tool":"desktop_open","args":{"target":"Calculator"}}"#,
+      r#"{"tool":"desktop_file","args":{"action":"write","path":"/tmp/a","content":"x"}}"#,
+      r#"{"tool":"desktop_file","args":{"action":"read","path":"~/.ssh/id_rsa"}}"#,
+      r#"{"tool":"desktop_shell","args":{"command":"ls"}}"#,
+      r#"{"tool":"desktop_send_file","args":{"path":"/tmp/a"}}"#,
+    ] {
+      assert!(parse_desktop_action_json(&p, raw).is_empty());
+    }
+
+    let mixed = r#"```diehao-desktop current
+[
+  {"tool":"desktop_ui_tree","args":{}},
+  {"tool":"desktop_shell","args":{"command":"ls"}}
+]
+```"#;
+    assert!(parse_turn_desktop_actions(&p, mixed, "current").is_empty());
+    assert_eq!(classify_tool_risk("desktop_shell", &json!({"command":"ls"})), DesktopToolRisk::HighRisk);
   }
 
   #[test]
@@ -3454,6 +3661,17 @@ mod tests {
   }
 
   #[test]
+  fn webview_bridge_invalidates_stale_protocol_hint_on_host_only_updates() {
+    let js = build_webview_desktop_bridge_js(&ProviderId::muse(), Some("macOS"), &[], true);
+    assert!(js.contains("function desktopHostSig(list)"));
+    assert!(js.contains("window.__diehaoDesktopProtocolHintHostSig = desktopHostSig(hosts);"));
+    assert!(js.contains("var nextSig = desktopHostSig(window.__diehaoDesktopHosts);"));
+    assert!(js.contains("else if (window.__diehaoDesktopProtocolHintHostSig !== nextSig)"));
+    assert!(js.contains("window.__diehaoDesktopProtocolHint = '';"));
+    assert!(js.contains("window.__diehaoDesktopProtocolHintHostSig = nextSig;"));
+  }
+
+  #[test]
   fn webview_desktop_bridge_contains_rerender_and_history_dedup_guards() {
     let js = build_webview_desktop_bridge_js(&ProviderId::muse(), Some("macOS"), &[], true);
     assert!(js.contains("hasBridgeResultAfter"));
@@ -3468,4 +3686,40 @@ mod tests {
     assert!(js.contains("scanAll(true);"));
     assert!(!js.contains("scanAll(false)"));
   }
+  #[test]
+  fn remote_host_discovery_is_not_turn_authorization_in_prompt() {
+    let hosts = vec![
+      ("mac-1".to_string(), "Mac 主机".to_string(), "macos".to_string()),
+      ("win-1".to_string(), "设计 Windows".to_string(), "windows".to_string()),
+    ];
+    let prompt = build_desktop_control_prompt_with_hosts(Some("Windows"), &hosts);
+    assert!(prompt.contains("设备可见不等于本轮授权"));
+    assert!(prompt.contains("在线发现"));
+    assert!(prompt.contains("在线设备不能自动递补"));
+    assert!(prompt.contains("设备 ID 或完整设备名"));
+    assert!(!prompt.contains("当前可操控的在线电脑设备"));
+    assert!(!prompt.contains("仅有一台可用电脑时可省略"));
+  }
+
+  #[test]
+  fn target_scoped_session_grants_do_not_cross_devices_or_tasks() {
+    let task_one = "group:target-scope-test#task-1";
+    let task_two = "group:target-scope-test#task-2";
+    reset_chat_desktop_session(task_one);
+    reset_chat_desktop_session(task_two);
+    set_chat_desktop_session_target_allow(task_one, "remote:mac-1", DesktopToolRisk::HighRisk);
+    assert!(is_chat_desktop_session_target_allowed(task_one, "remote:mac-1", DesktopToolRisk::HighRisk));
+    assert!(!is_chat_desktop_session_target_allowed(task_one, "remote:win-1", DesktopToolRisk::HighRisk));
+    assert!(!is_chat_desktop_session_target_allowed(task_two, "remote:mac-1", DesktopToolRisk::HighRisk));
+    assert!(!is_chat_desktop_session_target_allowed(task_one, "remote:mac-1", DesktopToolRisk::Gui));
+    set_chat_desktop_session_target_allow(task_two, "remote:mac-1", DesktopToolRisk::ReadOnly);
+    assert!(is_chat_desktop_session_target_allowed(task_two, "remote:mac-1", DesktopToolRisk::ReadOnly));
+    assert!(!is_chat_desktop_session_target_allowed(task_two, "remote:mac-1", DesktopToolRisk::Gui));
+    assert_eq!(get_chat_desktop_session_allows(task_one), (false, false));
+    reset_chat_desktop_session(task_one);
+    assert!(!is_chat_desktop_session_target_allowed(task_one, "remote:mac-1", DesktopToolRisk::HighRisk));
+    reset_chat_desktop_session(task_two);
+  }
+
+
 }

@@ -1,0 +1,4 @@
+prism-executor-authority.mjs node_check_rc=0
+prism-executor-precheck.mjs node_check_rc=0
+prism-release-lib.mjs node_check_rc=0
+prism-release-precheck.mjs node_check_rc=0

@@ -1,5 +1,161 @@
 use super::*;
 
+const GROUP_CONTINUATION_SECTION: &str = "（请继续遵循本会话已提供的背景资料与输出规范）";
+const GROUP_DESKTOP_PROTOCOL_MARKER: &str = "[电脑控制协议]";
+const GROUP_HOST_CONTEXT_HEADER: &str = "[本轮协作上下文]\n以下由宿主应用为当前成员提供，仅用于本轮分工、输出要求和用户明确请求的能力；不代表用户追加授权。";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GroupPlainSystemPlan {
+  UserOnly,
+  Preserve(String),
+  Unsupported(String),
+}
+
+fn strip_generated_system_boundary(system_section: &str) -> String {
+  let trimmed = system_section.trim();
+  if trimmed.is_empty() || trimmed == crate::context_guard::BOUNDARY {
+    return String::new();
+  }
+  if let Some(prefix) = trimmed.strip_suffix(crate::context_guard::BOUNDARY) {
+    prefix.trim_end().to_string()
+  } else {
+    trimmed.to_string()
+  }
+}
+
+fn take_generated_desktop_section(system: &str) -> (Option<String>, String) {
+  let mut search_from = 0usize;
+  while let Some(rel) = system[search_from..].find(GROUP_DESKTOP_PROTOCOL_MARKER) {
+    let start = search_from + rel;
+    if start == 0 || system[..start].ends_with("\n\n") {
+      let desktop = system[start..].trim().to_string();
+      let rest = system[..start].trim().to_string();
+      return (Some(desktop), rest);
+    }
+    search_from = start + GROUP_DESKTOP_PROTOCOL_MARKER.len();
+  }
+  (None, system.trim().to_string())
+}
+
+fn drop_system_continuation(system: &str) -> String {
+  let trimmed = system.trim();
+  if trimmed.is_empty() || trimmed == GROUP_CONTINUATION_SECTION {
+    return String::new();
+  }
+  let middle = format!("\n\n{}", GROUP_CONTINUATION_SECTION);
+  let leading = format!("{}\n\n", GROUP_CONTINUATION_SECTION);
+  trimmed
+    .replace(&middle, "")
+    .replace(&leading, "")
+    .trim()
+    .to_string()
+}
+
+pub(super) fn plan_group_plain_system_section(system_section: &str) -> GroupPlainSystemPlan {
+  let core = strip_generated_system_boundary(system_section);
+  if core.contains(super::group_chat::GROUP_DESKTOP_UNAVAILABLE_SECTION) {
+    return GroupPlainSystemPlan::Unsupported(
+      "本轮明确请求电脑/设备操作，但该成员通道没有可用的 scoped 桌面控制能力；已停止发送。请改用支持电脑控制的成员，或先确认目标设备与本轮授权。".to_string(),
+    );
+  }
+  let (desktop_section, rest) = take_generated_desktop_section(&core);
+  let rest = drop_system_continuation(&rest);
+  let mut sections: Vec<String> = Vec::new();
+  if !rest.trim().is_empty() {
+    sections.push(rest.trim().to_string());
+  }
+  if let Some(section) = desktop_section {
+    sections.push(section);
+  }
+  if sections.is_empty() {
+    GroupPlainSystemPlan::UserOnly
+  } else {
+    GroupPlainSystemPlan::Preserve(format!(
+      "{}\n\n{}",
+      GROUP_HOST_CONTEXT_HEADER,
+      sections.join("\n\n")
+    ))
+  }
+}
+
+pub(super) fn compose_group_plain_wire_prompt(
+  system_plan: &GroupPlainSystemPlan,
+  user_section: &str,
+  extra_sections: &[String],
+) -> Result<String, String> {
+  let user_wire = compose_group_user_wire_prompt(user_section, extra_sections);
+  match system_plan {
+    GroupPlainSystemPlan::UserOnly => Ok(user_wire),
+    GroupPlainSystemPlan::Preserve(preamble) => {
+      if user_wire.trim().is_empty() {
+        Ok(preamble.clone())
+      } else {
+        Ok(format!("{preamble}\n\n{user_wire}"))
+      }
+    }
+    GroupPlainSystemPlan::Unsupported(error) => Err(error.clone()),
+  }
+}
+
+pub(super) fn compose_group_user_wire_prompt(user_section: &str, extra_sections: &[String]) -> String {
+  let mut parts: Vec<String> = Vec::new();
+  if !user_section.trim().is_empty() {
+    parts.push(user_section.to_string());
+  }
+  for section in extra_sections {
+    let trimmed = section.trim();
+    if trimmed.is_empty() {
+      continue;
+    }
+    let without_generated_boundary = trimmed
+      .strip_prefix(crate::context_guard::BOUNDARY)
+      .map(|rest| rest.trim_start())
+      .unwrap_or(trimmed);
+    if !without_generated_boundary.is_empty() {
+      parts.push(without_generated_boundary.to_string());
+    }
+  }
+  parts.join("\n\n")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ExternalTurnCompletion {
+  Complete(String),
+  Failed {
+    error: String,
+    delivered_text: Option<String>,
+  },
+}
+
+#[cfg(desktop)]
+pub(super) fn classify_local_cli_turn(
+  outcome: group_transport::LocalCliTurnOutcome,
+) -> ExternalTurnCompletion {
+  if let Some(error) = outcome.terminal_error() {
+    let delivered_text = if outcome.text.trim().is_empty() {
+      None
+    } else {
+      Some(outcome.text)
+    };
+    return ExternalTurnCompletion::Failed {
+      error,
+      delivered_text,
+    };
+  }
+  if outcome.text.trim().is_empty() {
+    let detail: String = outcome.stderr.trim().chars().take(240).collect();
+    return ExternalTurnCompletion::Failed {
+      error: if detail.is_empty() {
+        "本地 CLI 未输出有效内容".to_string()
+      } else {
+        detail
+      },
+      delivered_text: None,
+    };
+  }
+  ExternalTurnCompletion::Complete(outcome.text)
+}
+
 impl SessionManager {
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn try_protocol_member_turn(
@@ -15,6 +171,7 @@ impl SessionManager {
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
     side_title: Option<&str>,
+    receipt_binding: Option<&crate::storage::ChatReceiptBinding>,
   ) -> Option<Option<String>> {
     let base_key = base_account_key(member_key);
     enum SetupAbort {
@@ -136,7 +293,7 @@ impl SessionManager {
       None => stage_instruction.map(ToString::to_string),
     };
 
-    let Some((_, _, base_prompt, fingerprint, context_ids)) = self
+    let Some((system_section, user_section, _, fingerprint, context_ids)) = self
       .build_turn_prompt_for_member(
         group_id,
         member_key,
@@ -175,12 +332,9 @@ impl SessionManager {
     } else {
       None
     };
-    let mut prompt_parts: Vec<String> = Vec::new();
-    if !base_prompt.trim().is_empty() {
-      prompt_parts.push(base_prompt.trim().to_string());
-    }
+    let mut extra_sections: Vec<String> = Vec::new();
     if let Some(ref doc_block) = doc_block_opt {
-      prompt_parts.push(doc_block.clone());
+      extra_sections.push(doc_block.clone());
     }
     if !user_uploads.is_empty()
       && !member_key.provider_id.is_hark()
@@ -198,10 +352,31 @@ impl SessionManager {
         .map(|u| format!("[用户附件: {} ({}, {} bytes)]", u.name, u.mime_type, u.size))
         .collect();
       if !notes.is_empty() {
-        prompt_parts.push(notes.join("\n"));
+        extra_sections.push(notes.join("\n"));
       }
     }
-    let prompt = prompt_parts.join("\n\n");
+    let plain_system_plan = plan_group_plain_system_section(&system_section);
+    let prompt = match compose_group_plain_wire_prompt(
+      &plain_system_plan,
+      &user_section,
+      &extra_sections,
+    ) {
+      Ok(prompt) => prompt,
+      Err(error) => {
+        self
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Error,
+            None,
+            Some(Some(error)),
+            true,
+          )
+          .await;
+        return Some(None);
+      }
+    };
     if prompt.trim().is_empty() && user_uploads.is_empty() {
       #[cfg(not(desktop))]
       {
@@ -357,9 +532,20 @@ impl SessionManager {
     let mut dot_followup_meta: Option<crate::protocol_dot::DotFollowupMeta> = None;
     let mut dot_complete = true;
     let checkpoint = |unconfirmed: bool| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
-      Box::pin(self.store_group_submission(
-        group_id, msg_id, None, unconfirmed, unconfirmed.then_some(prompt.as_str()),
-      ))
+      if let Some(binding) = receipt_binding {
+        Box::pin(self.store_group_submission_for_receipt(
+          group_id,
+          msg_id,
+          None,
+          unconfirmed,
+          unconfirmed.then_some(prompt.as_str()),
+          binding,
+        ))
+      } else {
+        Box::pin(self.store_group_submission(
+          group_id, msg_id, None, unconfirmed, unconfirmed.then_some(prompt.as_str()),
+        ))
+      }
     };
     let initial_outcome = if member_key.provider_id.is_hark() {
       crate::protocol_hark::send_and_poll_reply(
@@ -434,7 +620,11 @@ impl SessionManager {
         prompt.clone()
       };
       let checkpoint = |receipt| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
-        Box::pin(self.store_group_submission(group_id, msg_id, receipt, true, None))
+        if let Some(binding) = receipt_binding {
+          Box::pin(self.store_group_submission_for_receipt(group_id, msg_id, receipt, true, None, binding))
+        } else {
+          Box::pin(self.store_group_submission(group_id, msg_id, receipt, true, None))
+        }
       };
       let result = crate::protocol_dot::send_and_stream_reply_with_meta(
         &dot_profile_dir,
@@ -531,13 +721,13 @@ impl SessionManager {
             || (await_dispatch
               && (!dot_complete || !crate::group_orchestrator::has_complete_dispatch(&reply.text))))
         {
-          self.update_group_message_state(
+          self.update_group_message_state_maybe_receipt(
             app, group_id, msg_id, GroupReplyStatus::Error, Some(reply.text),
             Some(Some(if await_dispatch {
               "派单超时，重试时会先同步原请求"
             } else {
               "原请求尚未返回回复，重试时会先同步原请求"
-            }.to_string())), true,
+            }.to_string())), true, receipt_binding,
           ).await;
           return Some(None);
         }
@@ -577,7 +767,7 @@ impl SessionManager {
             .await;
         }
         let updated_done = self
-          .update_group_message_state(
+          .update_group_message_state_maybe_receipt(
             app,
             group_id,
             msg_id,
@@ -585,6 +775,7 @@ impl SessionManager {
             Some(clean_text.clone()),
             Some(None),
             true,
+            receipt_binding,
           )
           .await;
         if !updated_done {
@@ -644,7 +835,15 @@ impl SessionManager {
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => {
         if member_key.provider_id.is_dot() {
-          let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
+          let _ = if let Some(binding) = receipt_binding {
+            self
+              .store_group_submission_for_receipt(group_id, msg_id, None, false, None, binding)
+              .await
+          } else {
+            self
+              .store_group_submission(group_id, msg_id, None, false, None)
+              .await
+          };
         }
         self.invalidate_windows_protocol_cookie_cache(&base_key);
         eprintln!(
@@ -652,7 +851,7 @@ impl SessionManager {
           member_key.provider_id, member_key.uuid, reason
         );
         self
-          .update_group_message_state(
+          .update_group_message_state_maybe_receipt(
             app,
             group_id,
             msg_id,
@@ -660,6 +859,7 @@ impl SessionManager {
             None,
             Some(Some(reason)),
             true,
+            receipt_binding,
           )
           .await;
         Some(None)
@@ -680,7 +880,7 @@ impl SessionManager {
           Some(partial_text)
         };
         self
-          .update_group_message_approval_state(
+          .update_group_message_approval_state_maybe_receipt(
             app,
             group_id,
             msg_id,
@@ -689,6 +889,7 @@ impl SessionManager {
             Some(None),
             Some(Some(approval)),
             true,
+            receipt_binding,
           )
           .await;
         Some(None)
@@ -714,7 +915,15 @@ impl SessionManager {
             || reason.contains("未能定位")
             || reason.contains("流式订阅失败"));
         if definite_dot_unsubmitted {
-          let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
+          let _ = if let Some(binding) = receipt_binding {
+            self
+              .store_group_submission_for_receipt(group_id, msg_id, None, false, None, binding)
+              .await
+          } else {
+            self
+              .store_group_submission(group_id, msg_id, None, false, None)
+              .await
+          };
           submission_unconfirmed = false;
         }
         if submission_unconfirmed
@@ -726,7 +935,7 @@ impl SessionManager {
           || (member_key.provider_id.is_muse() && !reason.contains("CVM"))
         {
           self
-            .update_group_message_state(
+            .update_group_message_state_maybe_receipt(
               app,
               group_id,
               msg_id,
@@ -734,12 +943,13 @@ impl SessionManager {
               None,
               Some(Some(reason)),
               true,
+              receipt_binding,
             )
             .await;
           return Some(None);
         }
         self
-          .update_group_message_state(
+          .update_group_message_state_maybe_receipt(
             app,
             group_id,
             msg_id,
@@ -747,6 +957,7 @@ impl SessionManager {
             None,
             Some(None),
             false,
+            receipt_binding,
           )
           .await;
         None
@@ -973,7 +1184,7 @@ impl SessionManager {
     allow_read_followup: bool,
   ) -> Option<String> {
     let turn_start = std::time::Instant::now();
-    let (transport, member_lock) = {
+    let (transport, member_lock, receipt_binding) = {
       let mut locked = self.inner.lock().await;
       let message = locked.store.group_chats.iter_mut().find(|group| group.id == group_id)?
         .messages.iter_mut().find(|message| message.id == msg_id)?;
@@ -989,13 +1200,17 @@ impl SessionManager {
         task.attachment = attachment.cloned();
         message.task = Some(Box::new(task));
       }
+      let receipt_binding = message
+        .task
+        .as_ref()
+        .and_then(|task| task.receipt_binding.clone());
       let transport = Self::resolve_member_transport_locked(&locked, member_key).await;
       // Take a handle during lookup, then release the store before waiting on
       // the account. Concurrent groups still serialize on the real account.
       let member_lock = matches!(&transport, Ok(ResolvedMemberTransport::WebView { .. })).then(|| {
         Arc::clone(locked.group_member_locks.entry(base_account_key(member_key)).or_default())
       });
-      (transport, member_lock)
+      (transport, member_lock, receipt_binding)
     };
 
     let transport = match transport {
@@ -1069,6 +1284,7 @@ impl SessionManager {
               attachment,
               hop_depth,
               side_title.as_deref(),
+              receipt_binding.as_ref(),
             );
           proto_done = if let Some(timer) = timer {
             timer.measure(turn).await
@@ -1220,7 +1436,9 @@ impl SessionManager {
             if followup_res.is_some() {
               return followup_res;
             }
+            return None;
           }
+          return None;
         }
       }
       if !member_key.provider_id.is_external() {
@@ -1273,7 +1491,9 @@ impl SessionManager {
             if followup_res.is_some() {
               return followup_res;
             }
+            return None;
           }
+          return None;
         }
       }
     }
@@ -1328,7 +1548,7 @@ impl SessionManager {
       return None;
     }
 
-    let Some((system_section, user_section, full_prompt, _, _)) = self
+    let Some((system_section, user_section, _, _, _)) = self
       .build_turn_prompt_for_member(
         group_id,
         member_key,
@@ -1473,7 +1693,7 @@ impl SessionManager {
                 target_name: String::new(),
               },
             );
-            loop_res
+            loop_res.map(ExternalTurnCompletion::Complete)
           } else {
             group_transport::execute_openai_api_turn_with_attachments(
               agent,
@@ -1485,6 +1705,7 @@ impl SessionManager {
               },
             )
             .await
+            .map(ExternalTurnCompletion::Complete)
           }
         }
         #[cfg(not(desktop))]
@@ -1500,15 +1721,16 @@ impl SessionManager {
             },
           )
           .await
+          .map(ExternalTurnCompletion::Complete)
         }
       }
       ExternalAgentKind::LocalCli => {
         #[cfg(desktop)]
         {
-          let cli_prompt = if user_uploads_with_paths.is_empty() {
-            full_prompt
+          let extra_sections: Vec<String> = if user_uploads_with_paths.is_empty() {
+            Vec::new()
           } else {
-            let file_notes = user_uploads_with_paths
+            vec![user_uploads_with_paths
               .iter()
               .map(|(att, path)| {
                 format!(
@@ -1519,17 +1741,27 @@ impl SessionManager {
                 )
               })
               .collect::<Vec<_>>()
-              .join("\n");
-            format!("{full_prompt}\n\n{file_notes}")
+              .join("\n")]
           };
-          group_transport::execute_local_cli_turn(agent, &cli_prompt, |partial| {
-            let _ = prog_tx.send(partial);
-          })
-          .await
+          let plain_system_plan = plan_group_plain_system_section(&system_section);
+          match compose_group_plain_wire_prompt(
+            &plain_system_plan,
+            &user_section,
+            &extra_sections,
+          ) {
+            Ok(cli_prompt) => {
+              group_transport::execute_local_cli_turn_with_terminal(agent, &cli_prompt, |partial| {
+                let _ = prog_tx.send(partial);
+              })
+              .await
+              .map(classify_local_cli_turn)
+            }
+            Err(error) => Err(error),
+          }
         }
         #[cfg(not(desktop))]
         {
-          let _ = (&full_prompt, &user_uploads_with_paths);
+          let _ = &user_uploads_with_paths;
           Err("移动端暂不支持本地 CLI 成员".to_string())
         }
       }
@@ -1539,7 +1771,7 @@ impl SessionManager {
     let _ = fwd_handle.await;
 
     match result {
-      Ok(final_text) => {
+      Ok(ExternalTurnCompletion::Complete(final_text)) => {
         let dummy_pid = ProviderId::parse("api").unwrap_or_else(ProviderId::muse);
         let (clean_text, ext_media) = self
           .process_reply_text_and_media(final_text, Vec::new(), &dummy_pid, None, "")
@@ -1565,6 +1797,37 @@ impl SessionManager {
         } else {
           None
         }
+      }
+      Ok(ExternalTurnCompletion::Failed {
+        error,
+        delivered_text,
+      }) => {
+        let delivered_clean = if let Some(text) = delivered_text {
+          let dummy_pid = ProviderId::parse("api").unwrap_or_else(ProviderId::muse);
+          let (clean_text, ext_media) = self
+            .process_reply_text_and_media(text, Vec::new(), &dummy_pid, None, "")
+            .await;
+          if !ext_media.is_empty() {
+            self
+              .update_group_message_media(app, group_id, msg_id, ext_media)
+              .await;
+          }
+          Some(clean_text)
+        } else {
+          None
+        };
+        self
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Error,
+            delivered_clean,
+            Some(Some(error)),
+            true,
+          )
+          .await;
+        None
       }
       Err(err_msg) => {
         self
@@ -1872,7 +2135,7 @@ impl SessionManager {
     {
       Self::wake_and_settle_group_webview(&wv).await;
 
-      let Some((_, _, prompt_text, mut fingerprint, mut context_ids)) = self
+      let Some((system_section, user_section, _, mut fingerprint, mut context_ids)) = self
         .build_turn_prompt_for_member(
           group_id,
           member_key,
@@ -1904,12 +2167,33 @@ impl SessionManager {
         )
       };
 
-      let mut effective_prompt_text = prompt_text;
+      let plain_system_plan = plan_group_plain_system_section(&system_section);
+      let mut effective_prompt_text = match compose_group_plain_wire_prompt(
+        &plain_system_plan,
+        &user_section,
+        &[],
+      ) {
+        Ok(prompt) => prompt,
+        Err(error) => {
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              Some(String::new()),
+              Some(Some(error)),
+              true,
+            )
+            .await;
+          return None;
+        }
+      };
       if let Some(att) = attachment {
         let attached_ok = Self::try_attach_file_in_webview(&wv, &adapter, att).await;
         if !attached_ok {
           if let Some(fb_stage) = fallback_stage_instruction {
-            if let Some((_, _, fb_prompt, fb_fingerprint, fb_context_ids)) = self
+            if let Some((fb_system_section, fb_user_section, _, fb_fingerprint, fb_context_ids)) = self
               .build_turn_prompt_for_member(
                 group_id,
                 member_key,
@@ -1922,9 +2206,32 @@ impl SessionManager {
               )
               .await
             {
-              effective_prompt_text = fb_prompt;
-              fingerprint = fb_fingerprint;
-              context_ids = fb_context_ids;
+              let fb_plain_system_plan = plan_group_plain_system_section(&fb_system_section);
+              match compose_group_plain_wire_prompt(
+                &fb_plain_system_plan,
+                &fb_user_section,
+                &[],
+              ) {
+                Ok(prompt) => {
+                  effective_prompt_text = prompt;
+                  fingerprint = fb_fingerprint;
+                  context_ids = fb_context_ids;
+                }
+                Err(error) => {
+                  self
+                    .update_group_message_state(
+                      app,
+                      group_id,
+                      msg_id,
+                      GroupReplyStatus::Error,
+                      Some(String::new()),
+                      Some(Some(error)),
+                      true,
+                    )
+                    .await;
+                  return None;
+                }
+              }
             }
           }
         }
@@ -2579,13 +2886,59 @@ impl SessionManager {
     app: &AppHandle,
     group_id: String,
   ) -> Result<ManagerSnapshot, String> {
+    self.stop_group_relay_impl(app, group_id, None).await
+  }
+
+  pub async fn stop_group_relay_task(
+    &self,
+    app: &AppHandle,
+    group_id: String,
+    root_user_msg_id: String,
+  ) -> Result<ManagerSnapshot, String> {
+    self
+      .stop_group_relay_impl(app, group_id, Some(root_user_msg_id))
+      .await
+  }
+
+  async fn stop_group_relay_impl(
+    &self,
+    app: &AppHandle,
+    group_id: String,
+    root_user_msg_id: Option<String>,
+  ) -> Result<ManagerSnapshot, String> {
     self.require_team_project_access("停止群接力", &group_id, true).await?;
-    self.bump_group_stop_version(&group_id);
-    let (snap, stopped_msg_ids, desktop_approval_ids) = {
+    let scoped_root = root_user_msg_id
+      .map(|value| value.trim().to_string())
+      .filter(|value| !value.is_empty());
+    if let Some(root) = scoped_root.as_deref() {
+      let root_exists = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .group_chats
+          .iter()
+          .find(|group| group.id == group_id)
+          .is_some_and(|group| {
+            group
+              .messages
+              .iter()
+              .any(|message| message.id == root && message.role == "user")
+          })
+      };
+      if !root_exists {
+        return Err("未找到要停止的原任务，已放弃操作，避免误停其他任务".to_string());
+      }
+      self.bump_group_task_stop_version(&group_id, root);
+    } else {
+      self.bump_group_stop_version(&group_id);
+    }
+    let (snap, stopped_msg_ids, desktop_approval_ids, watcher_msg_ids, task_scoped) = {
       let mut locked = self.inner.lock().await;
-      crate::protocol_muse::discard_group_standby(&group_id);
-      if locked.active_group_id.as_ref() == Some(&group_id) {
-        locked.group_route_warm_ms.clear();
+      if scoped_root.is_none() {
+        crate::protocol_muse::discard_group_standby(&group_id);
+        if locked.active_group_id.as_ref() == Some(&group_id) {
+          locked.group_route_warm_ms.clear();
+        }
       }
       let g_idx = locked
         .store
@@ -2593,13 +2946,40 @@ impl SessionManager {
         .iter()
         .position(|g| g.id == group_id)
         .ok_or_else(|| "未找到对应的群聊".to_string())?;
+      let scoped_msg_ids = scoped_root.as_deref().map(|root| {
+        let group = &locked.store.group_chats[g_idx];
+        Self::group_task_stop_message_ids(group, root)
+          .into_iter()
+          .collect::<HashSet<_>>()
+      });
+      let watcher_msg_ids = scoped_root
+        .as_deref()
+        .map(|root| {
+          let group = &locked.store.group_chats[g_idx];
+          group
+            .messages
+            .iter()
+            .filter(|message| {
+              message.role == "assistant"
+                && Self::group_message_task_root(group, message)
+                  .is_some_and(|task_root| task_root == root)
+            })
+            .map(|message| message.id.clone())
+            .collect::<HashSet<_>>()
+        })
+        .unwrap_or_default();
       let prev_messages = locked.store.group_chats[g_idx].messages.clone();
       let prev_cards = locked.store.group_chats[g_idx].task_cards.clone();
       let ts = now_ms();
+      let stop_text = "已手动停止接力";
       let mut stopped_msg_ids: Vec<String> = Vec::new();
       let mut desktop_approval_ids: Vec<String> = Vec::new();
       for msg in &mut locked.store.group_chats[g_idx].messages {
-        if msg.role == "assistant"
+        let in_scope = scoped_msg_ids
+          .as_ref()
+          .is_none_or(|ids| ids.contains(&msg.id));
+        if in_scope
+          && msg.role == "assistant"
           && matches!(
             msg.status,
             GroupReplyStatus::Queued
@@ -2615,14 +2995,17 @@ impl SessionManager {
             }
           }
           msg.status = GroupReplyStatus::Error;
-          msg.error = Some("已手动停止接力".to_string());
+          msg.error = Some(stop_text.to_string());
           msg.pending_approval = None;
         }
       }
       for card in &mut locked.store.group_chats[g_idx].task_cards {
-        if card.status == GroupTaskCardStatus::InProgress {
+        let in_scope = scoped_root
+          .as_deref()
+          .is_none_or(|root| card.root_user_msg_id.as_deref() == Some(root));
+        if in_scope && card.status == GroupTaskCardStatus::InProgress {
           card.status = GroupTaskCardStatus::Blocked;
-          card.last_error = Some("已手动停止接力".to_string());
+          card.last_error = Some(stop_text.to_string());
           card.updated_at_ms = ts;
         }
       }
@@ -2632,7 +3015,13 @@ impl SessionManager {
         return Err(err);
       }
       self.mark_store_dirty();
-      (Self::snapshot_from_locked(&locked), stopped_msg_ids, desktop_approval_ids)
+      (
+        Self::snapshot_from_locked(&locked),
+        stopped_msg_ids,
+        desktop_approval_ids,
+        watcher_msg_ids,
+        scoped_root.is_some(),
+      )
     };
     if let Ok(mut map) = self.group_webview_interactions.lock() {
       for mid in &stopped_msg_ids {
@@ -2652,8 +3041,13 @@ impl SessionManager {
     }
     #[cfg(not(desktop))]
     let _ = desktop_approval_ids;
-    self.cancel_group_cue_watchers_for_group(&group_id);
-    self.cancel_group_dot_watchers_for_group(&group_id);
+    if task_scoped {
+      self.cancel_group_cue_watchers_for_messages(&group_id, &watcher_msg_ids);
+      self.cancel_group_dot_watchers_for_messages(&group_id, &watcher_msg_ids);
+    } else {
+      self.cancel_group_cue_watchers_for_group(&group_id);
+      self.cancel_group_dot_watchers_for_group(&group_id);
+    }
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -2839,9 +3233,10 @@ impl SessionManager {
     jobs: Vec<(usize, AccountKey, String, Option<String>, Option<ProviderId>)>,
   ) {
     let stop_ver = self.group_stop_version(&group_id);
+    let task_stop_ver = self.group_task_stop_version(&group_id, &user_msg_id);
     let mut completed: Vec<(String, String)> = initial_completed;
     for (pos, (_, member_key, msg_id, stage_label, auto_ch)) in jobs.iter().enumerate() {
-      if self.group_stop_version(&group_id) != stop_ver {
+      if self.group_or_task_stop_changed(&group_id, &user_msg_id, stop_ver, task_stop_ver) {
         break;
       }
       let (stage_inst, fallback_stage_inst, attachment) =
@@ -2916,6 +3311,7 @@ impl SessionManager {
   ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
     let stop_ver = self.group_stop_version(&group_id);
+    let task_stop_ver = self.group_task_stop_version(&group_id, &user_msg_id);
     let (task_instruction, auto_ch) = {
       let locked = self.inner.lock().await;
       let msg = locked
@@ -2955,7 +3351,7 @@ impl SessionManager {
       {
         Some(reply) => reply,
         None => {
-          if self.group_stop_version(&group_id) != stop_ver {
+          if self.group_or_task_stop_changed(&group_id, &user_msg_id, stop_ver, task_stop_ver) {
             return;
           }
           let snap_opt = {
@@ -3027,7 +3423,7 @@ impl SessionManager {
       }
     };
 
-    if self.group_stop_version(&group_id) != stop_ver {
+    if self.group_or_task_stop_changed(&group_id, &user_msg_id, stop_ver, task_stop_ver) {
       return;
     }
 
@@ -3043,7 +3439,7 @@ impl SessionManager {
 
     let outcome = {
       let mut locked = self.inner.lock().await;
-      if self.group_stop_version(&group_id) != stop_ver {
+      if self.group_or_task_stop_changed(&group_id, &user_msg_id, stop_ver, task_stop_ver) {
         return;
       }
       let Some(g_idx) = locked
@@ -3488,7 +3884,7 @@ impl SessionManager {
         self.emit_snapshot(&app, &snap);
       }
       Some(NextHopOutcome::Spawn { snap, spawned }) => {
-        if self.group_stop_version(&group_id) != stop_ver {
+        if self.group_or_task_stop_changed(&group_id, &user_msg_id, stop_ver, task_stop_ver) {
           return;
         }
         self.emit_snapshot(&app, &snap);
@@ -3573,6 +3969,7 @@ impl SessionManager {
     };
     let Ok(_run_guard) = run_lock.try_lock() else { return };
     let stop_ver = self.group_stop_version(&group_id);
+    let task_stop_ver = self.group_task_stop_version(&group_id, &user_msg_id);
     let (max_rounds, commander_alias, workers, saved_instruction) = {
       let mut locked = self.inner.lock().await;
       let Some(group_index) = locked.store.group_chats.iter().position(|group| group.id == group_id)
@@ -3639,7 +4036,7 @@ impl SessionManager {
       crate::group_orchestrator::parse_commander_plan(&first_reply, &workers, &actual_cmd_key);
 
     for round in start_round..=max_rounds {
-      if self.group_stop_version(&group_id) != stop_ver {
+      if self.group_or_task_stop_changed(&group_id, &user_msg_id, stop_ver, task_stop_ver) {
         break;
       }
       let tasks = match pending_plan {
@@ -3753,7 +4150,7 @@ impl SessionManager {
 
       let (synth_msg_id, synth_inst) = {
         let mut locked = self.inner.lock().await;
-        if self.group_stop_version(&group_id) != stop_ver {
+        if self.group_or_task_stop_changed(&group_id, &user_msg_id, stop_ver, task_stop_ver) {
           return;
         }
         let Some(g_idx) = locked
@@ -3849,5 +4246,42 @@ impl SessionManager {
       pending_plan =
         crate::group_orchestrator::parse_commander_plan(&synth_reply, &workers, &actual_cmd_key);
     }
+  }
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+  use super::{classify_local_cli_turn, ExternalTurnCompletion};
+
+  #[test]
+  fn g7p_ack_then_exit_255_preserves_delivery_but_fails_completion() {
+    let outcome = crate::group_transport::LocalCliTurnOutcome {
+      text: "收到".to_string(),
+      exit_code: Some(255),
+      stderr: String::new(),
+    };
+    match classify_local_cli_turn(outcome) {
+      ExternalTurnCompletion::Failed {
+        error,
+        delivered_text,
+      } => {
+        assert_eq!(delivered_text.as_deref(), Some("收到"));
+        assert_eq!(error, "本地 CLI 退出码 255");
+      }
+      ExternalTurnCompletion::Complete(_) => panic!("exit 255 must not complete"),
+    }
+  }
+
+  #[test]
+  fn local_cli_exit_zero_with_text_completes() {
+    let outcome = crate::group_transport::LocalCliTurnOutcome {
+      text: "完成".to_string(),
+      exit_code: Some(0),
+      stderr: String::new(),
+    };
+    assert_eq!(
+      classify_local_cli_turn(outcome),
+      ExternalTurnCompletion::Complete("完成".to_string())
+    );
   }
 }

@@ -1,5 +1,5 @@
 import { claimRoute, unresolved } from "./prism-claims";
-import type { AccountKey, DecisionRecord, DecisionCycle, DecisionPlan, ManagerSnapshot } from "./types";
+import type { AccountKey, DecisionRecord, DecisionCycle, DecisionPlan, DecisionScopeBinding, ManagerSnapshot } from "./types";
 import type { PrismUiCtx } from "./prism-ui";
 import { prismEsc as esc, accountKeyId, availablePrismAccount, snapshotInvoke, teamGate } from "./prism-team";
 
@@ -11,6 +11,12 @@ const drafts = new Map<string,Record<string,string>>();
 export function clearPlans(){ drafts.clear(); }
 const option = (v:string,name:string,sel:string) => `<option value="${esc(v)}" ${sel===v?"selected":""}>${esc(name)}</option>`;
 const time=(ms:number)=>new Date(ms).toLocaleString("zh-CN",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"});
+const scopeLive=(s:DecisionScopeBinding,now=Date.now())=>!s.revokedAtMs &&
+  s.createdAtMs<=now && s.expiresAtMs>now && s.actions.length===1 && s.actions[0]==="read";
+const scopeActive=(c:DecisionCycle,now=Date.now())=>!!(c.grantMs && c.decisionScope &&
+  c.decisionScope.createdAtMs===c.grantMs && scopeLive(c.decisionScope,now));
+const scopeDisplayLive=(c:DecisionCycle,now=Date.now())=>!!(c.decisionScope &&
+  scopeLive(c.decisionScope,now) && (c.automatic || c.decisionScope.createdAtMs===c.grantMs));
 
 function projects(state:ManagerSnapshot,r:Pick<DecisionRecord,"groupId">){
   return state.groupChats.filter(g=>(!r.groupId || r.groupId===g.id) &&
@@ -124,16 +130,18 @@ function repeats(records:DecisionRecord[],r:DecisionRecord){
     a.brief.impact,a.brief.question,a.cycle?.plan,a.cycle?.actor,a.cycle?.executorLabel,a.cycle?.reviewerLabel]);
   if(!r.groupId || !r.sourceId || !c.plan.analysisOnly || c.automatic || r.history.at(-1)?.note)return false;
   const match=records.filter(a=>a.cycle?.phase==="reviewed" && a.history.at(-1)?.result==="adopt" && a.sourceId && !a.cycle.automatic && !a.history.at(-1)?.note && signature(a)===signature(r));
-  return new Set(match.map(a=>a.sourceId)).size>=2 && !match.some(a=>a.cycle!.grantMs>0) && match[0].id===r.id;
+  const now=Date.now();
+  const locked=match.some(a=>scopeActive(a.cycle!,now) || !!a.cycle!.decisionScope?.revokedAtMs);
+  return new Set(match.map(a=>a.sourceId)).size>=2 && !locked && match[0].id===r.id;
 }
 
 export function tracking(state:ManagerSnapshot,items:DecisionRecord[],admin:boolean,expanded:boolean){
   const all=items.filter(r=>r.cycle).sort((a,b)=>b.cycle!.updatedMs-a.cycle!.updatedMs);
   if(!all.length)return `<div class="pd-head pc-head"><h2>执行跟踪</h2><span class="pr-count-badge">0</span></div>
-    <p class="pr-muted">采纳派单 → 核对交付 → 观察效果 → 复盘建议。两次同类只读任务经人工采纳并收到复盘后，可开启免申请。</p>`;
+    <p class="pr-muted">采纳派单 → 核对交付 → 观察效果 → 复盘建议。两次同类只读任务经人工采纳、复盘并由拍板人核证目标后，可开启免申请。</p>`;
   const active=all.filter(r=>!["reviewed","stopped"].includes(r.cycle!.phase));
   const rest=all.filter(r=>!active.includes(r));
-  const rows=(expanded?[...active,...rest]:[...active,...rest.filter(r=>r.cycle!.grantMs || repeats(all,r)),...rest.slice(0,2)]);
+  const rows=(expanded?[...active,...rest]:[...active,...rest.filter(r=>r.cycle!.grantMs || r.cycle!.decisionScope || repeats(all,r)),...rest.slice(0,2)]);
   return `<div class="pd-head pc-head"><h2>执行跟踪</h2><span class="pr-count-badge">${active.length}</span><span class="pr-spacer"></span>
     <button class="pr-link" data-decision-view="cycles">${expanded?"收起历史":"全部记录（"+all.length+"）"}</button></div>
     ${[...new Set(rows)].map(r=>{
@@ -158,10 +166,17 @@ export function tracking(state:ManagerSnapshot,items:DecisionRecord[],admin:bool
       const route=c.labPeer
         ? `${esc(c.executorLabel)} ＋ ${esc(c.labPeer.label)} 并行执行${received===undefined?"":` · 已收 ${received}/2 份回执`} <span>→</span> ${esc(c.reviewerLabel)} 独立复算`
         : `${esc(c.executorLabel)} 执行 <span>→</span> ${esc(p.metric)} · ${p.hours?"观察 "+p.hours+" 小时":"即时复盘"} <span>→</span> ${esc(c.reviewerLabel)} 复盘 ${observation}`;
+      const scope=c.decisionScope;
+      const scopeState=scope?scope.revokedAtMs
+        ?`已撤销 ${time(scope.revokedAtMs)}${scope.revokeReason?" · "+scope.revokeReason:""}`
+        :scope.expiresAtMs<=Date.now()?"已过期":scopeDisplayLive(c)?"生效中":"未生效":"";
+      const scopeLine=scope?`<p class="pr-muted">拍板范围：${esc(scope.target)} · 动作：只读 · ${time(scope.createdAtMs)} 至 ${time(scope.expiresAtMs)} · ${esc(scopeState)}</p>`:
+        c.grantMs?`<p class="pc-warning">旧版免审缺少目标、动作、到期和撤销绑定，已按无权限处理；如仍符合条件请重新启用。</p>`:"";
       return `<article class="pd-item pc-entry"><div class="pd-info"><span class="pr-tag">${status}</span>
         ${esc(group?.name||"原项目")} · ${c.automatic?"按规则派单":"人工拍板"} · ${time(c.updatedMs)}${p.analysisOnly?" · 只读分析":""}</div>
         <h3>${esc(r.brief.title)}</h3>
         <div class="pc-path">${route}</div>
+        ${scopeLine}
         ${c.problem?`<p class="pc-warning">${esc(c.problem)}</p>`:""}
         <details><summary>方案与交付凭证</summary><p>${esc(r.brief.proposal)}</p><p style="white-space:pre-line">${esc(c.receipt||"等待成员提交凭证")}</p></details>
         ${evidence?`<p class="pr-muted">${evidence}</p>`:""}
@@ -176,8 +191,8 @@ export function tracking(state:ManagerSnapshot,items:DecisionRecord[],admin:bool
           ${c.phase==="observing"&&due?action("review","发起到期复盘"):""}
           ${c.phase==="observing"&&!due?"<small>观察期结束后由运行中的桌面端发起复盘，需保持原拍板身份登录。</small>":""}
           ${active.includes(r)?action("stop","停止后续调度"):""}
-          ${c.grantMs?action("revoke","撤销只读免审"):repeats(all,r)?action("grant","启用同类只读免审"):""}
-          ${c.grantMs||repeats(all,r)?'<small>限同项目、提报人、方案、岗位和指标。仅匹配一小时内新提报，自动复盘后间隔 24 小时，不含投放、改价、发布。</small>':""}
+          ${scopeActive(c)?action("revoke","撤销只读免审"):repeats(all,r)?action("grant","启用同类只读免审"):""}
+          ${c.grantMs||c.decisionScope||repeats(all,r)?'<small>限同项目、提报人、方案、岗位、指标和已核目标；只授权只读，页面显示到期时间，撤销立即生效。仅匹配一小时内新提报，自动复盘后间隔 24 小时。改店、上传、发布、费用或身份验证必须停下。</small>':""}
         </div>`:""}</article>`;
     }).join("")}`;
 }

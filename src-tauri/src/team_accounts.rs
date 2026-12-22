@@ -515,6 +515,7 @@ pub struct TeamSessionSnapshot {
   pub role: TeamRole,
   pub project_ids: Vec<String>,
   pub positions: Vec<String>,
+  pub server_team_id: String,
 }
 
 impl From<&TeamUser> for TeamSessionSnapshot {
@@ -525,6 +526,7 @@ impl From<&TeamUser> for TeamSessionSnapshot {
       role: user.role,
       project_ids: user.project_ids.clone(),
       positions: user.positions.clone(),
+      server_team_id: user.server_team_id.clone(),
     }
   }
 }

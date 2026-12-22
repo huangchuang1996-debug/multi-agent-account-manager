@@ -8,6 +8,10 @@
 // ── 常量镜像 ops_schedule.rs 执行权契约(只读引用语义,不复制定义) ──
 export const TAKEOVER_AUDIT_PRIMARY = "02";
 export const TAKEOVER_AUDIT_STANDBY = "windows";
+// 七云 01/02/03/04/05/10/11 + 五店机。02 与 windows 常量保留作旧证据兼容默认值，
+// 不再代表“唯一主端/唯一备用端”。
+export const TAKEOVER_AUDIT_CLOUD_EXECUTORS = Object.freeze(["01", "02", "03", "04", "05", "10", "11"]);
+export const TAKEOVER_AUDIT_EXECUTORS = Object.freeze([...TAKEOVER_AUDIT_CLOUD_EXECUTORS, TAKEOVER_AUDIT_STANDBY]);
 export const TAKEOVER_AUDIT_LEASE_MS = 15 * 60_000;         // TAKEOVER_LEASE_MS
 export const TAKEOVER_AUDIT_REQUIRED_PROBES = 2;            // REQUIRED_HEALTH_PROBES
 export const TAKEOVER_AUDIT_SKEW_MS = 60_000;               // EVIDENCE_CLOCK_SKEW_MS
@@ -30,6 +34,8 @@ export interface TakeoverAuditReason {
 export interface TakeoverAuditRecordView {
   storeId?: unknown; platform?: unknown; capability?: unknown;
   loginGroup?: unknown; executor?: unknown; generation?: unknown;
+  primaryExecutor?: unknown; standbyExecutor?: unknown;
+  primary_executor?: unknown; standby_executor?: unknown;
   leaseUntilMs?: unknown; status?: unknown;
   checkpointWindowMs?: unknown; inFlightTask?: unknown; submissionUnknown?: unknown;
   healthProbeStreak?: unknown; readonlyVerified?: unknown;
@@ -114,6 +120,23 @@ const finiteMs = (v: unknown): number | undefined => typeof v === "number" && Nu
 const intNum = (v: unknown): number | undefined => typeof v === "number" && Number.isInteger(v) ? v : undefined;
 const keyOf = (s: string, p: string, c: string) => `${s}|${p}|${c}`;
 
+// Normalize fleet aliases without admitting unknown endpoints. Canonical ids are
+// the seven cloud machines plus windows (the five-store machine).
+export function normalizeTakeoverAuditExecutor(value: unknown): string {
+  const raw = cleanId(value);
+  if (!raw) return "";
+  if (raw === "五店机") return TAKEOVER_AUDIT_STANDBY;
+  const compact = raw.toLowerCase().replace(/[^a-z0-9]/g, "").replace(/^(cloudmachine|cloud|yun|vm)/, "");
+  const aliases: Record<string, string> = {
+    "1": "01", "01": "01", "2": "02", "02": "02", "3": "03", "03": "03",
+    "4": "04", "04": "04", "5": "05", "05": "05", "10": "10", "11": "11",
+    windows: TAKEOVER_AUDIT_STANDBY, storemachine: TAKEOVER_AUDIT_STANDBY,
+    wudian: TAKEOVER_AUDIT_STANDBY, wudianji: TAKEOVER_AUDIT_STANDBY,
+  };
+  return aliases[compact] ?? "";
+}
+const executorOrSelf = (value: unknown) => normalizeTakeoverAuditExecutor(value) || cleanId(value);
+
 const SIMULATED_RE = /simulat|mock|fict|test[-_]?fixture|rehearsal|draft[-_]?only|虚构|模拟/i;
 // 模拟/演练标记全约定: simulated / primary_simulated / primarySimulated /
 // simulatedOnly / simulated_only / draftOnly / draft_only / mode:"draft-only",
@@ -181,7 +204,8 @@ interface KeyState {
   prev?: {executor: string; generation: number; status: string; at: number};
   lastAt?: number;
   lastProbeAt: Record<string, number>;
-  held: {executor: string; status: string; loginGroup: string; at: number}[];
+  held: {executor: string; status: string; loginGroup: string; primary: string; at: number}[];
+  primaryExecutor?: string;
   sawStandby: boolean; sawHandover: boolean;
   sawStopRequest: boolean; sawStopConfirm: boolean;
   sawPrimaryProbes: boolean; sawPrimaryReadonly: boolean;
@@ -193,7 +217,7 @@ interface KeyState {
 }
 
 const KNOWN_STATUS = new Set(["active", "suspended", "handover"]);
-const KNOWN_EXEC = new Set([TAKEOVER_AUDIT_PRIMARY, TAKEOVER_AUDIT_STANDBY]);
+const KNOWN_EXEC = new Set(TAKEOVER_AUDIT_EXECUTORS);
 const DUAL_CODES = new Set(["conflicting-records", "shared-login-standby-conflict", "standby-machine-conflict", "dual-execution"]);
 const GEN_CODES = new Set(["generation-regress", "generation-skip", "generation-jump-without-switch",
   "executor-switch-same-generation", "illegal-transition",
@@ -205,19 +229,26 @@ function reason(state: KeyState, code: string, message: string, severity: Takeov
 }
 
 function auditRecord(state: KeyState, at: number, body: Record<string, unknown>, _now: number) {
-  const executor = cleanId(body.executor);
+  const executor = normalizeTakeoverAuditExecutor(body.executor);
   const status = cleanId(body.status);
   const generation = intNum(body.generation);
   const leaseUntilMs = finiteMs(body.leaseUntilMs);
-  if (!KNOWN_EXEC.has(executor)) { reason(state, "executor-unknown", `执行端 ${executor || "空"} 不在约认识别(02|windows)`, "reject"); return; }
+  if (!KNOWN_EXEC.has(executor)) { reason(state, "executor-unknown", `执行端 ${cleanId(body.executor) || "空"} 不在七云01/02/03/04/05/10/11或五店机识别范围`, "reject"); return; }
   if (!KNOWN_STATUS.has(status)) { reason(state, "status-unknown", `执行权状态 ${status || "空"} 无法判定`, "missing"); return; }
   if (generation === undefined || generation <= 0) { reason(state, "generation-invalid", "代次必须是正整数", "missing"); return; }
+  const explicitPrimary = normalizeTakeoverAuditExecutor(body.primaryExecutor ?? body.primary_executor);
+  if (!state.primaryExecutor) {
+    // 新证据携带持久回切端时优先采用；旧证据无该字段时，generation=1 的初始
+    // 持有端即回切端。只看到接管后的旧快照则保持兼容默认 02。
+    state.primaryExecutor = explicitPrimary || (generation === 1 ? executor : TAKEOVER_AUDIT_PRIMARY);
+  }
+  const returnExecutor = state.primaryExecutor;
   // 执行权过期不得仍声称 active(对应 A 段 lease_expired 阻断与 suspend_expired)
   if (status === "active" && leaseUntilMs !== undefined && at >= leaseUntilMs) {
     reason(state, "lease-expired-active", "租约已过期仍声称持有执行权", "reject");
   }
   const loginGroup = cleanId(body.loginGroup) || state.storeId;
-  state.held.push({executor, status, loginGroup, at});
+  state.held.push({executor, status, loginGroup, primary: returnExecutor, at});
   const prev = state.prev;
   if (prev) {
     // 代次纪律: 单调不回退;换端才+1,+1 必换端(activate_standby/reclaim/complete_handover)。
@@ -233,9 +264,9 @@ function auditRecord(state: KeyState, at: number, body: Record<string, unknown>,
     // active→handover(仅备用)/handover→active(恢复备用或完成回切)/同态推进。
     const legalSwitch = executor !== prev.executor && generation === prev.generation + 1
       && ((prev.status === "suspended" && status === "active")
-        || (prev.status === "handover" && status === "active" && executor === TAKEOVER_AUDIT_PRIMARY));
+        || (prev.status === "handover" && status === "active" && executor === returnExecutor));
     const legalSame = executor === prev.executor && generation === prev.generation && (
-      (prev.status === "active" && (status === "active" || status === "suspended" || (status === "handover" && executor === TAKEOVER_AUDIT_STANDBY)))
+      (prev.status === "active" && (status === "active" || status === "suspended" || (status === "handover" && executor !== returnExecutor)))
       || (prev.status === "suspended" && (status === "suspended" || status === "active"))
       || (prev.status === "handover" && (status === "active" || status === "handover")));
     if (!legalSwitch && !legalSame) {
@@ -257,10 +288,10 @@ function auditRecord(state: KeyState, at: number, body: Record<string, unknown>,
   if (stopCfm !== undefined && stopCfm > 0) state.sawStopConfirm = true;
   if (intNum(body.primaryProbeStreak) !== undefined && (body.primaryProbeStreak as number) >= TAKEOVER_AUDIT_REQUIRED_PROBES) state.sawPrimaryProbes = true;
   if (body.primaryReadonlyVerified === true) state.sawPrimaryReadonly = true;
-  if (executor === TAKEOVER_AUDIT_STANDBY && (status === "active" || status === "handover")) state.sawStandby = true;
-  if (executor === TAKEOVER_AUDIT_STANDBY && status === "suspended") state.standbySuspendedBeforeReclaim = true;
-  // 完成交还(handover→02/active/g+1): 核销在途、停备用先请后证、主端恢复三证据齐备。
-  if (prev && prev.status === "handover" && status === "active" && executor === TAKEOVER_AUDIT_PRIMARY && generation === prev.generation + 1) {
+  if (executor !== returnExecutor && (status === "active" || status === "handover")) state.sawStandby = true;
+  if (executor !== returnExecutor && status === "suspended") state.standbySuspendedBeforeReclaim = true;
+  // 完成交还(handover→回切端/active/g+1): 核销在途、停备用先请后证、主端恢复三证据齐备。
+  if (prev && prev.status === "handover" && status === "active" && executor === returnExecutor && generation === prev.generation + 1) {
     if (cleanId(body.inFlightTask) || body.submissionUnknown === true) {
       reason(state, "handover-complete-unreconciled", "交还完成时在途/未知提交未核销", "reject");
     }
@@ -271,9 +302,9 @@ function auditRecord(state: KeyState, at: number, body: Record<string, unknown>,
     if (!state.sawPrimaryReceipt) reason(state, "missing-primary-receipt", "回切前缺本键本代次的新鲜主端有效回执", "missing");
     if (state.recoveryPath === "none") { state.recoveryPath = "handover"; state.recoveredAt = at; }
   }
-  // 备用挂起后主端收回(suspended windows→02/active/g+1): 备用失联即停止证据。
-  if (prev && prev.status === "suspended" && prev.executor === TAKEOVER_AUDIT_STANDBY
-    && status === "active" && executor === TAKEOVER_AUDIT_PRIMARY && generation === prev.generation + 1) {
+  // 备用挂起后回切端收回(suspended standby→return/active/g+1): 备用失联即停止证据。
+  if (prev && prev.status === "suspended" && prev.executor !== returnExecutor
+    && status === "active" && executor === returnExecutor && generation === prev.generation + 1) {
     if (cleanId(body.inFlightTask) || body.submissionUnknown === true) {
       reason(state, "handover-complete-unreconciled", "收回时在途/未知提交未核销", "reject");
     }
@@ -284,9 +315,9 @@ function auditRecord(state: KeyState, at: number, body: Record<string, unknown>,
 }
 
 function auditProbe(state: KeyState, at: number, body: Record<string, unknown>, skew: number, maxAge: number) {
-  const target = cleanId(body.targetExecutor);
-  if (target !== TAKEOVER_AUDIT_PRIMARY && target !== TAKEOVER_AUDIT_STANDBY) {
-    reason(state, "probe-target-unknown", `探测目标 ${target || "空"} 不在约认识别`, "reject"); return;
+  const target = normalizeTakeoverAuditExecutor(body.targetExecutor);
+  if (!KNOWN_EXEC.has(target)) {
+    reason(state, "probe-target-unknown", `探测目标 ${cleanId(body.targetExecutor) || "空"} 不在七云或五店机识别范围`, "reject"); return;
   }
   if (state.curGen === undefined) { reason(state, "probe-no-record", "探测报告先于任何执行权记录", "missing"); return; }
   const generation = intNum(body.generation);
@@ -308,9 +339,10 @@ function auditProbe(state: KeyState, at: number, body: Record<string, unknown>, 
   if (probeLg && recordLg && probeLg !== recordLg) {
     reason(state, "login-group-mismatch", "探测报告登录主体与执行权记录不符", "reject");
   }
-  // 备用在任期的 02 只读探测累计为主端恢复证据(与记录字段互证)
-  if (target === TAKEOVER_AUDIT_PRIMARY && body.ok === true
-    && state.curExecutor === TAKEOVER_AUDIT_STANDBY
+  // 备用在任期的回切端只读探测累计为主端恢复证据(与记录字段互证)
+  const returnExecutor = state.primaryExecutor ?? TAKEOVER_AUDIT_PRIMARY;
+  if (target === returnExecutor && body.ok === true
+    && state.curExecutor !== undefined && state.curExecutor !== returnExecutor
     && (state.curStatus === "active" || state.curStatus === "handover")) {
     state.primaryOkProbes += 1;
     if (state.primaryOkProbes >= TAKEOVER_AUDIT_REQUIRED_PROBES) state.sawPrimaryProbes = true;
@@ -321,7 +353,10 @@ function auditProbe(state: KeyState, at: number, body: Record<string, unknown>, 
 function auditReceipt(state: KeyState, at: number, body: Record<string, unknown>, now: number, skew: number, staleAfter: number) {
   const generation = intNum(body.generation);
   const validatedAt = finiteMs(body.validatedAtMs) ?? finiteMs(body.at) ?? at;
-  const executor = cleanId(body.executor) || cleanId(body.executorSeat) || TAKEOVER_AUDIT_PRIMARY;
+  const rawExecutor = cleanId(body.executor) || cleanId(body.executorSeat);
+  const normalizedExecutor = normalizeTakeoverAuditExecutor(rawExecutor);
+  const returnExecutor = state.primaryExecutor ?? TAKEOVER_AUDIT_PRIMARY;
+  const executor = rawExecutor ? normalizedExecutor : returnExecutor;
   const probeOnly = body.probeOnly === true || body.readonly === true;
   if (state.curGen === undefined) { reason(state, "probe-no-record", "回执先于任何执行权记录", "missing"); return; }
   if (!cleanId(body.evidenceRef)) { reason(state, "missing-evidence", "回执缺执行证据原件", "missing"); return; }
@@ -335,19 +370,25 @@ function auditReceipt(state: KeyState, at: number, body: Record<string, unknown>
   }
   if (validatedAt > now + skew) { reason(state, "future-evidence", "回执验证时间在未来", "reject"); return; }
   if (now - validatedAt > staleAfter) { reason(state, "stale-evidence", "回执证据已过有效期", "missing"); return; }
-  // 单一执行: 回执执行端必须是当前持证端;备用在任时仅接受 02 只读探测回执(恢复证据通道)。
-  const standbyHolds = state.curExecutor === TAKEOVER_AUDIT_STANDBY && (state.curStatus === "active" || state.curStatus === "handover");
-  const primaryHolds = state.curExecutor === TAKEOVER_AUDIT_PRIMARY && state.curStatus === "active";
-  if (executor === TAKEOVER_AUDIT_PRIMARY && standbyHolds && !probeOnly) {
-    reason(state, "dual-execution", "备用端持有执行权期间主端执行业务回执,双持冲突", "reject"); return;
+  if (rawExecutor && !normalizedExecutor) {
+    reason(state, "executor-unknown", `回执执行端 ${rawExecutor} 不在七云或五店机识别范围`, "reject"); return;
   }
-  if (executor === TAKEOVER_AUDIT_STANDBY && !standbyHolds) {
-    reason(state, "dual-execution", "备用端未持有执行权却产生业务回执,双持冲突", "reject"); return;
+  // 单一执行: 回执执行端必须是当前持证端;备用在任时仅接受回切端只读探测回执
+  // (恢复证据通道)。备用交还期间迟到回执仍可核销，但其他执行端一律是双持。
+  const standbyHolds = state.curExecutor !== undefined && state.curExecutor !== returnExecutor
+    && (state.curStatus === "active" || state.curStatus === "handover");
+  const holderMayReceipt = state.curStatus === "active"
+    || (state.curStatus === "handover" && state.curExecutor !== returnExecutor);
+  if (executor === returnExecutor && standbyHolds) {
+    if (!probeOnly) {
+      reason(state, "dual-execution", "备用端持有执行权期间回切端执行业务回执,双持冲突", "reject"); return;
+    }
+    state.sawPrimaryReceipt = true;
+    return;
   }
-  if (executor === TAKEOVER_AUDIT_PRIMARY && !primaryHolds && !(standbyHolds && probeOnly)) {
-    reason(state, "dual-execution", "主端无有效执行权却产生业务回执", "reject"); return;
+  if (executor !== state.curExecutor || !holderMayReceipt) {
+    reason(state, "dual-execution", "回执执行端不是当前唯一有效持有端", "reject"); return;
   }
-  if (executor === TAKEOVER_AUDIT_PRIMARY && standbyHolds && probeOnly) state.sawPrimaryReceipt = true;
 }
 
 function auditCycle(state: KeyState, at: number, body: Record<string, unknown>, nextTaskOwners: Map<string, string[]>) {
@@ -462,7 +503,7 @@ export function auditTakeoverEvents(input: unknown, options: TakeoverAuditOption
     let lg = s.storeId;
     for (const h of s.held) {
       lg = h.loginGroup;
-      const standbyHeld = h.executor === TAKEOVER_AUDIT_STANDBY && (h.status === "active" || h.status === "handover");
+      const standbyHeld = h.executor !== h.primary && (h.status === "active" || h.status === "handover");
       if (standbyHeld) {
         if (!open) open = {key: s.key, from: h.at, to: now};
         else open.to = h.at;
@@ -597,6 +638,7 @@ const AUTH_FP_FIELDS = [
   "primaryResourceHeldMs", "primaryResourceDeferred", "standbyStopRequestedMs",
   "standbyStoppedConfirmedMs", "standbyStopConfirmedMs",
   "handoverStartedMs", "handoverDeadlineMs", "checkpointWindowMs", "loginGroup",
+  "primaryExecutor", "standbyExecutor", "primary_executor", "standby_executor",
   "processId", "writerId", "pid", "process_id", "writer_id",
 ] as const;
 function stableFp(value: unknown): string {

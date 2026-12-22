@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
   path::{Path, PathBuf},
   process::{Command, Stdio},
-  sync::{Arc, LazyLock},
+  sync::{Arc, LazyLock, Mutex},
   time::{Duration, Instant},
 };
 
@@ -202,7 +202,14 @@ fn selected(phones: &[Phone], id: Option<&str>) -> Result<String, String> {
   }
 }
 
+static DEVICE_LEASES: LazyLock<Mutex<std::collections::BTreeMap<String, DeviceLease>>> =
+  LazyLock::new(|| Mutex::new(std::collections::BTreeMap::new()));
+
 fn local(action: &str, id: Option<&str>) -> Result<DeviceStatus, String> {
+  local_with_holder(action, id, None)
+}
+
+fn local_with_holder(action: &str, id: Option<&str>, holder: Option<&str>) -> Result<DeviceStatus, String> {
   let mut status = DeviceStatus {
     platform: std::env::consts::OS,
     iphone: cfg!(target_os = "macos") && Path::new(IPHONE).is_dir(),
@@ -213,6 +220,36 @@ fn local(action: &str, id: Option<&str>) -> Result<DeviceStatus, String> {
     notice: String::new(),
   };
   match action {
+    "claim" | "release" | "reclaim" => {
+      let device_id = id.unwrap_or("").trim();
+      let holder = holder.unwrap_or("").trim();
+      if device_id.is_empty() || holder.is_empty() {
+        return Err("设备或领取人缺失".into());
+      }
+      let mut leases = DEVICE_LEASES.lock().map_err(|_| "设备领取登记不可用。")?;
+      let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+      if action == "claim" {
+        match claim_device_lease(leases.get(device_id), device_id, device_id, holder, now, 30_000, true, false) {
+          DeviceClaimResult::Granted(lease) => {
+            leases.insert(device_id.to_string(), lease);
+            status.notice = format!("已领取设备 {device_id}");
+          }
+          DeviceClaimResult::Rejected(reason) => return Err(reason.into()),
+        }
+      } else if action == "reclaim" {
+        reclaim_device_lease(leases.get(device_id), now, device_id, true, false).map_err(|e| e.to_string())?;
+        status.notice = "领取仍有效".into();
+      } else {
+        if leases.get(device_id).is_some_and(|lease| lease.holder != holder) {
+          return Err("非持有人不能收回设备".into());
+        }
+        leases.remove(device_id);
+        status.notice = format!("已收回设备 {device_id}");
+      }
+    }
     "status" => (),
     "templates" => {
       for name in ["dreamina-canvas", "lark-cli"] {
@@ -330,9 +367,10 @@ pub(crate) async fn prism_devices(
     None
   };
   let mut status = tokio::task::spawn_blocking(move || {
-    local(
+    local_with_holder(
       if action == "grok" { "status" } else { &action },
       device.as_deref(),
+      task.as_deref(),
     )
   })
   .await
@@ -341,6 +379,97 @@ pub(crate) async fn prism_devices(
     status.notice = notice;
   }
   Ok(status)
+}
+
+// E01 in-memory device lease. Claiming never starts ADB, mirroring or capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceLease {
+  pub device_id: String,
+  pub serial: String,
+  pub holder: String,
+  pub claimed_at_ms: u64,
+  pub expires_at_ms: u64,
+  pub connected: bool,
+  pub locked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceClaimResult {
+  Granted(DeviceLease),
+  Rejected(&'static str),
+}
+
+pub fn claim_device_lease(
+  current: Option<&DeviceLease>,
+  device_id: &str,
+  serial: &str,
+  holder: &str,
+  now_ms: u64,
+  ttl_ms: u64,
+  connected: bool,
+  locked: bool,
+) -> DeviceClaimResult {
+  if device_id.trim().is_empty() || serial.trim().is_empty() || holder.trim().is_empty() {
+    return DeviceClaimResult::Rejected("设备或领取人缺失");
+  }
+  if !connected {
+    return DeviceClaimResult::Rejected("设备已拔线，不能领取");
+  }
+  if locked {
+    return DeviceClaimResult::Rejected("设备锁屏，不能领取");
+  }
+  if ttl_ms == 0 {
+    return DeviceClaimResult::Rejected("领取时限无效");
+  }
+  if let Some(lease) = current {
+    if lease_still_valid(lease, now_ms, serial, connected, locked) && lease.holder != holder {
+      return DeviceClaimResult::Rejected("双人争用仅一人得权");
+    }
+  }
+  DeviceClaimResult::Granted(DeviceLease {
+    device_id: device_id.into(),
+    serial: serial.into(),
+    holder: holder.into(),
+    claimed_at_ms: now_ms,
+    expires_at_ms: now_ms.saturating_add(ttl_ms),
+    connected: true,
+    locked: false,
+  })
+}
+
+pub fn lease_still_valid(
+  lease: &DeviceLease,
+  now_ms: u64,
+  serial: &str,
+  connected: bool,
+  locked: bool,
+) -> bool {
+  connected && lease.connected && !locked && !lease.locked && serial == lease.serial && now_ms < lease.expires_at_ms
+}
+
+pub fn reclaim_device_lease(
+  lease: Option<&DeviceLease>,
+  now_ms: u64,
+  serial: &str,
+  connected: bool,
+  locked: bool,
+) -> Result<(), &'static str> {
+  let Some(lease) = lease else {
+    return Ok(());
+  };
+  if !connected {
+    return Err("拔线后领取失效");
+  }
+  if locked {
+    return Err("锁屏后领取失效");
+  }
+  if serial != lease.serial {
+    return Err("设备更换后领取失效");
+  }
+  if now_ms >= lease.expires_at_ms {
+    return Err("超时后领取失效");
+  }
+  Ok(())
 }
 
 #[cfg(test)]
@@ -382,5 +511,18 @@ mod tests {
     }
     assert!(binary("../fake").is_none());
     assert!(local("unknown", None).is_err());
+  }
+  #[test]
+  fn exclusive_claim_and_invalidating_events() {
+    let first = claim_device_lease(None, "phone-a", "SER-A", "alice", 1_000, 5_000, true, false);
+    let DeviceClaimResult::Granted(lease) = first else { panic!("first claim") };
+    match claim_device_lease(Some(&lease), "phone-a", "SER-A", "bob", 1_100, 5_000, true, false) {
+      DeviceClaimResult::Rejected(reason) => assert_eq!(reason, "双人争用仅一人得权"),
+      DeviceClaimResult::Granted(_) => panic!("second holder must lose"),
+    }
+    assert_eq!(reclaim_device_lease(Some(&lease), 6_000, "SER-A", true, false), Err("超时后领取失效"));
+    assert_eq!(reclaim_device_lease(Some(&lease), 1_100, "SER-A", false, false), Err("拔线后领取失效"));
+    assert_eq!(reclaim_device_lease(Some(&lease), 1_100, "SER-A", true, true), Err("锁屏后领取失效"));
+    assert_eq!(reclaim_device_lease(Some(&lease), 1_100, "SER-B", true, false), Err("设备更换后领取失效"));
   }
 }

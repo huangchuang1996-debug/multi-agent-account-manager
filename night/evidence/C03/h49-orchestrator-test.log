@@ -1,0 +1,26 @@
+✔ 有效链路: 五段全过→queued_for_replay(核销在入队后) (10.317167ms)
+✔ 失败链: 预览 runner 缺席→blocked 不核销不入队 (0.309625ms)
+✔ 失败链: rc 非零→blocked 不核销 (0.215042ms)
+✔ outbox 失败→blocked 且核销未写(下次重试不被吞) (0.199208ms)
+✔ active 不凭响应放行: 空 takeovers→blocked (0.134209ms)
+✔ A 判断不凭 active: submission_unknown→blocked 待查 (0.153791ms)
+✔ 执行端核权: 旧代次/旧端复活/租约过期在 runner 前阻断 (0.326ms)
+✔ 执行端核权: cloud-03 与 03 别名归一可通过；订单/端点身份冲突 fail-closed (0.366125ms)
+✔ 执行端核权: 平台属执行权精确键，空白平台旧行不得顶替当前键 (0.100292ms)
+✔ 执行端核权: 同键双持与在途未核销均 fail-closed (0.1605ms)
+✔ 执行端核权: 审批后执行边界失去授权 → preview blocked 且 runner 不执行 (0.138708ms)
+✔ 执行端核权: outbox 入队前失去授权 → 不写待回传 (0.430042ms)
+✔ 执行端核权: receipt 核销前失去授权 → 不写完成回执 (0.83975ms)
+✔ B 核验: publishAllowed 的 grant 不算覆盖 (0.101ms)
+✔ 重启恢复: 核销台账恢复后重复跑=already_sealed 不重复入队 (0.329959ms)
+✔ 只读白名单: 写命令结构不可达 (0.739167ms)
+✔ 两独立子进程共用 seal 文件: PID 不同 + already_sealed (202.525375ms)
+✔ 编排层调用记录无模型命令(TS层真实自记,非全链路证明) (0.743792ms)
+ℹ tests 18
+ℹ suites 0
+ℹ pass 18
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 338.545875

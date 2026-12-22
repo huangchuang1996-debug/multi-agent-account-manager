@@ -197,6 +197,7 @@
     "allow-save-activity-prefs",
     "allow-save-project-card-prefs",
     "allow-sync-prism-projects",
+    "allow-sync-prism-ops-status",
     "allow-prism-devices",
     "allow-model-center-status",
     "allow-model-center-ask",

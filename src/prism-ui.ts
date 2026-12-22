@@ -8,6 +8,13 @@ import { businessView, categories, directorAccount, recall } from "./prism-memor
 import { bindDecisions, renderDecisions, resetDecisions, openPendingDecisions, waiting } from "./prism-decisions";
 import { dayIndex, weekOf, managedOrder, planFilters, planRows, readSchedule, renderPlan, statusName } from "./prism-plan";
 import { autoResizeComposerTextarea } from "./composer-size";
+import {
+  approvalInboxItems,
+  approvalInboxStatusLabel,
+  approvalInboxTodoCount,
+  approvalInboxTodoRows,
+  visibleApprovalInboxItems,
+} from "./prism-approval-inbox";
 // 折光 PRISM 桌面横屏 UI（按用户 22 页设计稿还原，横屏三栏，不做竖屏改版）。
 // 只做前端页面与导航：数据全部来自 ManagerSnapshot 真实数据，无数据处空状态，不编造业务指标。
 import type {
@@ -933,7 +940,8 @@ function renderHome(state: ManagerSnapshot): string {
     (a.schedule?.dueAtMs || Infinity) - (b.schedule?.dueAtMs || Infinity) || b.updatedAtMs - a.updatedAtMs);
   const editOrder = state.workOrders?.find(o => o.id === prismPage.editingWorkOrderId);
   const pendingDecisions = perms.canAdmin ? (state.decisions ?? []).filter(waiting) : [];
-  const todoCount = manualTodos.length + orders.length + pendingDecisions.length;
+  const approvalTodoCount = approvalInboxTodoCount(state, now.getTime());
+  const todoCount = manualTodos.length + orders.length + pendingDecisions.length + approvalTodoCount;
   const groups = sortedGroups(state);
   const cardPrefs = effectiveProjectCardPrefs(state);
   const orderedGroups = [...groups].sort((a, b) => {
@@ -1110,6 +1118,7 @@ function renderHome(state: ManagerSnapshot): string {
         <div class="pr-section-head"><h2>需我处理</h2><span class="pr-count-badge">${todoCount}</span>
           <span class="pr-spacer"></span><button class="pr-link" data-desktop-tab="prism-tasks" type="button">任务中心 ${I.chev}</button></div>
         ${pendingDecisions.length ? `<button class="pd-remind" data-jump-decisions>${pendingDecisions.length} 项方案等你拍板 <span>查看建议 ›</span></button>` : ""}
+        ${approvalInboxTodoRows(state, now.getTime())}
         ${manualTodos.map(todoRow).join("")}
         ${orders.map(orderRow).join("")}
         ${!todoCount ? emptyBox("暂无需要你处理的任务") : ""}
@@ -2175,7 +2184,7 @@ function downloadTextFile(filename: string, text: string): void {
 // ---------------- 通知中心（工单完成/待审/额度不足/新消息/到期提醒） ----------------
 export interface PrismNotification {
   id: string;
-  kind: "decision" | "order-done" | "order-approval" | "quota" | "message" | "todo-due" | "calendar";
+  kind: "decision" | "order-done" | "order-approval" | "quota" | "message" | "todo-due" | "calendar" | "approval";
   title: string;
   body: string;
   groupId?: string;
@@ -2199,6 +2208,16 @@ export function prismNotifications(state: ManagerSnapshot): PrismNotification[] 
       if (waiting(r)) out.push({ id:`decision:${r.id}:${r.history.length}`, kind:"decision", title:"方案待拍板",
         body:r.brief.title, tsMs:r.history.at(-1)?.atMs ?? r.createdAtMs });
     }
+  }
+  for (const item of visibleApprovalInboxItems(approvalInboxItems(state, now), now)) {
+    out.push({
+      id: `approval-inbox:${item.dedupeKey}:${item.status}`,
+      kind: "approval",
+      title: approvalInboxStatusLabel(item.status),
+      body: item.body ? `${item.title}：${item.body}` : item.title,
+      groupId: item.groupId ?? undefined,
+      tsMs: item.updatedAtMs,
+    });
   }
   for (const o of state.workOrders ?? []) {
     if (o.workflowMode==="decision" || !managedOrder(o)) continue;
@@ -2673,6 +2692,8 @@ function showNotificationPanel(ctx: PrismUiCtx): void {
       if (kind === "decision") {
         openPendingDecisions();
         ctx.openOpsTeam();
+      } else if (kind === "approval") {
+        document.querySelector<HTMLElement>('[data-desktop-tab="prism-home"]')?.click();
       } else if (gid) ctx.openGroup(gid);
       else if (kind === "quota") { prismPage.opsTab = "quota"; ctx.openOpsTeam(); }
       else if (kind === "order-approval" || kind === "order-done") ctx.openBrain("workorders");

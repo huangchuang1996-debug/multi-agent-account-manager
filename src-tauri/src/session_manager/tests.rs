@@ -31,6 +31,117 @@
     }
   }
 
+  #[tokio::test]
+  async fn stale_group_receipt_checkpoint_cannot_overwrite_new_attempt() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-receipt-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000201".into(),
+    };
+    let current = crate::storage::ChatReceiptBinding::new(
+      "logical-task-g7",
+      &key,
+      "group:g-receipt",
+      7,
+      2,
+    );
+    let stale = crate::storage::ChatReceiptBinding::new(
+      "logical-task-g7",
+      &key,
+      "group:g-receipt",
+      7,
+      1,
+    );
+    assert_ne!(current.receipt_key(), stale.receipt_key());
+
+    let mut task = GroupReplyTask::new("u-receipt", "检查回执", GroupTaskKind::Reply);
+    task.receipt_binding = Some(current.clone());
+    let message = GroupChatMessage {
+      id: "m-receipt".into(),
+      role: "assistant".into(),
+      sender: Some(key.clone()),
+      sender_name: "Muse1".into(),
+      content: String::new(),
+      created_at_ms: 1,
+      status: GroupReplyStatus::Sending,
+      targets: vec![key.clone()],
+      error: None,
+      stage_label: None,
+      hop_depth: 0,
+      auto_routed_channel: None,
+      media: Vec::new(),
+      pending_approval: None,
+      remote_id: None,
+      note_actions: Vec::new(),
+      reply_to_id: Some("u-receipt".into()),
+      task: Some(Box::new(task)),
+    };
+    let group = GroupChatRecord {
+      id: "g-receipt".into(),
+      name: "回执验收".into(),
+      members: vec![key.clone()],
+      created_at_ms: 1,
+      messages: vec![message],
+      shared_context: String::new(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 3,
+      commander: None,
+      thread_bindings: Vec::new(),
+      cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 1,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: crate::storage::GroupAutomationConfig::default(),
+    };
+    mgr.inner.lock().await.store.group_chats.push(group);
+
+    let err = mgr
+      .store_group_submission_for_receipt(
+        "g-receipt",
+        "m-receipt",
+        None,
+        true,
+        Some("旧尝试已提交"),
+        &stale,
+      )
+      .await
+      .unwrap_err();
+    assert!(err.contains("已过期"));
+    {
+      let locked = mgr.inner.lock().await;
+      let task = locked.store.group_chats[0].messages[0].task.as_ref().unwrap();
+      assert!(!task.submission_unconfirmed, "stale P1 checkpoint overwrote P2 state");
+      assert_eq!(task.submitted_prompt, None);
+    }
+
+    mgr
+      .store_group_submission_for_receipt(
+        "g-receipt",
+        "m-receipt",
+        None,
+        true,
+        Some("新尝试已提交"),
+        &current,
+      )
+      .await
+      .unwrap();
+    {
+      let locked = mgr.inner.lock().await;
+      let task = locked.store.group_chats[0].messages[0].task.as_ref().unwrap();
+      assert!(task.submission_unconfirmed);
+      assert_eq!(task.submitted_prompt.as_deref(), Some("新尝试已提交"));
+      assert_eq!(task.receipt_binding.as_ref().unwrap().generation, 7);
+      assert_eq!(task.receipt_binding.as_ref().unwrap().attempt, 2);
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
   #[test]
   fn account_routes_do_not_share_a_web_profile_across_providers() {
     let uuid = Uuid::new_v4().to_string();
@@ -348,6 +459,157 @@
     );
   }
 
+  #[test]
+  fn group_user_wire_prompt_preserves_user_text_and_filters_generated_system_boundary() {
+    let user_text = "  用户原文第一行\n第二行保持原样  ";
+    assert_eq!(
+      super::group_execution::compose_group_user_wire_prompt(user_text, &[]),
+      user_text
+    );
+
+    let doc_block = format!(
+      "{}\n{}",
+      crate::context_guard::BOUNDARY,
+      crate::context_guard::reference("附件文档内容", "table.csv\n甲,乙")
+    );
+    let notes = "[用户附件: image.png (image/png, 10 bytes)]".to_string();
+    let wire = super::group_execution::compose_group_user_wire_prompt(
+      "请总结附件",
+      &[doc_block, notes],
+    );
+    assert!(wire.starts_with("请总结附件\n\n【只读资料 · 附件文档内容】"));
+    assert!(wire.contains("[用户附件: image.png"));
+    assert!(!wire.contains(crate::context_guard::BOUNDARY));
+  }
+
+  #[test]
+  fn group_plain_wire_preserves_required_role_context_with_host_provenance() {
+    let system = format!(
+      "[回答视角偏好]\n请重点从「审计」视角进行分析与解答。\n\n{}",
+      crate::context_guard::BOUNDARY
+    );
+    let plan = super::group_execution::plan_group_plain_system_section(&system);
+    let preamble = match plan {
+      super::group_execution::GroupPlainSystemPlan::Preserve(preamble) => preamble,
+      other => panic!("必要角色上下文必须保留，实际为 {other:?}"),
+    };
+    assert!(preamble.starts_with("[本轮协作上下文]"));
+    assert!(preamble.contains("以下由宿主应用"));
+    assert!(preamble.contains("不代表用户追加授权"));
+    assert!(preamble.contains("请重点从「审计」视角"));
+    assert!(!preamble.contains(crate::context_guard::BOUNDARY));
+
+    let wire = super::group_execution::compose_group_plain_wire_prompt(
+      &super::group_execution::GroupPlainSystemPlan::Preserve(preamble),
+      "请评审",
+      &[],
+    )
+    .unwrap();
+    assert!(wire.starts_with("[本轮协作上下文]"));
+    assert!(wire.ends_with("请评审"));
+    assert!(!wire.contains(crate::context_guard::BOUNDARY));
+  }
+
+  #[test]
+  fn group_desktop_route_seat_vm_designated_device_and_unrelated_negative_instruction() {
+    let remote_hosts = vec![
+      (
+        "dev-mac-02".to_string(),
+        "五店机".to_string(),
+        "macOS".to_string(),
+      ),
+      (
+        "dev-win-01".to_string(),
+        "客服 Windows".to_string(),
+        "Windows".to_string(),
+      ),
+    ];
+
+    assert_eq!(
+      super::group_chat::classify_group_desktop_route_intent("用本席 VM 查云 02", &remote_hosts),
+      super::group_chat::GroupDesktopRouteIntent::OwnVm,
+      "本席 VM 是成员自己的座机环境，不应路由到宿主机桌面协议"
+    );
+    assert_eq!(
+      super::group_chat::classify_group_desktop_route_intent("各自 VM 查云 02", &remote_hosts),
+      super::group_chat::GroupDesktopRouteIntent::OwnVm,
+      "各自 VM 也不应被宿主机桌面协议接管"
+    );
+    assert_eq!(
+      super::group_chat::classify_group_desktop_route_intent(
+        "用五店机查云 02；不要复述背景",
+        &remote_hosts
+      ),
+      super::group_chat::GroupDesktopRouteIntent::SpecifiedDevice,
+      "无关否定指令不得取消 group_chat 已识别的指定设备路由"
+    );
+    assert_eq!(
+      super::group_chat::classify_group_desktop_route_intent("今天谁值班", &remote_hosts),
+      super::group_chat::GroupDesktopRouteIntent::Discussion,
+      "普通聊天不得进入桌面路由"
+    );
+
+    let desktop = "[电脑控制协议]\n当前可操控的在线电脑设备：\n- 五店机（macOS）";
+    let system = format!("{desktop}\n\n{}", crate::context_guard::BOUNDARY);
+    let scoped_plan = super::group_execution::plan_group_plain_system_section(&system);
+    let preamble = match scoped_plan {
+      super::group_execution::GroupPlainSystemPlan::Preserve(preamble) => preamble,
+      other => panic!("group_chat 已门控的桌面能力必须保留，实际为 {other:?}"),
+    };
+    assert!(preamble.contains("[电脑控制协议]"));
+    assert!(preamble.contains("五店机"));
+    assert!(preamble.contains("不代表用户追加授权"));
+    assert!(!preamble.contains(crate::context_guard::BOUNDARY));
+
+    let wire = super::group_execution::compose_group_plain_wire_prompt(
+      &super::group_execution::GroupPlainSystemPlan::Preserve(preamble),
+      "用五店机查云 02；不要复述背景",
+      &[],
+    )
+    .unwrap();
+    let protocol_pos = wire.find("[电脑控制协议]").unwrap();
+    let user_pos = wire.find("用五店机查云 02；不要复述背景").unwrap();
+    assert!(protocol_pos < user_pos);
+    assert!(wire.contains("不要复述背景"), "无关否定指令本身必须作为用户要求保留");
+  }
+
+  #[test]
+  fn group_plain_wire_rejects_unavailable_specified_device_without_silent_send() {
+    let system = format!(
+      "{}\n\n{}",
+      super::group_chat::GROUP_DESKTOP_UNAVAILABLE_SECTION,
+      crate::context_guard::BOUNDARY
+    );
+    let missing_plan = super::group_execution::plan_group_plain_system_section(&system);
+    let missing_error = match missing_plan {
+      super::group_execution::GroupPlainSystemPlan::Unsupported(error) => error,
+      other => panic!("指定设备缺少 scoped 能力时必须 unsupported，实际为 {other:?}"),
+    };
+    assert!(missing_error.contains("本轮明确请求电脑/设备操作"));
+    assert!(missing_error.contains("已停止发送"));
+
+    let clarification_system = format!(
+      "{}\n\n{}",
+      super::group_chat::GROUP_DESKTOP_CLARIFICATION_SECTION,
+      crate::context_guard::BOUNDARY
+    );
+    let clarification_plan = super::group_execution::plan_group_plain_system_section(&clarification_system);
+    match clarification_plan {
+      super::group_execution::GroupPlainSystemPlan::Preserve(preamble) => {
+        assert!(preamble.contains("[电脑目标待澄清]"));
+        assert!(!preamble.contains("[电脑控制协议]"));
+      }
+      other => panic!("目标不明提示必须保留给成员，实际为 {other:?}"),
+    }
+
+    let empty_plan = super::group_execution::plan_group_plain_system_section(crate::context_guard::BOUNDARY);
+    assert_eq!(
+      empty_plan,
+      super::group_execution::GroupPlainSystemPlan::UserOnly,
+      "普通聊天或本席 VM 未注入桌面协议时应保持用户原文通道"
+    );
+  }
+
   #[cfg(desktop)]
   #[tokio::test]
   async fn group_turn_prompt_differential_sync_relay_and_rename() {
@@ -537,7 +799,7 @@
 
     let mgr = SessionManager::new(temp_dir.clone());
 
-    let (_, _, p1, fp1, delivered_ids) = mgr
+    let (sys1, user1, p1, fp1, delivered_ids) = mgr
       .build_turn_prompt_for_member(
         &group_id,
         &k2,
@@ -555,7 +817,13 @@
     assert!(p1.contains("回答要求：\n- 《简洁输出》：只输出结论与风险"));
     assert!(!p1.contains("不应注入此条技能"));
     assert!(!p1.contains("[上文纪要]"));
-    assert!(p1.contains("问题：\n请评审"));
+    assert!(user1.ends_with("请评审"));
+    assert!(!user1.contains("问题：\n请评审"));
+    assert!(!user1.contains("[当前问题]"));
+    assert!(!user1.contains("请侧重从「审查并发与边界条件」视角回答。"));
+    assert!(!user1.contains("回答要求："));
+    assert!(sys1.contains("请侧重从「审查并发与边界条件」视角回答。"));
+    assert!(sys1.contains("回答要求："));
     assert!(!p1.contains("@架构师-小明"));
     assert!(!p1.contains("协同"));
     assert!(!p1.contains("分工"));
@@ -630,7 +898,7 @@
       let mut locked = mgr.inner.lock().await;
       locked.store.accounts[0].alias = "资深架构-大明".to_string();
     }
-    let (_, _, p5, _, _) = mgr
+    let (sys5, user5, p5, _, _) = mgr
       .build_turn_prompt_for_member(
         &group_id,
         &k2,
@@ -645,6 +913,10 @@
       .unwrap();
     assert!(p5.contains("[阶段要求]\n请做交叉评审"));
     assert!(p5.contains("【只读资料 · 背景资料】\n新上下文：已通过压力测试"));
+    assert!(user5.ends_with("复核备注同步"));
+    assert!(!user5.contains("[当前问题]"));
+    assert!(!user5.contains("不要复述上方方括号标题"));
+    assert!(sys5.contains(crate::context_guard::BOUNDARY));
     assert!(p5.contains("- 资深架构-大明: 建议保持上限 2 并发以控制内存"));
     assert!(!p5.contains("历史保留正文内容"));
 
@@ -1128,6 +1400,277 @@
     assert_eq!(routed_chip[0].2, None);
     assert_eq!(routed_chip[1].0, h2);
     assert_eq!(routed_chip[1].2, Some(ProviderId::hark()));
+
+    drop(locked);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+
+  #[tokio::test]
+  async fn cloud_targeting_routes_member_once_and_everyone_to_nine_seats() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-cloud-targeting-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+
+    let keys: Vec<AccountKey> = (1..=9)
+      .map(|seat| AccountKey {
+        provider_id: ProviderId::muse(),
+        uuid: format!("00000000-0000-4000-8000-0000000007{seat:02}"),
+      })
+      .collect();
+    let dot = AccountKey {
+      provider_id: ProviderId::hark(),
+      uuid: "00000000-0000-4000-8000-000000000800".to_string(),
+    };
+    let mut accounts = Vec::new();
+    for (idx, key) in keys.iter().enumerate() {
+      let seat = idx + 1;
+      let mut account = make_test_account(
+        ProviderId::muse(),
+        &key.uuid,
+        &format!("{seat:02} · 席位"),
+      );
+      account.auth_state = AuthState::Authenticated;
+      accounts.push(account);
+    }
+    let mut dot_account = make_test_account(ProviderId::hark(), &dot.uuid, "Dot");
+    dot_account.auth_state = AuthState::Authenticated;
+    accounts.push(dot_account);
+
+    let mut locked = mgr.inner.lock().await;
+    locked.store.accounts = accounts;
+    let mut members = keys.clone();
+    members.push(dot.clone());
+    locked.store.group_chats.push(GroupChatRecord {
+      id: "g-cloud-targeting".to_string(),
+      name: "云目标测试群".to_string(),
+      members,
+      created_at_ms: 1,
+      messages: Vec::new(),
+      shared_context: String::new(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 2,
+      commander: None,
+      thread_bindings: Vec::new(),
+      cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 3,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: Default::default(),
+    });
+    let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
+    assert_eq!(eligible.len(), 10);
+
+    let single = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-targeting",
+      "02 查云 04",
+      &eligible,
+      None,
+      None,
+      10_000,
+    )
+    .unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(&single[0].0, &keys[1]);
+
+    let everyone = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-targeting",
+      "大家查云 02",
+      &eligible,
+      None,
+      None,
+      10_100,
+    )
+    .unwrap();
+    assert_eq!(everyone.len(), 9);
+    for key in &keys {
+      assert!(everyone.iter().any(|(target, _, _)| target == key));
+    }
+    assert!(!everyone.iter().any(|(target, _, _)| target == &dot));
+
+    let multi = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-targeting",
+      "02、03 查云 04",
+      &eligible,
+      None,
+      None,
+      10_200,
+    )
+    .unwrap();
+    assert_eq!(multi.len(), 2);
+    assert_eq!(&multi[0].0, &keys[1]);
+    assert_eq!(&multi[1].0, &keys[2]);
+
+    let next_round = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-targeting",
+      "查云 04",
+      &eligible,
+      None,
+      None,
+      10_300,
+    )
+    .unwrap();
+    assert_eq!(next_round.len(), eligible.len());
+    assert_ne!(next_round.len(), multi.len());
+
+    let plain_chat = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-targeting",
+      "02 今天谁值班",
+      &eligible,
+      None,
+      None,
+      10_400,
+    )
+    .unwrap();
+    assert_eq!(plain_chat.len(), 1);
+    assert_eq!(&plain_chat[0].0, &keys[1]);
+
+    let unaddressed_chat = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-targeting",
+      "今天谁值班",
+      &eligible,
+      None,
+      None,
+      10_500,
+    )
+    .unwrap();
+    assert_eq!(unaddressed_chat.len(), eligible.len());
+
+    drop(locked);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[tokio::test]
+  async fn cloud_targeting_uses_device_endpoint_without_confusing_target_cloud() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-cloud-device-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+
+    let mac02 = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000901".to_string(),
+    };
+    let win02 = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000902".to_string(),
+    };
+    let cloud04 = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000904".to_string(),
+    };
+    let mut mac_account = make_test_account(ProviderId::muse(), &mac02.uuid, "02 · 门店经营主责");
+    mac_account.auth_state = AuthState::Authenticated;
+    let mut win_account = make_test_account(ProviderId::muse(), &win02.uuid, "02 · 门店经营主责");
+    win_account.auth_state = AuthState::Authenticated;
+    let mut cloud_account = make_test_account(ProviderId::muse(), &cloud04.uuid, "04 · 小红书社媒执行");
+    cloud_account.auth_state = AuthState::Authenticated;
+
+    let mut locked = mgr.inner.lock().await;
+    locked.store.accounts = vec![mac_account, win_account, cloud_account];
+    locked.remote_seat_directory = vec![
+      crate::team_sync::SeatDirectoryEntry {
+        account: mac02.clone(),
+        alias: "02 · 门店经营主责".to_string(),
+        available: true,
+        positions: Vec::new(),
+        member_names: Vec::new(),
+        host_device_id: "mac-dev-0001".to_string(),
+        host_device_name: "Mac 主机".to_string(),
+        updated_at_ms: 1,
+      },
+      crate::team_sync::SeatDirectoryEntry {
+        account: win02.clone(),
+        alias: "02 · 门店经营主责".to_string(),
+        available: true,
+        positions: Vec::new(),
+        member_names: Vec::new(),
+        host_device_id: "win-dev-0001".to_string(),
+        host_device_name: "Windows 主机".to_string(),
+        updated_at_ms: 1,
+      },
+    ];
+    locked.store.group_chats.push(GroupChatRecord {
+      id: "g-cloud-device".to_string(),
+      name: "云设备测试群".to_string(),
+      members: vec![mac02.clone(), win02.clone(), cloud04.clone()],
+      created_at_ms: 1,
+      messages: Vec::new(),
+      shared_context: String::new(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 2,
+      commander: None,
+      thread_bindings: Vec::new(),
+      cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 3,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: Default::default(),
+    });
+    let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
+    assert_eq!(eligible.len(), 3);
+
+    let mac = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-device",
+      "02 用 Mac 查云 04",
+      &eligible,
+      None,
+      None,
+      11_000,
+    )
+    .unwrap();
+    assert_eq!(mac.len(), 1);
+    assert_eq!(&mac[0].0, &mac02);
+
+    let win = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-device",
+      "02 用 Windows 查云 04",
+      &eligible,
+      None,
+      None,
+      11_100,
+    )
+    .unwrap();
+    assert_eq!(win.len(), 1);
+    assert_eq!(&win[0].0, &win02);
+    assert!(win.iter().all(|(target, _, _)| target != &cloud04));
+
+    let ambiguous = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-device",
+      "02 查云 04",
+      &eligible,
+      None,
+      None,
+      11_200,
+    )
+    .unwrap_err();
+    assert!(ambiguous.contains("多个可用设备"));
+
+    let cloud_is_not_member = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked,
+      "g-cloud-device",
+      "03 查云 04",
+      &eligible,
+      None,
+      None,
+      11_300,
+    )
+    .unwrap_err();
+    assert!(cloud_is_not_member.contains("成员号 03"));
 
     drop(locked);
     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -2909,15 +3452,340 @@
       locked.group_context_synced.clear();
       locked.group_member_context_ids.clear();
     }
-    let (_, _, p_first_round, _, _) = mgr
+    let (_, user_first_round, p_first_round, _, _) = mgr
       .build_turn_prompt_for_member(&group_id, &k_muse, 1, "a1-first", "u1-first", "首轮提问正文", None, 0)
       .await
       .unwrap();
     assert!(p_first_round.contains("[多方讨论背景] 讨论主题：并行互看测试群"));
     assert!(p_first_round.contains("同组其他参与方：alice、Hark1"));
     assert!(!p_first_round.contains("@example.com"));
-    assert!(p_first_round.contains("问题：\n首轮提问正文"));
+    assert!(user_first_round.ends_with("首轮提问正文"));
+    assert!(!user_first_round.contains("问题：\n首轮提问正文"));
+    assert!(!user_first_round.contains("[当前问题]"));
 
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  fn a09_key(uuid: &str) -> AccountKey {
+    AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: uuid.to_string(),
+    }
+  }
+
+  fn a09_user_message(id: &str, content: &str, targets: Vec<AccountKey>) -> GroupChatMessage {
+    GroupChatMessage {
+      id: id.to_string(),
+      role: "user".to_string(),
+      sender: None,
+      sender_name: "我".to_string(),
+      content: content.to_string(),
+      created_at_ms: 100,
+      status: GroupReplyStatus::Done,
+      targets,
+      error: None,
+      stage_label: None,
+      hop_depth: 0,
+      auto_routed_channel: None,
+      media: Vec::new(),
+      pending_approval: None,
+      remote_id: None,
+      note_actions: Vec::new(),
+      reply_to_id: None,
+      task: None,
+    }
+  }
+
+  fn a09_assistant_message(
+    id: &str,
+    sender: &AccountKey,
+    content: &str,
+    root_user_msg_id: Option<&str>,
+    status: GroupReplyStatus,
+  ) -> GroupChatMessage {
+    let mut message = GroupChatMessage {
+      id: id.to_string(),
+      role: "assistant".to_string(),
+      sender: Some(sender.clone()),
+      sender_name: "06 统筹".to_string(),
+      content: content.to_string(),
+      created_at_ms: 101,
+      status,
+      targets: Vec::new(),
+      error: None,
+      stage_label: None,
+      hop_depth: 0,
+      auto_routed_channel: None,
+      media: Vec::new(),
+      pending_approval: None,
+      remote_id: None,
+      note_actions: Vec::new(),
+      reply_to_id: None,
+      task: None,
+    };
+    if let Some(root) = root_user_msg_id {
+      message.task = Some(Box::new(GroupReplyTask::new(root, "原始任务", GroupTaskKind::Reply)));
+    }
+    message
+  }
+
+  fn a09_group_record(members: Vec<AccountKey>, messages: Vec<GroupChatMessage>) -> GroupChatRecord {
+    GroupChatRecord {
+      id: "grp-a09".to_string(),
+      name: "A09 引用绑定测试群".to_string(),
+      members,
+      created_at_ms: 100,
+      messages,
+      shared_context: String::new(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 2,
+      commander: None,
+      thread_bindings: Vec::new(),
+      cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 3,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: Default::default(),
+    }
+  }
+
+  #[test]
+  fn a09_quote_binding_validates_same_group_and_routes_exact_member() {
+    let k06 = a09_key("00000000-0000-4000-8000-000000000601");
+    let k_same_name_other_group = a09_key("00000000-0000-4000-8000-000000000602");
+    let eligible = vec![
+      (k06.clone(), "同名".to_string()),
+      (k_same_name_other_group.clone(), "同名".to_string()),
+    ];
+    let mut u1 = a09_user_message("u-old", "原任务", vec![k06.clone()]);
+    u1.created_at_ms = 100;
+    let quoted = a09_assistant_message(
+      "a-old",
+      &k06,
+      "06 原答复",
+      Some("u-old"),
+      GroupReplyStatus::Done,
+    );
+    let group = a09_group_record(
+      vec![k06.clone(), k_same_name_other_group.clone()],
+      vec![u1, quoted.clone()],
+    );
+
+    let found = SessionManager::validate_group_reply_target(&group, Some("a-old"))
+      .unwrap()
+      .unwrap();
+    assert_eq!(found.id, "a-old");
+    assert!(SessionManager::validate_group_reply_target(&group, Some("cross-group-message")).is_err());
+    assert!(SessionManager::validate_group_reply_target(&group, Some("missing-old-reference")).is_err());
+
+    let targets = SessionManager::resolve_quoted_continuation_targets(&group, &quoted, &eligible).unwrap();
+    assert_eq!(targets, vec![k06.clone()]);
+
+    let removed_member_eligible = vec![(k_same_name_other_group.clone(), "同名".to_string())];
+    let err = SessionManager::resolve_quoted_continuation_targets(&group, &quoted, &removed_member_eligible)
+      .unwrap_err();
+    assert!(err.contains("离开") || err.contains("不可用"));
+  }
+
+  #[test]
+  fn a09_continuation_root_uses_quote_chain_and_ambiguity_fails_closed() {
+    let worker = a09_key("00000000-0000-4000-8000-000000000611");
+    let mut u1 = a09_user_message("u1", "第一项任务", vec![worker.clone()]);
+    u1.created_at_ms = 100;
+    let mut a1 = a09_assistant_message("a1", &worker, "第一项短回执", Some("u1"), GroupReplyStatus::Streaming);
+    a1.created_at_ms = 101;
+    let mut u2 = a09_user_message("u2", "第二项任务", vec![worker.clone()]);
+    u2.created_at_ms = 102;
+    let mut a2 = a09_assistant_message("a2", &worker, "第二项短回执", Some("u2"), GroupReplyStatus::Sending);
+    a2.created_at_ms = 103;
+    let mut u3 = a09_user_message("u3", "继续", vec![worker.clone()]);
+    u3.created_at_ms = 104;
+    u3.reply_to_id = Some("a1".to_string());
+    let mut group = a09_group_record(vec![worker.clone()], vec![u1, a1, u2, a2, u3]);
+
+    let current = group.messages.iter().find(|m| m.id == "u3").unwrap();
+    assert_eq!(
+      SessionManager::resolve_quoted_task_root(&group, current),
+      Some("u1".to_string())
+    );
+    assert_eq!(SessionManager::select_continuation_root(&group, "u3", &worker), None);
+
+    group
+      .messages
+      .iter_mut()
+      .find(|m| m.id == "a2")
+      .unwrap()
+      .status = GroupReplyStatus::Done;
+    assert_eq!(
+      SessionManager::select_continuation_root(&group, "u3", &worker),
+      Some("u1".to_string())
+    );
+
+    group
+      .messages
+      .iter_mut()
+      .find(|m| m.id == "a1")
+      .unwrap()
+      .status = GroupReplyStatus::Done;
+    assert_eq!(
+      SessionManager::select_continuation_root(&group, "u3", &worker),
+      Some("u2".to_string())
+    );
+
+    group
+      .messages
+      .iter_mut()
+      .find(|m| m.id == "u2")
+      .unwrap()
+      .reply_to_id = Some("a1".to_string());
+    group
+      .messages
+      .iter_mut()
+      .find(|m| m.id == "u3")
+      .unwrap()
+      .reply_to_id = Some("u2".to_string());
+    let current = group.messages.iter().find(|m| m.id == "u3").unwrap();
+    assert_eq!(
+      SessionManager::resolve_quoted_task_root(&group, current),
+      Some("u1".to_string())
+    );
+
+    let mut a2_continuation = a09_assistant_message(
+      "a2-continuation",
+      &worker,
+      "续作答复",
+      Some("u2"),
+      GroupReplyStatus::Done,
+    );
+    a2_continuation.created_at_ms = 105;
+    let mut u4 = a09_user_message("u4", "继续", vec![worker.clone()]);
+    u4.created_at_ms = 106;
+    u4.reply_to_id = Some("a2-continuation".to_string());
+    group.messages.push(a2_continuation);
+    group.messages.push(u4);
+    let current = group.messages.iter().find(|m| m.id == "u4").unwrap();
+    assert_eq!(
+      SessionManager::resolve_quoted_task_root(&group, current),
+      Some("u1".to_string())
+    );
+  }
+
+  #[test]
+  fn a09_pause_scopes_latest_active_task_and_never_touches_parallel_task() {
+    let worker = a09_key("00000000-0000-4000-8000-000000000612");
+    let mut u1 = a09_user_message("u-task-a", "任务 A", vec![worker.clone()]);
+    u1.created_at_ms = 100;
+    let mut a1 = a09_assistant_message(
+      "a-task-a",
+      &worker,
+      "",
+      Some("u-task-a"),
+      GroupReplyStatus::Queued,
+    );
+    a1.created_at_ms = 101;
+    let mut u2 = a09_user_message("u-task-b", "任务 B", vec![worker.clone()]);
+    u2.created_at_ms = 102;
+    let mut a2 = a09_assistant_message(
+      "a-task-b",
+      &worker,
+      "",
+      Some("u-task-b"),
+      GroupReplyStatus::Streaming,
+    );
+    a2.created_at_ms = 103;
+    let mut group = a09_group_record(vec![worker.clone()], vec![u1, a1, u2, a2]);
+
+    assert_eq!(
+      SessionManager::latest_active_group_task_root(&group),
+      Some("u-task-b".to_string())
+    );
+    assert_eq!(
+      SessionManager::group_task_stop_message_ids(&group, "u-task-b"),
+      vec!["a-task-b".to_string()]
+    );
+    let scoped = SessionManager::group_task_stop_message_ids(&group, "u-task-a");
+    assert_eq!(scoped, vec!["a-task-a".to_string()]);
+    assert!(!scoped.contains(&"a-task-b".to_string()));
+    assert!(SessionManager::group_task_stop_message_ids(&group, "stale-or-cross-group-root").is_empty());
+
+    group
+      .messages
+      .iter_mut()
+      .find(|m| m.id == "a-task-b")
+      .unwrap()
+      .status = GroupReplyStatus::Done;
+    assert_eq!(
+      SessionManager::latest_active_group_task_root(&group),
+      Some("u-task-a".to_string())
+    );
+  }
+
+  #[tokio::test]
+  async fn a09_quoted_continue_prompt_includes_original_task_and_excludes_parallel_task() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-a09-quote-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let store_path = temp_dir.join("accounts.json");
+    let worker = a09_key("00000000-0000-4000-8000-000000000621");
+    let mut account = make_test_account(ProviderId::muse(), &worker.uuid, "06 统筹");
+    account.auth_state = AuthState::Authenticated;
+
+    let mut u_old = a09_user_message("u-old", "原任务：核对云02。", vec![worker.clone()]);
+    u_old.created_at_ms = 100;
+    let mut a_old = a09_assistant_message(
+      "a-old",
+      &worker,
+      "已完成，详见原方案。",
+      Some("u-old"),
+      GroupReplyStatus::Done,
+    );
+    a_old.created_at_ms = 101;
+    let mut u_other = a09_user_message("u-other", "另一任务：不得带入。", vec![worker.clone()]);
+    u_other.created_at_ms = 102;
+    let mut a_other = a09_assistant_message(
+      "a-other",
+      &worker,
+      "另一任务结论：不得带入。",
+      Some("u-other"),
+      GroupReplyStatus::Done,
+    );
+    a_other.created_at_ms = 103;
+    let mut u_continue = a09_user_message("u-continue", "继续", vec![worker.clone()]);
+    u_continue.created_at_ms = 104;
+    u_continue.reply_to_id = Some("a-old".to_string());
+    let mut a_continue = a09_assistant_message(
+      "a-continue",
+      &worker,
+      "",
+      Some("u-continue"),
+      GroupReplyStatus::Queued,
+    );
+    a_continue.created_at_ms = 105;
+
+    let group = a09_group_record(
+      vec![worker.clone()],
+      vec![u_old, a_old, u_other, a_other, u_continue, a_continue],
+    );
+    let mut initial = AccountsStoreFile::default();
+    initial.accounts.push(account);
+    initial.group_chats.push(group);
+    save_store_atomic(&store_path, &initial).unwrap();
+
+    let mgr = SessionManager::new(temp_dir.clone());
+    let (_, _, prompt, _, _) = mgr
+      .build_turn_prompt_for_member("grp-a09", &worker, 1, "a-continue", "u-continue", "继续", None, 0)
+      .await
+      .unwrap();
+
+    assert!(prompt.contains("引用内容"));
+    assert!(prompt.contains("已完成，详见原方案。"));
+    assert!(prompt.contains("原任务：核对云02。"));
+    assert!(!prompt.contains("另一任务：不得带入。"));
+    assert!(!prompt.contains("另一任务结论：不得带入。"));
+
+    drop(mgr);
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
 
@@ -3704,4 +4572,157 @@
     a.auth_state = AuthState::Unknown;
     a.provider_id = ProviderId::cue();
     assert!(!SessionManager::pending_candidate(&a));
+  }
+
+
+  #[cfg(desktop)]
+  #[tokio::test]
+  async fn prism1221_a00_member_vm_and_pure_chat_do_not_embed_desktop_protocol() {
+    let u_vm_a = "00000000-0000-4000-8000-00000000a001";
+    let u_vm_b = "00000000-0000-4000-8000-00000000a002";
+    let cases = [
+      (
+        "各自 VM 查云 02",
+        "各自 VM 查云 02",
+        "a00-u-vm-02",
+        "a00-r-vm-02",
+      ),
+      (
+        "今天谁值班？",
+        "今天谁值班？",
+        "a00-u-chat",
+        "a00-r-chat",
+      ),
+    ];
+
+    for (raw_input, cleaned_input, user_msg_id, reply_msg_id) in cases {
+      let temp_dir = std::env::temp_dir().join(format!(
+        "maam-a00-prompt-test-{}-{}",
+        reply_msg_id,
+        Uuid::new_v4()
+      ));
+      std::fs::create_dir_all(&temp_dir).unwrap();
+      let store_path = temp_dir.join("accounts.json");
+
+      let mut vm_a = make_test_account(ProviderId::muse(), u_vm_a, "VM-A");
+      vm_a.auth_state = AuthState::Authenticated;
+      let mut vm_b = make_test_account(ProviderId::muse(), u_vm_b, "VM-B");
+      vm_b.auth_state = AuthState::Authenticated;
+      let k_a = AccountKey {
+        provider_id: ProviderId::muse(),
+        uuid: u_vm_a.to_string(),
+      };
+      let k_b = AccountKey {
+        provider_id: ProviderId::muse(),
+        uuid: u_vm_b.to_string(),
+      };
+      let group_id = format!("grp-a00-{reply_msg_id}");
+      let user_message = GroupChatMessage {
+        id: user_msg_id.to_string(),
+        role: "user".to_string(),
+        sender: None,
+        sender_name: "我".to_string(),
+        content: raw_input.to_string(),
+        created_at_ms: 100,
+        status: GroupReplyStatus::Done,
+        targets: vec![k_a.clone(), k_b.clone()],
+        error: None,
+        stage_label: None,
+        hop_depth: 0,
+        auto_routed_channel: None,
+        media: Vec::new(),
+        pending_approval: None,
+        remote_id: None,
+        note_actions: Vec::new(),
+        reply_to_id: None,
+        task: None,
+      };
+      let queued_reply = GroupChatMessage {
+        id: reply_msg_id.to_string(),
+        role: "assistant".to_string(),
+        sender: Some(k_a.clone()),
+        sender_name: "VM-A".to_string(),
+        content: String::new(),
+        created_at_ms: 101,
+        status: GroupReplyStatus::Queued,
+        targets: Vec::new(),
+        error: None,
+        stage_label: None,
+        hop_depth: 0,
+        auto_routed_channel: None,
+        media: Vec::new(),
+        pending_approval: None,
+        remote_id: None,
+        note_actions: Vec::new(),
+        reply_to_id: None,
+        task: None,
+      };
+
+      let mut store = AccountsStoreFile::default();
+      store.settings.computer_use.enabled = true;
+      store.accounts = vec![vm_a, vm_b];
+      store.group_chats.push(GroupChatRecord {
+        id: group_id.clone(),
+        name: "脱敏回归群".to_string(),
+        members: vec![k_a.clone(), k_b.clone()],
+        created_at_ms: 100,
+        messages: vec![user_message, queued_reply],
+        shared_context: String::new(),
+        shared_skills: Vec::new(),
+        member_roles: Vec::new(),
+        workflow_mode: GroupWorkflowMode::Parallel,
+        max_relay_hops: 2,
+        commander: None,
+        thread_bindings: Vec::new(),
+        cross_member_context: true,
+        allow_relay_return: true,
+        max_revisits_per_member: 3,
+        task_cards: Vec::new(),
+        relay_templates: Vec::new(),
+        automation: Default::default(),
+      });
+      save_store_atomic(&store_path, &store).unwrap();
+
+      let mgr = SessionManager::new(temp_dir.clone());
+      let (_, user_section, full_prompt, _, _) = mgr
+        .build_turn_prompt_for_member(
+          &group_id,
+          &k_a,
+          7,
+          reply_msg_id,
+          user_msg_id,
+          raw_input,
+          None,
+          0,
+        )
+        .await
+        .expect("A00 fixture prompt should build");
+
+      assert!(
+        user_section.ends_with(cleaned_input),
+        "两种输入都必须保留剥离路由点名后的正文"
+      );
+      assert!(
+        !user_section.contains(&format!("问题：\n{cleaned_input}")),
+        "A06 集成语义：用户正文不得恢复内部“问题：”包装"
+      );
+      assert!(
+        !user_section.contains("[当前问题]"),
+        "A06 集成语义：用户正文不得恢复内部当前问题包装"
+      );
+      assert!(
+        !full_prompt.contains("[电脑控制协议]"),
+        "成员 VM 或纯聊天输入不得夹带本机/远程桌面控制协议"
+      );
+      assert!(
+        !full_prompt.contains("diehao-desktop"),
+        "成员 VM 或纯聊天输入不得夹带桌面工具代码块约定"
+      );
+      assert!(
+        !full_prompt.contains("当前可操控的在线电脑设备"),
+        "设备可见性不能替代本轮工具授权"
+      );
+
+      let _ = std::fs::remove_dir_all(&temp_dir);
+    }
   }

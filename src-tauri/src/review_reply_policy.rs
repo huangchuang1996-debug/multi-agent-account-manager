@@ -7,8 +7,8 @@
 //! instructions.
 
 use crate::approval_policy::{
-    finalize_approval_action, reserve_scoped_approval, ApprovalReserveOutcome,
-    ACTION_EXTERNAL_WRITE,
+    finalize_approval_action, reserve_scoped_approval, unknown_write_recheck_budget,
+    ApprovalReserveOutcome, ACTION_EXTERNAL_WRITE,
 };
 use crate::storage::{
     ApprovalActionRecord, ApprovalActionStatus, ApprovalCallContext, ApprovalEvent, ApprovalGrant,
@@ -952,8 +952,8 @@ fn duplicate_outcome(
     review: &ReviewItem,
     dedupe_key: String,
 ) -> ReviewReplyItemOutcome {
-    let status = crate::approval_policy::live_action_index(actions, action_key)
-        .map(|i| actions[i].status);
+    let live_index = crate::approval_policy::live_action_index(actions, action_key);
+    let status = live_index.map(|i| actions[i].status);
     match status {
         Some(ApprovalActionStatus::DecisionSent) | Some(ApprovalActionStatus::AlreadyProcessed) => {
             ReviewReplyItemOutcome::Skipped {
@@ -961,6 +961,27 @@ fn duplicate_outcome(
                 review_id: review.review_id.clone(),
                 code: "already_submitted".into(),
                 reason: "主幂等键已有提交结果，不重复发送".into(),
+            }
+        }
+        Some(ApprovalActionStatus::ResultUnknown) => {
+            let index = live_index.expect("result_unknown implies a live row");
+            let budget = unknown_write_recheck_budget(&actions[index]);
+            if !budget.automatic_recheck_allowed {
+                return ReviewReplyItemOutcome::Recheck {
+                    dedupe_key,
+                    review_id: review.review_id.clone(),
+                    code: "recheck_budget_exhausted".into(),
+                    reason: format!(
+                        "主幂等键已有未确认动作；已自动只读补查 {} 次仍无回执，保持待核并禁止二次提交",
+                        budget.used
+                    ),
+                };
+            }
+            ReviewReplyItemOutcome::Recheck {
+                dedupe_key,
+                review_id: review.review_id.clone(),
+                code: "existing_unresolved_action".into(),
+                reason: "主幂等键已有未确认动作，先回查平台结果".into(),
             }
         }
         _ => ReviewReplyItemOutcome::Recheck {
@@ -1004,6 +1025,15 @@ pub fn evaluate_review_reply_batch(
             });
             continue;
         }
+        if review.review_id.trim().is_empty() {
+            result.items.push(ReviewReplyItemOutcome::Held {
+                dedupe_key,
+                review_id: review.review_id.clone(),
+                code: "missing_id".into(),
+                reason: "缺评价 ID，停止拟稿".into(),
+            });
+            continue;
+        }
         if let Some(outcome) = review_state_gate(review) {
             result.items.push(outcome);
             continue;
@@ -1038,11 +1068,60 @@ pub fn evaluate_review_reply_batch(
             });
             continue;
         }
+        let submit_state = match review.state {
+            ReviewReplyState::Unknown => "unknown",
+            ReviewReplyState::AlreadyRepliedByWorkflow | ReviewReplyState::ManuallyReplied => "submitted",
+            _ => "none",
+        };
+        match draft_review_with_platform_template(
+            Some(review.review_id.as_str()),
+            &review.platform,
+            job.templates,
+            submit_state,
+        ) {
+            ReviewDraftBranch::MissingId { reason } => {
+                result.items.push(ReviewReplyItemOutcome::Held {
+                    dedupe_key,
+                    review_id: review.review_id.clone(),
+                    code: "missing_id".into(),
+                    reason,
+                });
+                continue;
+            }
+            ReviewDraftBranch::UnknownSubmit { reason } => {
+                result.items.push(ReviewReplyItemOutcome::Recheck {
+                    dedupe_key,
+                    review_id: review.review_id.clone(),
+                    code: "unknown_submit".into(),
+                    reason,
+                });
+                continue;
+            }
+            ReviewDraftBranch::EmptyTemplate { reason } => {
+                result.items.push(ReviewReplyItemOutcome::Held {
+                    dedupe_key,
+                    review_id: review.review_id.clone(),
+                    code: "empty_template".into(),
+                    reason,
+                });
+                continue;
+            }
+            ReviewDraftBranch::AlreadySubmitted { reason } => {
+                result.items.push(ReviewReplyItemOutcome::Skipped {
+                    dedupe_key,
+                    review_id: review.review_id.clone(),
+                    code: "already_submitted".into(),
+                    reason,
+                });
+                continue;
+            }
+            ReviewDraftBranch::Draft { .. } => {}
+        }
         let Some(template) = select_template(job.templates, review) else {
             result.items.push(ReviewReplyItemOutcome::Held {
                 dedupe_key,
                 review_id: review.review_id.clone(),
-                code: "template_missing".into(),
+                code: "empty_template".into(),
                 reason: "没有命中平台原模板或本店已核准兜底话术".into(),
             });
             continue;
@@ -1543,6 +1622,29 @@ pub fn reconcile_legacy_review_reply(
     entry: &LegacyReviewReplyEntry,
     draft: &ReviewReplyDraft,
 ) -> LegacyReviewReconcile {
+    match writeoff_review_business_object(
+        ReviewWriteoffKind::UnresolvedReview,
+        Some(entry.review.review_id.as_str()),
+        if entry.review.review_id.trim().is_empty() {
+            "none"
+        } else {
+            "submitted"
+        },
+    ) {
+        ReviewWriteoffBranch::MissingId { reason } => {
+            return LegacyReviewReconcile::RecheckOnly {
+                code: "missing_id".into(),
+                reason,
+            };
+        }
+        ReviewWriteoffBranch::UnknownSubmit { reason } => {
+            return LegacyReviewReconcile::RecheckOnly {
+                code: "unknown_submit".into(),
+                reason,
+            };
+        }
+        ReviewWriteoffBranch::Writeoff { .. } => {}
+    }
     if entry.key.trim().is_empty()
         || entry.review.platform.trim().is_empty()
         || entry.review.merchant_subject.trim().is_empty()
@@ -2011,12 +2113,29 @@ pub fn preview_review_reply_pipeline(
                 let action = simulated_actions
                     .iter()
                     .find(|action| action.action_key == action_key);
+                let automatic_allowed = action
+                    .map(|action| unknown_write_recheck_budget(action).automatic_recheck_allowed)
+                    .unwrap_or(false);
+                let (code, reason): (String, String) = if automatic_allowed {
+                    ("result_unknown".into(), reason)
+                } else {
+                    let used = action
+                        .map(|action| unknown_write_recheck_budget(action).used)
+                        .unwrap_or_default();
+                    (
+                        "recheck_budget_exhausted".into(),
+                        format!(
+                            "{}；已自动只读补查 {} 次仍无回执，保持待核并禁止二次提交",
+                            reason, used
+                        ),
+                    )
+                };
                 items.push(preview_item(
                     ReviewPreviewSource::ExistingDraft,
                     ReviewPreviewDisposition::NeedsRecheck,
                     draft.dedupe_key.clone(),
                     draft.review_id.clone(),
-                    "result_unknown".into(),
+                    code,
                     reason,
                     Some(draft),
                     Some(ReviewSubmissionStatus::ResultUnknown),
@@ -2391,15 +2510,19 @@ pub fn review_send_gate_from_preview(
     decisions
 }
 
-/// Per-review recheck contract for the mainline adapter: every `NeedsCheck`
-/// decision, with its evidence reference, in dedupe-key order. These rows may
-/// only be resolved by platform/ledger recheck — never by resending.
+/// Per-review automatic recheck contract for the mainline adapter. Exhausted
+/// unknown-write rows stay visible in `decisions` as manual holds, but are not
+/// queued again; queued rows may only be resolved by read-only platform/ledger
+/// recheck — never by resending.
 pub fn review_send_gate_rechecks(
     decisions: &[ReviewSendGateDecision],
 ) -> Vec<ReviewSendGateDecision> {
     decisions
         .iter()
-        .filter(|decision| decision.gate == ReviewSendGate::NeedsCheck)
+        .filter(|decision| {
+            decision.gate == ReviewSendGate::NeedsCheck
+                && decision.code != "recheck_budget_exhausted"
+        })
         .cloned()
         .collect()
 }
@@ -2514,7 +2637,8 @@ pub fn review_reply_display_tally(
                     // Unlinkable gaps, same-attempt signals and unknown
                     // submissions are not display contradictions.
                     "draft_missing" | "existing_unresolved_action" | "existing_action"
-                    | "legacy_history_incomplete" | "result_unknown" | "legacy_unknown" => {
+                    | "legacy_history_incomplete" | "result_unknown" | "legacy_unknown"
+                    | "recheck_budget_exhausted" => {
                         false
                     }
                     // A text mismatch only contradicts the display when the
@@ -3578,6 +3702,114 @@ pub fn finalize_review_reply_submission(
     })
 }
 
+/// D04: drafts prefer platform templates. Birthday coupons, product
+/// rectification and unresolved reviews write off by business object.
+/// Missing ID, unknown submit and empty template take independent branches.
+/// This layer never performs a real submit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewDraftBranch {
+    MissingId { reason: String },
+    UnknownSubmit { reason: String },
+    EmptyTemplate { reason: String },
+    AlreadySubmitted { reason: String },
+    Draft { template_id: String, source: ReviewTemplateSource, body: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewWriteoffKind {
+    BirthdayCoupon,
+    ProductRectify,
+    UnresolvedReview,
+}
+
+impl ReviewWriteoffKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BirthdayCoupon => "birthday_coupon",
+            Self::ProductRectify => "product_rectify",
+            Self::UnresolvedReview => "unresolved_review",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewWriteoffBranch {
+    MissingId { reason: String },
+    UnknownSubmit { reason: String },
+    Writeoff { kind: ReviewWriteoffKind, object_id: String },
+}
+
+pub fn draft_review_with_platform_template(
+    review_id: Option<&str>,
+    platform: &str,
+    templates: &[ReviewReplyTemplate],
+    submit_state: &str,
+) -> ReviewDraftBranch {
+    if review_id.map(str::trim).unwrap_or("").is_empty() {
+        return ReviewDraftBranch::MissingId {
+            reason: "缺评价 ID，停止拟稿".into(),
+        };
+    }
+    if submit_state == "unknown" {
+        return ReviewDraftBranch::UnknownSubmit {
+            reason: "提交结果未知，只回查不重发".into(),
+        };
+    }
+    if submit_state == "submitted" {
+        return ReviewDraftBranch::AlreadySubmitted {
+            reason: "已提交，不重复发送".into(),
+        };
+    }
+    if templates.is_empty() || templates.iter().all(|item| item.body.trim().is_empty()) {
+        return ReviewDraftBranch::EmptyTemplate {
+            reason: "模板为空，停止拟稿".into(),
+        };
+    }
+    let platform_hit = templates.iter().find(|item| {
+        item.enabled
+            && item.source == ReviewTemplateSource::PlatformTemplate
+            && norm(&item.platform) == norm(platform)
+            && !item.body.trim().is_empty()
+    });
+    let fallback_hit = templates.iter().find(|item| {
+        item.enabled
+            && item.source == ReviewTemplateSource::ApprovedFallback
+            && norm(&item.platform) == norm(platform)
+            && !item.body.trim().is_empty()
+    });
+    match platform_hit.or(fallback_hit) {
+        Some(template) => ReviewDraftBranch::Draft {
+            template_id: template.id.clone(),
+            source: template.source.clone(),
+            body: template.body.trim().to_string(),
+        },
+        None => ReviewDraftBranch::EmptyTemplate {
+            reason: "没有可用平台模板或兜底话术".into(),
+        },
+    }
+}
+
+pub fn writeoff_review_business_object(
+    kind: ReviewWriteoffKind,
+    object_id: Option<&str>,
+    submit_state: &str,
+) -> ReviewWriteoffBranch {
+    if object_id.map(str::trim).unwrap_or("").is_empty() {
+        return ReviewWriteoffBranch::MissingId {
+            reason: format!("{} 缺业务对象 ID，不核销", kind.as_str()),
+        };
+    }
+    if submit_state == "unknown" {
+        return ReviewWriteoffBranch::UnknownSubmit {
+            reason: "提交结果未知，先回查，不核销".into(),
+        };
+    }
+    ReviewWriteoffBranch::Writeoff {
+        kind,
+        object_id: object_id.unwrap_or("").trim().to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4184,6 +4416,171 @@ mod tests {
         ));
         assert_eq!(grants[0].used_actions, 1);
         assert_eq!(actions.len(), 1);
+    }
+
+    #[test]
+    fn readonly_recheck_budget_survives_restart_then_stops_automatic_rechecks() {
+        let (grants, mut actions, mut events, reviews, templates, draft) =
+            prepared_draft("review-bounded-recheck");
+        let executor = executor();
+        finalize_review_reply_submission(
+            &mut actions,
+            &mut events,
+            &draft,
+            ReviewSendObservation::ResultUnknown {
+                reason: "提交后页面超时".into(),
+            },
+            NOW + 1_000,
+            "store-machine-02",
+        )
+        .expect("initial unknown result");
+        assert_eq!(actions[0].unknown_rechecks, 0);
+        assert!(unknown_write_recheck_budget(&actions[0]).automatic_recheck_allowed);
+
+        let mut actions: Vec<ApprovalActionRecord> = serde_json::from_str(
+            &serde_json::to_string(&actions).expect("serialize actions"),
+        )
+        .expect("restore actions");
+        let mut events: Vec<ApprovalEvent> = serde_json::from_str(
+            &serde_json::to_string(&events).expect("serialize events"),
+        )
+        .expect("restore events");
+        let draft: ReviewReplyDraft = serde_json::from_str(
+            &serde_json::to_string(&draft).expect("serialize draft"),
+        )
+        .expect("restore draft");
+        assert!(matches!(
+            recover_review_reply_action(&actions, &draft.dedupe_key),
+            ReviewRecoveryDecision::RecheckOnly { .. }
+        ));
+
+        finalize_review_reply_submission(
+            &mut actions,
+            &mut events,
+            &draft,
+            ReviewSendObservation::ResultUnknown {
+                reason: "第一次只读补查仍超时".into(),
+            },
+            NOW + 2_000,
+            "store-machine-02",
+        )
+        .expect("first readonly recheck outcome");
+        let first = unknown_write_recheck_budget(&actions[0]);
+        assert_eq!(first.used, 1);
+        assert_eq!(first.remaining, 1);
+        assert!(first.automatic_recheck_allowed);
+
+        let batch = batch();
+        let context = context();
+        let preview = preview_review_reply_pipeline(
+            &grants,
+            &actions,
+            &events,
+            &[draft.clone()],
+            &[],
+            &job(&batch, &context, &reviews, &templates, &executor),
+        );
+        let decisions = review_send_gate_from_preview(&preview);
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].code, "result_unknown");
+        assert_eq!(review_send_gate_rechecks(&decisions).len(), 1);
+
+        finalize_review_reply_submission(
+            &mut actions,
+            &mut events,
+            &draft,
+            ReviewSendObservation::ResultUnknown {
+                reason: "第二次只读补查仍超时".into(),
+            },
+            NOW + 3_000,
+            "store-machine-02",
+        )
+        .expect("second readonly recheck outcome");
+        let exhausted = unknown_write_recheck_budget(&actions[0]);
+        assert_eq!(exhausted.used, 2);
+        assert_eq!(exhausted.remaining, 0);
+        assert!(!exhausted.automatic_recheck_allowed);
+
+        let preview = preview_review_reply_pipeline(
+            &grants,
+            &actions,
+            &events,
+            &[draft.clone()],
+            &[],
+            &job(&batch, &context, &reviews, &templates, &executor),
+        );
+        let decisions = review_send_gate_from_preview(&preview);
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].code, "recheck_budget_exhausted");
+        assert!(decisions[0].must_recheck);
+        assert!(decisions[0].resend_blocked);
+        assert!(review_send_gate_rechecks(&decisions).is_empty());
+        let blocked = preflight_review_reply_send(
+            &grants,
+            &actions,
+            &draft,
+            send_check(&reviews[0], &templates, &executor, NOW + 4_000),
+        );
+        assert!(!blocked.allow);
+        assert!(blocked.must_recheck);
+        assert_eq!(blocked.code, "result_unknown");
+        assert_eq!(actions.len(), 1);
+        assert_eq!(grants[0].used_actions, 1);
+
+        let settled = finalize_review_reply_submission(
+            &mut actions,
+            &mut events,
+            &draft,
+            ReviewSendObservation::Displayed {
+                platform_reply_id: "manual-readback-displayed".into(),
+            },
+            NOW + 5_000,
+            "store-machine-02",
+        )
+        .expect("terminal readback still settles after budget exhaustion");
+        assert_eq!(settled.status, ReviewSubmissionStatus::Displayed);
+        assert!(matches!(
+            recover_review_reply_action(&actions, &draft.dedupe_key),
+            ReviewRecoveryDecision::DoNotSend { .. }
+        ));
+    }
+
+    #[test]
+    fn readonly_recheck_budget_also_bounds_unknown_action_without_persisted_draft() {
+        let (grants, mut actions, mut events, reviews, templates, draft) =
+            prepared_draft("review-bounded-no-draft");
+        let executor = executor();
+        for (round, at) in [(0, NOW + 1_000), (1, NOW + 2_000), (2, NOW + 3_000)] {
+            finalize_review_reply_submission(
+                &mut actions,
+                &mut events,
+                &draft,
+                ReviewSendObservation::ResultUnknown {
+                    reason: format!("第 {round} 次回执不明"),
+                },
+                at,
+                "store-machine-02",
+            )
+            .expect("unknown outcome");
+        }
+        assert_eq!(actions[0].unknown_rechecks, 2);
+
+        let batch = batch();
+        let context = context();
+        let preview = preview_review_reply_pipeline(
+            &grants,
+            &actions,
+            &events,
+            &[],
+            &[],
+            &job(&batch, &context, &reviews, &templates, &executor),
+        );
+        let decisions = review_send_gate_from_preview(&preview);
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].code, "recheck_budget_exhausted");
+        assert!(decisions[0].must_recheck);
+        assert!(decisions[0].resend_blocked);
+        assert!(review_send_gate_rechecks(&decisions).is_empty());
     }
 
     #[test]

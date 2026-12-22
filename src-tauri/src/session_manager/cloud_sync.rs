@@ -2933,23 +2933,29 @@ impl SessionManager {
     if envelopes.is_empty() {
       return Ok(0);
     }
-    let (passphrase, local_device_id, sync_url, local_non_sensitive) = {
+    let (passphrase, local_device_id, sync_url, local_non_sensitive, starting_cursor) = {
       let locked = self.inner.lock().await;
       let w = &locked.store.settings.webdav;
       if w.provider != CloudSyncProvider::SelfHosted || w.sync_passphrase.trim().chars().count() < 4
       {
         return Err("尚未配置自建同步加密口令".to_string());
       }
-      (w.sync_passphrase.clone(), w.sync_device_id.clone(), w.url.clone(), w.sync_non_sensitive_only)
+      (
+        w.sync_passphrase.clone(),
+        w.sync_device_id.clone(),
+        w.url.clone(),
+        w.sync_non_sensitive_only,
+        w.sync_events_cursor,
+      )
     };
     let remote_ctrl_allowed = crate::extensions::is_remote_control_sync_allowed(&sync_url);
 
     let mut max_seq = 0u64;
     let mut non_local_count = 0usize;
-    let mut decoded: Vec<crate::self_hosted_sync::SyncEventPayload> = Vec::new();
+    let mut decoded: Vec<(u64, crate::self_hosted_sync::SyncEventPayload)> = Vec::new();
     let mut first_decrypt_err: Option<String> = None;
 
-    for env in envelopes {
+    for env in prepare_self_hosted_event_batch(envelopes, starting_cursor) {
       max_seq = max_seq.max(env.seq);
       if !local_device_id.is_empty() && env.device_id == local_device_id {
         continue;
@@ -2973,7 +2979,7 @@ impl SessionManager {
               continue;
             }
           }
-          decoded.push(payload);
+          decoded.push((env.seq, payload));
         }
         Err(err) => {
           if first_decrypt_err.is_none() {
@@ -2989,17 +2995,7 @@ impl SessionManager {
       }
     }
 
-    let has_remote_event = decoded.iter().any(|ev| {
-      matches!(
-        ev,
-        crate::self_hosted_sync::SyncEventPayload::RemoteHostPresence { .. }
-          | crate::self_hosted_sync::SyncEventPayload::RemoteTaskDispatch { .. }
-          | crate::self_hosted_sync::SyncEventPayload::RemoteApprovalDecision { .. }
-          | crate::self_hosted_sync::SyncEventPayload::RemoteTaskCancel { .. }
-          | crate::self_hosted_sync::SyncEventPayload::RemoteToolCall { .. }
-          | crate::self_hosted_sync::SyncEventPayload::RemoteToolResult { .. }
-      )
-    });
+    let has_remote_event = decoded.iter().any(|(_, ev)| is_remote_control_sync_event(ev));
     let remote_ctrl_verified = remote_ctrl_allowed
       && (!has_remote_event
         || crate::extensions::verify_remote_control_sync_access(app, &sync_url)
@@ -3014,20 +3010,27 @@ impl SessionManager {
       context_prompt: Option<String>,
       user_msg_id: String,
       assistant_msg_id: String,
+      event_seq: u64,
     }
 
-    let applied_count = decoded.len();
+    let mut applied_count = decoded.len();
     let mut pending_dispatches: Vec<PendingRemoteDirectDispatch> = Vec::new();
     let mut pending_approvals: Vec<(String, String)> = Vec::new();
     let mut pending_cancels: Vec<(AccountKey, String)> = Vec::new();
+    let mut cancelled_remote_dispatches: HashMap<String, u64> = HashMap::new();
     let mut pending_remote_tool_calls: Vec<crate::extensions::InboundRemoteToolCall> = Vec::new();
     let mut pending_remote_result_ids: Vec<(String, RemoteToolExecResult)> = Vec::new();
     let mut immediate_tool_rejects: Vec<(String, String, String)> = Vec::new();
     let snap_opt = {
       let mut locked = self.inner.lock().await;
       let mut changed = false;
+      let fresh_cursor = locked.store.settings.webdav.sync_events_cursor;
+      if fresh_cursor > starting_cursor {
+        retain_events_after_cursor_refresh(&mut decoded, fresh_cursor);
+        applied_count = decoded.len();
+      }
 
-      for mut event in decoded {
+      for (event_seq, mut event) in decoded {
         match &mut event {
           crate::self_hosted_sync::SyncEventPayload::GroupUpsert { group } => {
             Self::strip_local_path_markers(&mut group.messages);
@@ -3369,15 +3372,6 @@ impl SessionManager {
               provider_id: provider_id.clone(),
               uuid: norm_uuid.clone(),
             };
-            let already_exists = locked.store.cue_direct_chats.iter().any(|c| {
-              c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
-                && c.account_uuid == norm_uuid
-                && c.messages.iter().any(|m| m.id == assistant_msg_id)
-            });
-            if already_exists {
-              continue;
-            }
-
             let matched_ext = locked
               .store
               .external_agents
@@ -3544,8 +3538,17 @@ impl SessionManager {
               task: None,
             };
             let msgs = &mut locked.store.cue_direct_chats[pos].messages;
-            msgs.push(user_msg);
-            msgs.push(assistant_msg);
+            if !msgs.iter().any(|m| m.id == user_msg.id) {
+              msgs.push(user_msg);
+            }
+            // Each accepted dispatch envelope is a new server-sequenced generation.
+            // Retrying reuses the assistant message id, so reset that message in
+            // place instead of treating the retry as an already-seen duplicate.
+            if let Some(existing) = msgs.iter_mut().find(|m| m.id == assistant_msg.id) {
+              *existing = assistant_msg;
+            } else {
+              msgs.push(assistant_msg);
+            }
             changed = true;
             pending_dispatches.push(PendingRemoteDirectDispatch {
               key,
@@ -3555,6 +3558,7 @@ impl SessionManager {
               context_prompt: ctx_prompt,
               user_msg_id,
               assistant_msg_id,
+              event_seq,
             });
           }
           crate::self_hosted_sync::SyncEventPayload::RemoteApprovalDecision {
@@ -3612,13 +3616,15 @@ impl SessionManager {
               continue;
             }
             if let Some(norm_uuid) = normalize_uuid(&account_uuid) {
-              pending_cancels.push((
-                AccountKey {
-                  provider_id,
-                  uuid: norm_uuid,
-                },
-                msg_id,
-              ));
+              let key = AccountKey {
+                provider_id,
+                uuid: norm_uuid,
+              };
+              cancelled_remote_dispatches.insert(
+                remote_task_instance_key(&key.provider_id, &key.uuid, &msg_id),
+                event_seq,
+              );
+              pending_cancels.push((key, msg_id));
             }
           }
           crate::self_hosted_sync::SyncEventPayload::RemoteToolCall {
@@ -3732,6 +3738,14 @@ impl SessionManager {
       let _ = self.finalize_cancelled_direct_reply(app, &key, &msg_id).await;
     }
     for item in pending_dispatches {
+      let instance_key = remote_task_instance_key(
+        &item.key.provider_id,
+        &item.key.uuid,
+        &item.assistant_msg_id,
+      );
+      if remote_dispatch_cancelled(&cancelled_remote_dispatches, &instance_key, item.event_seq) {
+        continue;
+      }
       self.dispatch_direct_turn(
         app,
         item.key,
@@ -4367,6 +4381,59 @@ impl SessionManager {
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
+}
+
+fn prepare_self_hosted_event_batch(
+  envelopes: Vec<crate::self_hosted_sync::SelfHostedEventEnvelope>,
+  cursor: u64,
+) -> Vec<crate::self_hosted_sync::SelfHostedEventEnvelope> {
+  let mut envelopes = envelopes;
+  envelopes.sort_by_key(|env| env.seq);
+  let mut seen = HashSet::new();
+  envelopes
+    .into_iter()
+    .filter(|env| env.seq == 0 || (env.seq > cursor && seen.insert(env.seq)))
+    .collect()
+}
+
+fn is_remote_control_sync_event(event: &crate::self_hosted_sync::SyncEventPayload) -> bool {
+  matches!(
+    event,
+    crate::self_hosted_sync::SyncEventPayload::RemoteHostPresence { .. }
+      | crate::self_hosted_sync::SyncEventPayload::RemoteTaskDispatch { .. }
+      | crate::self_hosted_sync::SyncEventPayload::RemoteApprovalDecision { .. }
+      | crate::self_hosted_sync::SyncEventPayload::RemoteTaskCancel { .. }
+      | crate::self_hosted_sync::SyncEventPayload::RemoteToolCall { .. }
+      | crate::self_hosted_sync::SyncEventPayload::RemoteToolResult { .. }
+  )
+}
+
+fn retain_events_after_cursor_refresh(
+  decoded: &mut Vec<(u64, crate::self_hosted_sync::SyncEventPayload)>,
+  fresh_cursor: u64,
+) {
+  decoded.retain(|(seq, event)| {
+    *seq == 0 || *seq > fresh_cursor || !is_remote_control_sync_event(event)
+  });
+}
+
+fn remote_task_instance_key(provider_id: &ProviderId, account_uuid: &str, msg_id: &str) -> String {
+  format!(
+    "{}:{}:{}",
+    provider_id.as_str(),
+    account_uuid.to_ascii_lowercase(),
+    msg_id
+  )
+}
+
+fn remote_dispatch_cancelled(
+  cancelled: &HashMap<String, u64>,
+  instance_key: &str,
+  dispatch_seq: u64,
+) -> bool {
+  cancelled
+    .get(instance_key)
+    .is_some_and(|cancel_seq| dispatch_seq <= *cancel_seq)
 }
 
 #[cfg(test)]

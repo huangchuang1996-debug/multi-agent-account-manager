@@ -25,6 +25,10 @@ pub const MAX_APPROVAL_EVENTS: usize = 4_000;
 /// platform approval may be reused for recovery; this never consumes another
 /// authorized action and never creates a second action row.
 pub const RESERVED_PENDING_RETRY_AFTER_MS: u64 = 60_000;
+/// After a write receipt is first unknown, at most two read-only rechecks may
+/// be automated. The count lives on the action row so restarts, sync merges and
+/// audit-log truncation cannot reset the budget.
+pub const MAX_UNKNOWN_WRITE_READONLY_RECHECKS: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRequestFacts {
@@ -132,6 +136,16 @@ fn has_any(text: &str, terms: &[&str]) -> bool {
     terms.iter().any(|term| text.contains(term))
 }
 
+fn ascii_word(text: &str, needle: &str) -> bool {
+    text.match_indices(needle).any(|(start, _)| {
+        let end = start + needle.len();
+        let before = text[..start].chars().next_back();
+        let after = text[end..].chars().next();
+        before.is_none_or(|c| !c.is_ascii_alphanumeric())
+            && after.is_none_or(|c| !c.is_ascii_alphanumeric())
+    })
+}
+
 fn is_negative_option(opt: &DirectApprovalOption) -> bool {
     let raw = format!("{} {}", opt.label, opt.decision);
     let low = raw.to_ascii_lowercase();
@@ -208,7 +222,8 @@ pub fn is_high_risk_approval_request(request: &DirectApprovalRequest) -> bool {
     let cjk_terms = [
         "删除", "移除", "注销", "清空", "退出登录", "退出账户", "确认退出", "支付",
         "付款", "购买", "订阅", "充值", "转账", "密码", "更改邮箱", "停用", "封禁",
-        "银行卡", "信用卡",
+        "银行卡", "信用卡", "上传", "费用", "收费", "资费", "验证码", "身份核验",
+        "切店", "选店", "切换门店", "更换门店", "改店",
     ];
     if cjk_terms.iter().any(|term| combined.contains(term)) {
         return true;
@@ -218,10 +233,26 @@ pub fn is_high_risk_approval_request(request: &DirectApprovalRequest) -> bool {
         "delete", "remove", "logout", "log out", "sign out", "payment", "purchase",
         "billing", "checkout", "subscribe", "charge", "transfer", "password", "deactivate",
         "reset account", "cardfill", "card_fill", "credit card", "credential", "oauth_revoke",
-        "account_delete", "rm -rf", "format_disk",
+        "account_delete", "rm -rf", "format_disk", "upload", "switch store", "select store",
+        "change store",
     ]
     .iter()
     .any(|term| lower.contains(term))
+        || {
+            let machine = [
+                request.approval_type.as_deref().unwrap_or(""),
+                request.tool_name.as_deref().unwrap_or(""),
+                request.action_type.as_deref().unwrap_or(""),
+            ]
+            .join(" ")
+            .to_ascii_lowercase();
+            ["upload", "attach", "attachment", "select_store", "switch_store", "change_store", "store_switch"]
+                .iter()
+                .any(|term| machine.contains(term))
+                || ["fee", "fees", "cost"]
+                    .iter()
+                    .any(|term| ascii_word(&lower, term) || ascii_word(&machine, term))
+        }
 }
 
 /// Pick only a one-shot positive decision. Session/device/forever options are
@@ -1028,6 +1059,7 @@ pub fn reserve_scoped_approval(
                 last_seen_ms: now_ms,
                 device_id: device_id.into(),
                 protocol_status: 0,
+                unknown_rechecks: 0,
                 result_note: String::new(),
             });
             if actions.len() > MAX_APPROVAL_ACTIONS {
@@ -1132,6 +1164,24 @@ pub fn live_action_index(actions: &[ApprovalActionRecord], action_key: &str) -> 
         .or_else(|| actions.iter().rposition(|a| a.action_key == action_key))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownWriteRecheckBudget {
+    pub used: u32,
+    pub remaining: u32,
+    pub automatic_recheck_allowed: bool,
+}
+
+pub fn unknown_write_recheck_budget(action: &ApprovalActionRecord) -> UnknownWriteRecheckBudget {
+    let used = action.unknown_rechecks;
+    let remaining = MAX_UNKNOWN_WRITE_READONLY_RECHECKS.saturating_sub(used);
+    UnknownWriteRecheckBudget {
+        used,
+        remaining,
+        automatic_recheck_allowed: action.status == ApprovalActionStatus::ResultUnknown
+            && remaining > 0,
+    }
+}
+
 /// Terminal statuses stick: once an attempt is settled — confirmed sent,
 /// already processed, definitively failed or closed — a late or replayed
 /// receipt must never regress or flip it. Across restarts the same receipt
@@ -1171,6 +1221,11 @@ pub fn finalize_approval_action(
         // only — the first write owns the outcome, no duplicate mutation.
         actions[index].last_seen_ms = now_ms;
         return true;
+    }
+    if current == ApprovalActionStatus::ResultUnknown
+        && status == ApprovalActionStatus::ResultUnknown
+    {
+        actions[index].unknown_rechecks = actions[index].unknown_rechecks.saturating_add(1);
     }
     actions[index].status = status;
     actions[index].last_seen_ms = now_ms;
@@ -1326,20 +1381,68 @@ pub fn merge_approval_grant(local: &ApprovalGrant, remote: &ApprovalGrant) -> Ap
     base
 }
 
+fn approval_action_receipt_rank(status: ApprovalActionStatus) -> u8 {
+    if approval_action_status_terminal(status) {
+        3
+    } else if status == ApprovalActionStatus::ResultUnknown {
+        2
+    } else {
+        1
+    }
+}
+
 pub fn merge_approval_actions(
     local: &mut Vec<ApprovalActionRecord>,
     incoming: Vec<ApprovalActionRecord>,
 ) -> usize {
     let mut changed = 0;
     for item in incoming {
-        match local.iter_mut().find(|x| x.action_key == item.action_key) {
-            Some(cur) => {
-                let regresses_receipt = cur.status != ApprovalActionStatus::Reserved
-                    && item.status == ApprovalActionStatus::Reserved;
-                if item.last_seen_ms > cur.last_seen_ms && !regresses_receipt {
+        let live_index = live_action_index(local.as_slice(), &item.action_key);
+        match live_index {
+            Some(index) => {
+                // A cancelled stale reservation may be followed by a fresh row
+                // with the same key. The first-seen stamp is the only stable
+                // attempt boundary on the wire; a row belonging to a later
+                // attempt must append, never overwrite the closed historical row.
+                let fresh_attempt_after_cancel = local[index].status
+                    == ApprovalActionStatus::Cancelled
+                    && item.first_seen_ms > local[index].first_seen_ms;
+                if fresh_attempt_after_cancel {
+                    local.push(item);
+                    changed += 1;
+                    continue;
+                }
+                // Evidence rank is stronger than wall-clock order. A terminal
+                // receipt resolves unknown even when reconnect clock skew makes
+                // it look older; unknown in turn proves more than a bare
+                // reservation because a submit may already have happened.
+                // Conflicting terminal receipts never flip one another here:
+                // the first terminal outcome stays sticky exactly as in the
+                // single-process finalize path.
+                let cur = &mut local[index];
+                let merged_unknown_rechecks = cur.unknown_rechecks.max(item.unknown_rechecks);
+                let mut row_changed = false;
+                if cur.unknown_rechecks != merged_unknown_rechecks {
+                    cur.unknown_rechecks = merged_unknown_rechecks;
+                    row_changed = true;
+                }
+                let cur_rank = approval_action_receipt_rank(cur.status);
+                let item_rank = approval_action_receipt_rank(item.status);
+                let replace = if cur_rank == 3 && item_rank == 3 {
+                    cur.status == item.status && item.last_seen_ms > cur.last_seen_ms
+                } else if cur_rank != item_rank {
+                    item_rank > cur_rank
+                } else {
+                    item.last_seen_ms > cur.last_seen_ms
+                };
+                if replace {
                     let first = cur.first_seen_ms.min(item.first_seen_ms);
                     *cur = item;
                     cur.first_seen_ms = first;
+                    cur.unknown_rechecks = merged_unknown_rechecks;
+                    row_changed = true;
+                }
+                if row_changed {
                     changed += 1;
                 }
             }
@@ -1539,6 +1642,34 @@ mod tests {
     }
 
     #[test]
+    fn b05_store_upload_fees_publish_and_identity_need_owner() {
+        for (id, action, summary) in [
+            ("b05-upload", "upload_file", "上传附件"),
+            ("b05-store", "select_store", "切换门店"),
+            ("b05-fee", "export_file", "继续前请确认费用"),
+            ("b05-publish", "publish_post", "发布抖音视频"),
+            ("b05-identity", "scan_login", "请扫码完成身份核验"),
+        ] {
+            let req = request(id, action, summary);
+            let verdict = evaluate_scoped_approval(&[grant()], &[], &context(), &req, NOW);
+            assert!(
+                matches!(verdict, ApprovalVerdict::NeedsHuman { .. }),
+                "{summary} 必须停下转本人，得到 {verdict:?}"
+            );
+        }
+
+        let mut read_req = request("b05-read", "read_page", "读取门店页面");
+        read_req.tool_name = Some("web".into());
+        read_req.display_hint = Some("tool_consent | web | read_page".into());
+        let mut read_grant = grant();
+        read_grant.actions = vec![ACTION_READ.into()];
+        assert!(matches!(
+            evaluate_scoped_approval(&[read_grant], &[], &context(), &read_req, NOW),
+            ApprovalVerdict::AutoAllowOnce { .. }
+        ));
+    }
+
+    #[test]
     fn read_only_scope_does_not_turn_into_customer_send_or_publish() {
         let req = request("send-1", "send_reply", "发送给顾客");
         let verdict = evaluate_scoped_approval(&[grant()], &[], &context(), &req, NOW);
@@ -1666,6 +1797,105 @@ mod tests {
         );
         assert_eq!(grants[0].used_actions, 1);
         assert_eq!(actions.len(), 1);
+    }
+
+    #[test]
+    fn unknown_write_readonly_recheck_budget_survives_restart_and_stops_at_limit() {
+        let mut grants = vec![grant()];
+        let mut actions = Vec::new();
+        let mut events = Vec::new();
+        let req = request("unknown-write-1", "export_file", "导出项目草稿");
+        let key = reserve_ok(&mut grants, &mut actions, &mut events, &req);
+
+        assert!(finalize_approval_action(
+            &mut actions,
+            &mut events,
+            &key,
+            ApprovalActionStatus::ResultUnknown,
+            0,
+            "提交回执丢失",
+            NOW + 1,
+            "mac-a",
+        ));
+        assert_eq!(actions[0].unknown_rechecks, 0);
+        let initial = unknown_write_recheck_budget(&actions[0]);
+        assert_eq!(initial.used, 0);
+        assert_eq!(initial.remaining, MAX_UNKNOWN_WRITE_READONLY_RECHECKS);
+        assert!(initial.automatic_recheck_allowed);
+
+        let mut restored_actions: Vec<ApprovalActionRecord> = serde_json::from_str(
+            &serde_json::to_string(&actions).expect("serialize actions"),
+        )
+        .expect("restore actions");
+        let mut restored_events: Vec<ApprovalEvent> = serde_json::from_str(
+            &serde_json::to_string(&events).expect("serialize events"),
+        )
+        .expect("restore events");
+        assert_eq!(restored_actions[0].unknown_rechecks, 0);
+
+        assert!(finalize_approval_action(
+            &mut restored_actions,
+            &mut restored_events,
+            &key,
+            ApprovalActionStatus::ResultUnknown,
+            0,
+            "第一次只读补查仍未明",
+            NOW + 2,
+            "mac-a",
+        ));
+        let first = unknown_write_recheck_budget(&restored_actions[0]);
+        assert_eq!(first.used, 1);
+        assert_eq!(first.remaining, 1);
+        assert!(first.automatic_recheck_allowed);
+
+        assert!(finalize_approval_action(
+            &mut restored_actions,
+            &mut restored_events,
+            &key,
+            ApprovalActionStatus::ResultUnknown,
+            0,
+            "第二次只读补查仍未明",
+            NOW + 3,
+            "mac-a",
+        ));
+        let exhausted = unknown_write_recheck_budget(&restored_actions[0]);
+        assert_eq!(exhausted.used, MAX_UNKNOWN_WRITE_READONLY_RECHECKS);
+        assert_eq!(exhausted.remaining, 0);
+        assert!(!exhausted.automatic_recheck_allowed);
+        assert_eq!(restored_actions.len(), 1);
+        assert_eq!(grants[0].used_actions, 1);
+    }
+
+    #[test]
+    fn sync_merge_never_decreases_unknown_recheck_budget() {
+        let mut local_row = reserved_action("action-budget", "grant-1", "approval-1", NOW);
+        local_row.status = ApprovalActionStatus::ResultUnknown;
+        local_row.unknown_rechecks = 2;
+        local_row.last_seen_ms = NOW + 100;
+        let mut newer_lower = local_row.clone();
+        newer_lower.unknown_rechecks = 1;
+        newer_lower.last_seen_ms = NOW + 200;
+        let mut local = vec![local_row];
+        assert_eq!(
+            merge_approval_actions(&mut local, vec![newer_lower]),
+            1
+        );
+        assert_eq!(local[0].last_seen_ms, NOW + 200);
+        assert_eq!(local[0].unknown_rechecks, 2);
+
+        let mut newer_zero = reserved_action("action-budget-2", "grant-1", "approval-1", NOW + 300);
+        newer_zero.status = ApprovalActionStatus::ResultUnknown;
+        newer_zero.last_seen_ms = NOW + 300;
+        let mut older_higher = newer_zero.clone();
+        older_higher.unknown_rechecks = 2;
+        older_higher.last_seen_ms = NOW + 200;
+        let mut local = vec![newer_zero];
+        assert_eq!(
+            merge_approval_actions(&mut local, vec![older_higher]),
+            1
+        );
+        assert_eq!(local[0].last_seen_ms, NOW + 300);
+        assert_eq!(local[0].unknown_rechecks, 2);
     }
 
     #[test]
@@ -1988,6 +2218,7 @@ mod tests {
             last_seen_ms: NOW + 100,
             device_id: "mac-a".into(),
             protocol_status: 200,
+            unknown_rechecks: 0,
             result_note: "已提交".into(),
         }];
         let mut stale = local[0].clone();
@@ -1998,6 +2229,146 @@ mod tests {
         assert_eq!(merge_approval_actions(&mut local, vec![stale]), 0);
         assert_eq!(local[0].status, ApprovalActionStatus::DecisionSent);
         assert_eq!(local[0].protocol_status, 200);
+    }
+
+    #[test]
+    fn sync_merge_reconnect_never_rewrites_terminal_receipt_back_to_unknown() {
+        // 断线重连：本端已用只读补查把超时未明核销为展示终态；离线副本迟到，
+        // 其未知回执即使墙钟更新也不得把终态改回待核。serde 往返模拟进程重启。
+        let mut events = Vec::new();
+        let mut local = vec![reserved_action(
+            "act-reconnect-terminal",
+            "grant-1",
+            "ap-reconnect-terminal",
+            NOW,
+        )];
+        assert!(finalize_approval_action(
+            &mut local,
+            &mut events,
+            "act-reconnect-terminal",
+            ApprovalActionStatus::ResultUnknown,
+            0,
+            "提交超时",
+            NOW + 100,
+            "mac-a",
+        ));
+        let mut lagging_unknown = local[0].clone();
+        assert!(finalize_approval_action(
+            &mut local,
+            &mut events,
+            "act-reconnect-terminal",
+            ApprovalActionStatus::DecisionSent,
+            200,
+            "回查确认展示",
+            NOW + 200,
+            "mac-a",
+        ));
+        lagging_unknown.last_seen_ms = NOW + 300;
+        lagging_unknown.result_note = "断线期间迟到的超时回执".into();
+        let mut restarted: Vec<ApprovalActionRecord> =
+            serde_json::from_str(&serde_json::to_string(&local).unwrap()).unwrap();
+        assert_eq!(
+            merge_approval_actions(&mut restarted, vec![lagging_unknown]),
+            0,
+            "终态不得被断线重连带来的迟到未明覆盖"
+        );
+        assert_eq!(restarted.len(), 1);
+        assert_eq!(restarted[0].status, ApprovalActionStatus::DecisionSent);
+        assert_eq!(restarted[0].protocol_status, 200);
+        assert_eq!(restarted[0].result_note, "回查确认展示");
+    }
+
+    #[test]
+    fn sync_merge_reconnect_terminal_receipt_resolves_unknown_idempotently() {
+        // 结果不明不是成功：只有终态回执能核销。终态证据优先于墙钟——即使
+        // 对端时钟显得更早，也能解除待核；同一证明重连重放不增行、不二次提交。
+        let mut events = Vec::new();
+        let mut local = vec![reserved_action(
+            "act-reconnect-proof",
+            "grant-1",
+            "ap-reconnect-proof",
+            NOW,
+        )];
+        assert!(finalize_approval_action(
+            &mut local,
+            &mut events,
+            "act-reconnect-proof",
+            ApprovalActionStatus::ResultUnknown,
+            0,
+            "提交超时",
+            NOW + 100,
+            "mac-a",
+        ));
+        let mut proof = local[0].clone();
+        proof.status = ApprovalActionStatus::DecisionSent;
+        proof.protocol_status = 200;
+        proof.result_note = "只读补查确认展示".into();
+        proof.last_seen_ms = NOW + 90;
+        assert_eq!(merge_approval_actions(&mut local, vec![proof.clone()]), 1);
+        assert_eq!(local[0].status, ApprovalActionStatus::DecisionSent);
+        assert_eq!(local[0].protocol_status, 200);
+        assert_eq!(merge_approval_actions(&mut local, vec![proof]), 0);
+        assert_eq!(local.len(), 1, "重连重放不得产生第二条动作");
+    }
+
+    #[test]
+    fn sync_merge_reconnect_unknown_never_regresses_to_bare_reservation() {
+        // 未知结果说明写请求可能已发出；断线副本里较新的 Reserved 只是
+        // 发送前快照，不能把它降级成可重新提交的状态。
+        let mut events = Vec::new();
+        let mut local = vec![reserved_action(
+            "act-reconnect-unknown",
+            "grant-1",
+            "ap-reconnect-unknown",
+            NOW,
+        )];
+        assert!(finalize_approval_action(
+            &mut local,
+            &mut events,
+            "act-reconnect-unknown",
+            ApprovalActionStatus::ResultUnknown,
+            0,
+            "写入无回执",
+            NOW + 100,
+            "mac-a",
+        ));
+        let mut stale_reserved = local[0].clone();
+        stale_reserved.status = ApprovalActionStatus::Reserved;
+        stale_reserved.last_seen_ms = NOW + 300;
+        stale_reserved.protocol_status = 0;
+        stale_reserved.result_note = String::new();
+        assert_eq!(merge_approval_actions(&mut local, vec![stale_reserved]), 0);
+        assert_eq!(local[0].status, ApprovalActionStatus::ResultUnknown);
+    }
+
+    #[test]
+    fn sync_merge_reconnect_appends_fresh_attempt_after_cancelled_reservation() {
+        // 进程重启/断线重连都会重放整段台账。取消旧预留后同键新尝试必须
+        // 追加为独立行；其回执结算新行，旧取消行保持关闭，不得互相覆盖。
+        let mut old = reserved_action("act-reconnect-same", "grant-1", "ap-same", NOW);
+        old.status = ApprovalActionStatus::Cancelled;
+        let mut local = vec![old];
+        let fresh = reserved_action(
+            "act-reconnect-same",
+            "grant-1",
+            "ap-same",
+            NOW + 1_000,
+        );
+        assert_eq!(merge_approval_actions(&mut local, vec![fresh.clone()]), 1);
+        assert_eq!(local.len(), 2, "取消后的同键新尝试必须追加");
+        assert_eq!(local[0].status, ApprovalActionStatus::Cancelled);
+        assert_eq!(live_action_index(&local, "act-reconnect-same"), Some(1));
+
+        let mut receipt = fresh;
+        receipt.status = ApprovalActionStatus::DecisionSent;
+        receipt.protocol_status = 200;
+        receipt.result_note = "新尝试回执".into();
+        receipt.last_seen_ms = NOW + 2_000;
+        assert_eq!(merge_approval_actions(&mut local, vec![receipt]), 1);
+        assert_eq!(local.len(), 2, "结算回执不得新增第三行");
+        assert_eq!(local[0].status, ApprovalActionStatus::Cancelled);
+        assert_eq!(local[1].status, ApprovalActionStatus::DecisionSent);
+        assert_eq!(local[1].first_seen_ms, NOW + 1_000);
     }
 
     #[test]
@@ -2047,6 +2418,7 @@ mod tests {
             last_seen_ms: seen_ms,
             device_id: "mac-a".into(),
             protocol_status: 0,
+            unknown_rechecks: 0,
             result_note: String::new(),
         }
     }

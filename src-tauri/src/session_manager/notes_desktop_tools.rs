@@ -9,12 +9,17 @@ fn active_turn<'a>(messages: &'a [GroupChatMessage], key: &AccountKey, id: &str,
   -> Option<(&'a GroupChatMessage, &'a GroupChatMessage)> {
   let start = messages.iter().rposition(|m| m.role == "user")?;
   let user = &messages[start];
-  let reply = messages[start + 1..].iter().find(|m| m.id == id)?;
+  let tail = &messages[start + 1..];
+  let reply_pos = tail.iter().position(|m| m.id == id)?;
+  let reply = &tail[reply_pos];
   if user.id.is_empty() || user.sender.is_some() || reply.role != "assistant"
     || reply.sender.as_ref() != Some(key)
     || matches!(reply.status, GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth)
     || (group && reply.task.as_ref()?.user_msg_id != user.id)
   { return None; }
+  if tail[reply_pos + 1..].iter().any(|m| m.role == "assistant" && m.sender.as_ref() == Some(key)) {
+    return None;
+  }
   Some((user,reply))
 }
 
@@ -42,10 +47,69 @@ fn only_live_owner_can_act_before_a_new_user_turn() {
   assert!(active_turn(&messages,&key,"r",true).is_some());
   assert!(active_turn(&messages,&key,"r",false).is_some());
   assert!(active_turn(&messages,&other,"r",true).is_none());
+  let mut missing_task = messages.clone();
+  missing_task[1].task = None;
+  assert!(active_turn(&missing_task,&key,"r",true).is_none());
+  assert!(active_turn(&missing_task,&key,"r",false).is_some());
+  let mut superseded = messages.clone();
+  let mut newer = messages[1].clone();
+  newer.id = "r2".into();
+  superseded.push(newer);
+  assert!(active_turn(&superseded,&key,"r",true).is_none());
+  assert!(active_turn(&superseded,&key,"r",false).is_none());
+  assert!(active_turn(&superseded,&key,"r2",true).is_some());
   messages[1].task.as_mut().unwrap().user_msg_id = "old".into();
   assert!(active_turn(&messages,&key,"r",true).is_none());
   messages.push(GroupChatMessage {id:"next".into(),..user});
   assert!(active_turn(&messages,&key,"r",false).is_none());
+}
+
+
+#[cfg(all(test, desktop))]
+#[test]
+fn webview_host_sync_script_carries_current_hosts_without_protocol_hint() {
+  let hosts = vec![
+    ("dev-a".into(), "办公室 Mac".into(), "macOS".into()),
+    ("dev-b".into(), "仓库 Windows".into(), "Windows".into()),
+  ];
+  let script = SessionManager::build_desktop_webview_host_sync_script(Some("macOS"), &hosts);
+  assert!(script.contains("window.__diehaoUpdateHosts("));
+  assert!(script.contains("\"id\":\"__local__\""));
+  assert!(script.contains("dev-a"));
+  assert!(script.contains("办公室 Mac"));
+  assert!(script.contains("dev-b"));
+  assert!(script.contains("仓库 Windows"));
+  for stale in [
+    "[电脑控制协议]",
+    "普通问答请勿输出该代码块",
+    "desktop_ui_tree",
+    "__diehaoDesktopProtocolHint",
+    "hint_json",
+  ] {
+    assert!(!script.contains(stale), "host sync must not carry {stale}");
+  }
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn webview_host_sync_script_reflects_offline_and_reconnect_without_stale_hosts() {
+  let online = vec![("dev-a".into(), "办公室 Mac".into(), "macOS".into())];
+  let online_script = SessionManager::build_desktop_webview_host_sync_script(None, &online);
+  assert!(online_script.contains("dev-a"));
+
+  let offline_script = SessionManager::build_desktop_webview_host_sync_script(None, &[]);
+  assert!(!offline_script.contains("dev-a"));
+  assert!(!offline_script.contains("__local__"));
+
+  let reconnected = vec![("dev-b".into(), "仓库 Windows".into(), "Windows".into())];
+  let reconnect_script = SessionManager::build_desktop_webview_host_sync_script(None, &reconnected);
+  assert!(reconnect_script.contains("dev-b"));
+  assert!(!reconnect_script.contains("dev-a"));
+  for script in [online_script, offline_script, reconnect_script] {
+    assert!(!script.contains("[电脑控制协议]"));
+    assert!(!script.contains("desktop_shell"));
+    assert_eq!(script.matches("__diehaoUpdateHosts(").count(), 1);
+  }
 }
 
 enum TranslateCandidate {
@@ -92,6 +156,204 @@ fn translate_thread_cache_key(provider_id: &ProviderId, uuid: &str) -> String {
     provider_id.as_str().to_ascii_lowercase(),
     uuid.trim().to_ascii_lowercase()
   )
+}
+
+#[cfg(test)]
+#[test]
+fn online_mac_alone_cannot_replace_desktop_seat_vm() {
+  let hosts = vec![(
+    "mac-1".to_string(),
+    "Mac 主机".to_string(),
+    "macos".to_string(),
+  )];
+  assert_eq!(
+    SessionManager::resolve_remote_host_target(Some("mac-1"), &hosts, true),
+    Some(("mac-1".to_string(), "Mac 主机".to_string()))
+  );
+  assert_eq!(SessionManager::resolve_remote_host_target(None, &hosts, true), None);
+  let err = desktop_target_plan(None, &hosts, false, Some("local-dev-1")).unwrap_err();
+  assert!(err.contains("在线设备仅表示可见"));
+  assert!(err.contains("不能自动递补"));
+}
+
+#[cfg(test)]
+#[test]
+fn remote_target_selection_requires_a_unique_explicit_device() {
+  let hosts = vec![
+    ("dev-mac-a".to_string(), "Mac A".to_string(), "macos".to_string()),
+    ("dev-mac-b".to_string(), "Mac B".to_string(), "macos".to_string()),
+  ];
+  assert_eq!(SessionManager::resolve_remote_host_target(Some("macOS"), &hosts, true), None);
+  assert_eq!(SessionManager::resolve_remote_host_target(Some("Mac"), &hosts, true), None);
+  assert_eq!(
+    SessionManager::resolve_remote_host_target(Some("dev-mac-b"), &hosts, true),
+    Some(("dev-mac-b".to_string(), "Mac B".to_string()))
+  );
+  assert_eq!(
+    SessionManager::resolve_remote_host_target(Some("Mac B"), &hosts, true),
+    Some(("dev-mac-b".to_string(), "Mac B".to_string()))
+  );
+  let err = desktop_target_plan(Some("不存在的电脑"), &hosts, true, Some("local-dev-1")).unwrap_err();
+  assert!(err.contains("未找到唯一匹配"));
+  assert!(err.contains("未回退到本机或其他在线设备"));
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_target_plan_keeps_local_seat_when_it_is_available() {
+  let hosts: Vec<(String, String, String)> = Vec::new();
+  let (dest, scope, label) = desktop_target_plan(None, &hosts, true, Some("local-dev-1")).unwrap();
+  assert_eq!(dest, None);
+  assert_eq!(scope, "local:local-dev-1");
+  assert!(label.contains("本机"));
+  assert!(label.contains("local-dev-1"));
+  let (_, fallback_scope, _) = desktop_target_plan(None, &hosts, true, None).unwrap();
+  assert_eq!(fallback_scope, "local:seat");
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DesktopTargetSelection {
+  Local,
+  Remote { device_id: String, device_name: String },
+  LocalUnavailable,
+  NoUniqueTarget { requested: Option<String> },
+}
+
+fn desktop_platform_token(raw: &str) -> Option<&'static str> {
+  let low = raw.to_ascii_lowercase();
+  if low.contains("mac") || low.contains("apple") || low.contains("darwin") {
+    Some("mac")
+  } else if low.contains("win") {
+    Some("win")
+  } else if low.contains("linux") {
+    Some("linux")
+  } else {
+    None
+  }
+}
+
+fn desktop_local_target_requested(raw: &str) -> bool {
+  let low = raw.trim().to_ascii_lowercase();
+  let compact: String = low
+    .chars()
+    .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
+    .collect();
+  matches!(
+    compact.as_str(),
+    "local" | "localvm" | "本机" | "本机vm" | "本席" | "本席vm" | "本人vm" | "当前vm" | "当前电脑"
+  )
+}
+
+fn desktop_local_platform_target(raw: &str) -> bool {
+  cfg!(desktop)
+    && desktop_platform_token(raw).is_some_and(|p| {
+      crate::platform::current_platform_name()
+        .to_ascii_lowercase()
+        .contains(p)
+    })
+}
+
+fn clone_remote_host_target(host: &(String, String, String)) -> (String, String) {
+  (host.0.clone(), host.1.clone())
+}
+
+fn exact_remote_host_match(raw: &str, hosts: &[(String, String, String)]) -> Option<(String, String)> {
+  let needle = raw.trim();
+  if needle.is_empty() {
+    return None;
+  }
+  let exact_ids: Vec<_> = hosts
+    .iter()
+    .filter(|h| h.0.eq_ignore_ascii_case(needle))
+    .collect();
+  if exact_ids.len() == 1 {
+    return Some(clone_remote_host_target(exact_ids[0]));
+  }
+  if exact_ids.len() > 1 {
+    return None;
+  }
+  let exact_names: Vec<_> = hosts
+    .iter()
+    .filter(|h| h.1.eq_ignore_ascii_case(needle))
+    .collect();
+  if exact_names.len() == 1 {
+    return Some(clone_remote_host_target(exact_names[0]));
+  }
+  None
+}
+
+fn desktop_target_selection(
+  target: Option<&str>,
+  hosts: &[(String, String, String)],
+  local_enabled: bool,
+) -> DesktopTargetSelection {
+  if let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty()) {
+    if desktop_local_target_requested(raw) {
+      return if local_enabled {
+        DesktopTargetSelection::Local
+      } else {
+        DesktopTargetSelection::LocalUnavailable
+      };
+    }
+    if let Some((device_id, device_name)) = exact_remote_host_match(raw, hosts) {
+      return DesktopTargetSelection::Remote { device_id, device_name };
+    }
+    if desktop_local_platform_target(raw) {
+      return if local_enabled {
+        DesktopTargetSelection::Local
+      } else {
+        DesktopTargetSelection::LocalUnavailable
+      };
+    }
+    return DesktopTargetSelection::NoUniqueTarget {
+      requested: Some(raw.to_string()),
+    };
+  }
+  if local_enabled {
+    return DesktopTargetSelection::Local;
+  }
+  DesktopTargetSelection::NoUniqueTarget { requested: None }
+}
+
+fn desktop_target_plan(
+  target: Option<&str>,
+  hosts: &[(String, String, String)],
+  local_enabled: bool,
+  local_device_id: Option<&str>,
+) -> Result<(Option<(String, String)>, String, String), String> {
+  match desktop_target_selection(target, hosts, local_enabled) {
+    DesktopTargetSelection::Local => {
+      let local_id = local_device_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+      let scope = local_id
+        .map(|id| format!("local:{id}"))
+        .unwrap_or_else(|| "local:seat".to_string());
+      let label = local_id
+        .map(|id| format!("本机/本席 VM（{id}）"))
+        .unwrap_or_else(|| "本机/本席 VM".to_string());
+      Ok((None, scope, label))
+    }
+    DesktopTargetSelection::Remote { device_id, device_name } => {
+      let scope = format!("remote:{device_id}");
+      let label = format!("远程电脑「{device_name}」（{device_id}）");
+      Ok((Some((device_id, device_name)), scope, label))
+    }
+    DesktopTargetSelection::LocalUnavailable => Err(
+      "目标设备是本机/本席 VM，但本机未开启电脑控制；在线设备不能自动替代。".to_string(),
+    ),
+    DesktopTargetSelection::NoUniqueTarget { requested } => Err(match requested {
+      Some(raw) => format!(
+        "未找到唯一匹配的目标设备「{raw}」；已阻止，未回退到本机或其他在线设备。"
+      ),
+      None => {
+        let seat = if cfg!(desktop) { "本席 VM" } else { "当前设备" };
+        format!(
+          "未授权目标设备：{seat}不能直接执行电脑控制；在线设备仅表示可见，不能自动递补。请显式指定唯一目标设备。"
+        )
+      }
+    }),
+  }
 }
 
 impl SessionManager {
@@ -890,51 +1152,21 @@ impl SessionManager {
     hosts: &[(String, String, String)],
     prefer_remote_when_none: bool,
   ) -> Option<(String, String)> {
+    let _ = prefer_remote_when_none;
     if hosts.is_empty() {
       return None;
     }
     let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty()) else {
-      return if prefer_remote_when_none {
-        hosts.first().map(|h| (h.0.clone(), h.1.clone()))
-      } else {
-        None
-      };
+      return None;
     };
-    let low = raw.to_ascii_lowercase();
-    if cfg!(desktop) && !prefer_remote_when_none && (low == "local" || raw == "本机") {
+    if desktop_local_target_requested(raw) {
       return None;
     }
-    if let Some(h) = hosts.iter().find(|h| h.0.eq_ignore_ascii_case(raw)) {
-      return Some((h.0.clone(), h.1.clone()));
+    if let Some(exact) = exact_remote_host_match(raw, hosts) {
+      return Some(exact);
     }
-    if let Some(h) = hosts
-      .iter()
-      .find(|h| h.1.to_ascii_lowercase().contains(&low) || low.contains(&h.1.to_ascii_lowercase()))
-    {
-      return Some((h.0.clone(), h.1.clone()));
-    }
-    let wanted_plat = if low.contains("mac") || low.contains("apple") || low.contains("darwin") {
-      Some("mac")
-    } else if low.contains("win") {
-      Some("win")
-    } else if low.contains("linux") {
-      Some("linux")
-    } else {
-      None
-    };
-    if let Some(p) = wanted_plat {
-      if cfg!(desktop) && !prefer_remote_when_none {
-        let local_plat = crate::platform::current_platform_name().to_ascii_lowercase();
-        if local_plat.contains(p) {
-          return None;
-        }
-      }
-      if let Some(h) = hosts
-        .iter()
-        .find(|h| h.2.to_ascii_lowercase().contains(p))
-      {
-        return Some((h.0.clone(), h.1.clone()));
-      }
+    if desktop_local_platform_target(raw) {
+      return None;
     }
     None
   }
@@ -1107,10 +1339,16 @@ impl SessionManager {
       let g_idx = locked.store.group_chats.iter().position(|g| g.id == group_id)?;
       let alias = Self::resolve_member_alias_locked(&locked, member_key)
         .unwrap_or_else(|| member_key.uuid.chars().take(6).collect());
-      let messages = &mut locked.store.group_chats[g_idx].messages;
-      if !messages.iter().any(|message| message.id == parent_msg_id) {
+      let parent_live = live_turn(
+        &locked.store,
+        Some(group_id),
+        member_key,
+        parent_msg_id,
+      ).is_some();
+      if !parent_live {
         return None;
       }
+      let messages = &mut locked.store.group_chats[g_idx].messages;
       let fid = Uuid::new_v4().hyphenated().to_string();
       messages.push(GroupChatMessage {
         id: fid.clone(),
@@ -1183,9 +1421,9 @@ impl SessionManager {
   ) -> Option<(String, Vec<crate::protocol_client::DirectUploadAttachment>, bool)> {
     use base64::Engine as _;
     use crate::desktop_tools::{
-      classify_tool_risk, execute_desktop_tool, get_chat_desktop_session_allows,
+      classify_tool_risk, execute_desktop_tool, is_chat_desktop_session_target_allowed,
       is_emergency_stopped, next_chat_desktop_step, parse_turn_desktop_actions,
-      register_approval_waiter, set_chat_desktop_session_allow, summarize_tool_call,
+      register_approval_waiter, set_chat_desktop_session_target_allow, summarize_tool_call,
       DesktopControlProgress, DesktopToolRisk,
     };
     use crate::storage::{ComputerUseApprovalMode, DirectApprovalOption};
@@ -1293,9 +1531,22 @@ impl SessionManager {
         break;
       };
 
+      let (remote_dest, target_scope, target_label) = match desktop_target_plan(
+        act.target.as_deref(),
+        &remote_hosts,
+        local_enabled,
+        Some(local_dev_id.as_str()),
+      ) {
+        Ok(plan) => plan,
+        Err(err) => {
+          result_blocks.push(format!("[工具 {}] {err}", act.tool));
+          continue;
+        }
+      };
+
       let risk = classify_tool_risk(&act.tool, &act.args);
       let summary = summarize_tool_call(&act.tool, &act.args);
-      let (allow_gui, allow_high_risk) = get_chat_desktop_session_allows(chat_key);
+      let target_risk_allowed = is_chat_desktop_session_target_allowed(chat_key, &target_scope, risk);
       let global_auto = self.auto_approve.load(Ordering::SeqCst)
         && !Self::is_catastrophic_desktop_command(&act.tool, &act.args);
       let need_approval = if force_member_approval
@@ -1309,9 +1560,9 @@ impl SessionManager {
           (_, DesktopToolRisk::ReadOnly) => false,
           (ComputerUseApprovalMode::AutoAll, _) => false,
           (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::Gui) => false,
-          (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::HighRisk) => !allow_high_risk,
-          (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::Gui) => !allow_gui,
-          (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => !allow_high_risk,
+          (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::HighRisk) => !target_risk_allowed,
+          (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::Gui) => !target_risk_allowed,
+          (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => !target_risk_allowed,
         }
       };
 
@@ -1326,7 +1577,7 @@ impl SessionManager {
           } else {
             summary.clone()
           },
-          target_name: target_name.to_string(),
+          target_name: format!("{target_label} · {target_name}"),
         },
       );
 
@@ -1338,15 +1589,23 @@ impl SessionManager {
           approval_id: approval_id.clone(),
           conversation_id: None,
           dispatch_id: None,
-          display_hint: Some("电脑控制授权".to_string()),
+          display_hint: Some(format!("电脑控制授权 · {target_label}")),
           message_revision: None,
           allow_always_scope: None,
           input_mode: None,
           input_placeholder: None,
+          tool_name: Some(act.tool.clone()),
+          action_type: Some(match risk {
+            DesktopToolRisk::ReadOnly => "read_only",
+            DesktopToolRisk::Gui => "gui",
+            DesktopToolRisk::HighRisk => "high_risk",
+          }.to_string()),
+          destination: Some(target_scope.clone()),
+          resource_hint: Some(target_label.clone()),
           summary: if max_steps == 0 {
-            format!("步骤 {step}（{target_name}）：{summary}")
+            format!("步骤 {step}（{target_name}）：{summary}\n设备授权对象：{target_label}")
           } else {
-            format!("步骤 {step}/{max_steps}（{target_name}）：{summary}")
+            format!("步骤 {step}/{max_steps}（{target_name}）：{summary}\n设备授权对象：{target_label}")
           },
           options: vec![
             DirectApprovalOption {
@@ -1355,7 +1614,7 @@ impl SessionManager {
               destructive: false,
             },
             DirectApprovalOption {
-              label: "本轮允许同类".to_string(),
+              label: "本轮允许此设备同类".to_string(),
               decision: "allow_session".to_string(),
               destructive: false,
             },
@@ -1452,7 +1711,7 @@ impl SessionManager {
             approved = true;
             let locked = self.inner.lock().await;
             if active_key(&locked)?.as_str() != chat_key { return None; }
-            set_chat_desktop_session_allow(chat_key, risk == DesktopToolRisk::HighRisk);
+            set_chat_desktop_session_target_allow(chat_key, &target_scope, risk);
           }
           _ => approved = false,
         }
@@ -1483,24 +1742,9 @@ impl SessionManager {
           step,
           max_steps,
           action: summary.clone(),
-          target_name: target_name.to_string(),
+          target_name: format!("{target_label} · {target_name}"),
         },
       );
-
-      let remote_dest =
-        Self::resolve_remote_host_target(act.target.as_deref(), &remote_hosts, !local_enabled);
-      if remote_dest.is_none() && !local_enabled {
-        result_blocks.push(format!(
-          "[工具 {}] 未找到匹配的在线远程电脑（可用设备：{}）",
-          act.tool,
-          remote_hosts
-            .iter()
-            .map(|h| format!("{}({})", h.1, h.2))
-            .collect::<Vec<_>>()
-            .join("、")
-        ));
-        continue;
-      }
 
       match remote_dest {
         Some((target_dev_id, target_dev_name)) => {
@@ -1638,6 +1882,10 @@ impl SessionManager {
     }
 
     if !collected_outbound_media.is_empty() {
+      {
+        let locked = self.inner.lock().await;
+        if active_key(&locked)?.as_str() != chat_key { return None; }
+      }
       self
         .append_outbound_media_to_chat_message(
           app,
@@ -1649,6 +1897,11 @@ impl SessionManager {
           collected_outbound_media,
         )
         .await;
+    }
+
+    {
+      let locked = self.inner.lock().await;
+      if active_key(&locked)?.as_str() != chat_key { return None; }
     }
 
     let _ = app.emit(
@@ -1666,7 +1919,7 @@ impl SessionManager {
       return None;
     }
 
-    let summary_text = crate::context_guard::reference("工具输出", &result_blocks.join("\n\n"));
+    let summary_text = crate::context_guard::reference_with_boundary("工具输出", &result_blocks.join("\n\n"));
     let mut trace = format!("[本机桌面控制执行结果]\n{summary_text}");
     if !screenshot_atts.is_empty() {
       trace.push_str(&format!("\n\n（已附带 {} 张最新屏幕截图，请结合截图继续）", screenshot_atts.len()));
@@ -1797,6 +2050,18 @@ impl SessionManager {
     self.emit_snapshot(app, &prep.4);
     let cu_prefix = {
       let locked = self.inner.lock().await;
+      let followup_live = locked
+        .store
+        .cue_direct_chats
+        .iter()
+        .find(|c| {
+          c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+            && c.account_uuid == key.uuid
+        })
+        .is_some_and(|chat| active_turn(&chat.messages, key, &prep.0, false).is_some());
+      if !followup_live {
+        return;
+      }
       Self::build_context_desktop_prompt(&locked, &prep.0).unwrap_or_default()
     };
     let effective_followup = if key.provider_id.is_muse() || crate::storage::is_local_brain_channel_key(&key) {
@@ -1830,6 +2095,24 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  fn build_desktop_webview_host_sync_script(
+    local_os: Option<&str>,
+    remote_hosts: &[(String, String, String)],
+  ) -> String {
+    let mut host_items: Vec<serde_json::Value> = Vec::new();
+    if let Some(os) = local_os {
+      host_items.push(serde_json::json!({ "id": "__local__", "name": "本机", "platform": os }));
+    }
+    for (id, name, plat) in remote_hosts {
+      host_items.push(serde_json::json!({ "id": id, "name": name, "platform": plat }));
+    }
+    let hosts_json = serde_json::to_string(&host_items).unwrap_or_else(|_| "[]".to_string());
+    format!(
+      "(() => {{ try {{ if (typeof window.__diehaoUpdateHosts === 'function') window.__diehaoUpdateHosts({hosts_json}); }} catch (_) {{}} }})();"
+    )
+  }
+
+  #[cfg(desktop)]
   pub(super) async fn sync_desktop_webview_bridge_to_open_views(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -1854,19 +2137,7 @@ impl SessionManager {
       "Linux"
     };
     let local_os = if local_enabled { Some(os_label) } else { None };
-    let mut host_items: Vec<serde_json::Value> = Vec::new();
-    if let Some(os) = local_os {
-      host_items.push(serde_json::json!({ "id": "__local__", "name": "本机", "platform": os }));
-    }
-    for (id, name, plat) in &remote_hosts {
-      host_items.push(serde_json::json!({ "id": id, "name": name, "platform": plat }));
-    }
-    let hosts_json = serde_json::to_string(&host_items).unwrap_or_else(|_| "[]".to_string());
-    let hint = crate::desktop_tools::build_desktop_control_prompt_with_hosts(local_os, &remote_hosts);
-    let hint_json = serde_json::to_string(&hint).unwrap_or_else(|_| "\"\"".to_string());
-    let script = format!(
-      "(() => {{ try {{ if (typeof window.__diehaoUpdateHosts === 'function') window.__diehaoUpdateHosts({hosts_json}, {hint_json}); }} catch (_) {{}} }})();"
-    );
+    let script = Self::build_desktop_webview_host_sync_script(local_os, &remote_hosts);
     for (label, wv) in app.webviews() {
       if label == "manager" || excluded_views.contains(&label) {
         continue;
@@ -1943,6 +2214,15 @@ impl SessionManager {
         let mut need_confirm_labels: Vec<String> = Vec::new();
         for act in &actions {
           let risk = classify_tool_risk(&act.tool, &act.args);
+          let target_plan = desktop_target_plan(
+            act.target.as_deref(),
+            &remote_hosts,
+            cu_settings.enabled,
+            Some(local_dev_id.as_str()),
+          );
+          let target_label = target_plan
+            .map(|plan| plan.2)
+            .unwrap_or_else(|err| err);
           let auto_pass = !force_member_approval
             && global_auto_enabled
             && !Self::is_catastrophic_desktop_command(&act.tool, &act.args);
@@ -1957,7 +2237,11 @@ impl SessionManager {
               (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => true,
               });
           if must_ask {
-            need_confirm_labels.push(summarize_tool_call(&act.tool, &act.args));
+            need_confirm_labels.push(format!(
+              "{}（设备：{}）",
+              summarize_tool_call(&act.tool, &act.args),
+              target_label
+            ));
           }
         }
         if approved_by_user && !need_confirm_labels.is_empty() {
@@ -1991,6 +2275,19 @@ impl SessionManager {
               if selection(&locked).as_ref() != Some(&initial) { return; }
             }
             let summary = summarize_tool_call(&act.tool, &act.args);
+            let (remote_dest, _target_scope, target_label) = match desktop_target_plan(
+              act.target.as_deref(),
+              &remote_hosts,
+              cu_settings.enabled,
+              Some(local_dev_id.as_str()),
+            ) {
+              Ok(plan) => plan,
+              Err(err) => {
+                all_ok = false;
+                parts.push(format!("[工具 {}] {err}", act.tool));
+                continue;
+              }
+            };
             let _ = app.emit(
               "desktop-control-progress",
               DesktopControlProgress {
@@ -1998,15 +2295,9 @@ impl SessionManager {
                 step: (idx as u8) + 1,
                 max_steps,
                 action: summary.clone(),
-                target_name: caller_name.clone(),
+                target_name: format!("{target_label} · {caller_name}"),
               },
             );
-            let target_clean = act.target.as_deref().map(str::trim).unwrap_or("");
-            let remote_dest = if target_clean.is_empty() || target_clean == "__local__" {
-              None
-            } else {
-              Self::resolve_remote_host_target(Some(target_clean), &remote_hosts, !cu_settings.enabled)
-            };
             match remote_dest {
               Some((target_dev_id, target_dev_name)) => {
                 last_host = target_dev_name.clone();
@@ -2073,7 +2364,7 @@ impl SessionManager {
                   parts.push(format!("[工具 {}] 本机未开启「允许 AI 控制当前电脑」", act.tool));
                   continue;
                 }
-                last_host = "本机".to_string();
+                last_host = target_label.clone();
                 match execute_desktop_tool(&act.tool, &act.args, &cu_settings).await {
                   Ok(out) => {
                     let clipped: String = out.text.chars().take(6000).collect();
@@ -2097,7 +2388,7 @@ impl SessionManager {
               target_name: String::new(),
             },
           );
-          let body = crate::context_guard::reference("网页电脑操作回执", &parts.join("\n\n"));
+          let body = crate::context_guard::reference_with_boundary("网页电脑操作回执", &parts.join("\n\n"));
           let summary = format!(
             "[本机桌面控制执行结果]\n{body}\n\n请根据以上执行结果继续下一步操作（只使用本轮电脑控制协议中指定的代码块），或若任务已完成则直接向用户汇报结果（不要再输出代码块）。"
           );

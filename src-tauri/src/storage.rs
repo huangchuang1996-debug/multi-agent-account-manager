@@ -1933,6 +1933,7 @@ pub struct ApprovalActionRecord {
     pub last_seen_ms: u64,
     pub device_id: String,
     pub protocol_status: u32,
+    pub unknown_rechecks: u32,
     pub result_note: String,
 }
 
@@ -2101,6 +2102,97 @@ pub enum GroupTaskKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ChatReceiptBinding {
+  pub task_id: String,
+  pub member_provider: ProviderId,
+  pub member_uuid: String,
+  pub target: String,
+  #[serde(default)]
+  pub attempt: u32,
+  #[serde(default)]
+  pub generation: u64,
+  #[serde(default)]
+  pub receipt_id: String,
+}
+
+impl ChatReceiptBinding {
+  pub fn new(
+    task_id: &str,
+    member: &AccountKey,
+    target: &str,
+    generation: u64,
+    attempt: u32,
+  ) -> Self {
+    let mut binding = Self {
+      task_id: task_id.to_string(),
+      member_provider: member.provider_id.clone(),
+      member_uuid: member.uuid.clone(),
+      target: target.to_string(),
+      attempt,
+      generation,
+      receipt_id: String::new(),
+    };
+    binding.refresh_receipt_id();
+    binding
+  }
+
+  pub fn refresh_receipt_id(&mut self) {
+    self.receipt_id = format!(
+      "chat-receipt:{}:g{}:p{}",
+      self.task_id, self.generation, self.attempt
+    );
+  }
+
+  pub fn receipt_key(&self) -> String {
+    if self.receipt_id.trim().is_empty() {
+      format!(
+        "chat-receipt:{}:g{}:p{}",
+        self.task_id, self.generation, self.attempt
+      )
+    } else {
+      self.receipt_id.clone()
+    }
+  }
+
+  pub fn rank(&self) -> (u64, u32) {
+    (self.generation, self.attempt)
+  }
+
+  pub fn scope_matches(&self, other: &Self) -> bool {
+    self.task_id == other.task_id
+      && self.member_provider == other.member_provider
+      && self.member_uuid == other.member_uuid
+      && self.target == other.target
+  }
+
+  pub fn can_update(&self, current: &Self) -> bool {
+    self.scope_matches(current) && self.rank() >= current.rank()
+  }
+
+  pub fn advance_attempt(&mut self) {
+    self.attempt = self.attempt.saturating_add(1);
+    self.refresh_receipt_id();
+  }
+
+  pub fn rebind_for_dispatch(&mut self, member: &AccountKey, target: &str) {
+    let scope_changed = self.member_provider != member.provider_id
+      || self.member_uuid != member.uuid
+      || self.target != target;
+    if scope_changed {
+      self.member_provider = member.provider_id.clone();
+      self.member_uuid = member.uuid.clone();
+      self.target = target.to_string();
+      self.generation = self.generation.saturating_add(1).max(1);
+      self.attempt = 1;
+      self.refresh_receipt_id();
+    } else {
+      self.advance_attempt();
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GroupReplyTask {
   pub user_msg_id: String,
   pub prompt: String,
@@ -2128,6 +2220,8 @@ pub struct GroupReplyTask {
   pub worker_label: Option<(String, String)>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub task_card_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub receipt_binding: Option<ChatReceiptBinding>,
 }
 
 impl GroupReplyTask {
@@ -2147,6 +2241,7 @@ impl GroupReplyTask {
       has_dispatch: false,
       worker_label: None,
       task_card_id: None,
+      receipt_binding: None,
     }
   }
 }
@@ -2475,6 +2570,17 @@ pub struct DecisionLabPeer {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DecisionScopeBinding {
+  pub target: String,
+  pub actions: Vec<String>,
+  pub created_at_ms: u64,
+  pub expires_at_ms: u64,
+  pub revoked_at_ms: u64,
+  pub revoke_reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DecisionCycle {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub lab_peer: Option<DecisionLabPeer>,
@@ -2496,6 +2602,10 @@ pub struct DecisionCycle {
   pub due_ms: u64,
   pub updated_ms: u64,
   pub grant_ms: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub decision_scope: Option<DecisionScopeBinding>,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub grant_rule_id: String,
   pub automatic: bool,
 }
 

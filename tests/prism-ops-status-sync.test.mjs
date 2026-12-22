@@ -147,6 +147,177 @@ test("断网重连同批次合并:两端各自新增不冲突事实,并集收敛
   assert.ok(!JSON.stringify(srv.state.data).includes("abc"),"令牌不得上云");
 });
 
+
+test("乱序到达:同一组脱敏事实在 Mac、Windows、手机端归一结果一致",()=>{
+  const rows=[
+    fact({key:"st|美团|collection",generation:2,state:"submitted",at:30,executor:"windows"}),
+    fact({key:"st|饿了么|collection",generation:1,state:"active",at:20,executor:"mac"}),
+    fact({key:"st|抖音来客|collection",generation:3,state:"sealed",at:40,executor:"mobile"}),
+  ];
+  const forward=normalizeStatus(board(rows));
+  const reverse=normalizeStatus(board([...rows].reverse()));
+  assert.deepEqual(reverse,forward,"乱序重放不得改变线上板内容或顺序");
+  const ids=forward.entries.map(e=>[e.key,e.generation,e.at]);
+  assert.deepEqual(ids,[
+    ["st|抖音来客|collection",3,40],
+    ["st|美团|collection",2,30],
+    ["st|饿了么|collection",1,20],
+  ],"输出按单元、代次、观测时间 canonical 排序");
+});
+
+test("重复去重但同槽异容拒绝:结果不随先到/后到换边",()=>{
+  const a=fact({state:"active",at:100});
+  assert.equal(normalizeStatus(board([a,{...a}])).entries.length,1,"完全重复状态只留一条");
+  const b=fact({state:"sealed",at:100});
+  assert.throws(()=>normalizeStatus(board([a,b])),/冲突/);
+  assert.throws(()=>normalizeStatus(board([b,a])),/冲突/,"同槽冲突不得由输入顺序决定胜负");
+  const r=receipt("same",100,{orderId:"o1"});
+  assert.equal(normalizeStatus(board([], [r,{...r}])).receipts.length,1,"完全重复回执只留一条");
+  assert.throws(()=>normalizeStatus(board([], [receipt("same",100,{orderId:"o1"}),receipt("same",100,{orderId:"o2"})])),/冲突/);
+});
+
+test("缺字段与畸形可选字段保持缺省:对象不被字符串化进上传体",()=>{
+  const dirty=fact({
+    batch:{secret:"batch-token"},
+    executor:{toString:()=>"executor-credential"},
+    inFlight:{task:"x"},
+    submissionUnknown:"yes",
+  });
+  const clean=normalizeStatus(board([dirty])).entries[0];
+  for(const k of["batch","executor","submissionUnknown","inFlight"])assert.equal(k in clean,false,k+" 不得由畸形值补出");
+  const wire=JSON.stringify(clean);
+  for(const bad of["batch-token","executor-credential","[object Object]"])assert.equal(wire.includes(bad),false,"不得传播 "+bad);
+  const missingEntries=[
+    {...fact(),key:undefined},
+    {...fact(),generation:undefined},
+    {...fact(),state:undefined},
+    {...fact(),at:undefined},
+  ];
+  for(const row of missingEntries)assert.equal(normalizeStatus(board([row])).entries.length,0,"缺必填字段的状态事实必须丢弃");
+  assert.equal(normalizeStatus(board([], [{at:1}])).receipts.length,0,"缺 receiptId 的回执必须丢弃");
+  assert.equal(normalizeStatus(board([], [{receiptId:"r"}])).receipts.length,0,"缺观测时间的回执必须丢弃");
+});
+
+test("Mac、Windows、手机和七云脱敏回读共用同单同版代次,投影只读不触发执行",()=>{
+  const executors=["mac","windows","mobile","cloud01","cloud02","cloud03","cloud04","cloud05","cloud10","cloud11"];
+  const rows=executors.map((executor,i)=>fact({
+    key:"st|抖音来客|collection",
+    generation:4,
+    state:i===executors.length-1?"sealed":"active",
+    at:100+i,
+    batch:"order-9",
+    executor,
+  }));
+  const r=receipt("receipt-order-9-gen4",400,{orderId:"order-9",key:"st|抖音来客|collection",generation:4});
+  const merged=mergeOpsStatus(board(),board(rows.slice(0,4),[]),board(rows.slice(4),[r]));
+  assert.equal(merged.entries.length,rows.length,"各端脱敏事实按观测槽保留");
+  const before=structuredClone(merged);
+  const unit=projectOpsStatus(merged)[0];
+  assert.deepEqual(merged,before,"投影不得改写事实板");
+  assert.equal(unit.generation,4);
+  assert.equal(unit.state,"sealed","同代次投影取最新观测");
+  assert.equal(unit.executor,"cloud11");
+  assert.deepEqual(Object.keys(unit).sort(),["at","batch","executor","generation","key","state"].sort(),"投影只含脱敏状态字段");
+  const view=opsStatusView({entries:merged.entries,receipts:merged.receipts});
+  assert.equal(view.hasReceipt("receipt-order-9-gen4"),true);
+  const wire=JSON.stringify({unit,receipts:merged.receipts});
+  for(const bad of["trigger","dispatch","action","collectNow","feishu","customer","login","token","cookie","browser","amount","password"])
+    assert.equal(wire.includes(bad),false,"跨端投影不得携带 "+bad);
+});
+
+
+test("同单同版乱序:同代次最新观测投影胜出,低代次 replay 不覆盖",()=>{
+  const older=fact({generation:4,state:"active",at:100,executor:"windows"});
+  const newer=fact({generation:4,state:"sealed",at:160,executor:"windows"});
+  const staleGeneration=fact({generation:2,state:"submitted",at:500,executor:"cloud02"});
+  const merged=mergeOpsStatus(board(),board([newer]),board([older,staleGeneration]));
+  assert.equal(merged.entries.length,3,"乱序观测与低代次 replay 作为事实保留但不胜出");
+  const unit=projectOpsStatus(merged)[0];
+  assert.equal(unit.generation,4,"generation 先于 at 排序");
+  assert.equal(unit.state,"sealed","同代次取最新观测");
+  const reverse=mergeOpsStatus(board(),board([older,staleGeneration]),board([newer]));
+  assert.deepEqual(projectOpsStatus(reverse),projectOpsStatus(merged),"两端到达顺序互换后投影一致");
+});
+
+test("互补缺字段按同一身份合并,显式矛盾仍拒绝",()=>{
+  const left=fact({generation:4,at:100,executor:"mac"});
+  const right=fact({generation:4,at:100,batch:"order-9",submissionUnknown:false});
+  const one=normalizeStatus(board([left,right])).entries;
+  assert.equal(one.length,1,"同槽互补字段合成一条事实");
+  assert.equal(one[0].executor,"mac");
+  assert.equal(one[0].batch,"order-9");
+  assert.equal(one[0].submissionUnknown,false,"显式 false 保留,缺省不补值");
+  assert.throws(()=>normalizeStatus(board([left,fact({generation:4,at:100,executor:"windows"})])),/冲突/,"executor 显式矛盾不得合并");
+  assert.throws(()=>normalizeStatus(board([fact({generation:4,at:100,submissionUnknown:true}),fact({generation:4,at:100,submissionUnknown:false})])),/冲突/,"submissionUnknown 显式矛盾不得合并");
+});
+
+test("同 receiptId 跨端重读按同一回执去重,缺字段可由已观测字段补齐",()=>{
+  const first=receipt("same-order-gen4",100,{orderId:"order-9",key:KEY,generation:4});
+  const reread=receipt("same-order-gen4",140,{orderId:"order-9",key:KEY,generation:4});
+  const merged=mergeOpsStatus(board(),board([], [first]),board([], [reread]));
+  assert.equal(merged.receipts.length,1,"Mac/Windows/手机重读同一 receiptId 只保留一张回执");
+  assert.equal(merged.receipts[0].at,140,"重读取最新观测时间");
+  const sparse=receipt("same-order-gen4",130);
+  delete sparse.orderId;
+  const enriched=mergeOpsStatus(board(),board([], [sparse]),board([], [reread]));
+  assert.equal(enriched.receipts.length,1);
+  assert.equal(enriched.receipts[0].orderId,"order-9","缺字段从已观测回执补齐,不凭空编造");
+  assert.equal(enriched.receipts[0].generation,4);
+  assert.throws(()=>mergeOpsStatus(board(),board([], [receipt("same-order-gen4",100,{orderId:"order-8"})]),board([], [reread])),/不一致/,"订单号显式矛盾仍拒绝");
+});
+
+test("同步接线:服务端已写但 ack 丢失,自动重试只回读不双写",async()=>{
+  const srv=fakeServer();
+  const real=srv.invoke;
+  const row=fact({generation:6,state:"submitted",at:300});
+  const r=receipt("ack-r1",310,{orderId:"order-ack",key:KEY,generation:6});
+  localStorage.setItem(shelfKey,JSON.stringify({entries:[row],receipts:[r]}));
+  let drop=true;
+  invokeImpl=async(cmd,args)=>{
+    if(args.upload&&drop){
+      drop=false;
+      await real(cmd,args);
+      throw Error("ack lost");
+    }
+    return real(cmd,args);
+  };
+  await sync(srv,true);
+  await new Promise(resolve=>setTimeout(resolve,80));
+  assert.deepEqual(srv.calls,["get","put","get"],"重试回读识别已应用版本,不重复 PUT");
+  assert.equal(srv.state.revision,1);
+  assert.equal(srv.state.data.entries.length,1);
+  assert.equal(srv.state.data.receipts.filter(x=>x.receiptId==="ack-r1").length,1,"重放不产生第二张回执");
+  assert.equal(opsStatusPending(read()),false);
+  assert.match(opsSyncState(read()).label,/v1/);
+});
+
+
+test("同步接线:手动同步被等待期变更失效后,排队自动同步补跑不吞变更",async()=>{
+  const srv=fakeServer();
+  const real=srv.invoke;
+  let release;
+  const gate=new Promise(resolve=>{release=resolve});
+  let fetches=0;
+  invokeImpl=async(cmd,args)=>{
+    if(!args.upload&&++fetches===1)await gate;
+    return real(cmd,args);
+  };
+  localStorage.removeItem?.(shelfKey);
+  localStorage.setItem(shelfKey,JSON.stringify({entries:[],receipts:[]}));
+  const row=fact({generation:7,state:"submitted",at:360});
+  const manual=sync(srv,false);
+  await Promise.resolve();
+  localStorage.setItem(shelfKey,JSON.stringify({entries:[row],receipts:[]}));
+  void sync(srv,true);
+  release();
+  await manual;
+  await new Promise(resolve=>setTimeout(resolve,30));
+  assert.equal(srv.state.revision,1,"前一轮失效不能吞掉排队自动同步");
+  assert.equal(srv.state.data.entries.length,1,"等待期新增事实最终上行");
+  assert.equal(srv.state.data.entries[0].generation,7);
+  assert.deepEqual(srv.calls,["get","get","put","get"],"补跑重新回读后才写入,不用过期快照覆盖");
+});
+
 test("pending 判定:未同步过或与基线不一致时为真,收敛后为假",()=>{
   const b=board([fact()]);
   assert.equal(opsStatusPending({entries:b.entries,receipts:[],synced:{revision:0,channel:"c",data:b,at:1,automatic:true}}),false);

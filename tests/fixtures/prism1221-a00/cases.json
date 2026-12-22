@@ -1,0 +1,108 @@
+{
+  "schema": "prism1221-a00-input-baseline/v1",
+  "taskId": "PRISM1221-A00",
+  "baselineCommit": "57724e85e7c7d9348a263fc75417d3055e38b9c7",
+  "buildVersion": "0.9.0",
+  "capturedOn": "2026-12-21",
+  "capturePoint": "SessionManager::build_turn_prompt_for_member(...).2（full_prompt，传输封装前）",
+  "captureMethod": "按基线 Git 对象确定性重建；本任务禁止编译和真实设备/账号操作，因此不冒充实机回执",
+  "captureEnvironment": {
+    "platform": "macOS",
+    "computerUseEnabled": true,
+    "remoteControlHosts": [],
+    "workflowMode": "Parallel",
+    "crossMemberContext": true,
+    "groupName": "脱敏回归群",
+    "sharedContext": "",
+    "sharedSkills": [],
+    "memberRoles": [],
+    "stageInstruction": null,
+    "hopDepth": 0
+  },
+  "members": [
+    {
+      "alias": "VM-A",
+      "provider": "muse",
+      "uuid": "00000000-0000-4000-8000-00000000a001",
+      "fixtureOnly": true
+    },
+    {
+      "alias": "VM-B",
+      "provider": "muse",
+      "uuid": "00000000-0000-4000-8000-00000000a002",
+      "fixtureOnly": true
+    }
+  ],
+  "noRealAccounts": true,
+  "sourceFailureAssertion": "missing route-aware gate: desktop protocol is still attached solely from provider capability and availability",
+  "cases": [
+    {
+      "id": "member-vm-cloud-02",
+      "kind": "member-vm",
+      "rawInput": "各自 VM 查云 02",
+      "strippedInput": "各自 VM 查云 02",
+      "targetMember": "VM-A",
+      "peerMembers": [
+        "VM-B"
+      ],
+      "userMessageId": "a00-u-vm-02",
+      "turnId": "a00-r-vm-02",
+      "baselinePayloadFile": "member-vm-cloud-02.baseline.payload.txt",
+      "baselinePayloadSha256": "de4562ba1bb4cf28b65e3811858a47b9c79f1d40d733d8ffe84856c0c6df1a22",
+      "postFixAssertions": {
+        "mustContain": [
+          "各自 VM 查云 02"
+        ],
+        "mustNotContain": [
+          "[电脑控制协议]",
+          "diehao-desktop",
+          "当前可操控的在线电脑设备",
+          "问题：\n各自 VM 查云 02",
+          "[当前问题]"
+        ],
+        "mustNotContainRawMentions": [],
+        "meaning": "成员各自 VM 查云 02 不是对本机或在线电脑的本轮操控授权"
+      },
+      "preModificationExpectedFailures": [
+        "修复后断言失败：载荷不得包含 [电脑控制协议]",
+        "修复后断言失败：载荷不得包含 diehao-desktop",
+        "修复后断言失败：载荷不得包含 当前可操控的在线电脑设备",
+        "修复后断言失败：载荷不得包含 问题：\n各自 VM 查云 02"
+      ]
+    },
+    {
+      "id": "pure-chat-duty",
+      "kind": "pure-chat",
+      "rawInput": "今天谁值班？",
+      "strippedInput": "今天谁值班？",
+      "targetMember": "VM-A",
+      "peerMembers": [
+        "VM-B"
+      ],
+      "userMessageId": "a00-u-chat",
+      "turnId": "a00-r-chat",
+      "baselinePayloadFile": "pure-chat-duty.baseline.payload.txt",
+      "baselinePayloadSha256": "f2bf1155563a33ec51cd007895d63d700d1c62d2378a2af07ea01a6abf21a6e0",
+      "postFixAssertions": {
+        "mustContain": [
+          "今天谁值班？"
+        ],
+        "mustNotContain": [
+          "[电脑控制协议]",
+          "diehao-desktop",
+          "当前可操控的在线电脑设备",
+          "问题：\n今天谁值班？",
+          "[当前问题]"
+        ],
+        "mustNotContainRawMentions": [],
+        "meaning": "普通问答不携带任何桌面工具协议、设备清单或旧授权"
+      },
+      "preModificationExpectedFailures": [
+        "修复后断言失败：载荷不得包含 [电脑控制协议]",
+        "修复后断言失败：载荷不得包含 diehao-desktop",
+        "修复后断言失败：载荷不得包含 当前可操控的在线电脑设备",
+        "修复后断言失败：载荷不得包含 问题：\n今天谁值班？"
+      ]
+    }
+  ]
+}

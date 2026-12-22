@@ -939,6 +939,7 @@ export interface TeamSession {
   role: TeamRole;
   projectIds: string[];
   positions: string[];
+  serverTeamId?: string;
 }
 
 /** 岗位（权限第二维）：tools/orderTypes 为空=不限；canApprove=可审结，canDispatch=可派活。 */
@@ -1117,6 +1118,14 @@ export interface DecisionPlan {
   hours: number;
   analysisOnly: boolean;
 }
+export interface DecisionScopeBinding {
+  target: string;
+  actions: string[];
+  createdAtMs: number;
+  expiresAtMs: number;
+  revokedAtMs: number;
+  revokeReason: string;
+}
 export interface DecisionCycle {
   labPeer?: {key:AccountKey; label:string; replyId:string};
   events?: {atMs:number; action:string; replyId:string; phase:DecisionCycle["phase"]; problem:string}[];
@@ -1135,6 +1144,8 @@ export interface DecisionCycle {
   dueMs: number;
   updatedMs: number;
   grantMs: number;
+  decisionScope?: DecisionScopeBinding;
+  grantRuleId?: string;
   automatic: boolean;
 }
 export interface DecisionRecord {
@@ -1276,6 +1287,7 @@ export interface ApprovalActionRecord {
   lastSeenMs: number;
   deviceId: string;
   protocolStatus: number;
+  unknownRechecks?: number;
   resultNote: string;
 }
 
