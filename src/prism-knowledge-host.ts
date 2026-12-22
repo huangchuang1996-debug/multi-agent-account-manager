@@ -2,7 +2,7 @@
 // 不新建存储、不回落演练文件；lark-cli profile/--as/table 授权不齐时 flush 在领取前阻断，待回传保留。
 
 import {larkKnowledgeStore,type ExecFn} from "./prism-knowledge-lark";
-import {createKnowledgeService,type ActorRef,type BusinessFactInput,type KnowledgeCorrectionInput,type KnowledgeSearchInput,type KnowledgeSearchResult,type KnowledgeService,type KnowledgeStore,type ModelContextResult,type SeatMemoryResult,type StoredRecord,type TaskRef,type WriteResult} from "./prism-knowledge";
+import {createKnowledgeService,type ActorRef,type BusinessFactInput,type KnowledgeCitationVerificationInput,type KnowledgeCitationVerificationResult,type Embedder,type KnowledgeCorrectionInput,type KnowledgeSearchInput,type KnowledgeSearchResult,type KnowledgeService,type KnowledgeStore,type ModelContextResult,type SeatMemoryResult,type StoredRecord,type TaskRef,type WriteResult} from "./prism-knowledge";
 import {createTrustedExecutionEventQueue,type ExecutionEventEnqueueResult,type PendingReplayBufferHandle} from "./prism-knowledge-outbox-execution";
 import type {PendingFlushReport,PendingReplayItem,ReplayAuthorizer} from "./prism-knowledge-outbox";
 import {createReplayAwareKnowledgeService} from "./prism-knowledge-outbox";
@@ -20,7 +20,7 @@ export interface TrustedKnowledgeHostStore{
 export interface TrustedKnowledgeHostOpts{
   key:string|Uint8Array;filePath:string;now?:()=>number;maxItems?:number;ownerId?:string;leaseMs?:number;
   lockTimeoutMs?:number;staleLockMs?:number;flushHeartbeat?:boolean;allowTestFixture?:boolean;
-  exec?:ExecFn;store?:TrustedKnowledgeHostStore;
+  exec?:ExecFn;store?:TrustedKnowledgeHostStore;embedder?:Embedder;
 }
 export interface TrustedKnowledgeHostFlushOpts{authorize:ReplayAuthorizer;limit?:number;businessKey?:string}
 export type BusinessFactLocator=BusinessFactInput["locator"];
@@ -60,6 +60,7 @@ export interface TrustedKnowledgeHost{
   // 缺/撤/过期证据一律拒绝并列出字段，不默认通过、不降低权限。项目/岗位边界由检索层按主体执行。
   searchAuthorizedKnowledge(input:AuthorizedKnowledgeReadInput):Promise<KnowledgeSearchResult>;
   readAuthorizedKnowledgeContext(input:AuthorizedKnowledgeReadInput&{usageTask?:TaskRef}):Promise<ModelContextResult>;
+  verifyAuthorizedKnowledgeCitations(input:AuthorizedKnowledgeCitationVerificationInput):Promise<KnowledgeCitationVerificationResult>;
   recallAuthorizedSeatMemory(input:AuthorizedSeatMemoryRecallInput):Promise<SeatMemoryResult>;
   // 撤权清理：知识更正（撤回/删除/过期/取代/更正）与席位记忆撤权，actor 一律由宿主按 grant 组装。
   correctAuthorizedKnowledge(input:AuthorizedKnowledgeCorrectionInput):Promise<WriteResult>;
@@ -69,6 +70,11 @@ export interface AuthorizedKnowledgeReadInput{
   seat:string;grant:AuthorizedIdentityGrant|undefined|null;
   grants?:ActorRef["grants"];accountAlias?:string;
   query:string;scope:KnowledgeSearchInput["scope"];limit?:number;
+}
+export interface AuthorizedKnowledgeCitationVerificationInput{
+  seat:string;grant:AuthorizedIdentityGrant|undefined|null;
+  grants?:ActorRef["grants"];accountAlias?:string;
+  refs:KnowledgeCitationVerificationInput["refs"];scope:KnowledgeCitationVerificationInput["scope"];
 }
 export interface AuthorizedSeatMemoryRecallInput{
   seat:string;grant:AuthorizedIdentityGrant|undefined|null;accountAlias?:string;
@@ -203,7 +209,7 @@ export async function createTrustedKnowledgeHost(opts:TrustedKnowledgeHostOpts):
       ...(s.listPageLimit!==undefined?{listPageLimit:s.listPageLimit}:{}),
       ...(s.bin?{bin:s.bin}:{}),
     });
-    const service=createKnowledgeService({store,now:nowFn});
+    const service=createKnowledgeService({store,now:nowFn,...(opts.embedder?{embedder:opts.embedder}:{})});
     const replayService=createReplayAwareKnowledgeService(service,{buffer:queue.buffer()});
     const gatedService:KnowledgeService={...replayService,ingestBusinessFact:async(input)=>{
       const bad=factInputProblems(input);if(bad.length)return {status:"rejected",reason:`经营事实证据未核实：${bad.join("、")}`};
@@ -377,6 +383,11 @@ export async function createTrustedKnowledgeHost(opts:TrustedKnowledgeHostOpts):
       const read:KnowledgeSearchInput&{usageTask?:TaskRef}={principal:a.actor,query:input.query,scope:input.scope,limit:input.limit};
       if(input.usageTask)read.usageTask=input.usageTask;
       return getStore().replayService.buildModelContext(read);
+    },
+    async verifyAuthorizedKnowledgeCitations(input){
+      const a=authorizedReader(input?.seat,input?.grant,{grants:input?.grants,accountAlias:input?.accountAlias});
+      if(!a.ok)return {status:"rejected",reason:readRejectReason(a),citations:[],mismatches:[]};
+      return getStore().replayService.verifyKnowledgeCitations({principal:a.actor,refs:input.refs,scope:input.scope});
     },
     async recallAuthorizedSeatMemory(input){
       const a=authorizedReader(input?.seat,input?.grant,{accountAlias:input?.accountAlias});
