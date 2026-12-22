@@ -1,5 +1,6 @@
 // D03: 超时补采队列与十分钟增量队列隔离。
-// 仅排队与内存保护：预留 40GiB，不启动真实采集。
+// 仅排队与补采资源保护：磁盘/卷预留 40GiB，不启动真实采集。
+// availableGib 是 D03 兼容字段；F03 起调用方必须把它作为磁盘余量传入，浏览器内存门另由 1536/3072 双门控制。
 
 export const MEMORY_RESERVE_GIB = 40;
 export const TIMEOUT_SAMPLE_SECS = 6300;
@@ -58,7 +59,8 @@ export class IsolatedCollectQueues {
     const result: TickResult = { started: [], continued: [], blocked: [], isolatedTimeouts: [] };
     this.advanceQueue(this.tenMinuteIncremental, nowMs, result);
     if (!Number.isFinite(memory.availableGib) || memory.availableGib < MEMORY_RESERVE_GIB) {
-      const reason = `资源不足：可用内存 ${memory.availableGib}GiB，须预留 ${MEMORY_RESERVE_GIB}GiB，未启动采集`;
+      const shown = Number.isFinite(memory.availableGib) ? `${memory.availableGib}GiB` : "未知";
+      const reason = `资源不足：补采磁盘可用 ${shown}，须预留 ${MEMORY_RESERVE_GIB}GiB，未启动采集`;
       for (const job of this.timeoutRecapture) {
         if (job.status === "queued" || job.status === "running") {
           job.status = "blocked";

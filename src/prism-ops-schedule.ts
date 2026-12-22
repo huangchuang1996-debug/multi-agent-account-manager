@@ -3,6 +3,7 @@ import { ledgerKey } from "./prism-business-data";
 import { opsStatusSyncConfigured, recordOpsStatusProjection, syncStoredOpsStatus } from "./prism-ops-status-sync";
 import { teamGate } from "./prism-team";
 import { consumeOpsReportStatus } from "./prism-ops-report-d02";
+import type { OpsAnomalyGrid } from "./prism-ops-anomaly-grid";
 
 type OpsStatus={
   enabled:boolean;
@@ -24,6 +25,7 @@ type OpsStatus={
   actualParallelism?:number;
   coverage?:string;
   coverageRisk?:string[];
+  anomalyGrid?:OpsAnomalyGrid;
 };
 
 export type OpsRoute={storeId:string;brand:string;entity:string;platform:string;sharedLogin:string|null};
@@ -255,11 +257,13 @@ export function bindOpsSchedule(ctx:PrismUiCtx) {
       const parked=r.parkedBlocking?.length?r.parkedBlocking.join("；"):"";
       const standby=(r.takeovers??[]).filter(t=>t.executor!=="02"||t.status!=="active"||t.submissionUnknown);
       const takeover=standby.length?`接管状态 ${standby.map(t=>`${t.storeId}/${t.platform??""}/${t.capability}:${t.executor=== "02"?"主端":"备用"}·代${t.generation}·${t.status}${t.submissionUnknown?"·提交未知":""}`).join("；")}`:"";
+      const gridSummary=r.anomalyGrid?.summary;
+      const grid=gridSummary?`${gridSummary.cells}格异常记录：开播 ${gridSummary.liveAnomalies} · 投放 ${gridSummary.adsAnomalies} · 评价 ${gridSummary.reviewAnomalies} · 未决 ${gridSummary.unresolved} · 缺口 ${gridSummary.gaps} · 未录 ${gridSummary.missing}`:"";
       const inventory=tenRouteInventoryOk()&&s5s6MustSerialize()?"六实体十路，S5/S6 串行":"十路清单异常";
       const audit=auditTenRouteCoverage(observedRoutesFromStatus(r),scheduleSourceFromStatus(r));
       const roster=`十路 ${audit.present}/${audit.expected}`;
       split.hidden=!!r.enabled || !!r.splitSeats;
-      hint.textContent=[r.splitSeats?split.title:"",r.summary,counts,clockText,histText,r.coverage,risk,parked,takeover,inventory,roster,audit.alarm??""].filter(Boolean).join(" ｜ ");
+      hint.textContent=[r.splitSeats?split.title:"",r.summary,counts,clockText,histText,r.coverage,risk,parked,takeover,grid,inventory,roster,audit.alarm??""].filter(Boolean).join(" ｜ ");
       let detail=panel.querySelector<HTMLDetailsElement>("details");
       if(r.eveningReport?.text){
         if(!detail){

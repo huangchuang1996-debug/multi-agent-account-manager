@@ -274,6 +274,10 @@ struct OpsMainBatch {
   error: String,
   #[serde(default)]
   digest: String,
+  // F03 unchanged_no_model_call 的稳定比较键：只含经营事实，不含检查时间/任务号。
+  // 旧持久化行缺省为空，下一轮会如实调用一次模型并补齐指纹。
+  #[serde(default)]
+  fact_fingerprint: String,
   #[serde(default)]
   receipt: OpsReceiptTrack,
 }
@@ -1827,36 +1831,82 @@ fn core_eval_fact(row: &OpsEvaluationFact) -> sched::EvaluationReceipt {
   }
 }
 
-fn receipt_digest(state: &OpsState, now: u64) -> String {
+fn receipt_rows(state: &OpsState, now: u64) -> Vec<sched::ReceiptSummary> {
   let cutoff = now.saturating_sub(DIGEST_LOOKBACK_MS);
   let mut rows = Vec::new();
   for store in sched::STORES {
-    let Some(task) = state
-      .tasks
-      .iter()
-      .filter(|task| {
-        task.store_id == store.id
-          && !task.probe_only
-          && done_task(&task.status)
-          && task.window_start_ms >= cutoff
-      })
-      .max_by_key(|task| task.created_at_ms)
-    else {
-      continue;
-    };
-    rows.push(sched::ReceiptSummary {
-      task_id: task.id.clone(),
-      store_id: task.store_id.clone(),
-      complete_channels: task.complete_channels,
-      expected_channels: task.expected_channels,
-      has_negative: task.has_negative,
-      captured_label: task.captured_label.clone(),
-      advice: task.advice.clone(),
-      channels: task.channels.iter().map(core_fact).collect(),
-      evaluations: task.evaluations.iter().map(core_eval_fact).collect(),
-    });
+    // 裂路运行后同店会有多个单渠道任务：事实输入必须按 店+渠道 选最新，
+    // 不能只取同店最新一张票，否则另一渠道的开播/投放/评价变化会被漏掉。
+    // 旧整店票只作为该渠道没有更新裂路票时的回退证据，且同票只入一次。
+    let mut selected: Vec<&OpsTask> = Vec::new();
+    for platform_ref in store.channels.iter() {
+      let platform = *platform_ref;
+      let exact = state
+        .tasks
+        .iter()
+        .filter(|task| {
+          task.store_id == store.id
+            && task.platform == platform
+            && !task.probe_only
+            && done_task(&task.status)
+            && task.window_start_ms >= cutoff
+        })
+        .max_by_key(|task| (task.validated_at_ms, task.created_at_ms));
+      let whole_store = state
+        .tasks
+        .iter()
+        .filter(|task| {
+          task.store_id == store.id
+            && task.platform.is_empty()
+            && !task.probe_only
+            && done_task(&task.status)
+            && task.window_start_ms >= cutoff
+            && task.channels.iter().any(|row| row.platform == platform)
+        })
+        .max_by_key(|task| (task.validated_at_ms, task.created_at_ms));
+      let chosen = match (exact, whole_store) {
+        (Some(split_task), Some(legacy_task)) => {
+          if (split_task.validated_at_ms, split_task.created_at_ms)
+            >= (legacy_task.validated_at_ms, legacy_task.created_at_ms)
+          {
+            Some(split_task)
+          } else {
+            Some(legacy_task)
+          }
+        }
+        (Some(split_task), None) => Some(split_task),
+        (None, Some(legacy_task)) => Some(legacy_task),
+        (None, None) => None,
+      };
+      if let Some(task) = chosen {
+        if !selected.iter().any(|row| row.id.as_str() == task.id.as_str()) {
+          selected.push(task);
+        }
+      }
+    }
+    for task in selected {
+      rows.push(sched::ReceiptSummary {
+        task_id: task.id.clone(),
+        store_id: task.store_id.clone(),
+        complete_channels: task.complete_channels,
+        expected_channels: task.expected_channels,
+        has_negative: task.has_negative,
+        captured_label: task.captured_label.clone(),
+        advice: task.advice.clone(),
+        channels: task.channels.iter().map(core_fact).collect(),
+        evaluations: task.evaluations.iter().map(core_eval_fact).collect(),
+      });
+    }
   }
-  sched::coverage_digest(&rows, now)
+  rows
+}
+
+fn receipt_digest(state: &OpsState, now: u64) -> String {
+  sched::coverage_digest(&receipt_rows(state, now), now)
+}
+
+fn receipt_fact_fingerprint(state: &OpsState, now: u64) -> String {
+  sched::coverage_fingerprint(&receipt_rows(state, now))
 }
 
 fn ops_message_pair(key: &AccountKey, now: u64, prompt: String) -> (GroupChatMessage, GroupChatMessage) {
@@ -2375,6 +2425,7 @@ fn queue_negative_events(state: &mut OpsState, events: Vec<sched::NegativeEvent>
       status: "queued".into(),
       error: String::new(),
       digest: String::new(),
+      fact_fingerprint: String::new(),
       receipt: OpsReceiptTrack::default(),
     });
     added += 1;
@@ -2602,6 +2653,9 @@ fn queue_main_batch(state: &mut OpsState, plan: &sched::WindowPlan, now: u64) ->
     || state.main_batches.iter().any(|batch| {
       batch.window_start_ms == plan.window_start_ms && batch.kind == kind_key(plan.kind)
     })
+    || state.main_batches.iter().any(|batch| {
+      batch.kind == kind_key(plan.kind) && open_task(&batch.status)
+    })
   {
     return false;
   }
@@ -2620,6 +2674,7 @@ fn queue_main_batch(state: &mut OpsState, plan: &sched::WindowPlan, now: u64) ->
     status: "queued".into(),
     error: String::new(),
     digest: String::new(),
+    fact_fingerprint: String::new(),
     receipt: OpsReceiptTrack::default(),
   });
   true
@@ -2705,6 +2760,204 @@ fn takeover_status(state: Option<&OpsState>, now: u64) -> Vec<Value> {
       })
     })
     .collect()
+}
+
+
+// F03 30 格异常投影：最近三个 10 分钟窗 × 现行六实体十路。
+// 纯派生只读视图——probe_only 不进入；整店旧任务按渠道拆格，裂路任务只填本渠道；
+// 未决格显式 noResend，不把未回事实补零或冒充已采。
+fn grid_count_positive(value: &str) -> bool {
+  value.trim().parse::<u64>().map(|n| n > 0).unwrap_or(false)
+}
+
+fn grid_live_anomaly(status: &str) -> bool {
+  matches!(status, "中断" | "无法确认")
+}
+
+fn grid_ads_anomaly(status: &str) -> bool {
+  matches!(status, "需优化" | "异常" | "无法确认")
+}
+
+fn grid_review_fact(channel: Option<&OpsChannelFact>, evaluation: Option<&OpsEvaluationFact>) -> (String, bool) {
+  let negative = channel.map(|row| row.negative.as_str()).unwrap_or("");
+  let blocker = evaluation.map(|row| row.blocker.as_str()).unwrap_or("");
+  let check_or_failed = evaluation.is_some_and(|row| {
+    grid_count_positive(&row.needs_check) || grid_count_positive(&row.failed)
+  });
+  let negative_anomaly = matches!(negative, "新增差评" | "好评含负面" | "无法确认");
+  let anomaly = negative_anomaly || !blocker.trim().is_empty() || check_or_failed;
+  let mut status = negative.to_string();
+  if status.is_empty() && !blocker.is_empty() {
+    status = blocker.to_string();
+  }
+  if status.is_empty() {
+    if let Some(row) = evaluation {
+      status = format!("待核{}/失败{}", row.needs_check, row.failed);
+    }
+  }
+  (status, anomaly)
+}
+
+fn grid_channel_fact<'a>(task: &'a OpsTask, platform: &str) -> Option<&'a OpsChannelFact> {
+  task.channels.iter().find(|row| row.platform == platform).or_else(|| {
+    if task.platform == platform { task.channels.first() } else { None }
+  })
+}
+
+fn grid_evaluation_fact<'a>(task: &'a OpsTask, platform: &str) -> Option<&'a OpsEvaluationFact> {
+  task.evaluations.iter().find(|row| row.platform == platform).or_else(|| {
+    if task.platform == platform { task.evaluations.first() } else { None }
+  })
+}
+
+fn grid_task_matches(task: &OpsTask, route: &sched::RouteSpec, window_start_ms: u64) -> bool {
+  if task.probe_only || task.store_id != route.store_id || task.window_start_ms != window_start_ms {
+    return false;
+  }
+  if task.platform == route.platform {
+    return true;
+  }
+  // 空 platform 是旧整店任务，覆盖本店全部声明渠道；非空裂路任务绝不倒灌别路。
+  task.platform.is_empty()
+}
+
+fn grid_task_rank(task: &OpsTask) -> u64 {
+  task.validated_at_ms.max(task.dispatched_at_ms).max(task.created_at_ms)
+}
+
+fn choose_grid_task<'a>(tasks: &'a [OpsTask], route: &sched::RouteSpec, window_start_ms: u64) -> Option<&'a OpsTask> {
+  let mut best: Option<&OpsTask> = None;
+  let mut best_key = (0u8, 0u64);
+  for task in tasks.iter().filter(|task| grid_task_matches(task, route, window_start_ms)) {
+    let exact = if task.platform == route.platform { 1u8 } else { 0u8 };
+    let key = (exact, grid_task_rank(task));
+    if best.is_none() || key > best_key {
+      best = Some(task);
+      best_key = key;
+    }
+  }
+  best
+}
+
+fn anomaly_grid_json(state: Option<&OpsState>, now: u64) -> Value {
+  let tasks: &[OpsTask] = match state {
+    Some(state) => state.tasks.as_slice(),
+    None => &[],
+  };
+  let routes = sched::ten_routes();
+  let current = sched::window_start(now);
+  let mut cells: Vec<Value> = Vec::new();
+  let (mut recorded, mut unresolved, mut gaps, mut missing) = (0usize, 0usize, 0usize, 0usize);
+  let (mut live_anomalies, mut ads_anomalies, mut review_anomalies) = (0usize, 0usize, 0usize);
+  for round_index in 0..3u64 {
+    let start = current.saturating_sub((2 - round_index) * sched::TEN_MINUTES_MS);
+    for route in &routes {
+      let task = choose_grid_task(tasks, route, start);
+      let mut cell_state = "missing";
+      let mut reason = "本格无任务记录".to_string();
+      let mut live_status = String::new();
+      let mut live_anomaly = false;
+      let mut ads_status = String::new();
+      let mut ads_anomaly = false;
+      let mut review_status = String::new();
+      let mut review_anomaly = false;
+      let mut fingerprint = String::new();
+      if let Some(task) = task {
+        if open_task(&task.status) {
+          cell_state = "unresolved";
+          reason = "任务未决，保留原任务不重发".into();
+        } else if done_task(&task.status) {
+          let channel = grid_channel_fact(task, route.platform);
+          let evaluation = grid_evaluation_fact(task, route.platform);
+          if let Some(channel) = channel {
+            cell_state = "recorded";
+            reason.clear();
+            live_status = channel.live.clone();
+            live_anomaly = grid_live_anomaly(&live_status);
+            ads_status = channel.ads.clone();
+            ads_anomaly = grid_ads_anomaly(&ads_status);
+            let review = grid_review_fact(Some(channel), evaluation);
+            review_status = review.0;
+            review_anomaly = review.1;
+            fingerprint = format!(
+              "{}|live:{}|ads:{}|review:{}|pending:{}|drafted:{}|needsCheck:{}|failed:{}|blocker:{}",
+              route.platform,
+              live_status,
+              ads_status,
+              review_status,
+              evaluation.map(|row| row.pending.as_str()).unwrap_or(""),
+              evaluation.map(|row| row.drafted.as_str()).unwrap_or(""),
+              evaluation.map(|row| row.needs_check.as_str()).unwrap_or(""),
+              evaluation.map(|row| row.failed.as_str()).unwrap_or(""),
+              evaluation.map(|row| row.blocker.as_str()).unwrap_or(""),
+            );
+          } else {
+            cell_state = "gap";
+            reason = "已完成任务缺少本渠道事实行".into();
+          }
+        } else {
+          cell_state = "gap";
+          reason = format!("任务未形成有效回执：{}", task.status);
+        }
+      }
+      match cell_state {
+        "recorded" => recorded += 1,
+        "unresolved" => unresolved += 1,
+        "gap" => gaps += 1,
+        _ => missing += 1,
+      }
+      if live_anomaly { live_anomalies += 1; }
+      if ads_anomaly { ads_anomalies += 1; }
+      if review_anomaly { review_anomalies += 1; }
+      let mut anomalies: Vec<&str> = Vec::new();
+      if live_anomaly { anomalies.push("live"); }
+      if ads_anomaly { anomalies.push("ads"); }
+      if review_anomaly { anomalies.push("review"); }
+      cells.push(json!({
+        "key": format!("{}|{}|{}", start, route.store_id, route.platform),
+        "round": round_index + 1,
+        "windowStartMs": start,
+        "slot": task.map(|task| task.slot.clone()).unwrap_or_else(|| sched::slot_label(start)),
+        "storeId": route.store_id,
+        "brand": route.brand,
+        "entity": route.entity,
+        "platform": route.platform,
+        "sharedLogin": route.shared_login,
+        "requiresStoreReverification": route.shared_login.is_some(),
+        "taskId": task.map(|task| task.id.as_str()).unwrap_or(""),
+        "taskKind": task.map(|task| task.kind.as_str()).unwrap_or(""),
+        "taskStatus": task.map(|task| task.status.as_str()).unwrap_or(""),
+        "state": cell_state,
+        "noResend": cell_state == "unresolved",
+        "live": {"status": live_status, "anomaly": live_anomaly},
+        "ads": {"status": ads_status, "anomaly": ads_anomaly},
+        "review": {"status": review_status, "anomaly": review_anomaly},
+        "anomalies": anomalies,
+        "fingerprint": fingerprint,
+        "updatedAtMs": task.map(grid_task_rank).unwrap_or(0),
+        "reason": reason,
+      }));
+    }
+  }
+  let cell_count = cells.len();
+  json!({
+    "schema": "ops-anomaly-grid-v1",
+    "generatedAtMs": now,
+    "windowMs": sched::TEN_MINUTES_MS,
+    "rounds": 3,
+    "routeCount": sched::TEN_ROUTE_COUNT,
+    "cells": cells,
+    "summary": {
+      "cells": cell_count,
+      "recorded": recorded,
+      "unresolved": unresolved,
+      "gaps": gaps,
+      "missing": missing,
+      "liveAnomalies": live_anomalies,
+      "adsAnomalies": ads_anomalies,
+      "reviewAnomalies": review_anomalies,
+    },
+  })
 }
 
 fn status_json(
@@ -2820,6 +3073,7 @@ fn status_json(
     "parkedTasks": parked,
     "parkedBlocking": parked_blocking,
     "takeovers": takeover_status(state, now),
+    "anomalyGrid": anomaly_grid_json(state, now),
     "eveningReport": evening,
     "historicalConsume": consume_historical_ops_reports(
       &[HISTORICAL_710_SAMPLE],
@@ -3131,12 +3385,26 @@ impl SessionManager {
           };
           let kind = parse_kind(&kind_text);
           let base_digest = receipt_digest(&state, now);
+          let fact_fingerprint = receipt_fact_fingerprint(&state, now);
           let digest = match (source_task_id.is_empty(), event_detail.is_empty()) {
             (true, true) => base_digest,
             (true, false) => format!("{event_detail}；{base_digest}"),
             (false, true) => format!("触发任务：{source_task_id}；{base_digest}"),
             (false, false) => format!("{event_detail}；触发任务：{source_task_id}；{base_digest}"),
           };
+          let unchanged_no_model_call = kind != sched::BatchKind::NegativeAlert
+            && state.main_batches.iter().any(|batch| {
+              batch.kind == kind_text && done_task(&batch.status) && batch.fact_fingerprint == fact_fingerprint
+            });
+          if unchanged_no_model_call {
+            let batch = &mut state.main_batches[index];
+            batch.status = "unchanged".into();
+            batch.error = "unchanged_no_model_call：事实摘要无变化，未重复调用模型".into();
+            batch.digest = digest.clone();
+            batch.fact_fingerprint = fact_fingerprint.clone();
+            notes.push(format!("主聊{}事实摘要无变化，unchanged_no_model_call，本次未调用模型", kind.label()));
+          }
+          if !unchanged_no_model_call {
           let task_prompt = sched::main_task_prompt(kind, &slot, &digest);
           let prompt = {
             let messages = topic_messages_mut(chat, &topic_id).ok_or("02 经营主聊话题不可用")?;
@@ -3161,6 +3429,7 @@ impl SessionManager {
             batch.status = "sent".into();
             batch.dispatched_at_ms = now;
             batch.digest = digest;
+            batch.fact_fingerprint = fact_fingerprint;
             batch.receipt.member_key = Some(key.clone());
             batch.receipt.target = receipt_target.clone();
           }
@@ -3177,6 +3446,7 @@ impl SessionManager {
             kind.label(),
             now.saturating_sub(created_at) / 1000
           ));
+          }
         } else {
           let (task_id, store_id, kind_text, window_start, slot, topic_id, created_at, platform, probe_only) = {
             let task = &state.tasks[index];
@@ -3862,6 +4132,8 @@ mod split_rehearsal_tests {
     let mut chat = make_chat(&mut state, t0);
     ensure_takeovers(&mut state, t0);
     let mut all_ids = std::collections::HashSet::new();
+    let mut prior_fingerprint: Option<String> = None;
+    let mut prior_digest: Option<String> = None;
     for round in 0..6u64 {
       let window = t0 + round * sched::TEN_MINUTES_MS;
       queue_window(&mut state, window);
@@ -3884,6 +4156,20 @@ mod split_rehearsal_tests {
         reconcile_takeovers(&mut state, window + 5 * 60_000);
       }
       assert_eq!(dispatched, 10, "round {round} serial drain");
+      // F03：裂路票必须逐渠道进入事实输入；同一事实在新检查时间/新任务号下
+      // 指纹不变，而展示 digest 仍可带时间。任一事实变化才会改变指纹。
+      let fact_rows = receipt_rows(&state, window + 6 * 60_000);
+      assert_eq!(fact_rows.len(), 10, "round {round} must contribute ten channel fact rows");
+      let fingerprint = receipt_fact_fingerprint(&state, window + 6 * 60_000);
+      if let Some(previous) = prior_fingerprint.as_ref() {
+        assert_eq!(&fingerprint, previous, "same facts under new timestamps must not look changed");
+      }
+      prior_fingerprint = Some(fingerprint);
+      let digest = receipt_digest(&state, window + 6 * 60_000);
+      if let Some(previous) = prior_digest.as_ref() {
+        assert_ne!(&digest, previous, "display digest may retain capture-time detail");
+      }
+      prior_digest = Some(digest);
       for id in window_ids {
         assert!(all_ids.insert(id.clone()), "duplicate task id across cycles: {id}");
         let task = state.tasks.iter().find(|t| t.id == id).unwrap();

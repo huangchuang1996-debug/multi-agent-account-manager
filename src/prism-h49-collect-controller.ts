@@ -79,6 +79,27 @@ export interface CollectLockIo {
   dirname(path: string): string;
 }
 
+// F03 浏览器容量硬门：1536MiB 物理可用 + 3072MiB 提交余量是最低下限；
+// 单路容量等待最多 300 秒。阈值只能上调收紧，不能由配置下调放宽。
+export const BROWSER_MIN_AVAILABLE_MB = 1536;
+export const BROWSER_MIN_COMMIT_HEADROOM_MB = 3072;
+export const BROWSER_MAX_WAIT_MS = 300_000;
+
+function assertBrowserCapacityConfig(deps: CollectControllerDeps): void {
+  if (deps.minAvailableMb !== undefined
+    && (!Number.isFinite(deps.minAvailableMb) || deps.minAvailableMb < BROWSER_MIN_AVAILABLE_MB)) {
+    throw new Error(`minAvailableMb_below_browser_floor:${BROWSER_MIN_AVAILABLE_MB}`);
+  }
+  if (deps.minCommitHeadroomMb !== undefined
+    && (!Number.isFinite(deps.minCommitHeadroomMb) || deps.minCommitHeadroomMb < BROWSER_MIN_COMMIT_HEADROOM_MB)) {
+    throw new Error(`minCommitHeadroomMb_below_browser_floor:${BROWSER_MIN_COMMIT_HEADROOM_MB}`);
+  }
+  if (deps.waitTimeoutMs !== undefined
+    && (!Number.isFinite(deps.waitTimeoutMs) || deps.waitTimeoutMs <= 0 || deps.waitTimeoutMs > BROWSER_MAX_WAIT_MS)) {
+    throw new Error(`waitTimeoutMs_exceeds_browser_wait_cap:${BROWSER_MAX_WAIT_MS}`);
+  }
+}
+
 export interface CollectControllerDeps {
   probe: () => MemSnapshot;                       // 内存探测(注入——可换真实 GlobalMemoryStatusEx)
   now?: () => number;
@@ -196,12 +217,13 @@ export class H49CollectController {
   private stableSinceMs: number | undefined;
 
   constructor(deps: CollectControllerDeps) {
+    assertBrowserCapacityConfig(deps);
     this.deps = {
       probe: deps.probe,
       now: deps.now ?? (() => Date.now()),
       sleep: deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
-      minAvailableMb: deps.minAvailableMb ?? 1536,
-      minCommitHeadroomMb: deps.minCommitHeadroomMb ?? 3072,
+      minAvailableMb: deps.minAvailableMb ?? BROWSER_MIN_AVAILABLE_MB,
+      minCommitHeadroomMb: deps.minCommitHeadroomMb ?? BROWSER_MIN_COMMIT_HEADROOM_MB,
       waitPollMs: deps.waitPollMs ?? 3_000,
       waitTimeoutMs: deps.waitTimeoutMs ?? 120_000,
       minRecoveryProbes: deps.minRecoveryProbes ?? 1,
