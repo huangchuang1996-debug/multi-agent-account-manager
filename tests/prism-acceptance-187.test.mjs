@@ -134,6 +134,40 @@ test('negative: partial evidence coverage and empty not-applicable fields fail c
   assert.ok(result.errors.some((line) => line.includes('A01: required evidence field retest missing or empty')));
 });
 
+
+
+test('evidence gate allows a complete all-untested template with time=无 but never accepts it as passed', async () => {
+  const { validateAcceptanceEvidenceDocument, map } = await loadAcceptance();
+  const rows = map.rows.map((row) => ({
+    ...validEvidenceRow(row.id),
+    status: '未测',
+    evidenceClass: 'none',
+    time: '无',
+    steps: '无',
+    actual: '未执行',
+    verdict: '未测',
+    evidenceRefs: ['evidence://redacted/not-run'],
+  }));
+  const result = validateAcceptanceEvidenceDocument(evidenceDoc(rows), map);
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.ok, true);
+  assert.equal(result.passCount, 0);
+  assert.equal(result.complete, true);
+  assert.equal(result.accepted, false);
+});
+
+test('negative: executed statuses cannot use 无 as time and malformed time fails closed', async () => {
+  const { validateAcceptanceEvidenceDocument, map } = await loadAcceptance();
+  const rows = fullEvidenceRows(map, (row) => {
+    if (row.id === 'A00') row.time = '无';
+    if (row.id === 'A01') row.time = 'not-a-date';
+  });
+  const result = validateAcceptanceEvidenceDocument(evidenceDoc(rows), map);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some((line) => line.includes('A00: time cannot be 无 once status is 通过')));
+  assert.ok(result.errors.some((line) => line.includes('A01: time must be parseable ISO-8601 text')));
+});
+
 test('negative: compile/offline evidence cannot count as pass; failure needs attribution', async () => {
   const { validateAcceptanceEvidenceDocument, map } = await loadAcceptance();
   const compileRows = fullEvidenceRows(map, (row) => {

@@ -3908,7 +3908,7 @@ fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), Stri
   let lsreg = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
   let _ = std::fs::create_dir_all(app_data_dir);
 
-  for legacy_name in ["DiehaoRelay.app", "CueLoginRelay.app", "叠号.app"] {
+  for legacy_name in ["DiehaoRelay.app", "CueLoginRelay.app"] {
     let legacy = app_data_dir.join(legacy_name);
     if legacy.exists() {
       let _ = std::process::Command::new(lsreg)
@@ -3920,6 +3920,14 @@ fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), Stri
   }
 
   let relay_dir = app_data_dir.join("cue-relay");
+  let legacy_relay_app = relay_dir.join("叠号.app");
+  if legacy_relay_app.exists() {
+    let _ = std::process::Command::new(lsreg)
+      .args(["-u"])
+      .arg(&legacy_relay_app)
+      .output();
+    let _ = std::fs::remove_dir_all(&legacy_relay_app);
+  }
   let _ = std::fs::create_dir_all(&relay_dir);
   let relay_app = relay_dir.join("折光.app");
   let plist_path = relay_app.join("Contents/Info.plist");

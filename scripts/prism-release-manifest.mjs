@@ -17,7 +17,7 @@
 //     [--extra-input RELPATH ...]
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import {
   DEFAULT_BASE_URL_REPO,
   buildManifest,
@@ -25,6 +25,7 @@ import {
   gitInfo,
   hashBuildInputs,
   pickPlatformAssets,
+  readDeliveryVersion,
   readSourceVersions,
   readTauriIdentity,
   scanArtifacts,
@@ -95,6 +96,7 @@ if (distinct.length !== 1 || !distinct[0]) {
   fail(`version sources disagree: ${JSON.stringify(versions)}`);
 }
 const version = distinct[0];
+const delivery = readDeliveryVersion(root, versions);
 
 // 2. Identity + git provenance.
 const identity = readTauriIdentity(root);
@@ -107,7 +109,7 @@ const buildInputs = hashBuildInputs(root, opts.extraInputs);
 const artifacts = [];
 const seen = new Set();
 const addArtifact = (absPath, forcedPlatform = null) => {
-  const filename = absPath.split('/').pop();
+  const filename = basename(absPath);
   if (seen.has(filename)) return;
   const cls = forcedPlatform ? { platform: forcedPlatform, kind: null } : classifyArtifact(filename);
   seen.add(filename);
@@ -121,11 +123,13 @@ const addArtifact = (absPath, forcedPlatform = null) => {
   });
 };
 for (const rel of opts.artifacts) {
-  const abs = isAbsolute(rel) ? rel : join(root, rel);
-  if (!existsSync(abs)) fail(`artifact not found: ${rel}`);
-  const [platformPart, ...rest] = rel.split('=');
-  if (rest.length) addArtifact(join(root, rest.join('=')), platformPart);
-  else addArtifact(abs);
+  const equalsAt = rel.indexOf('=');
+  const maybePlatform = equalsAt > 0 ? rel.slice(0, equalsAt) : null;
+  const forcedPlatform = ['macos', 'windows', 'android', 'ios'].includes(maybePlatform) ? maybePlatform : null;
+  const artifactRel = forcedPlatform ? rel.slice(equalsAt + 1) : rel;
+  const abs = isAbsolute(artifactRel) ? artifactRel : join(root, artifactRel);
+  if (!existsSync(abs)) fail(`artifact not found: ${artifactRel}`);
+  addArtifact(abs, forcedPlatform);
 }
 if (!opts.noScan) {
   for (const scanned of scanArtifacts(root, opts.scans)) {
@@ -165,10 +169,12 @@ const manifest = buildManifest({
   pubDate: opts.pubDate,
   previousVersion,
   dataDirStrategy: opts.dataDirStrategy,
+  delivery,
 });
 
 const out = opts.out ?? join(root, 'prism-release-manifest.json');
 mkdirSync(dirname(out), { recursive: true });
 writeFileSync(out, `${JSON.stringify(manifest, null, 2)}\n`);
 console.log(`wrote ${out}`);
+if (delivery.split) console.warn(`warn: ${delivery.configOverlay} overlay version ${delivery.overlayVersion} != base ${version}; desktop installers/updater use ${delivery.effectiveVersion}`);
 console.log(`version=${version} commit=${vcs.commit ?? 'n/a'} artifacts=${artifacts.length} platforms=[${Object.keys(pickPlatformAssets(artifacts).platforms).join(',')}]`);

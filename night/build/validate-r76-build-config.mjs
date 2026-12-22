@@ -87,6 +87,23 @@ check('validation evidence job separated', /01-rust-ts-types-and-regression/.tes
 check('macos dmg evidence job separated', /02-macos-universal-dmg-compile-package/.test(text));
 check('windows nsis evidence job separated', /03-windows-nsis-compile-package/.test(text));
 check('ios device evidence job separated', /04-ios-device-compile-package-unsigned-audit/.test(text));
+const desktopBuildLines = [...text.matchAll(/npm run tauri -- build[^\n]*/g)].map((match) => match[0]);
+check('desktop builds use tauri.desktop.conf.json overlay', desktopBuildLines.length === 2 && desktopBuildLines.every((line) => line.includes('--config src-tauri/tauri.desktop.conf.json')), `lines=${desktopBuildLines.length}`);
+check('desktop builds use ci and locked cargo flags', desktopBuildLines.length === 2 && desktopBuildLines.every((line) => line.includes('--ci -- --locked')), `lines=${desktopBuildLines.length}`);
+check('desktop targets explicit', desktopBuildLines.some((line) => line.includes('--target universal-apple-darwin')) && desktopBuildLines.some((line) => line.includes('--target x86_64-pc-windows-msvc')));
+const macosSection = text.match(/^  macos-dmg:[\s\S]*?(?=^  windows-nsis:)/m)?.[0] ?? '';
+const windowsSection = text.match(/^  windows-nsis:[\s\S]*?(?=^  ios-device:)/m)?.[0] ?? '';
+check('sing-box sidecar fetch present in desktop jobs', macosSection.includes('node scripts/fetch-sing-box.mjs --targets aarch64-apple-darwin,x86_64-apple-darwin') && windowsSection.includes('node scripts/fetch-sing-box.mjs --targets x86_64-pc-windows-msvc'));
+check('sing-box fetch runs before desktop tauri build', (() => {
+  const orderOk = (section) => {
+    const fetchIndex = section.indexOf('node scripts/fetch-sing-box.mjs');
+    const buildIndex = section.indexOf('npm run tauri -- build');
+    return fetchIndex >= 0 && buildIndex > fetchIndex;
+  };
+  return orderOk(macosSection) && orderOk(windowsSection);
+})());
+check('sing-box hashes use non-secret vars and fail closed when unset', macosSection.includes('vars.SING_BOX_SHA256_AARCH64_APPLE_DARWIN') && macosSection.includes('vars.SING_BOX_SHA256_X86_64_APPLE_DARWIN') && windowsSection.includes('vars.SING_BOX_SHA256_X86_64_PC_WINDOWS_MSVC') && !/secrets\.SING_BOX/.test(text));
+check('desktop artifact filenames gated to overlay delivery version', macosSection.includes('evidence/macos-delivery-version.txt') && windowsSection.includes('evidence/windows-delivery-version.txt') && count(/delivery_version_mismatch/g) === 2 && count(/artifact_filename_check=pass/g) === 2, `mismatch_count=${count(/delivery_version_mismatch/g)} pass_count=${count(/artifact_filename_check=pass/g)}`);
 check('typescript typecheck captured', text.includes('typescript-typecheck.log'));
 check('node regression captured', text.includes('node-regression.log'));
 check('rust regression captured', text.includes('rust-regression.log'));
