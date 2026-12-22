@@ -24528,6 +24528,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           personaId: draftPersonaId,
           body: draftBody,
           expectedBody: editEntry?.baselineBody,
+          expectedPersonaId: editEntry?.baselinePersonaId,
         });
         if (currentModal.personaEdits) delete currentModal.personaEdits[`${pid}:${uuid}`];
       } catch (err) {
@@ -24561,11 +24562,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         };
         const editEntry = currentModal.personaEdits?.[`${pid}:${uuid}`];
         const liveGrp = snapshot?.groupChats.find((g) => g.id === currentModal.group.id);
-        const seenBody = editEntry?.baselineBody ?? (liveGrp ? personaConfigFor(liveGrp, `${pid}:${uuid}`)?.body ?? "" : "");
+        const seenCfg = liveGrp ? personaConfigFor(liveGrp, `${pid}:${uuid}`) : undefined;
+        const seenBody = editEntry?.baselineBody ?? seenCfg?.body ?? "";
+        const seenPersonaId = editEntry?.baselinePersonaId ?? seenCfg?.personaId ?? "";
         await revokeGroupPersonaConfig(personaCtx, {
           groupId: currentModal.group.id,
           member: { providerId: pid as ProviderId, uuid },
           expectedBody: seenBody,
+          expectedPersonaId: seenPersonaId,
         });
         if (currentModal.personaEdits) delete currentModal.personaEdits[`${pid}:${uuid}`];
       } catch (err) {

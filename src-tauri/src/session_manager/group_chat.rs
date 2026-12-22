@@ -1409,6 +1409,7 @@ impl SessionManager {
     persona_id: String,
     body: String,
     expected_body: String,
+    expected_persona_id: String,
   ) -> Result<ManagerSnapshot, String> {
     self
       .require_team_project_access("配置项目岗位人设", &group_id, true)
@@ -1447,12 +1448,12 @@ impl SessionManager {
       return Err("该成员不在本项目群内，拒绝配置（matching group/member）".to_string());
     }
     let prev_configs = locked.store.group_chats[idx].persona_configs.clone();
-    let current_body = prev_configs
-      .iter()
-      .find(|c| c.member == member)
-      .map(|c| c.body.clone())
+    let current_entry = prev_configs.iter().find(|c| c.member == member);
+    let current_body = current_entry.map(|c| c.body.clone()).unwrap_or_default();
+    let current_persona_id = current_entry
+      .map(|c| c.persona_id.clone())
       .unwrap_or_default();
-    if current_body != expected_body {
+    if current_body != expected_body || current_persona_id != expected_persona_id {
       return Err(
         "人设配置在编辑期间已被他处修改，拒绝静默覆盖；请重新打开最新内容再编辑".to_string(),
       );
@@ -1489,6 +1490,8 @@ impl SessionManager {
     &self,
     group_id: String,
     member: AccountKey,
+    expected_persona_id: String,
+    expected_body: String,
   ) -> Result<ManagerSnapshot, String> {
     self
       .require_team_project_access("撤销项目岗位人设", &group_id, true)
@@ -1504,8 +1507,15 @@ impl SessionManager {
       .position(|g| g.id == group_id)
       .ok_or_else(|| "未找到对应的群聊".to_string())?;
     let prev_configs = locked.store.group_chats[idx].persona_configs.clone();
-    if !prev_configs.iter().any(|c| c.member == member) {
+    let Some(current) = prev_configs.iter().find(|c| c.member == member) else {
       return Err("该成员在本项目群内没有人设配置可撤销".to_string());
+    };
+    // H10 集成修复：撤销与保存同纪律——锁内原子比对调用方所见身份（persona_id+body），
+    // 他处并发改写后过期撤销在此拒绝，绝不静默删除新内容。
+    if current.body != expected_body || current.persona_id != expected_persona_id {
+      return Err(
+        "人设配置在编辑期间已被他处修改，拒绝静默撤销；请重新打开最新内容再操作".to_string(),
+      );
     }
     locked.store.group_chats[idx].persona_configs = prev_configs
       .iter()

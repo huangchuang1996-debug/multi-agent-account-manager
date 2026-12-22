@@ -4784,14 +4784,14 @@
       uuid: "00000000-0000-4000-8000-00000000c399".into(),
     };
     let err = mgr
-      .update_group_persona_config("g-persona-cmd".into(), outsider, "linlan".into(), "x".repeat(20), String::new())
+      .update_group_persona_config("g-persona-cmd".into(), outsider, "linlan".into(), "x".repeat(20), String::new(), String::new())
       .await
       .unwrap_err();
     assert!(err.contains("不在本项目群"), "非成员须拒绝：{err}");
 
     // 保存 + 回读
     let body = "合成运营总监人设正文，三百字省略号填充".repeat(30);
-    mgr.update_group_persona_config("g-persona-cmd".into(), key.clone(), "linlan".into(), body.clone(), String::new())
+    mgr.update_group_persona_config("g-persona-cmd".into(), key.clone(), "linlan".into(), body.clone(), String::new(), String::new())
       .await
       .unwrap();
     let snap = mgr.get_snapshot().await;
@@ -4802,7 +4802,7 @@
 
     // 冲突：过期基准拒绝且不覆盖
     let err = mgr
-      .update_group_persona_config("g-persona-cmd".into(), key.clone(), "linlan".into(), "他处编辑".into(), "过期基准".into())
+      .update_group_persona_config("g-persona-cmd".into(), key.clone(), "linlan".into(), "他处编辑".into(), "过期基准".into(), "linlan".into())
       .await
       .unwrap_err();
     assert!(err.contains("拒绝静默覆盖") || err.contains("已被他处修改"), "过期基准须冲突：{err}");
@@ -4811,22 +4811,22 @@
     assert_eq!(group.persona_configs[0].body, body, "冲突时绝不静默覆盖");
 
     // 正确基准编辑成功
-    mgr.update_group_persona_config("g-persona-cmd".into(), key.clone(), "linlan".into(), "编辑后正文".into(), body.clone())
+    mgr.update_group_persona_config("g-persona-cmd".into(), key.clone(), "linlan".into(), "编辑后正文".into(), body.clone(), "linlan".into())
       .await
       .unwrap();
 
     // 撤销 + 缺席撤销报错
-    mgr.revoke_group_persona_config("g-persona-cmd".into(), key.clone()).await.unwrap();
+    mgr.revoke_group_persona_config("g-persona-cmd".into(), key.clone(), "linlan".into(), "编辑后正文".into()).await.unwrap();
     let snap = mgr.get_snapshot().await;
     let group = snap.group_chats.iter().find(|g| g.id == "g-persona-cmd").unwrap();
     assert!(group.persona_configs.is_empty(), "撤销后配置缺席");
     assert!(mgr
-      .revoke_group_persona_config("g-persona-cmd".into(), key.clone())
+      .revoke_group_persona_config("g-persona-cmd".into(), key.clone(), String::new(), String::new())
       .await
       .is_err());
 
     // 重开持久化：重存一份 → drop → SessionManager::new 同目录 → 逐字节在场
-    mgr.update_group_persona_config("g-persona-cmd".into(), key.clone(), "strategy-dot".into(), body.clone(), String::new())
+    mgr.update_group_persona_config("g-persona-cmd".into(), key.clone(), "strategy-dot".into(), body.clone(), String::new(), String::new())
       .await
       .unwrap();
     drop(mgr);
@@ -4840,6 +4840,87 @@
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
 
+
+  // H10 集成修复：过期撤销原子拒绝 + 身份比对（personaId+body）单元覆盖。
+  // 合成数据：客户端所见 A 通过本地守卫后，服务端在撤销取锁前已被并发改写为 B——
+  // 锁内比对必须拒绝且 B 逐字节保留；正文相同仅 persona 变更同样冲突。
+  #[tokio::test]
+  async fn persona_revoke_stale_baseline_rejected_atomically() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-persona-atomic-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-00000000e701".into(),
+    };
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.group_chats.push(GroupChatRecord {
+        id: "g-persona-atomic".into(),
+        name: "原子撤销测试群".into(),
+        members: vec![key.clone()],
+        created_at_ms: 1,
+        messages: Vec::new(),
+        shared_context: String::new(),
+        shared_skills: Vec::new(),
+        member_roles: Vec::new(),
+        workflow_mode: GroupWorkflowMode::Parallel,
+        max_relay_hops: 2,
+        commander: None,
+        thread_bindings: Vec::new(),
+        cross_member_context: true,
+        allow_relay_return: true,
+        max_revisits_per_member: 3,
+        task_cards: Vec::new(),
+        relay_templates: Vec::new(),
+        automation: Default::default(),
+        persona_configs: Vec::new(),
+      });
+    }
+    let body_a = "合成正文A【原子撤销金丝雀】".repeat(4);
+    let body_b = "合成正文B【并发改写】".repeat(4);
+    mgr.update_group_persona_config("g-persona-atomic".into(), key.clone(), "linlan".into(), body_a.clone(), String::new(), String::new())
+      .await
+      .unwrap();
+
+    // 并发他处把 A 改成 B（合法路径：携带正确基线A）
+    mgr.update_group_persona_config("g-persona-atomic".into(), key.clone(), "linlan".into(), body_b.clone(), body_a.clone(), "linlan".into())
+      .await
+      .unwrap();
+
+    // 过期撤销：客户端所见仍是A——锁内原子拒绝，B 逐字节保留
+    let err = mgr
+      .revoke_group_persona_config("g-persona-atomic".into(), key.clone(), "linlan".into(), body_a.clone())
+      .await
+      .unwrap_err();
+    assert!(err.contains("拒绝静默撤销"), "过期撤销须原子冲突：{err}");
+    let snap = mgr.get_snapshot().await;
+    let group = snap.group_chats.iter().find(|g| g.id == "g-persona-atomic").unwrap();
+    assert_eq!(group.persona_configs.len(), 1, "B 不得被删除");
+    assert_eq!(group.persona_configs[0].body, body_b, "B 逐字节保留");
+
+    // 正文相同仅 persona 并发变更：保存与撤销同按身份冲突
+    let err = mgr
+      .update_group_persona_config("g-persona-atomic".into(), key.clone(), "linlan".into(), body_b.clone(), body_b.clone(), "strategy-dot".into())
+      .await
+      .unwrap_err();
+    assert!(err.contains("已被他处修改"), "同文异 persona 保存须冲突：{err}");
+    let err = mgr
+      .revoke_group_persona_config("g-persona-atomic".into(), key.clone(), "strategy-dot".into(), body_b.clone())
+      .await
+      .unwrap_err();
+    assert!(err.contains("拒绝静默撤销"), "同文异 persona 撤销须冲突：{err}");
+
+    // 正确身份撤销成功
+    mgr.revoke_group_persona_config("g-persona-atomic".into(), key.clone(), "linlan".into(), body_b.clone())
+      .await
+      .unwrap();
+    let snap = mgr.get_snapshot().await;
+    let group = snap.group_chats.iter().find(|g| g.id == "g-persona-atomic").unwrap();
+    assert!(group.persona_configs.is_empty(), "正确身份撤销后缺席");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
 
   // H08-R4：成员资格过滤纯函数——QA 复现场景的单元级镜像。
   // 合成数据：G 原有 Lin/Dot 已授权配置，备份来文只剩 Lin——

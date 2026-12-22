@@ -1008,7 +1008,7 @@ memberRoles,
 /** 保存项目级人设配置：前端校验 → 后端冲突比对落库 → 回读验证，异常如实抛出。 */
 export async function saveGroupPersonaConfig(
 ctx: SnapshotCtx,
-args: { groupId: string; member: AccountKey; personaId: string; body: string; expectedBody?: string}
+args: { groupId: string; member: AccountKey; personaId: string; body: string; expectedBody?: string; expectedPersonaId?: string}
 ): Promise<void> {
 const check = validatePersonaConfigInput({ personaId: args.personaId, body: args.body});
 if (check.status !== "ok") throw new Error(check.reason);
@@ -1021,12 +1021,14 @@ throw new Error("该成员不在本项目群内，拒绝配置");
 // H10 集成修复：调用方传入编辑起点基线时以其为准（过期冲突由后端原子比对真实拦截）；
 // 未传时按活态推导，仅兼容 pristine（未编辑）路径，不得用于覆盖用户所见基线。
 const expectedBody = args.expectedBody?? personaConfigFor(live, memberKey)?.body?? "";
+const expectedPersonaId = args.expectedPersonaId?? personaConfigFor(live, memberKey)?.personaId?? "";
 const snap = await snapshotInvoke(ctx, "update_group_persona_config", {
 groupId: args.groupId,
 member: args.member,
 personaId: args.personaId.trim(),
 body: args.body,
 expectedBody,
+expectedPersonaId,
 });
 const after = (snap as ManagerSnapshot | undefined)?.groupChats?.find((g) => g.id === args.groupId)?? ctx.getState()?.groupChats.find((g) => g.id === args.groupId);
 const rb = validatePersonaConfigReadback({
@@ -1043,22 +1045,28 @@ throw new Error(`保存后回读不符（未冒功）：${rb.reason}`);
 /** 撤销项目级人设配置：显式删除并回读确认缺席。 */
 export async function revokeGroupPersonaConfig(
 ctx: SnapshotCtx,
-args: { groupId: string; member: AccountKey; expectedBody?: string}
+args: { groupId: string; member: AccountKey; expectedBody?: string; expectedPersonaId?: string}
 ): Promise<void> {
 const memberKey = accountKeyId(args.member);
-// H10 集成修复：调用方给出所见基线时，先在调用后端前比对活态；
-// 服务端正文已偏离用户所见则明确冲突拒绝，不得静默撤销他处新内容。
-// 注意此前端守卫非原子，后端 revoke 命令本身仍无 expected_body 比对（如实记录）。
-if (args.expectedBody!== undefined) {
+// H10 集成修复：前端守卫按所见身份（personaId+body）提前拦截明显过期；
+// 真正的原子保证在后端——revoke 命令锁内比对 expected_persona_id+expected_body，
+// 前端缓存过期而服务端已并发改写时，后端拒绝且丝毫不改。
+if (args.expectedBody!== undefined|| args.expectedPersonaId!== undefined) {
 const live = ctx.getState()?.groupChats.find((g) => g.id === args.groupId);
-const current = live? personaConfigFor(live, memberKey)?.body?? "" : "";
-if (current!== args.expectedBody) {
+const cur = live? personaConfigFor(live, memberKey): undefined;
+const currentBody = cur?.body?? "";
+const currentPersonaId = cur?.personaId?? "";
+if ((args.expectedBody!== undefined&& currentBody!== args.expectedBody)|| (args.expectedPersonaId!== undefined&& currentPersonaId!== args.expectedPersonaId)) {
 throw new Error("人设配置在编辑期间已被他处修改，拒绝静默撤销；请重新打开最新内容再操作");
 }
 }
+const liveNow = ctx.getState()?.groupChats.find((g) => g.id === args.groupId);
+const curNow = liveNow? personaConfigFor(liveNow, memberKey): undefined;
 const snap = await snapshotInvoke(ctx, "revoke_group_persona_config", {
 groupId: args.groupId,
 member: args.member,
+expectedPersonaId: args.expectedPersonaId?? curNow?.personaId?? "",
+expectedBody: args.expectedBody?? curNow?.body?? "",
 });
 const after = (snap as ManagerSnapshot | undefined)?.groupChats?.find((g) => g.id === args.groupId)?? ctx.getState()?.groupChats.find((g) => g.id === args.groupId);
 if (after && personaConfigFor(after, memberKey)) {

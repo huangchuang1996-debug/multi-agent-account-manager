@@ -3691,13 +3691,14 @@ async fn update_group_persona_config(
   persona_id: String,
   body: String,
   expected_body: String,
+  expected_persona_id: String,
 ) -> Result<ManagerSnapshot, String> {
   mgr.require_team_command("update_group_persona_config").await?;
   if webview.label() != "manager" {
     return Err("仅账号管理页可以配置项目岗位人设".to_string());
   }
   let snap = mgr
-    .update_group_persona_config(group_id.clone(), member, persona_id, body, expected_body)
+    .update_group_persona_config(group_id.clone(), member, persona_id, body, expected_body, expected_persona_id)
     .await?;
   mgr.enqueue_group_upsert_by_id(&app, &group_id).await;
   Ok(snap)
@@ -3711,13 +3712,15 @@ async fn revoke_group_persona_config(
   webview: tauri::Webview,
   group_id: String,
   member: AccountKey,
+  expected_persona_id: String,
+  expected_body: String,
 ) -> Result<ManagerSnapshot, String> {
   mgr.require_team_command("revoke_group_persona_config").await?;
   if webview.label() != "manager" {
     return Err("仅账号管理页可以撤销项目岗位人设".to_string());
   }
   let snap = mgr
-    .revoke_group_persona_config(group_id.clone(), member)
+    .revoke_group_persona_config(group_id.clone(), member, expected_persona_id, expected_body)
     .await?;
   mgr.enqueue_group_upsert_by_id(&app, &group_id).await;
   Ok(snap)
