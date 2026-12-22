@@ -1,0 +1,38 @@
+✖ F04 设备链：05 只能领取华为 Mate50 RS；争用、用户收回、息屏和锁屏均停控停传 (1.350708ms)
+✔ F04 帧链：公开页当前帧允许只读采集；旧帧、断线、隐私页和写操作拒绝且不重放 (0.365834ms)
+✔ F04 正向样本包：四平台字段、时间出处、本地证据和缺值留空均可验证 (3.447417ms)
+✔ F04 反向样本包：无会话证据、旧帧、隐私页、断线后事件、越权动作和错店全部拒绝 (2.617208ms)
+✔ F04 同店复核：仅 03 通过后可交 01/04；错席、错店、早于采集或缺同店证据不得交接 (2.753209ms)
+✔ F04 导入准入：重放去重、同证据冲突隔离，缺值保持空而不是零 (0.830875ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 5
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 15.572708
+
+✖ failing tests:
+
+test at ../prism-f04-tests/prism-mobile-competitor-f04.test.mjs:105:1
+✖ F04 设备链：05 只能领取华为 Mate50 RS；争用、用户收回、息屏和锁屏均停控停传 (1.350708ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+
+  + 'granted'
+  - 'rejected'
+
+      at TestContext.<anonymous> (file:///private/tmp/prism-f04-tests/prism-mobile-competitor-f04.test.mjs:127:10)
+      at Test.runInAsyncScope (node:async_hooks:226:14)
+      at Test.run (node:internal/test_runner/test:1397:25)
+      at Test.start (node:internal/test_runner/test:1257:17)
+      at startSubtestAfterBootstrap (node:internal/test_runner/harness:387:17)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'granted',
+    expected: 'rejected',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }

@@ -1,0 +1,16 @@
+F04 overlap scan, read-only, no merge
+baseline=960762fb1a909c3acc1384c2b4bdebc9242ea7d1
+scan_time=2026-12-22T16:34:41+08:00
+
+Branches with shared-file overlap visible in the local object store:
+G02 35d5cdc695be94331e3f2446360560cc25aa729f: src/prism-business-data.ts src/prism-business.ts src/prism-recovery.ts
+G03 287f5579b71c4cfaa78c0f3886a1b69cd48e2309: src/prism-business.ts
+G04 57e1aabe20520a034d1dca2992c1b556b6b843c7: src/prism-business-data.ts src/prism-business.ts
+F01/F02/F03/F05/F07/G06: no overlap in src/prism-business.ts, src/prism-business-data.ts, src/prism-recovery.ts, src/prism-devices.ts among locally visible objects
+G01/G05: commit objects were not present in the shared local object store at scan time; not inspected and not merged
+
+Semantic boundary:
+F04 adds mobile competitor samples/reviews only. G02 adds rank samples and cross-day rank history. G03 adds topic review/plan assertions. G04 adds live ads money intake. These fields and flows must be unioned manually; no branch is merged into F04.
+
+Resource constraint:
+df -h / at scan: 68Gi free, above the required 40GiB floor.

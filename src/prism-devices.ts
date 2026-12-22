@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { prismEsc as esc, prismUi, teamGate } from "./prism-team";
 import type { ManagerSnapshot, McpServerConfig, ToolRegistryEntry } from "./types";
+import { claimHuaweiMate50RS, isHuaweiMate50RS } from "./prism-mobile-competitor";
+import { releaseMobileDevice, type DeviceLease } from "./prism-mobile-collect";
 
 type Phone = { id: string; model: string; state: "ready" | "authorize" | "offline" | "other" };
 interface Status {
@@ -191,16 +193,27 @@ export function renderDevices(root: HTMLElement, state?: ManagerSnapshot, openTo
   const container = root.querySelector<HTMLElement>(".pr-devices")!;
   const get = <T extends HTMLElement = HTMLElement>(sel: string) => container.querySelector<T>(sel)!;
   const output = get("output");
+  let scannedPhones: Phone[] = [];
+  let lease05: DeviceLease | null = null;
   const show = (s: Status) => {
+    if (s.phones) scannedPhones = s.phones;
+    const visiblePhones = s.phones ?? scannedPhones;
     const present = (bin: string) => s.binaries.includes(bin);
     get("[data-platform]").textContent = s.platform === "macos" ? "Mac" : s.platform === "windows" ? "Windows" : s.platform;
     const missing = ["adb","scrcpy"].filter(b => !present(b));
     const labels = {ready:"已授权", authorize:"请在手机确认", offline:"已离线", other:"暂不可用"};
-    const phones = s.phones?.map(p => `<div class="pr-device-row"><span>${esc(p.model)} · ${esc(p.id.slice(0,5))} · ${labels[p.state]}</span>
-      <button type="button" data-device="${esc(p.id)}" ${p.state === "ready" && !missing.length ? "" : "disabled"}>打开镜像</button></div>`).join("");
+    const hasMate50 = visiblePhones.some(p => isHuaweiMate50RS(p.model));
+    const phones = visiblePhones.map(p => {
+      const mate50 = isHuaweiMate50RS(p.model);
+      const f04 = mate50 ? `<button type="button" data-claim05="${esc(p.id)}" ${p.state === "ready" ? "" : "disabled"}>05领取</button>
+        <button type="button" data-release05="${esc(p.id)}">05收回</button>` : "";
+      return `<div class="pr-device-row"><span>${esc(p.model)} · ${esc(p.id.slice(0,5))} · ${labels[p.state]}${mate50 ? " · 05竞品真机" : ""}</span>
+      <button type="button" data-device="${esc(p.id)}" ${p.state === "ready" && !missing.length ? "" : "disabled"}>打开镜像</button>${f04}</div>`;
+    }).join("");
     get("[data-phones]").innerHTML = `<div class="pr-device-row"><span>安卓 · ${missing.length ? "未找到 "+missing.join("、") : "已找到平台工具与镜像程序"}</span>
       <button type="button" data-scan ${present("adb") ? "" : "disabled"}>检测安卓手机</button></div>
       ${phones || (s.phones ? "<p>未检测到设备，请检查连接及 USB 调试授权。</p>" : "")}
+      ${hasMate50 ? '<label class="pr-device-confirm"><input type="checkbox" data-direct05>本次领取为 05 本人在本机 USB 直连操作；USB relay 或他人操作不得冒充自主</label>' : ""}
       ${s.platform === "macos" ? `<div class="pr-device-row"><span>iPhone · ${s.iphone ? "系统镜像" : "未找到系统镜像"}</span>
         <button type="button" data-iphone ${s.iphone ? "" : "disabled"}>打开 iPhone 镜像</button></div>` : ""}`;
     get("[data-bot]").textContent = s.grok ? "Grok Bot · 已配置地址，尚需核对例程回执" : "Grok Bot · 未配置有效的官方例程";
@@ -260,6 +273,35 @@ export function renderDevices(root: HTMLElement, state?: ManagerSnapshot, openTo
           }
         } finally { pending.delete(key); }
       } else {
+        if (action === "claim05" || action === "release05") {
+          const phone = scannedPhones.find(p => p.id === id);
+          if (!phone) throw Error("请重新检测安卓手机后再核对 05 设备");
+          if (action === "claim05") {
+            const autonomous05 = container.querySelector<HTMLInputElement>("[data-direct05]")?.checked === true;
+            const verdict = claimHuaweiMate50RS(lease05, {
+              deviceId: phone.id,
+              serial: phone.id,
+              model: phone.model,
+              seat: "05",
+              holder: "05",
+              operatorSeat: autonomous05 ? "05" : "unknown",
+              accessPath: autonomous05 ? "direct-usb" : "usb-relay",
+              now: Date.now(),
+              ttlMs: 30_000,
+              connected: phone.state === "ready",
+              locked: false,
+            });
+            if (verdict.status !== "granted") throw verdict.reason;
+            const status = await inspect("claim", id, "05");
+            lease05 = verdict.lease;
+            show(status);
+            return;
+          }
+          const status = await inspect("release", id, "05");
+          lease05 = releaseMobileDevice(lease05, "05");
+          show(status);
+          return;
+        }
         if ((action === "scan" || action === "mirror") && id) {
           await inspect("claim", id, "local-operator");
         }
@@ -299,6 +341,8 @@ export function renderDevices(root: HTMLElement, state?: ManagerSnapshot, openTo
     else if (b.hasAttribute("data-scan")) void run("scan");
     else if (b.hasAttribute("data-iphone")) void run("iphone");
     else if (b.dataset.device) void run("mirror", b.dataset.device);
+    else if (b.dataset.claim05) void run("claim05", b.dataset.claim05);
+    else if (b.dataset.release05) void run("release05", b.dataset.release05);
     else if (b.dataset.action) void run(b.dataset.action);
   });
   void run("status");

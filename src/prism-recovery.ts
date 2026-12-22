@@ -1,6 +1,7 @@
 // Pure codec. The caller recomputes the current authorised storage key at
 // preview AND restore, and writes only after explicit confirmation.
 import { isSensitive, label } from "./prism-business-collector";
+import { competitorReviewRecord, competitorSampleRecord } from "./prism-competitor-recovery";
 
 type Check=(v:unknown)=>boolean;
 const text:Check=v=>typeof v==="string";
@@ -51,6 +52,8 @@ const ledger=fields({
   social:optional(list(fields({platform:id,id,format:id,topic:id,title:id,published:id,captured:id,likes:count,
     saves:count,comments:count,origin:id,proof:id,opening:optional(text),
     demand:optional(fields({category:id,summary:id,proof:id}))}))),
+  competitorSamples:optional(list(competitorSampleRecord)),
+  competitorReviews:optional(list(competitorReviewRecord)),
   records:optional(list(v=>record(v)&&id(v.kind)&&Object.hasOwn(operations,v.kind)&&operations[v.kind](v))),
   cloudEnvironments:optional(list(cloudEnvironment)),
   cloudVerified:optional(list(fields({store:id,platform:id,day:id,captured:id,source:id,

@@ -1,0 +1,17 @@
+git diff --check 960762fb1a909c3acc1384c2b4bdebc9242ea7d1 e83f3210ca35a7e66b79e3fbd115bbbf756e9a2c
+rc=0 no whitespace errors
+
+diff stat
+ src/prism-business-data.ts                         |   3 +-
+ src/prism-business.ts                              |  52 +-
+ src/prism-competitor-panel.ts                      |  57 ++
+ src/prism-competitor-recovery.ts                   |  86 +++
+ src/prism-devices.ts                               |  48 +-
+ src/prism-mobile-competitor.ts                     | 783 +++++++++++++++++++++
+ src/prism-recovery.ts                              |   3 +
+ tests/prism-mobile-competitor-f04-caller.test.mjs  |  40 ++
+ tests/prism-mobile-competitor-f04-devices.test.mjs | 143 ++++
+ ...rism-mobile-competitor-f04-integration.test.mjs | 157 +++++
+ ...m-mobile-competitor-f04-panel-recovery.test.mjs | 117 +++
+ tests/prism-mobile-competitor-f04.test.mjs         | 362 ++++++++++
+ 12 files changed, 1847 insertions(+), 4 deletions(-)

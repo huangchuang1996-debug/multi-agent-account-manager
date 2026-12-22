@@ -1,0 +1,4 @@
+rc=0 ./src/prism-mobile-competitor bytes=41384
+rc=0 ./src/prism-competitor-panel bytes=10381
+rc=0 ./src/prism-devices bytes=36723
+rc=0 ./src/prism-recovery bytes=12856
