@@ -31,7 +31,7 @@
 | `items[].member` | 02 / 07 / 08 / 09 |
 | `items[].taskId` | `OPS-<slot>-<storeId>` 或带平台后缀 |
 | `items[].deviceAlias` | `五店机` |
-| `items[].sourceKind` | 与索引来源同类 |
+| `items[].sourceKind` | 现场必须为 `five-store-field-original`，夹具必须为 `offline-fixture`；未知或缺失拒绝 |
 
 ## receipts
 
@@ -45,12 +45,13 @@
 | `deviceAlias` | `五店机` |
 | `windowStart` | 所属窗 |
 | `checkedAt` | 检查时间，须落在该窗 `[start, start+10min)` |
-| `sourceKind` | `member-direct` / `offline-fixture` / `forwarded` / `legacy-job` |
-| `originalSha256` | 对应原件索引哈希 |
+| `sourceKind` | 已知直接来源：现场 `member-direct`，夹具 `offline-fixture`。未知、缺失、非直接来源一律拒绝 |
+| `originalSha256` | 对应原件索引哈希，且原件来源须与本轮已知来源匹配 |
 | `forwarded` | 转发件为 true，不得计入本人实操 |
 | `legacyJob` | 旧作业为 true，不得伪归属到本窗 |
 | `reviewer` | 必须为 `03` |
 | `reviewIndependent` | 必须为 true，且不得与执行成员同号 |
+| `independentReview` | 必须明示 `passed`。`failed`、缺失或未知即使 03 且 independent true 也拒绝 |
 | `live` / `ads` / `reviewStatus` | 开播、投放、评价三态 |
 | `storeVerified` | S5/S6 共享登录必须重新验店为 true |
 | `usedAccountTotal` | 若用账号合计冒充分店则为 true，判失败 |

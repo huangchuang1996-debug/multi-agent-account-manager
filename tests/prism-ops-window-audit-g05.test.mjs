@@ -85,6 +85,7 @@ function buildBundle(overrides = {}) {
         legacyJob: false,
         reviewer: "03",
         reviewIndependent: true,
+        independentReview: "passed",
         live,
         ads: "无异常",
         reviewStatus: "无新增",
@@ -276,6 +277,75 @@ test("G05 用法错误与敏感字段返回 2", () => {
   assert.equal(report.exitCode, 2);
   const cliRun = runCli(sensitive);
   assert.equal(cliRun.result.status, 2);
+});
+
+test("G05 明示 passed 且已知直接来源匹配原件才算齐", () => {
+  const fixture = buildBundle();
+  const fixtureReport = auditWindowBundle(fixture);
+  assert.equal(fixtureReport.coverage.cellsComplete, 30);
+  assert.equal(fixtureReport.cells[0].review.status, "passed");
+  assert.equal(fixtureReport.cells[0].sourceKind, "offline-fixture");
+
+  const field = buildBundle({inputKind: "field-index"});
+  const fieldReport = auditWindowBundle(field);
+  assert.equal(fieldReport.coverage.cellsComplete, 30);
+  assert.equal(fieldReport.cells[0].review.status, "passed");
+  assert.equal(fieldReport.cells[0].sourceKind, "member-direct");
+  assert.equal(fieldReport.verdict, "index-consistent");
+  assert.equal(fieldReport.businessAccepted, false);
+});
+
+test("G05 03 且 independent true 仍须拒绝 failed/missing/unknown 独审", () => {
+  const failed = buildBundle();
+  failed.receipts[0].reviewer = "03";
+  failed.receipts[0].reviewIndependent = true;
+  failed.receipts[0].independentReview = "failed";
+  const failedReport = auditWindowBundle(failed);
+  assert.equal(failedReport.ok, false);
+  assert.equal(failedReport.cells[0].complete, false);
+  assert.equal(failedReport.cells[0].review.status, "failed");
+  assert.ok(failedReport.findings.some((item) => item.code === "review-failed"));
+  assert.equal(runCli(failed).result.status, 1);
+
+  const missing = buildBundle();
+  delete missing.receipts[0].independentReview;
+  const missingReport = auditWindowBundle(missing);
+  assert.equal(missingReport.ok, false);
+  assert.ok(missingReport.findings.some((item) => item.code === "review-missing"));
+
+  const unknown = buildBundle();
+  unknown.receipts[0].independentReview = "pending";
+  const unknownReport = auditWindowBundle(unknown);
+  assert.equal(unknownReport.ok, false);
+  assert.ok(unknownReport.findings.some((item) => item.code === "review-unknown"));
+});
+
+test("G05 未知、缺失或非直接来源即使哈希匹配也拒绝", () => {
+  const unknown = buildBundle();
+  unknown.receipts[0].sourceKind = "mystery-source";
+  const unknownReport = auditWindowBundle(unknown);
+  assert.equal(unknownReport.ok, false);
+  assert.equal(unknownReport.cells[0].complete, false);
+  assert.ok(unknownReport.findings.some((item) => item.code === "unknown-source"));
+  assert.equal(runCli(unknown).result.status, 1);
+
+  const missing = buildBundle();
+  missing.receipts[0].sourceKind = "";
+  const missingReport = auditWindowBundle(missing);
+  assert.equal(missingReport.ok, false);
+  assert.ok(missingReport.findings.some((item) => item.code === "missing-source"));
+
+  const originalUnknown = buildBundle();
+  originalUnknown.originalIndex.items[0].sourceKind = "mystery-original";
+  const originalReport = auditWindowBundle(originalUnknown);
+  assert.equal(originalReport.ok, false);
+  assert.ok(originalReport.findings.some((item) => item.code === "unknown-original-source" || item.code === "index-unknown-source"));
+
+  const fieldNonDirect = buildBundle({inputKind: "field-index"});
+  fieldNonDirect.receipts[0].sourceKind = "five-store-field-original";
+  const fieldReport = auditWindowBundle(fieldNonDirect);
+  assert.equal(fieldReport.ok, false);
+  assert.ok(fieldReport.findings.some((item) => item.code === "non-direct-source"));
 });
 
 test("G05 CLI 默认可读表格含 30 格与分列标题", () => {

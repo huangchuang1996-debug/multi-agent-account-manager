@@ -42,6 +42,15 @@ export const FIELD_SOURCE_KINDS = new Set(["five-store-field-original", "member-
 export const FIXTURE_SOURCE_KINDS = new Set(["offline-fixture", "simulated", "simulation"]);
 export const FORWARD_SOURCE_KINDS = new Set(["forwarded", "forward", "relay", "转发"]);
 export const LEGACY_SOURCE_KINDS = new Set(["legacy-job", "legacy-nine", "old-job", "旧作业"]);
+export const KNOWN_SOURCE_KINDS = new Set([
+  "five-store-field-original",
+  "member-direct",
+  "offline-fixture",
+  "forwarded",
+  "legacy-job",
+]);
+export const REVIEW_PASS_VALUES = new Set(["passed", "pass", "通过"]);
+export const REVIEW_FAIL_VALUES = new Set(["failed", "fail", "rejected", "未通过", "失败"]);
 
 const STORE_ALIASES = Object.freeze({
   S1: "S1", 苏杭汇: "S1", 昆山首创奥特莱斯店: "S1",
@@ -136,14 +145,33 @@ function hasSensitive(value, key = "") {
   return false;
 }
 
-function normalizeSourceKind(value) {
-  const text = clean(value).toLowerCase();
+export function normalizeSourceKind(value) {
+  const raw = clean(value);
+  const text = raw.toLowerCase();
   if (!text) return "";
-  if (FIELD_SOURCE_KINDS.has(text) || FIELD_SOURCE_KINDS.has(clean(value))) return clean(value) === "member-direct" || text === "member-direct" ? "member-direct" : "five-store-field-original";
-  if (FIXTURE_SOURCE_KINDS.has(text) || text.includes("fixture") || text.includes("模拟") || text.includes("夹具")) return "offline-fixture";
-  if (FORWARD_SOURCE_KINDS.has(text) || text.includes("forward") || text.includes("转发")) return "forwarded";
-  if (LEGACY_SOURCE_KINDS.has(text) || text.includes("legacy") || text.includes("旧作业") || text.includes("旧调度")) return "legacy-job";
-  return text;
+  if (text === "member-direct" || raw === "member-direct") return "member-direct";
+  if (text === "five-store-field-original" || raw === "five-store-field-original") return "five-store-field-original";
+  if (FIXTURE_SOURCE_KINDS.has(text) || text === "offline-fixture") return "offline-fixture";
+  if (FORWARD_SOURCE_KINDS.has(text) || FORWARD_SOURCE_KINDS.has(raw)) return "forwarded";
+  if (LEGACY_SOURCE_KINDS.has(text) || LEGACY_SOURCE_KINDS.has(raw)) return "legacy-job";
+  return "unknown";
+}
+
+export function normalizeReviewResult(value) {
+  const raw = clean(value);
+  const text = raw.toLowerCase();
+  if (!text) return "";
+  if (REVIEW_PASS_VALUES.has(text) || REVIEW_PASS_VALUES.has(raw)) return "passed";
+  if (REVIEW_FAIL_VALUES.has(text) || REVIEW_FAIL_VALUES.has(raw)) return "failed";
+  return "unknown";
+}
+
+function expectedDirectReceiptSource(inputKind) {
+  return inputKind === "field-index" || inputKind === "field" ? "member-direct" : "offline-fixture";
+}
+
+function expectedOriginalSource(inputKind) {
+  return inputKind === "field-index" || inputKind === "field" ? "five-store-field-original" : "offline-fixture";
 }
 
 function inWindow(stampMs, windowStartMs) {
@@ -242,6 +270,11 @@ export function auditWindowBundle(input) {
     const platform = clean(item.platform);
     const windowStart = clean(item.windowStart);
     if (!SHA256_RE.test(hash)) findings.push(finding("index-hash", `原件索引第 ${i + 1} 条哈希无效`));
+    const itemSource = normalizeSourceKind(item.sourceKind);
+    if (!itemSource) findings.push(finding("index-missing-source", `原件索引第 ${i + 1} 条来源缺失`));
+    else if (itemSource === "unknown" || !KNOWN_SOURCE_KINDS.has(itemSource)) {
+      findings.push(finding("index-unknown-source", `原件索引第 ${i + 1} 条来源未知`));
+    }
     if (!storeId || storeId === "PARTYKING") findings.push(finding("index-store", `原件索引第 ${i + 1} 条店号无法落到六实体`));
     if (!routeByKey(storeId, platform)) findings.push(finding("index-route", `原件索引第 ${i + 1} 条不是现行十路`));
     if (clean(item.deviceAlias) && clean(item.deviceAlias) !== DEVICE_ALIAS) {
@@ -494,14 +527,16 @@ function auditCell({windowStart, windowStartMs, route, matched, originals, index
   const reviewStatus = clean(receipt.reviewStatus ?? receipt.review);
   const reviewer = clean(receipt.reviewer);
   const reviewIndependent = receipt.reviewIndependent === true;
-  const reviewStatusFlag = clean(receipt.reviewStatusFlag ?? receipt.independentReview);
+  const reviewStatusFlag = normalizeReviewResult(
+    receipt.independentReview ?? receipt.reviewStatusFlag ?? receipt.reviewResult,
+  );
   cell.member = member;
   cell.sourceKind = sourceKind;
   cell.taskId = taskId;
   cell.deviceAlias = deviceAlias;
   cell.checkedAt = checkedAt;
   cell.originalSha256 = hash || null;
-  cell.review = {reviewer, independent: reviewIndependent, status: reviewStatusFlag || (reviewIndependent ? "passed" : "")};
+  cell.review = {reviewer, independent: reviewIndependent, status: reviewStatusFlag || null};
   cell.live = live;
   cell.ads = ads;
   cell.reviewStatus = reviewStatus;
@@ -541,10 +576,22 @@ function auditCell({windowStart, windowStartMs, route, matched, originals, index
   if (clean(receipt.attributedFromTaskId) && clean(receipt.attributedFromTaskId) !== taskId) {
     findings.push(finding("legacy-job", `旧作业任务号 ${receipt.attributedFromTaskId} 被归到 ${taskId}`, {cell: key}));
   }
-  if (sourceKind === "offline-fixture" && inputKind !== "offline-fixture" && indexSourceKind !== "offline-fixture") {
+  const expectedReceiptSource = expectedDirectReceiptSource(inputKind);
+  const expectedIndexSource = expectedOriginalSource(inputKind);
+  if (!sourceKind) {
+    findings.push(finding("missing-source", `来源缺失：${key}`, {cell: key}));
+  } else if (sourceKind === "unknown" || !KNOWN_SOURCE_KINDS.has(sourceKind)) {
+    findings.push(finding("unknown-source", `来源未知：${key} 收到 ${clean(receipt.sourceKind) || "空"}`, {cell: key}));
+  } else if (sourceKind === "offline-fixture" && (inputKind === "field-index" || inputKind === "field")) {
     findings.push(finding("fixture-source", `现场核验不接受模拟来源：${key}`, {cell: key}));
+  } else if (sourceKind !== expectedReceiptSource && sourceKind !== "forwarded" && sourceKind !== "legacy-job") {
+    findings.push(finding("non-direct-source", `须为已知直接来源 ${expectedReceiptSource}：${key} 实为 ${sourceKind}`, {cell: key}));
   }
-  if (!sourceKind) findings.push(finding("missing-source", `来源缺失：${key}`, {cell: key}));
+  if (indexSourceKind && indexSourceKind !== expectedIndexSource && (inputKind === "field-index" || inputKind === "field" || inputKind === "offline-fixture")) {
+    if (indexSourceKind === "unknown") {
+      findings.push(finding("unknown-source", `索引来源未知：${key}`, {cell: key}));
+    }
+  }
 
   if (!SHA256_RE.test(hash)) {
     findings.push(finding("bad-hash", `原件哈希无效：${key}`, {cell: key}));
@@ -554,8 +601,22 @@ function auditCell({windowStart, windowStartMs, route, matched, originals, index
       findings.push(finding("hash-mismatch", `原件哈希未出现在五店机索引：${key}`, {cell: key}));
     } else {
       const originalStore = canonicalStoreId(original.storeId);
+      const originalSource = normalizeSourceKind(original.sourceKind);
       if (originalStore !== route.storeId || clean(original.platform) !== route.platform || clean(original.windowStart) !== windowStart) {
         findings.push(finding("hash-mismatch", `原件哈希对应店/渠/窗与本格不符：${key}`, {cell: key}));
+      }
+      if (!originalSource) {
+        findings.push(finding("missing-original-source", `匹配原件来源缺失：${key}`, {cell: key}));
+      } else if (originalSource === "unknown" || !KNOWN_SOURCE_KINDS.has(originalSource)) {
+        findings.push(finding("unknown-original-source", `匹配原件来源未知：${key}`, {cell: key}));
+      } else if (originalSource !== expectedIndexSource) {
+        findings.push(finding("original-source-mismatch", `匹配原件来源不是 ${expectedIndexSource}：${key} 实为 ${originalSource}`, {cell: key}));
+      }
+      if (clean(original.member) && clean(original.member) !== route.member) {
+        findings.push(finding("original-mismatch", `匹配原件成员与本格不符：${key}`, {cell: key}));
+      }
+      if (clean(original.taskId) && !expectedTaskIds(windowStart, route.storeId, route.platform).includes(clean(original.taskId))) {
+        findings.push(finding("original-mismatch", `匹配原件任务号与本格不符：${key}`, {cell: key}));
       }
       const capturedMs = parseBeijingMinute(original.capturedAt);
       if (capturedMs == null || !inWindow(capturedMs, windowStartMs)) {
@@ -569,6 +630,13 @@ function auditCell({windowStart, windowStartMs, route, matched, originals, index
 
   if (reviewer !== REVIEWER_SEAT || !reviewIndependent || reviewer === member) {
     findings.push(finding("review-not-independent", `独审未成立：${key} 须由 03 独立复核`, {cell: key}));
+  }
+  if (!reviewStatusFlag) {
+    findings.push(finding("review-missing", `独审结论缺失：${key} 须明示 passed`, {cell: key}));
+  } else if (reviewStatusFlag === "failed") {
+    findings.push(finding("review-failed", `独审未通过：${key}`, {cell: key}));
+  } else if (reviewStatusFlag !== "passed") {
+    findings.push(finding("review-unknown", `独审结论未知：${key}`, {cell: key}));
   }
 
   if (!LIVE_STATES.includes(live)) findings.push(finding("bad-live", `开播状态无效：${key}`, {cell: key}));
