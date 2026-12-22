@@ -168,3 +168,24 @@ test("过期撤销：所见A但服务端已是B，撤销必须在调用后端前
   );
   assert.equal(liveBody(ctx), BODY_B, "B 不得被静默删除");
 });
+
+test("接线静态断言：main.ts 基线捕获/草稿保留/显式重载/保存撤销传基线", () => {
+  const main = readFileSync(join(here, "..", "src", "main.ts"), "utf8");
+  assert.match(main, /personaEdits\?: Record</, "modal 类型携带逐成员编辑条目");
+  assert.match(main, /baselineBody/, "条目含编辑起点基线");
+  assert.match(main, /脏条目|draftBody !== ex\.baselineBody/, "脏条目跨重渲染保留逻辑在场");
+  assert.match(main, /data-persona-reload-provider/, "显式重载按钮在场");
+  assert.match(main, /expectedBody: editEntry\?\.baselineBody/, "保存传编辑起点基线");
+  assert.match(main, /expectedBody: seenBody/, "撤销传所见基线");
+  assert.match(main, /delete currentModal\.personaEdits/, "成功后条目复归镜像");
+  assert.match(main, /editEntry\.conflicted = true/, "冲突标记保留草稿提示");
+});
+
+test("接线静态断言：prism-team.ts 封装契约——显式基线优先、撤销先守后调、后端比对不弱化", () => {
+  const team = readFileSync(join(here, "..", "src", "prism-team.ts"), "utf8");
+  assert.match(team, /expectedBody\?: string/, "封装接受显式基线");
+  assert.match(team, /args\.expectedBody\?\? personaConfigFor\(live, memberKey\)/, "显式基线优先于活态推导");
+  assert.match(team, /拒绝静默撤销/, "过期撤销前端守卫在场");
+  assert.match(team, /validatePersonaConfigReadback/, "写后回读验证保留");
+  assert.match(team, /snapshotInvoke\(ctx, "update_group_persona_config"/, "保存仍经受信命令");
+});
