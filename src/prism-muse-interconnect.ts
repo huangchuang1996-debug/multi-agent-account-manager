@@ -11,6 +11,9 @@ import type {
 export const MUSE_SEATS = ["01", "02", "03", "04", "05", "06", "07", "08", "09"] as const;
 export type MuseSeatId = (typeof MUSE_SEATS)[number];
 export const MUSE_PAIR_TOTAL = 36;
+/** 涉 06 的 8 对只允许人工核对；其余 28 对才提供群内自动核销路径。 */
+export const MUSE_MANUAL_ONLY_PAIR_TOTAL = 8;
+export const MUSE_AUTO_VERIFIABLE_PAIR_TOTAL = MUSE_PAIR_TOTAL - MUSE_MANUAL_ONLY_PAIR_TOTAL;
 
 export interface MuseSeatRole {
   label: string;
@@ -250,6 +253,11 @@ export interface MuseMessageEvidence {
 function accountKeyStr(key: AccountKey): string {
   return `${key.providerId}:${key.uuid.toLowerCase()}`;
 }
+/** 消息状态是核销硬证据：缺失/空白只能记 unknown，绝不能默认 done。 */
+function evidenceStatus(status: string | null | undefined): string {
+  const normalized = (status ?? "").trim();
+  return normalized || "unknown";
+}
 function buildAccountSeatIndex(endpoints: MuseSeatEndpoint[]): Map<string, MuseSeatId[]> {
   const index = new Map<string, MuseSeatId[]>();
   for (const ep of endpoints) {
@@ -297,7 +305,7 @@ export function scanMuseMessageEvidence(
         senderResolution: resolved.resolution,
         expectedSenderSeat: expected,
         wrongSeat,
-        status: msg.status || "done",
+        status: evidenceStatus(msg.status),
         atMs: msg.createdAtMs || 0,
       });
     }
@@ -308,6 +316,8 @@ export function scanMuseMessageEvidence(
 export interface MuseWorkOrderEvidence {
   id: string;
   marker: MuseProbeMarker;
+  sourceKind: WorkOrder["sourceKind"];
+  groupId: string | null;
   targetAccount: AccountKey | null;
   targetSeat: MuseSeatId | null;
   targetResolution: "unique" | "ambiguous" | "unknown";
@@ -332,6 +342,8 @@ export function scanMuseWorkOrderEvidence(
     out.push({
       id: order.id,
       marker,
+      sourceKind: order.sourceKind,
+      groupId: order.groupId ?? null,
       targetAccount: order.account ?? null,
       targetSeat: resolved.seat,
       targetResolution: resolved.resolution,
@@ -379,7 +391,7 @@ export function scanMuseOrderReturnEvidence(
         senderSeat: resolved.seat,
         senderResolution: resolved.resolution,
         wrongSeat,
-        status: msg.status || "done",
+        status: evidenceStatus(msg.status),
         atMs: msg.createdAtMs || 0,
       });
     }
@@ -395,7 +407,8 @@ export type MuseLaneState =
   | "verified"
   | "duplicate"
   | "wrong-seat"
-  | "error";
+  | "error"
+  | "manual-required";
 export interface MuseDirectionReconciliation {
   lane: MuseProbeLane;
   from: MuseSeatId;
@@ -444,6 +457,9 @@ export function reconcileMuseMessageDirection(
   if (request.status === "error" || request.status === "needs_auth") {
     return { ...base, ...count, state: "error", token: latestToken, detail: "请求消息发送失败或掉线" };
   }
+  if (request.status === "unknown") {
+    return { ...base, ...count, state: "pending", token: latestToken, detail: "请求消息缺少状态，不能视为送达，任何回执都不提前核销" };
+  }
   if (request.status !== "done") {
     return { ...base, ...count, state: "pending", token: latestToken, detail: "请求消息在途，尚未确认送达，任何回执都不提前核销" };
   }
@@ -456,6 +472,12 @@ export function reconcileMuseMessageDirection(
   }
   if (ack.atMs <= request.atMs) {
     return { ...base, ...count, state: "unacknowledged", token: latestToken, detail: "回执不晚于请求，时序不成立，不计核销" };
+  }
+  if (ack.status === "error" || ack.status === "needs_auth") {
+    return { ...base, ...count, state: "error", token: latestToken, detail: "回执发送失败或掉线" };
+  }
+  if (ack.status === "unknown") {
+    return { ...base, ...count, state: "pending", token: latestToken, detail: "回执缺少状态，不能视为完成" };
   }
   if (ack.status !== "done") {
     return { ...base, ...count, state: "pending", token: latestToken, detail: "回执在途" };
@@ -498,28 +520,51 @@ export function reconcileMuseWorkOrderDirection(
   if (latest.orderStatus !== "done") {
     return { ...base, state: "pending", token, detail: `工单在途（${latest.orderStatus}）` };
   }
-  const candidates = returns.filter(
+
+  const sameToken = returns.filter(
     (ev) => ev.marker.from === from && ev.marker.to === to && ev.marker.probe === token
   );
-  if (candidates.some((ev) => ev.wrongSeat)) {
-    const bad = candidates.find((ev) => ev.wrongSeat)!;
+  const expectedGroupId = (latest.groupId ?? "").trim();
+  if (latest.sourceKind !== "group" || !expectedGroupId) {
+    const ignored = sameToken.length ? `；${sameToken.length} 条同 token 回执因工单未绑定线程全部不计` : "";
+    return { ...base, state: "unacknowledged", token, detail: `工单未绑定群线程（sourceKind/groupId 不完整），独立回执无法证明同线程归属，不计核销${ignored}` };
+  }
+  if (!Number.isFinite(latest.createdAtMs) || latest.createdAtMs <= 0) {
+    return { ...base, state: "unacknowledged", token, detail: "工单缺少有效创建时间，无法核对回执时序，不计核销" };
+  }
+
+  const inThread = sameToken.filter((ev) => ev.groupId === expectedGroupId);
+  const crossThreadCount = sameToken.length - inThread.length;
+  const timely = inThread.filter((ev) => ev.atMs > latest.createdAtMs);
+  const staleCount = inThread.length - timely.length;
+  const ignoredParts: string[] = [];
+  if (staleCount) ignoredParts.push(`旧回执 ${staleCount} 条不晚于工单创建（时序不成立）`);
+  if (crossThreadCount) ignoredParts.push(`跨线程回执 ${crossThreadCount} 条`);
+  const ignoredNote = ignoredParts.length ? `；已排除${ignoredParts.join("，")}` : "";
+  const count = { ackCount: timely.length };
+
+  if (timely.some((ev) => ev.wrongSeat)) {
+    const bad = timely.find((ev) => ev.wrongSeat)!;
     const who = bad.senderResolution === "unique" ? `实发 ${bad.senderSeat}` : bad.senderResolution === "ambiguous" ? "回执端多席歧义" : "回执端身份不明";
-    return { ...base, state: "wrong-seat", token, detail: `错席：回执应由 ${to} 席发出，${who}` };
+    return { ...base, ...count, state: "wrong-seat", token, detail: `错席：回执应由 ${to} 席发出，${who}${ignoredNote}` };
   }
-  if (candidates.length > 1) {
-    return { ...base, state: "duplicate", token, detail: "同 token 回执多于一条，须人工核对" };
+  if (timely.length > 1) {
+    return { ...base, ...count, state: "duplicate", token, detail: `本线程本轮同 token 回执多于一条，须人工核对${ignoredNote}` };
   }
-  if (!candidates.length) {
-    return { ...base, state: "unacknowledged", token, detail: "工单已审结但无目标席独立回执证据，不计核销" };
+  if (!timely.length) {
+    return { ...base, ...count, state: "unacknowledged", token, detail: `工单已审结，但无所属群线程内严格晚于创建的目标席独立回执，不计核销${ignoredNote}` };
   }
-  const receipt = candidates[0];
-  if (receipt.atMs <= latest.createdAtMs) {
-    return { ...base, state: "unacknowledged", token, detail: "回执不晚于工单创建，时序不成立，不计核销" };
+  const receipt = timely[0];
+  if (receipt.status === "error" || receipt.status === "needs_auth") {
+    return { ...base, ...count, state: "error", token, detail: `独立回执发送失败或掉线${ignoredNote}` };
+  }
+  if (receipt.status === "unknown") {
+    return { ...base, ...count, state: "pending", token, detail: `独立回执缺少状态，不能视为完成${ignoredNote}` };
   }
   if (receipt.status !== "done") {
-    return { ...base, state: "pending", token, detail: "独立回执在途" };
+    return { ...base, ...count, state: "pending", token, detail: `独立回执在途（${receipt.status}）${ignoredNote}` };
   }
-  return { ...base, state: "verified", token, detail: "工单审结且目标席独立回执匹配，往返可核实" };
+  return { ...base, ...count, state: "verified", token, detail: `工单审结且目标席独立回执同线程、时序与状态匹配，往返可核实${ignoredNote}` };
 }
 
 // ---------------- 互联矩阵模型 ----------------
@@ -539,7 +584,8 @@ export type MusePairOverall =
   | "duplicate-evidence"
   | "error"
   | "partial"
-  | "verified";
+  | "verified"
+  | "manual-required";
 export interface MusePairModel {
   a: MuseSeatId;
   b: MuseSeatId;
@@ -558,6 +604,7 @@ export interface MuseInterconnectSummary {
   seatsMissing: number;
   pairsNativeProven: number;
   pairsUnknown: number;
+  pairsManualRequired: number;
   pairsVerified: number;
   pairsAttention: number;
 }
@@ -567,11 +614,21 @@ export interface MuseInterconnectModel {
   summary: MuseInterconnectSummary;
   capability: typeof MUSE_OFFICIAL_CAPABILITY;
 }
+/** 涉 06 对子只给人工核对态：即使群里出现看似完整的证据，也不得自动核销或升级连接。 */
+function manualOnlyLane(lane: MuseDirectionReconciliation): MuseDirectionReconciliation {
+  if (lane.state === "none") return lane;
+  return {
+    ...lane,
+    state: "manual-required",
+    detail: `06 仅专用旁聊，系统禁止自动核销；观察到原判定「${lane.state}」（${lane.detail}），须人工在 06 专用旁聊核对`,
+  };
+}
 function pairOverall(connection: MusePairConnection, lanes: MuseDirectionReconciliation[]): MusePairOverall {
   if (connection === "missing" || connection === "duplicate" || connection === "offline") return connection;
   if (lanes.some((l) => l.state === "wrong-seat")) return "wrong-seat";
   if (lanes.some((l) => l.state === "duplicate")) return "duplicate-evidence";
   if (lanes.some((l) => l.state === "error")) return "error";
+  if (lanes.some((l) => l.state === "manual-required")) return "manual-required";
   if (lanes.every((l) => l.state === "none")) return "unknown";
   if (lanes.every((l) => l.state === "verified")) return "verified";
   return "partial";
@@ -585,10 +642,13 @@ export function buildMuseInterconnectModel(state: ManagerSnapshot): MuseIntercon
   const pairs = listMusePairs().map((pair) => {
     const sa = seats[pair.a];
     const sb = seats[pair.b];
-    const msgForward = reconcileMuseMessageDirection(msgEvents, pair.a, pair.b);
-    const msgBackward = reconcileMuseMessageDirection(msgEvents, pair.b, pair.a);
-    const woForward = reconcileMuseWorkOrderDirection(woEvents, woReturns, pair.a, pair.b);
-    const woBackward = reconcileMuseWorkOrderDirection(woEvents, woReturns, pair.b, pair.a);
+    const autoVerifyAllowed = musePairGroupProbeAllowed(pair.a, pair.b);
+    const guardLane = (lane: MuseDirectionReconciliation): MuseDirectionReconciliation =>
+      autoVerifyAllowed ? lane : manualOnlyLane(lane);
+    const msgForward = guardLane(reconcileMuseMessageDirection(msgEvents, pair.a, pair.b));
+    const msgBackward = guardLane(reconcileMuseMessageDirection(msgEvents, pair.b, pair.a));
+    const woForward = guardLane(reconcileMuseWorkOrderDirection(woEvents, woReturns, pair.a, pair.b));
+    const woBackward = guardLane(reconcileMuseWorkOrderDirection(woEvents, woReturns, pair.b, pair.a));
     const endpointProblem: MusePairConnection | null =
       sa.status === "missing" || sb.status === "missing"
         ? "missing"
@@ -617,8 +677,9 @@ export function buildMuseInterconnectModel(state: ManagerSnapshot): MuseIntercon
     seatsMissing: seatList.filter((s) => s.status === "missing").length,
     pairsNativeProven: pairs.filter((p) => p.connection === "native-proven").length,
     pairsUnknown: pairs.filter((p) => p.overall === "unknown").length,
+    pairsManualRequired: pairs.filter((p) => p.overall === "manual-required").length,
     pairsVerified: pairs.filter((p) => p.overall === "verified").length,
-    pairsAttention: pairs.filter((p) => p.overall === "wrong-seat" || p.overall === "duplicate-evidence" || p.overall === "error").length,
+    pairsAttention: pairs.filter((p) => p.overall === "wrong-seat" || p.overall === "duplicate-evidence" || p.overall === "error" || p.overall === "manual-required").length,
   };
   return { seats, pairs, summary, capability: MUSE_OFFICIAL_CAPABILITY };
 }
@@ -773,8 +834,8 @@ export function validateMuseRoute(state: ManagerSnapshot, input: MuseRouteReques
 export interface MuseWorkOrderDraftArgs {
   title: string;
   content: string;
-  sourceKind: "direct";
-  groupId: null;
+  sourceKind: "direct" | "group";
+  groupId: string | null;
   account: AccountKey;
   workflowMode: string;
   rootMsgId: null;
@@ -805,25 +866,36 @@ export function buildMuseVerificationWorkOrderDraft(
   }
   const seats = analyzeMuseSeats(state);
   const token = `F01WO-${input.from}${input.to}`;
-  return draftForEndpoint(seats, input.to, (account) => ({
-    ok: true,
-    token,
-    args: {
-      title: `F01核销 ${input.from}→${input.to}`,
-      content: [
-        `PRISM-F01 probe=${token} lane=work-order from=${input.from} to=${input.to} kind=request`,
-        `Muse 互联核销工单：请 ${input.to} 席（${MUSE_SEAT_ROLES[input.to].label}）在其专用通道回应 ${input.from} 席。`,
-        `完成后两步缺一不可：1) 推进本单审结；2) 在双方同群原样发送下一行作为独立回执（审结单本身不计核销）：`,
-        `PRISM-F01 probe=${token} lane=work-order from=${input.from} to=${input.to} kind=ack`,
-      ].join("\n"),
-      sourceKind: "direct",
-      groupId: null,
-      account,
-      workflowMode: "muse-f01-verify",
-      rootMsgId: null,
-      position: MUSE_SEAT_ROLES[input.to].position,
-    },
-  }));
+  return draftForEndpoint(seats, input.to, (account) => {
+    const shared = findMusePairGroup(state, input.from, input.to);
+    if (!shared.group) {
+      return {
+        ok: false,
+        error: shared.ambiguous
+          ? `${input.from}↔${input.to} 有多个共同群，核销线程歧义，须人工选定，系统不猜测`
+          : `${input.from}↔${input.to} 无唯一共同群，无法绑定核销线程；先人工建立唯一共同群`,
+      };
+    }
+    return {
+      ok: true,
+      token,
+      args: {
+        title: `F01核销 ${input.from}→${input.to}`,
+        content: [
+          `PRISM-F01 probe=${token} lane=work-order from=${input.from} to=${input.to} kind=request`,
+          `Muse 互联核销工单：请 ${input.to} 席（${MUSE_SEAT_ROLES[input.to].label}）在其专用通道回应 ${input.from} 席。`,
+          `完成后两步缺一不可：1) 推进本单审结；2) 在本单所属群原样发送下一行作为独立回执（审结单本身不计核销）：`,
+          `PRISM-F01 probe=${token} lane=work-order from=${input.from} to=${input.to} kind=ack`,
+        ].join("\n"),
+        sourceKind: "group",
+        groupId: shared.group.id,
+        account,
+        workflowMode: "muse-f01-verify",
+        rootMsgId: null,
+        position: MUSE_SEAT_ROLES[input.to].position,
+      },
+    };
+  });
 }
 export interface MuseRoutedDraftInput extends MuseRouteRequest {
   title: string;
@@ -870,6 +942,7 @@ const LANE_LABEL: Record<MuseLaneState, string> = {
   unacknowledged: "已发未回",
   pending: "在途",
   verified: "已核销",
+  "manual-required": "人工核对",
   duplicate: "重复",
   "wrong-seat": "错席",
   error: "异常",
@@ -891,6 +964,7 @@ export const MUSE_PAIR_OVERALL_LABEL: Record<MusePairOverall, string> = {
   error: "异常",
   partial: "部分核销",
   verified: "双向已核销",
+  "manual-required": "人工核对",
 };
 function laneCell(lane: MuseDirectionReconciliation): string {
   return `<span class="f01-lane f01-${esc(lane.state)}" title="${esc(lane.detail)}">${esc(LANE_LABEL[lane.state])}</span>`;
@@ -921,9 +995,10 @@ export function renderMuseInterconnectPanel(state: ManagerSnapshot): string {
     const targetFw = model.seats[pair.b];
     const targetBw = model.seats[pair.a];
     const probeOk = musePairGroupProbeAllowed(pair.a, pair.b);
-    const fwOk = probeOk && targetFw.status === "ready" && targetFw.endpoint?.source === "local";
-    const bwOk = probeOk && targetBw.status === "ready" && targetBw.endpoint?.source === "local";
     const shared = findMusePairGroup(state, pair.a, pair.b);
+    const threadOk = Boolean(shared.group);
+    const fwOk = probeOk && threadOk && targetFw.status === "ready" && targetFw.endpoint?.source === "local";
+    const bwOk = probeOk && threadOk && targetBw.status === "ready" && targetBw.endpoint?.source === "local";
     return `<tr>
       <td><b>${pair.a} ↔ ${pair.b}</b></td>
       <td>${esc(CONNECTION_LABEL[pair.connection])}</td>
@@ -947,7 +1022,7 @@ export function renderMuseInterconnectPanel(state: ManagerSnapshot): string {
     <div class="po-row"><strong>Muse 九席互联核销</strong><span class="pr-spacer"></span>
       <button class="pr-btn ghost" data-f01-official type="button">打开 Muse 官方入口</button>
       <button class="pr-btn ghost" data-f01-refresh type="button">刷新核对</button></div>
-    <small>席位就绪 ${s.seatsReady}/9 · 离线 ${s.seatsOffline} · 重复 ${s.seatsDuplicate} · 缺账号 ${s.seatsMissing}；36 对中原生实证 ${s.pairsNativeProven}、未知·无证据 ${s.pairsUnknown}、双向已核销 ${s.pairsVerified}、需人工 ${s.pairsAttention}。连接默认未知：双端在线不等于原生互通，须同线程有序 done 消息对实证。</small>
+    <small>席位就绪 ${s.seatsReady}/9 · 离线 ${s.seatsOffline} · 重复 ${s.seatsDuplicate} · 缺账号 ${s.seatsMissing}；36 对（${MUSE_AUTO_VERIFIABLE_PAIR_TOTAL} 对可自动核销，涉 06 ${MUSE_MANUAL_ONLY_PAIR_TOTAL} 对仅人工）中原生实证 ${s.pairsNativeProven}、未知·无证据 ${s.pairsUnknown}、人工核对 ${s.pairsManualRequired}、双向已核销 ${s.pairsVerified}、需人工 ${s.pairsAttention}。连接默认未知：双端在线不等于原生互通，须同线程有序 done 消息对实证。</small>
     <small><b>官方能力边界：</b>${esc(model.capability.note)} 配对关系人工在官方入口完成：<b>待人工</b>（${model.capability.unavailable.map(esc).join("；")}）。本系统不生成、不保存邀请链接。</small>
     <details><summary>01 主路由派单</summary>
       <div class="po-row">
@@ -971,7 +1046,7 @@ export function renderMuseInterconnectPanel(state: ManagerSnapshot): string {
     </details>
     <details open><summary>36 对双向核销（消息/工单分列）</summary>
       <table class="h48-table"><thead><tr><th>对</th><th>连接</th><th>消息→</th><th>消息←</th><th>工单→</th><th>工单←</th><th>汇总</th><th>操作</th></tr></thead><tbody>${pairRows}</tbody></table>
-      <small>消息核销：在双席位同群发送「复制探针」内容，对方原样回复 ack 行；请求与回执须同线程、done、回执严格晚于请求，缺一不计。工单核销：目标席完成核销单并审结，且须在同群另发同 token 的 lane=work-order kind=ack 独立回执——审结单本身不算证据。06 仅专用旁聊，其对子默认保持未知，核销须人工。离线/重复/错席一律入表待人工。</small>
+      <small>消息核销：在双席位同群发送「复制探针」内容，对方原样回复 ack 行；请求与回执须同线程、done、回执严格晚于请求，缺一不计。工单核销：目标席完成核销单并审结，且须在本单所属群另发同 token 的 lane=work-order kind=ack 独立回执——审结单本身不算证据；跨线程、旧轮、错席和缺状态回执均不计。06 仅专用旁聊，其对子默认保持未知，核销须人工。离线/重复/错席一律入表待人工。</small>
     </details>
   </section>`;
 }
@@ -981,7 +1056,7 @@ export function renderMuseInterconnectCompact(state: ManagerSnapshot): string {
   const s = model.summary;
   return `<div class="mcp-section-box">
     <div class="mcp-section-title">Muse 九席互联（01 主路由）</div>
-    <div class="wx-task-filter-row"><small>席位就绪 ${s.seatsReady}/9 · 36 对：原生实证 ${s.pairsNativeProven} · 未知·无证据 ${s.pairsUnknown} · 双向已核销 ${s.pairsVerified} · 需人工 ${s.pairsAttention}</small>
+    <div class="wx-task-filter-row"><small>席位就绪 ${s.seatsReady}/9 · 36 对（28 自动/8 人工）：原生实证 ${s.pairsNativeProven} · 未知·无证据 ${s.pairsUnknown} · 人工核对 ${s.pairsManualRequired} · 双向已核销 ${s.pairsVerified} · 需人工 ${s.pairsAttention}</small>
     <button class="mini-btn primary-text" data-desktop-tab="prism-connect" type="button">连接中心核对</button></div>
   </div>`;
 }
