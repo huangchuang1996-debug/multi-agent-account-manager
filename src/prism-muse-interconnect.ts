@@ -421,12 +421,13 @@ export interface MuseDirectionReconciliation {
 }
 
 /**
- * 消息方向核销：同一方向取最新 token 一轮。
- * 核销硬条件（缺一即不计 verified，默认不采信）：
+ * 消息方向核销：锚定最新有效请求（正确席位发出的 request）的 token 与线程。
+ * 旧轮迟到的回执、孤立回执和跨线程副本都不能覆盖更新请求；同时间戳出现
+ * 多个请求轮次时无法确定“最新”，失败关闭。核销硬条件（缺一即不计 verified）：
  * 1. 请求与回执必须在同一线程（同群），跨线程回执不计；
  * 2. 请求本身必须 done（在途请求配 done 回执是假阳性）；
- * 3. 回执必须严格晚于请求（早于或同时回执时序不成立）；
- * 4. 回执必须 done。同轮重复请求/回执计重复，错席优先。
+ * 3. 回执必须严格晚于该请求（早于或同时回执时序不成立）；
+ * 4. 回执必须 done。同 token 重发/重复回执计重复，本轮同线程错席优先。
  */
 export function reconcileMuseMessageDirection(
   events: MuseMessageEvidence[],
@@ -436,53 +437,86 @@ export function reconcileMuseMessageDirection(
   const base = { lane: "message" as const, from, to, token: "", requestCount: 0, ackCount: 0 };
   const mine = events.filter((ev) => ev.marker.from === from && ev.marker.to === to);
   if (!mine.length) return { ...base, state: "none", detail: "无消息证据" };
-  const last = mine.reduce((x, y) => (y.atMs >= x.atMs ? y : x));
-  const latestToken = last.marker.probe;
-  const round = mine.filter((ev) => ev.marker.probe === latestToken);
-  if (round.some((ev) => ev.wrongSeat)) {
-    const bad = round.find((ev) => ev.wrongSeat)!;
+
+  const correctRequests = mine.filter((ev) => ev.marker.kind === "request" && !ev.wrongSeat);
+  if (!correctRequests.length) {
+    const bad = mine.find((ev) => ev.wrongSeat);
+    if (bad) {
+      const who = bad.senderResolution === "unique" ? `实发 ${bad.senderSeat}` : bad.senderResolution === "ambiguous" ? "发送端多席歧义" : "发送端身份不明";
+      return { ...base, state: "wrong-seat", token: bad.marker.probe, detail: `错席：期待 ${bad.expectedSenderSeat} 席发出，${who}` };
+    }
+    const orphanAcks = mine.filter((ev) => ev.marker.kind === "ack").length;
+    return { ...base, state: "error", token: mine[mine.length - 1].marker.probe, ackCount: orphanAcks, detail: "只有回执没有请求，证据链不完整" };
+  }
+
+  const latestAtMs = Math.max(...correctRequests.map((ev) => ev.atMs));
+  const latestRequests = correctRequests.filter((ev) => ev.atMs === latestAtMs);
+  const latestTokens = new Set(latestRequests.map((ev) => ev.marker.probe));
+  if (latestRequests.length > 1) {
+    const sameToken = latestTokens.size === 1 ? latestRequests[0].marker.probe : "";
+    const detail = latestTokens.size > 1
+      ? `同一时间戳存在 ${latestRequests.length} 条不同轮次请求，无法确定最新有效请求，轮次歧义，不计核销`
+      : "同 token 请求在同一时间戳重发/重复，须人工核对哪条有效";
+    return { ...base, state: "duplicate", token: sameToken, requestCount: latestRequests.length, detail };
+  }
+
+  const request = latestRequests[0];
+  const token = request.marker.probe;
+  const threadId = request.groupId;
+  const sameTokenEvents = mine.filter((ev) => ev.marker.probe === token);
+  const sameThreadEvents = sameTokenEvents.filter((ev) => ev.groupId === threadId);
+  const correctRoundRequests = sameTokenEvents.filter((ev) => ev.marker.kind === "request" && !ev.wrongSeat);
+  const roundAcks = sameTokenEvents.filter((ev) => ev.marker.kind === "ack" && !ev.wrongSeat);
+  const timelyAcks = roundAcks.filter((ev) => ev.groupId === threadId && ev.atMs > request.atMs);
+  const staleAckCount = roundAcks.filter((ev) => ev.groupId === threadId && ev.atMs <= request.atMs).length;
+  const crossThreadAckCount = roundAcks.filter((ev) => ev.groupId !== threadId).length;
+  const ignored: string[] = [];
+  if (crossThreadAckCount) ignored.push(`${crossThreadAckCount} 条跨线程回执已排除`);
+  if (staleAckCount) ignored.push(`${staleAckCount} 条不晚于请求的回执已排除（时序不成立）`);
+  const ignoredNote = ignored.length ? `；${ignored.join("；")}` : "";
+  const count = { requestCount: correctRoundRequests.length, ackCount: timelyAcks.length };
+
+  const bad = sameThreadEvents.find((ev) => ev.wrongSeat);
+  if (bad) {
     const who = bad.senderResolution === "unique" ? `实发 ${bad.senderSeat}` : bad.senderResolution === "ambiguous" ? "发送端多席歧义" : "发送端身份不明";
-    return { ...base, state: "wrong-seat", token: latestToken, detail: `错席：期待 ${bad.expectedSenderSeat} 席发出，${who}` };
+    return { ...base, ...count, state: "wrong-seat", token, detail: `错席：期待 ${bad.expectedSenderSeat} 席发出，${who}${ignoredNote}` };
   }
-  const requests = round.filter((ev) => ev.marker.kind === "request");
-  const acks = round.filter((ev) => ev.marker.kind === "ack");
-  const count = { requestCount: requests.length, ackCount: acks.length };
-  if (requests.length > 1 || acks.length > 1) {
-    return { ...base, ...count, state: "duplicate", token: latestToken, detail: "同轮出现重复请求或重复回执，须人工核对哪条有效" };
+  if (correctRoundRequests.length > 1) {
+    const crossThreadRequestCount = correctRoundRequests.filter((ev) => ev.groupId !== threadId).length;
+    const where = crossThreadRequestCount ? "，含跨线程副本" : "";
+    return { ...base, ...count, state: "duplicate", token, detail: `同 token 请求重发/重复${where}，须人工核对哪条有效${ignoredNote}` };
   }
-  if (!requests.length) {
-    return { ...base, ...count, state: "error", token: latestToken, detail: "只有回执没有请求，证据链不完整" };
+  if (timelyAcks.length > 1) {
+    return { ...base, ...count, state: "duplicate", token, detail: `本线程本轮同 token 回执多于一条，须人工核对${ignoredNote}` };
   }
-  const request = requests[0];
   if (request.status === "error" || request.status === "needs_auth") {
-    return { ...base, ...count, state: "error", token: latestToken, detail: "请求消息发送失败或掉线" };
+    return { ...base, ...count, state: "error", token, detail: `请求消息发送失败或掉线${ignoredNote}` };
   }
   if (request.status === "unknown") {
-    return { ...base, ...count, state: "pending", token: latestToken, detail: "请求消息缺少状态，不能视为送达，任何回执都不提前核销" };
+    return { ...base, ...count, state: "pending", token, detail: `请求消息缺少状态，不能视为送达，任何回执都不提前核销${ignoredNote}` };
   }
   if (request.status !== "done") {
-    return { ...base, ...count, state: "pending", token: latestToken, detail: "请求消息在途，尚未确认送达，任何回执都不提前核销" };
+    return { ...base, ...count, state: "pending", token, detail: `请求消息在途，尚未确认送达，任何回执都不提前核销${ignoredNote}` };
   }
-  if (!acks.length) {
-    return { ...base, ...count, state: "unacknowledged", token: latestToken, detail: "请求已送达但未收到回执" };
+  if (!timelyAcks.length) {
+    const why = crossThreadAckCount
+      ? "回执与请求不在同一线程，不计核销"
+      : staleAckCount
+        ? "回执不晚于请求，时序不成立，不计核销"
+        : "请求已送达但未收到回执";
+    return { ...base, ...count, state: "unacknowledged", token, detail: `${why}${ignoredNote}` };
   }
-  const ack = acks[0];
-  if (ack.groupId !== request.groupId) {
-    return { ...base, ...count, state: "unacknowledged", token: latestToken, detail: "回执与请求不在同一线程，不计核销" };
-  }
-  if (ack.atMs <= request.atMs) {
-    return { ...base, ...count, state: "unacknowledged", token: latestToken, detail: "回执不晚于请求，时序不成立，不计核销" };
-  }
+  const ack = timelyAcks[0];
   if (ack.status === "error" || ack.status === "needs_auth") {
-    return { ...base, ...count, state: "error", token: latestToken, detail: "回执发送失败或掉线" };
+    return { ...base, ...count, state: "error", token, detail: `回执发送失败或掉线${ignoredNote}` };
   }
   if (ack.status === "unknown") {
-    return { ...base, ...count, state: "pending", token: latestToken, detail: "回执缺少状态，不能视为完成" };
+    return { ...base, ...count, state: "pending", token, detail: `回执缺少状态，不能视为完成${ignoredNote}` };
   }
   if (ack.status !== "done") {
-    return { ...base, ...count, state: "pending", token: latestToken, detail: "回执在途" };
+    return { ...base, ...count, state: "pending", token, detail: `回执在途（${ack.status}）${ignoredNote}` };
   }
-  return { ...base, ...count, state: "verified", token: latestToken, detail: "同线程有序双向 done 消息对，原生通路实证" };
+  return { ...base, ...count, state: "verified", token, detail: `同线程有序双向 done 消息对，原生通路实证${ignoredNote}` };
 }
 
 const ACTIVE_ORDER = new Set(["pending", "in_progress", "paused"]);
