@@ -3,6 +3,23 @@
 // 本文件只做桌面消费侧状态机与契约边界：不重写 H47 路由传输，不实现 B 的权限判定，
 // 不触达 06 主对话，不把群消息或模型文字冒充席位执行回执。
 
+import {
+  buildOpsFiveStoreBusinessRecord,
+  defaultOpsChallengeId,
+  expectedOpsArtifactRef,
+  issueOpsFiveStoreExecutionSpec,
+  opsFiveStoreEventFingerprint,
+  opsFiveStoreExecutionStoreKey,
+  sameOpsFiveStoreProfile,
+  validateOpsFiveStoreExecutionSpec,
+  validateOpsFiveStoreEventProof,
+  validateOpsFiveStoreWorkOrder,
+  type OpsFiveStoreBusinessRecord,
+  type OpsFiveStoreProfile as H48OpsExecutionProfile,
+  type OpsFiveStoreProof as H48OpsExecutionProof,
+  type OpsFiveStoreExecutionSpec as H48OpsExecutionSpec,
+} from "./prism-ops-fivestore";
+
 export type H48CommanderId = "linlan" | "m06-independent";
 export type H48TaskStatus =
   | "pending" | "needs_human" | "denied" | "dispatch_blocked" | "dispatched"
@@ -81,6 +98,13 @@ export interface H48SubtaskInput {
   resource?: string;
   deliverable?: string;
   knowledgeRefs?: H48KnowledgeCitation[];
+  /** 可信派单侧为单个执行子任务登记的工单绑定；群文本自报时不被审批适配直接信任。 */
+  workOrderId?: string;
+  ruleVersion?: string;
+  groupId?: string;
+  accountKey?: H48AccountKeyRef;
+  /** F02 结构化经营工单范围；非经营工单不得伪造该字段。 */
+  opsProfile?: H48OpsExecutionProfile;
 }
 
 export interface H48LoopPayload {
@@ -106,6 +130,8 @@ export interface H48LoopPayload {
   sampleSufficient?: boolean;
   proposal?: string;
   newDecisionId?: string;
+  /** F02 领取/交付/回读/复核的结构化经营执行证明。 */
+  ops?: unknown;
 }
 
 export interface H47Envelope {
@@ -123,6 +149,7 @@ export interface H47Envelope {
 }
 
 export interface H48ApprovalRequest extends H48ScopeCarriedFields {
+  opsExecution?: H48OpsExecutionSpec;
   knowledgeRefs?: H48KnowledgeCitation[];
   decisionId: string;
   subtaskId: string;
@@ -147,6 +174,7 @@ export interface H48ApprovalContract {
 }
 
 export interface H48DispatchRequest extends H48SubtaskInput, H48ScopeCarriedFields {
+  opsExecution?: H48OpsExecutionSpec;
   idempotencyKey: string;
   decisionId: string;
   version: string;
@@ -314,6 +342,7 @@ export interface H48ClaimEvidence {
   evidenceRef: string;
   atMs: number;
   messageId?: string;
+  ops?: H48OpsExecutionProof;
 }
 
 export interface H48DeliveryEvidence {
@@ -323,6 +352,7 @@ export interface H48DeliveryEvidence {
   receiptText: string;
   atMs: number;
   messageId?: string;
+  ops?: H48OpsExecutionProof;
 }
 
 export interface H48ReadbackEvidence {
@@ -331,6 +361,7 @@ export interface H48ReadbackEvidence {
   readbackText: string;
   atMs: number;
   messageId?: string;
+  ops?: H48OpsExecutionProof;
 }
 
 export interface H48ReviewEvidence {
@@ -340,6 +371,7 @@ export interface H48ReviewEvidence {
   evidenceRef?: string;
   atMs: number;
   messageId?: string;
+  ops?: H48OpsExecutionProof;
 }
 
 export interface H48RevisionRecord {
@@ -371,6 +403,9 @@ export interface H48Subtask extends H48SubtaskInput {
   revisionHistory: H48RevisionRecord[];
   events: H48EventRecord[];
   needsCheck?: boolean;
+  opsProfile?: H48OpsExecutionProfile;
+  opsExecution?: H48OpsExecutionSpec;
+  businessRecord?: OpsFiveStoreBusinessRecord;
 }
 
 export interface H48Decision {
@@ -413,10 +448,20 @@ export interface H48LoopSnapshot {
   knowledgeOutbox: H48KnowledgeOutboxEntry[];
 }
 
+export interface H48OpsBusinessSink {
+  ingestOpsBusinessRecord(record: OpsFiveStoreBusinessRecord): Promise<{status?: string} | unknown> | {status?: string} | unknown;
+}
+
 export interface H48Deps {
   approval?: H48ApprovalContract;
   transport?: H48SeatTransport;
   knowledgeSink?: H48KnowledgeSink;
+  businessSink?: H48OpsBusinessSink;
+  opsChallenge?: (input: {decisionId: string; subtaskId: string; attempt: number; atMs: number}) => string;
+  opsExecutionStore?: {
+    read(key: string): unknown;
+    write(key: string, spec: H48OpsExecutionSpec): void;
+  };
   identityFor?: (seat: string) => Partial<H48KnowledgeActorIdentity>;
   verifyKnowledgeActor?: (request: H48KnowledgeActorVerificationRequest) => Promise<H48KnowledgeActorVerificationResult> | H48KnowledgeActorVerificationResult;
   now?: () => number;
@@ -430,7 +475,7 @@ export interface H48ConsumeResult {
 }
 
 const ACTIVE_RECOVERY_STATES = new Set<H48TaskStatus>(["dispatched", "claimed", "executing"]);
-const VALID_SEATS = new Set(["01", "02", "03", "04", "05", "06", "Dot", "Grok"]);
+const VALID_SEATS = new Set(["01", "02", "03", "04", "05", "06", "07", "08", "09", "Dot", "Grok"]);
 const REVOCABLE_STATUSES = new Set<H48TaskStatus>(["pending", "needs_human", "dispatch_blocked", "dispatched", "claimed", "executing", "unknown"]);
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 const cleanId = (value: unknown) => typeof value === "string" ? value.trim() : "";
@@ -500,6 +545,11 @@ function canonicalSubtasks(subtasks: H48SubtaskInput[]) {
     resource: task.resource ?? "",
     deliverable: task.deliverable ?? "",
     knowledgeRefs: canonicalKnowledgeRefs(task.knowledgeRefs),
+    workOrderId: task.workOrderId ?? "",
+    ruleVersion: task.ruleVersion ?? "",
+    groupId: task.groupId ?? "",
+    accountKey: task.accountKey ?? null,
+    opsProfile: task.opsProfile ?? null,
   })).sort((a, b) => a.subtaskId.localeCompare(b.subtaskId));
 }
 
@@ -533,6 +583,7 @@ function eventKey(payload: H48LoopPayload) {
     sampleSufficient: payload.sampleSufficient,
     proposal: payload.proposal ?? "",
     newDecisionId: payload.newDecisionId ?? "",
+    ops: payload.ops === undefined ? "" : opsFiveStoreEventFingerprint(payload.ops),
   });
 }
 
@@ -607,6 +658,16 @@ function validateApprovalPayload(payload: H48LoopPayload) {
     if (!VALID_SEATS.has(canonicalSeat(task.seat))) return `未知执行席位 ${task.seat}`;
     if (!cleanId(task.action)) return "缺子任务动作";
     if (!validKnowledgeRefs(task.knowledgeRefs)) return `子任务 ${task.subtaskId} 的知识复用引用缺 knowledgeId 或有效版本`;
+    if (task.opsProfile !== undefined) {
+      const ops = validateOpsFiveStoreWorkOrder(task.opsProfile, {
+        seat: canonicalSeat(task.seat),
+        action: task.action,
+        tool: task.tool,
+        resource: task.resource,
+        scope: payload.scope as Record<string, unknown> | undefined,
+      });
+      if (!ops.ok) return `子任务 ${task.subtaskId} ${ops.reason}`;
+    }
   }
   return "";
 }
@@ -1233,10 +1294,193 @@ export function createH48ExecutionLoop(deps: H48Deps = {}, restoredSnapshot?: H4
     await flushKnowledgeOutbox();
   }
 
+  function opsRuleVersion(decision: H48Decision, task: H48Subtask) {
+    return cleanId(task.ruleVersion) || stringField(decision.scope.ruleVersion) || decision.version;
+  }
+
+  function prepareOpsExecution(decision: H48Decision, task: H48Subtask, attempt: number): {spec?: H48OpsExecutionSpec; error?: string} {
+    if (!task.opsProfile) return {};
+    task.opsExecution = undefined;
+    const atMs = now();
+    const store = deps.opsExecutionStore;
+    const ruleVersion = opsRuleVersion(decision, task);
+    const storeNamespace = cleanId(task.groupId) || cleanId(task.route?.chatId) || cleanId(decision.scope.groupId) || "ungrouped";
+    const storeKey = opsFiveStoreExecutionStoreKey(`${storeNamespace}:${ruleVersion}:${task.key}`, attempt);
+    if (store) {
+      let stored: unknown;
+      try {
+        stored = store.read(storeKey);
+      } catch (error) {
+        return {error: `经营执行挑战持久化读取失败：${errorText(error)}`};
+      }
+      if (stored !== undefined && stored !== null) {
+        const validatedSpec = validateOpsFiveStoreExecutionSpec(stored);
+        if (!validatedSpec.ok) return {error: `经营执行挑战持久化副本不可信，已阻断：${validatedSpec.reason}`};
+        const spec = validatedSpec.value;
+        const expectedTools = [...new Set([cleanId(task.tool)].filter(Boolean))];
+        if (
+          spec.taskId !== task.key ||
+          spec.ruleVersion !== ruleVersion ||
+          spec.seat !== task.seat ||
+          !sameOpsFiveStoreProfile(spec.profile, task.opsProfile) ||
+          stableStringify(spec.readOnlyTools) !== stableStringify(expectedTools)
+        ) {
+          return {error: "经营执行挑战持久化副本与当前工单或显式工具授权不符，禁止重签覆盖"};
+        }
+        task.opsExecution = spec;
+        return {spec};
+      }
+    }
+    const challengeId = (deps.opsChallenge ?? defaultOpsChallengeId)({
+      decisionId: decision.decisionId,
+      subtaskId: task.subtaskId,
+      attempt,
+      atMs,
+    });
+    const issued = issueOpsFiveStoreExecutionSpec({
+      profile: task.opsProfile,
+      taskId: task.key,
+      seat: task.seat,
+      now: atMs,
+      challengeId,
+      validUntilMs: numberField(decision.scope.validUntilMs),
+      readOnlyTools: task.tool ? [task.tool] : [],
+      ruleVersion,
+    });
+    if (!issued.ok) return {error: issued.reason};
+    if (store) {
+      try {
+        store.write(storeKey, clone(issued.value));
+      } catch (error) {
+        return {error: `经营执行挑战持久化写入失败，禁止派发后无法幂等恢复：${errorText(error)}`};
+      }
+    }
+    task.opsExecution = issued.value;
+    return {spec: issued.value};
+  }
+
+  function opsArtifactHashUsed(artifactHash: string) {
+    for (const decision of state.decisions.values()) {
+      for (const item of decision.subtasks) {
+        if (item.delivery?.ops?.artifactHash === artifactHash) return true;
+      }
+    }
+    return false;
+  }
+
+  function routeIdentity(route: H48RouteEvidence) {
+    return {chatId: route.chatId ?? "", contextKey: route.contextKey ?? ""};
+  }
+
+  function validateOpsEvent(payload: H48LoopPayload, task: H48Subtask, currentRoute: H48RouteEvidence): {proof?: H48OpsExecutionProof; error?: string} {
+    if (!task.opsProfile || !["claim", "deliver", "readback", "review"].includes(payload.action)) return {};
+    if (!task.opsExecution) return {error: "经营工单缺一次性挑战签发记录，按无法核验阻断"};
+    if (task.route && (
+      routeIdentity(task.route).chatId !== routeIdentity(currentRoute).chatId ||
+      routeIdentity(task.route).contextKey !== routeIdentity(currentRoute).contextKey
+    )) return {error: "经营回执必须回到原派单群，跨群或跨上下文不得入账"};
+    const validated = validateOpsFiveStoreEventProof(
+      payload.action as "claim" | "deliver" | "readback" | "review",
+      task.opsExecution,
+      payload.ops,
+      now(),
+    );
+    if (!validated.ok || !validated.proof) return {error: validated.ok ? "经营回执缺结构化证明" : validated.reason};
+    const proof = validated.proof;
+    if (payload.action === "deliver" || payload.action === "readback") {
+      if (proof.artifactHash && payload.artifactRef !== expectedOpsArtifactRef(proof.artifactHash)) {
+        return {error: "原件引用不是挑战绑定哈希的 ops-original opaque 引用，任意路径或附件引用不得入账"};
+      }
+    }
+    if (payload.action === "deliver" && proof.artifactHash && opsArtifactHashUsed(proof.artifactHash)) {
+      return {error: "挑战绑定原件哈希已被使用，复用附件或旧作业不得再次入账"};
+    }
+    if (payload.action === "readback" || payload.action === "review") {
+      const delivered = task.delivery?.ops;
+      if (delivered && (
+        delivered.artifactHash !== proof.artifactHash ||
+        delivered.challengeId !== proof.challengeId ||
+        delivered.sourceVersion !== proof.sourceVersion ||
+        delivered.businessDay !== proof.businessDay
+      )) {
+        return {error: "回读或复核证明与当前交付原件不一致，已阻断"};
+      }
+    }
+    if (payload.action === "review" && !payload.evidenceRef) {
+      return {error: "03经营复核缺独立证据引用"};
+    }
+    return {proof};
+  }
+
+  async function adaptOpsBusinessRecord(task: H48Subtask, payload: H48LoopPayload): Promise<string | undefined> {
+    if (!task.opsProfile || payload.verdict !== "pass" || !task.opsExecution || !task.delivery?.ops) return undefined;
+    const record = buildOpsFiveStoreBusinessRecord(task.opsExecution, task.delivery.ops, {
+      evidenceRef: payload.evidenceRef ?? "",
+      revision: currentRevisionNumber(task),
+    });
+    if (!record) return deps.simulatedOnly === false ? "经营工单缺可入账经营指标，03通过不得冒充经营实绩" : undefined;
+    if (deps.simulatedOnly === false && !deps.businessSink) return "真实模式缺经营入账出口，03通过不得冒充经营实绩";
+    if (deps.businessSink) {
+      let status = "";
+      try {
+        const written = await deps.businessSink.ingestOpsBusinessRecord(clone(record));
+        status = typeof written === "object" && written !== null && "status" in written ? String((written as {status?: unknown}).status ?? "") : "";
+      } catch (error) {
+        return `经营适配入账失败：${errorText(error)}`;
+      }
+      if (!["written", "deduped"].includes(status)) return `经营适配入账未确认：${status || "无状态"}`;
+    }
+    task.businessRecord = record;
+    return undefined;
+  }
+
+  function opsProfileScope(task: H48Subtask): Partial<H48ScopeCarriedFields> {
+    if (!task.opsProfile) return {};
+    return {
+      platform: task.opsProfile.platform,
+      entity: task.opsProfile.entityName,
+      storeId: task.opsProfile.storeId,
+      deviceId: task.opsProfile.deviceId,
+    };
+  }
+
+  function subtaskBindingScope(task: H48Subtask): Partial<H48ScopeCarriedFields> {
+    const out: Partial<H48ScopeCarriedFields> = {};
+    if (cleanId(task.workOrderId)) out.workOrderId = cleanId(task.workOrderId);
+    if (cleanId(task.ruleVersion)) out.ruleVersion = cleanId(task.ruleVersion);
+    if (cleanId(task.groupId)) out.groupId = cleanId(task.groupId);
+    const account = accountKeyField(task.accountKey);
+    if (account) out.accountKey = account;
+    return out;
+  }
+
   async function evaluateAndDispatch(decision: H48Decision, task: H48Subtask, attempt: number): Promise<void> {
     const executedActions = decision.subtasks.filter((item) => item.dispatch?.receiptId).length;
-    const request: H48ApprovalRequest = {
+    const opsPrepared = prepareOpsExecution(decision, task, attempt);
+    if (opsPrepared.error) {
+      task.status = "dispatch_blocked";
+      task.dispatch = {attempts: Math.max(0, attempt - 1), lastError: opsPrepared.error};
+      await emitKnowledgeEvent(decision, task, "dispatch", {
+        accepted: false,
+        attempt,
+        error: opsPrepared.error,
+        publish: decision.scope.publish === true,
+      });
+      return;
+    }
+    const taskBinding = subtaskBindingScope(task);
+    const effectiveCarried = {
       ...carriedScopeFields(decision.scope, task.key, task.route, executedActions, task.action),
+      ...taskBinding,
+    };
+    const effectiveScope = {
+      ...clone(decision.scope),
+      ...taskBinding,
+    };
+    const request: H48ApprovalRequest = {
+      ...effectiveCarried,
+      ...opsProfileScope(task),
+      opsExecution: opsPrepared.spec,
       decisionId: decision.decisionId,
       subtaskId: task.subtaskId,
       seat: task.seat,
@@ -1245,9 +1489,9 @@ export function createH48ExecutionLoop(deps: H48Deps = {}, restoredSnapshot?: H4
       tool: task.tool,
       resource: task.resource,
       version: decision.version,
-      ruleVersion: stringField(decision.scope.ruleVersion) ?? decision.version,
+      ruleVersion: stringField(effectiveCarried.ruleVersion) ?? decision.version,
       taskStatus: task.status,
-      scope: clone(decision.scope),
+      scope: effectiveScope,
       publish: decision.scope.publish === true,
       attempt,
       atMs: now(),
@@ -1294,7 +1538,9 @@ export function createH48ExecutionLoop(deps: H48Deps = {}, restoredSnapshot?: H4
     let dispatchResult: {accepted: boolean; receiptId?: string; error?: string};
     try {
       dispatchResult = await transport.dispatch({
-        ...carriedScopeFields(decision.scope, task.key, task.route, executedActions, task.action),
+        ...effectiveCarried,
+        ...opsProfileScope(task),
+        opsExecution: opsPrepared.spec,
         subtaskId: task.subtaskId,
         seat: task.seat,
         action: task.action,
@@ -1305,9 +1551,9 @@ export function createH48ExecutionLoop(deps: H48Deps = {}, restoredSnapshot?: H4
         idempotencyKey: task.key,
         decisionId: decision.decisionId,
         version: decision.version,
-        ruleVersion: stringField(decision.scope.ruleVersion) ?? decision.version,
+        ruleVersion: stringField(effectiveCarried.ruleVersion) ?? decision.version,
         taskStatus: task.status,
-        scope: clone(decision.scope),
+        scope: effectiveScope,
         publish: decision.scope.publish === true,
         approvalId: verdict.approvalId,
         commanderTerm: decision.commanderTerm,
@@ -1373,10 +1619,23 @@ export function createH48ExecutionLoop(deps: H48Deps = {}, restoredSnapshot?: H4
     recordDecisionEvent(decision, payload, route, "accepted");
 
     for (const rawInput of payload.subtasks ?? []) {
+      let opsProfile: H48OpsExecutionProfile | undefined;
+      if (rawInput.opsProfile !== undefined) {
+        const validated = validateOpsFiveStoreWorkOrder(rawInput.opsProfile, {
+          seat: canonicalSeat(rawInput.seat),
+          action: rawInput.action,
+          tool: rawInput.tool,
+          resource: rawInput.resource,
+          scope: payload.scope as Record<string, unknown> | undefined,
+        });
+        if (!validated.ok) return {status: "rejected", reason: `子任务 ${rawInput.subtaskId} ${validated.reason}`};
+        opsProfile = validated.value;
+      }
       const input: H48SubtaskInput = {
         ...clone(rawInput),
         seat: canonicalSeat(rawInput.seat),
         knowledgeRefs: canonicalKnowledgeRefs(rawInput.knowledgeRefs),
+        opsProfile,
       };
       const task: H48Subtask = {
         ...clone(input),
@@ -1418,7 +1677,7 @@ export function createH48ExecutionLoop(deps: H48Deps = {}, restoredSnapshot?: H4
         readbackLength: payload.readbackText?.length ?? 0,
       };
     }
-    if (payload.action === "review") return {verdict: payload.verdict, note: payload.note, evidenceRef: payload.evidenceRef};
+    if (payload.action === "review") return {verdict: payload.verdict, note: payload.note, evidenceRef: payload.evidenceRef, businessRecord: task?.businessRecord};
     if (payload.action === "revoke") return {reason: payload.note ?? payload.outcome, affectedTaskStatus: task?.status};
     if (payload.action === "retrospect") return {outcome: payload.outcome, sampleSufficient: payload.sampleSufficient === true};
     if (payload.action === "reproposal") return {proposal: payload.proposal, newDecisionId: payload.newDecisionId, sourceDecisionStatus: decision.status};
@@ -1455,6 +1714,10 @@ export function createH48ExecutionLoop(deps: H48Deps = {}, restoredSnapshot?: H4
       return reject("子任务不存在");
     }
 
+    const opsValidated: {proof?: H48OpsExecutionProof; error?: string} = task ? validateOpsEvent(payload, task, route) : {};
+    if (opsValidated.error) return reject(opsValidated.error);
+    const opsProof = opsValidated.proof;
+
     if (payload.action === "claim" && task) {
       const actor = canonicalSeat(payload.actorSeat ?? payload.seat);
       if (!payload.evidenceRef) return reject("领取缺席位回执证据");
@@ -1465,7 +1728,7 @@ export function createH48ExecutionLoop(deps: H48Deps = {}, restoredSnapshot?: H4
       }
       if (task.status !== "dispatched" && task.status !== "unknown") return reject("工单不在可领取阶段");
       task.status = "claimed";
-      task.claim = {actorSeat: actor, evidenceRef: payload.evidenceRef, atMs: now(), messageId: route.messageId};
+      task.claim = {actorSeat: actor, evidenceRef: payload.evidenceRef, atMs: now(), messageId: route.messageId, ops: opsProof};
     } else if (payload.action === "deliver" && task) {
       const actor = canonicalSeat(payload.actorSeat ?? payload.seat);
       if (!payload.evidenceRef || !payload.artifactRef || !payload.receiptText) return reject("交付缺回执、原件引用或正文");
@@ -1479,6 +1742,7 @@ export function createH48ExecutionLoop(deps: H48Deps = {}, restoredSnapshot?: H4
         receiptText: payload.receiptText,
         atMs: now(),
         messageId: route.messageId,
+        ops: opsProof,
       };
       task.delivery = delivery;
       task.readback = undefined;
@@ -1495,6 +1759,7 @@ export function createH48ExecutionLoop(deps: H48Deps = {}, restoredSnapshot?: H4
         readbackText: payload.readbackText,
         atMs: now(),
         messageId: route.messageId,
+        ops: opsProof,
       };
       task.readback = readback;
       const history = revisionHistory(task);
@@ -1509,8 +1774,11 @@ export function createH48ExecutionLoop(deps: H48Deps = {}, restoredSnapshot?: H4
       if (task.status !== "readback") return reject("未原件回读不能复核");
       const verdict = payload.verdict === "return" ? "return" : payload.verdict === "pass" ? "pass" : "";
       if (!verdict) return reject("复核结论只能是 pass 或 return");
+      if (verdict === "return") task.businessRecord = undefined;
+      const businessError = await adaptOpsBusinessRecord(task, {...payload, verdict});
+      if (businessError) return reject(businessError);
       task.status = verdict === "pass" ? "reviewed" : "returned";
-      const review: H48ReviewEvidence = {reviewerSeat: reviewer, verdict, note: payload.note, evidenceRef: payload.evidenceRef, atMs: now(), messageId: route.messageId};
+      const review: H48ReviewEvidence = {reviewerSeat: reviewer, verdict, note: payload.note, evidenceRef: payload.evidenceRef, atMs: now(), messageId: route.messageId, ops: opsProof};
       task.review = review;
       const history = revisionHistory(task);
       const currentRevision = history[history.length - 1];
