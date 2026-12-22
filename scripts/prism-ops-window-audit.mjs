@@ -1,0 +1,715 @@
+#!/usr/bin/env node
+// PRISM1222-G05 · 六实体十路 × 连续三个北京时间 10 分钟窗独立只读验收。
+// 读取脱敏的五店机原件索引与原任务回执，输出 30 格及开播/投放/评价子项。
+// 不改 F02/F03/F07，不启生产调度，不连设备，不写业务文件。
+// 离线夹具即使 30 格全齐也只能输出模拟，不得宣布业务验收。
+// 缺有效现场来源时明确无法验证。错误返回非零。
+
+import {createHash} from "node:crypto";
+import {readFileSync} from "node:fs";
+import {pathToFileURL} from "node:url";
+
+export const TOOL = "prism-ops-window-audit";
+export const SCHEMA = "prism-ops-window-audit-v1";
+export const INPUT_FORMAT = "prism-ops-window-audit-input/v1";
+export const INDEX_FORMAT = "prism-five-store-original-index/v1";
+export const TEN_MINUTES_MS = 600_000;
+export const BEIJING_OFFSET_MS = 8 * 3_600_000;
+export const DAY_MS = 86_400_000;
+export const EXPECTED_CELLS = 30;
+export const EXPECTED_ROUTES = 10;
+export const EXPECTED_WINDOWS = 3;
+export const DEVICE_ALIAS = "五店机";
+export const REVIEWER_SEAT = "03";
+
+export const TEN_ROUTES = Object.freeze([
+  {storeId: "S1", brand: "苏杭汇", entity: "昆山首创奥特莱斯店", platform: "抖音来客", member: "02", sharedLogin: null},
+  {storeId: "S1", brand: "苏杭汇", entity: "昆山首创奥特莱斯店", platform: "美团经营宝", member: "02", sharedLogin: null},
+  {storeId: "S2", brand: "江南公社", entity: "奥特莱斯店", platform: "抖音来客", member: "07", sharedLogin: null},
+  {storeId: "S2", brand: "江南公社", entity: "奥特莱斯店", platform: "美团经营宝", member: "07", sharedLogin: null},
+  {storeId: "S3", brand: "海屿季", entity: "昆山奥莱店", platform: "抖音来客", member: "08", sharedLogin: null},
+  {storeId: "S3", brand: "海屿季", entity: "昆山奥莱店", platform: "美团经营宝", member: "08", sharedLogin: null},
+  {storeId: "S4", brand: "芝小官", entity: "太仓华发广场店", platform: "抖音来客", member: "09", sharedLogin: null},
+  {storeId: "S4", brand: "芝小官", entity: "太仓华发广场店", platform: "美团经营宝", member: "09", sharedLogin: null},
+  {storeId: "S5", brand: "PARTYKING", entity: "工业园区星悦里", platform: "抖音来客", member: "02", sharedLogin: "partyking"},
+  {storeId: "S6", brand: "PARTYKING", entity: "昆山钜潮荟", platform: "抖音来客", member: "02", sharedLogin: "partyking"},
+]);
+
+export const LIVE_STATES = Object.freeze(["未开播", "待开播", "直播中", "中断", "已结束", "无法确认", "不适用"]);
+export const ADS_STATES = Object.freeze(["无异常", "需优化", "异常", "无投放", "无法确认", "不适用"]);
+export const REVIEW_STATES = Object.freeze(["无新增", "新增差评", "好评含负面", "无法确认"]);
+export const FIELD_SOURCE_KINDS = new Set(["five-store-field-original", "member-direct"]);
+export const FIXTURE_SOURCE_KINDS = new Set(["offline-fixture", "simulated", "simulation"]);
+export const FORWARD_SOURCE_KINDS = new Set(["forwarded", "forward", "relay", "转发"]);
+export const LEGACY_SOURCE_KINDS = new Set(["legacy-job", "legacy-nine", "old-job", "旧作业"]);
+
+const STORE_ALIASES = Object.freeze({
+  S1: "S1", 苏杭汇: "S1", 昆山首创奥特莱斯店: "S1",
+  S2: "S2", 江南公社: "S2", 奥特莱斯店: "S2",
+  S3: "S3", 海屿季: "S3", 昆山奥莱店: "S3",
+  S4: "S4", 芝小官: "S4", 太仓华发广场店: "S4",
+  S5: "S5", PARTYKING星悦里: "S5", 工业园区星悦里: "S5",
+  S6: "S6", PARTYKING钜潮荟: "S6", 昆山钜潮荟: "S6",
+});
+
+const BJ_MINUTE_RE = /^(20\d\d)-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):([0-5]\d)\+08:00$/;
+const SHA256_RE = /^[a-f0-9]{64}$/;
+const SENSITIVE_RE = /https?:\/\/\S+|cookie|token|secret|password|bearer|api[-_ ]?key|sk-[a-z0-9_-]{8,}|密钥|密码|验证码|[\w.+-]+@[\w.-]+\.[a-z]+/i;
+
+const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+const clean = (v) => (typeof v === "string" ? v.trim() : "");
+const routeKey = (storeId, platform) => `${storeId}|${platform}`;
+const cellKey = (windowStart, storeId, platform) => `${windowStart}|${storeId}|${platform}`;
+
+export function sha256Hex(text) {
+  return createHash("sha256").update(String(text), "utf8").digest("hex");
+}
+
+export function parseBeijingMinute(stamp) {
+  const text = clean(stamp);
+  const m = BJ_MINUTE_RE.exec(text);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const utcGuess = Date.UTC(year, month - 1, day, hour, minute) - BEIJING_OFFSET_MS;
+  if (!Number.isFinite(utcGuess)) return null;
+  const back = new Date(utcGuess + BEIJING_OFFSET_MS);
+  if (
+    back.getUTCFullYear() !== year
+    || back.getUTCMonth() + 1 !== month
+    || back.getUTCDate() !== day
+    || back.getUTCHours() !== hour
+    || back.getUTCMinutes() !== minute
+  ) return null;
+  return utcGuess;
+}
+
+export function formatBeijingMinute(ms) {
+  const d = new Date(ms + BEIJING_OFFSET_MS);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}+08:00`;
+}
+
+export function slotLabel(ms) {
+  const d = new Date(ms + BEIJING_OFFSET_MS);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}`;
+}
+
+export function canonicalStoreId(store) {
+  const text = clean(store);
+  if (!text) return null;
+  if (text === "PARTYKING") return "PARTYKING";
+  return STORE_ALIASES[text] ?? null;
+}
+
+export function expectedTaskIds(windowStart, storeId, platform) {
+  const ms = parseBeijingMinute(windowStart);
+  if (ms == null) return [];
+  const slot = slotLabel(ms);
+  return [`OPS-${slot}-${storeId}`, `OPS-${slot}-${storeId}-${platform}`];
+}
+
+export function routeByKey(storeId, platform) {
+  return TEN_ROUTES.find((row) => row.storeId === storeId && row.platform === platform) ?? null;
+}
+
+function hasSensitive(value, key = "") {
+  if (value == null) return false;
+  if (typeof value === "string") {
+    if (SENSITIVE_RE.test(value)) return true;
+    if (SHA256_RE.test(value.toLowerCase()) || /sha256|hash/i.test(key)) return false;
+    let digits = 0;
+    for (const ch of value) {
+      if (ch >= "0" && ch <= "9") {
+        digits += 1;
+        if (digits >= 11) return true;
+      } else digits = 0;
+    }
+    return false;
+  }
+  if (Array.isArray(value)) return value.some((item) => hasSensitive(item, key));
+  if (isObj(value)) return Object.entries(value).some(([childKey, child]) => hasSensitive(child, childKey));
+  return false;
+}
+
+function normalizeSourceKind(value) {
+  const text = clean(value).toLowerCase();
+  if (!text) return "";
+  if (FIELD_SOURCE_KINDS.has(text) || FIELD_SOURCE_KINDS.has(clean(value))) return clean(value) === "member-direct" || text === "member-direct" ? "member-direct" : "five-store-field-original";
+  if (FIXTURE_SOURCE_KINDS.has(text) || text.includes("fixture") || text.includes("模拟") || text.includes("夹具")) return "offline-fixture";
+  if (FORWARD_SOURCE_KINDS.has(text) || text.includes("forward") || text.includes("转发")) return "forwarded";
+  if (LEGACY_SOURCE_KINDS.has(text) || text.includes("legacy") || text.includes("旧作业") || text.includes("旧调度")) return "legacy-job";
+  return text;
+}
+
+function inWindow(stampMs, windowStartMs) {
+  return stampMs >= windowStartMs && stampMs < windowStartMs + TEN_MINUTES_MS;
+}
+
+function parseReceiptText(text) {
+  const raw = clean(text);
+  if (!raw) return {ok: false, reason: "回执正文缺失"};
+  const lines = raw.split(/\r?\n/);
+  if (lines[0] !== "02门店回执 V1") return {ok: false, reason: "回执首行不是 02门店回执 V1"};
+  const taskLine = lines[1] ?? "";
+  const timeLine = lines[2] ?? "";
+  if (!taskLine.startsWith("任务号：")) return {ok: false, reason: "回执第二行缺少任务号"};
+  if (!timeLine.startsWith("检查时间：")) return {ok: false, reason: "回执第三行缺少检查时间"};
+  const channels = [];
+  for (const line of lines.slice(3)) {
+    if (!line.startsWith("渠道：")) continue;
+    const fields = {};
+    for (const part of line.split("｜").slice(1)) {
+      const idx = part.indexOf("=");
+      if (idx < 0) continue;
+      fields[part.slice(0, idx).trim()] = part.slice(idx + 1).trim();
+    }
+    const platform = line.slice("渠道：".length).split("｜")[0].trim();
+    channels.push({platform, live: fields["直播"] ?? "", ads: fields["投放"] ?? "", review: fields["负面"] ?? ""});
+  }
+  return {
+    ok: true,
+    taskId: taskLine.slice("任务号：".length).trim(),
+    checkedAt: timeLine.slice("检查时间：".length).trim(),
+    channels,
+  };
+}
+
+function usageError(reason) {
+  return {
+    ok: false,
+    exitCode: 2,
+    schema: SCHEMA,
+    tool: TOOL,
+    verdict: "input-error",
+    businessAccepted: false,
+    fieldVerified: false,
+    simulationOnly: true,
+    cannotVerify: true,
+    reason,
+    cells: [],
+    reports: [],
+    accountTotals: [],
+    findings: [{code: "input-error", message: reason}],
+  };
+}
+
+function finding(code, message, extra = {}) {
+  return {code, message, ...extra};
+}
+
+export function auditWindowBundle(input) {
+  if (!isObj(input)) return usageError("输入必须是 JSON 对象");
+  if (hasSensitive(input)) return usageError("输入含链接、凭据、邮箱或长数字标识，已拒绝");
+  if (clean(input.format) !== INPUT_FORMAT) return usageError(`输入 format 必须是 ${INPUT_FORMAT}`);
+
+  const inputKind = clean(input.inputKind) || "offline-fixture";
+  const windows = Array.isArray(input.windows) ? input.windows.map(clean) : [];
+  if (windows.length !== EXPECTED_WINDOWS) {
+    return usageError("必须给出连续三个北京时间 10 分钟窗");
+  }
+  const windowMs = windows.map(parseBeijingMinute);
+  if (windowMs.some((ms) => ms == null)) return usageError("时间窗必须是 YYYY-MM-DDTHH:mm+08:00");
+  for (let i = 0; i < windowMs.length; i += 1) {
+    if (windowMs[i] % TEN_MINUTES_MS !== 0) return usageError(`时间窗 ${windows[i]} 未对齐北京时间 10 分钟边界`);
+    if (i > 0 && windowMs[i] !== windowMs[i - 1] + TEN_MINUTES_MS) {
+      return usageError("三个时间窗必须连续，间隔恰好 10 分钟");
+    }
+  }
+
+  const index = input.originalIndex;
+  if (!isObj(index)) return usageError("缺少 originalIndex 五店机原件索引");
+  if (clean(index.format) !== INDEX_FORMAT) return usageError(`originalIndex.format 必须是 ${INDEX_FORMAT}`);
+  const indexItems = Array.isArray(index.items) ? index.items : [];
+  const receipts = Array.isArray(input.receipts) ? input.receipts : [];
+  const reports = Array.isArray(input.reports) ? input.reports : [];
+  const accountTotals = Array.isArray(input.accountTotals) ? input.accountTotals : [];
+
+  const findings = [];
+  const indexByHash = new Map();
+  const indexByCell = new Map();
+  for (const [i, item] of indexItems.entries()) {
+    if (!isObj(item)) {
+      findings.push(finding("index-invalid", `原件索引第 ${i + 1} 条不是对象`));
+      continue;
+    }
+    const hash = clean(item.sha256).toLowerCase();
+    const storeId = canonicalStoreId(item.storeId);
+    const platform = clean(item.platform);
+    const windowStart = clean(item.windowStart);
+    if (!SHA256_RE.test(hash)) findings.push(finding("index-hash", `原件索引第 ${i + 1} 条哈希无效`));
+    if (!storeId || storeId === "PARTYKING") findings.push(finding("index-store", `原件索引第 ${i + 1} 条店号无法落到六实体`));
+    if (!routeByKey(storeId, platform)) findings.push(finding("index-route", `原件索引第 ${i + 1} 条不是现行十路`));
+    if (clean(item.deviceAlias) && clean(item.deviceAlias) !== DEVICE_ALIAS) {
+      findings.push(finding("index-device", `原件索引第 ${i + 1} 条设备别名不是五店机`));
+    }
+    if (hash) {
+      if (indexByHash.has(hash) && indexByHash.get(hash) !== item) {
+        findings.push(finding("index-duplicate-hash", `原件哈希重复 ${hash}`));
+      }
+      indexByHash.set(hash, item);
+    }
+    if (storeId && platform && windowStart) {
+      const key = cellKey(windowStart, storeId, platform);
+      const list = indexByCell.get(key) ?? [];
+      list.push(item);
+      indexByCell.set(key, list);
+    }
+  }
+
+  const receiptsByCell = new Map();
+  const seenReceiptIds = new Map();
+  for (const [i, receipt] of receipts.entries()) {
+    if (!isObj(receipt)) {
+      findings.push(finding("receipt-invalid", `回执第 ${i + 1} 条不是对象`));
+      continue;
+    }
+    const storeRaw = clean(receipt.storeId);
+    const storeId = canonicalStoreId(storeRaw);
+    const platform = clean(receipt.platform);
+    const windowStart = clean(receipt.windowStart);
+    const id = clean(receipt.receiptId) || `${clean(receipt.taskId)}|${storeRaw}|${platform}|${windowStart}|${i}`;
+    if (seenReceiptIds.has(id)) findings.push(finding("receipt-duplicate-id", `回执编号重复 ${id}`));
+    seenReceiptIds.set(id, true);
+    const key = cellKey(windowStart, storeId || storeRaw, platform);
+    const list = receiptsByCell.get(key) ?? [];
+    list.push({receipt, index: i, storeId, storeRaw});
+    receiptsByCell.set(key, list);
+  }
+
+  const cells = [];
+  const presentRoutes = new Set();
+  for (const windowStart of windows) {
+    const windowStartMs = parseBeijingMinute(windowStart);
+    for (const route of TEN_ROUTES) {
+      const key = cellKey(windowStart, route.storeId, route.platform);
+      const matched = receiptsByCell.get(key) ?? [];
+      const originals = indexByCell.get(key) ?? [];
+      const cell = auditCell({
+        windowStart,
+        windowStartMs,
+        route,
+        matched,
+        originals,
+        indexByHash,
+        inputKind,
+        indexSourceKind: normalizeSourceKind(index.sourceKind),
+      });
+      cells.push(cell);
+      if (cell.receiptCount > 0) presentRoutes.add(routeKey(route.storeId, route.platform));
+      for (const item of cell.findings) findings.push(item);
+    }
+  }
+
+  const unmatchedReceipts = [];
+  for (const [key, list] of receiptsByCell.entries()) {
+    const [windowStart, storeId, platform] = key.split("|");
+    const knownWindow = windows.includes(windowStart);
+    const knownRoute = !!routeByKey(storeId, platform);
+    if (!knownWindow || !knownRoute) {
+      for (const row of list) {
+        unmatchedReceipts.push({
+          receiptIndex: row.index,
+          storeId: row.storeRaw,
+          platform,
+          windowStart,
+          reason: !knownWindow ? "错时：回执时间窗不在本轮三窗" : "错店或非现行十路",
+        });
+        findings.push(finding(
+          !knownWindow ? "wrong-time" : "wrong-store",
+          `回执第 ${row.index + 1} 条${ !knownWindow ? "时间窗不在本轮三窗" : "店号/渠道无法归入现行十路"}`,
+          {storeId: row.storeRaw, platform, windowStart},
+        ));
+      }
+    }
+  }
+
+  const routeCount = presentRoutes.size;
+  if (routeCount === 9) {
+    const missing = TEN_ROUTES.filter((route) => !presentRoutes.has(routeKey(route.storeId, route.platform)))
+      .map((route) => routeKey(route.storeId, route.platform));
+    findings.push(finding("nine-routes", `十路漏一：仅见 9 路，缺 ${missing.join("、")}`));
+  } else if (routeCount < 10) {
+    findings.push(finding("missing-routes", `现行十路仅覆盖 ${routeCount} 路`));
+  }
+
+  const reportRows = reports.map((row, i) => ({
+    index: i,
+    kind: clean(row?.kind) || "report",
+    storeId: clean(row?.storeId),
+    businessDay: clean(row?.businessDay),
+    collectedAt: clean(row?.collectedAt),
+    tradeDay: clean(row?.tradeDay),
+    sourceVersion: clean(row?.sourceVersion),
+    listedSeparately: true,
+    fillsWindowCell: false,
+    note: "报表与十路三窗分列，不填补 30 格",
+  }));
+  const accountRows = accountTotals.map((row, i) => ({
+    index: i,
+    accountAlias: clean(row?.accountAlias),
+    brand: clean(row?.brand),
+    scope: clean(row?.scope) || "account-total",
+    listedSeparately: true,
+    attributedToStore: false,
+    note: "账号合计不分摊到 S5/S6 或其他分店",
+  }));
+
+  for (const row of accountTotals) {
+    if (!isObj(row)) continue;
+    if (row.attributedStoreId || row.storeId) {
+      findings.push(finding("account-total-split", "PARTYKING 或共用账号合计不得分摊到分店"));
+    }
+  }
+
+  const completeCells = cells.filter((cell) => cell.complete).length;
+  const failedCells = cells.filter((cell) => !cell.complete).length;
+  const fieldOriginals = indexItems.filter((item) => normalizeSourceKind(item.sourceKind) === "five-store-field-original");
+  const claimedField = inputKind === "field-index" || inputKind === "field";
+  const hasValidFieldSource = claimedField
+    && normalizeSourceKind(index.sourceKind) === "five-store-field-original"
+    && fieldOriginals.length > 0
+    && clean(index.deviceAlias) === DEVICE_ALIAS;
+
+  let verdict = "failed";
+  let cannotVerify = false;
+  let simulationOnly = true;
+  let reason = "";
+  if (!claimedField) {
+    verdict = failedCells === 0 && findings.filter((f) => f.code !== "simulation-only").length === 0
+      ? "simulation"
+      : "simulation-failed";
+    simulationOnly = true;
+    cannotVerify = true;
+    reason = "离线夹具即使全齐也只能输出模拟，不得宣布业务验收";
+    findings.push(finding("simulation-only", reason));
+  } else if (!hasValidFieldSource) {
+    verdict = "cannot-verify";
+    cannotVerify = true;
+    simulationOnly = false;
+    reason = "缺有效现场来源，无法验证";
+    findings.push(finding("cannot-verify", reason));
+  } else if (failedCells === 0 && unmatchedReceipts.length === 0 && routeCount === 10 && completeCells === EXPECTED_CELLS) {
+    verdict = "index-consistent";
+    cannotVerify = false;
+    simulationOnly = false;
+    reason = "现场原件索引与 30 格回执一致；本工具未连五店机，仍不得宣布业务验收";
+  } else {
+    verdict = "failed";
+    cannotVerify = false;
+    simulationOnly = false;
+    reason = "现场索引核验未通过";
+  }
+
+  const blocking = findings.filter((item) => item.code !== "simulation-only");
+  const auditPassed = verdict === "simulation" || verdict === "index-consistent";
+  const exitCode = auditPassed ? 0 : 1;
+
+  return {
+    ok: auditPassed,
+    exitCode,
+    schema: SCHEMA,
+    tool: TOOL,
+    inputKind,
+    verdict,
+    businessAccepted: false,
+    fieldVerified: verdict === "index-consistent",
+    simulationOnly,
+    cannotVerify,
+    reason,
+    expected: {entities: 6, routes: 10, windows: 3, cells: 30},
+    windows,
+    coverage: {
+      routesPresent: routeCount,
+      cellsComplete: completeCells,
+      cellsFailed: failedCells,
+      receipts: receipts.length,
+      originals: indexItems.length,
+    },
+    cells,
+    unmatchedReceipts,
+    reports: reportRows,
+    accountTotals: accountRows,
+    findings,
+    blockingCount: blocking.length,
+  };
+}
+
+function auditCell({windowStart, windowStartMs, route, matched, originals, indexByHash, inputKind, indexSourceKind}) {
+  const findings = [];
+  const key = cellKey(windowStart, route.storeId, route.platform);
+  const cell = {
+    key,
+    windowStart,
+    storeId: route.storeId,
+    brand: route.brand,
+    entity: route.entity,
+    platform: route.platform,
+    expectedMember: route.member,
+    sharedLogin: route.sharedLogin,
+    receiptCount: matched.length,
+    originalCount: originals.length,
+    member: null,
+    sourceKind: null,
+    taskId: null,
+    deviceAlias: null,
+    checkedAt: null,
+    originalSha256: null,
+    review: {reviewer: null, independent: false, status: null},
+    live: null,
+    ads: null,
+    reviewStatus: null,
+    complete: false,
+    findings,
+  };
+
+  if (matched.length === 0) {
+    findings.push(finding("missing-cell", `缺格 ${key}`, {cell: key}));
+    return cell;
+  }
+  if (matched.length > 1) {
+    findings.push(finding("duplicate-cell", `30 格重复：${key} 出现 ${matched.length} 条`, {cell: key, count: matched.length}));
+  }
+  if (originals.length === 0) {
+    findings.push(finding("missing-original", `缺原件 ${key}`, {cell: key}));
+  }
+  if (originals.length > 1) {
+    findings.push(finding("duplicate-original", `原件索引重复 ${key}`, {cell: key}));
+  }
+
+  const row = matched[0];
+  const receipt = row.receipt;
+  const member = clean(receipt.member);
+  const sourceKind = normalizeSourceKind(receipt.sourceKind);
+  const taskId = clean(receipt.taskId);
+  const deviceAlias = clean(receipt.deviceAlias);
+  const checkedAt = clean(receipt.checkedAt);
+  const hash = clean(receipt.originalSha256).toLowerCase();
+  const live = clean(receipt.live);
+  const ads = clean(receipt.ads);
+  const reviewStatus = clean(receipt.reviewStatus ?? receipt.review);
+  const reviewer = clean(receipt.reviewer);
+  const reviewIndependent = receipt.reviewIndependent === true;
+  const reviewStatusFlag = clean(receipt.reviewStatusFlag ?? receipt.independentReview);
+  cell.member = member;
+  cell.sourceKind = sourceKind;
+  cell.taskId = taskId;
+  cell.deviceAlias = deviceAlias;
+  cell.checkedAt = checkedAt;
+  cell.originalSha256 = hash || null;
+  cell.review = {reviewer, independent: reviewIndependent, status: reviewStatusFlag || (reviewIndependent ? "passed" : "")};
+  cell.live = live;
+  cell.ads = ads;
+  cell.reviewStatus = reviewStatus;
+
+  if (row.storeId !== route.storeId || row.storeRaw === "PARTYKING") {
+    findings.push(finding("wrong-store", `错店：${key} 收到 ${row.storeRaw}`, {cell: key}));
+  }
+  if (clean(receipt.entity) && clean(receipt.entity) !== route.entity) {
+    findings.push(finding("wrong-store", `错店：实体 ${receipt.entity} 不是 ${route.entity}`, {cell: key}));
+  }
+  if (member !== route.member) {
+    findings.push(finding("wrong-member", `成员不符：${key} 期望 ${route.member} 实为 ${member || "空"}`, {cell: key}));
+  }
+  if (deviceAlias !== DEVICE_ALIAS) {
+    findings.push(finding("wrong-device", `设备别名不符：${key} 期望 五店机 实为 ${deviceAlias || "空"}`, {cell: key}));
+  }
+  const allowedTasks = expectedTaskIds(windowStart, route.storeId, route.platform);
+  if (!allowedTasks.includes(taskId)) {
+    findings.push(finding("wrong-task", `任务号不符：${key} 收到 ${taskId || "空"}`, {cell: key}));
+  }
+  const checkedMs = parseBeijingMinute(checkedAt);
+  if (checkedMs == null) {
+    findings.push(finding("bad-time", `检查时间格式不符：${key}`, {cell: key}));
+  } else if (!inWindow(checkedMs, windowStartMs)) {
+    findings.push(finding("late-or-wrong-time", `错时或迟到：${key} 检查时间 ${checkedAt} 不在本窗`, {cell: key}));
+  }
+  if (clean(receipt.windowStart) !== windowStart) {
+    findings.push(finding("wrong-time", `回执时间窗 ${receipt.windowStart} 与格 ${windowStart} 不一致`, {cell: key}));
+  }
+
+  if (receipt.forwarded === true || sourceKind === "forwarded") {
+    findings.push(finding("forwarded", `转发件不得计入本人实操：${key}`, {cell: key}));
+  }
+  if (receipt.legacyJob === true || sourceKind === "legacy-job") {
+    findings.push(finding("legacy-job", `旧作业伪归属：${key}`, {cell: key}));
+  }
+  if (clean(receipt.attributedFromTaskId) && clean(receipt.attributedFromTaskId) !== taskId) {
+    findings.push(finding("legacy-job", `旧作业任务号 ${receipt.attributedFromTaskId} 被归到 ${taskId}`, {cell: key}));
+  }
+  if (sourceKind === "offline-fixture" && inputKind !== "offline-fixture" && indexSourceKind !== "offline-fixture") {
+    findings.push(finding("fixture-source", `现场核验不接受模拟来源：${key}`, {cell: key}));
+  }
+  if (!sourceKind) findings.push(finding("missing-source", `来源缺失：${key}`, {cell: key}));
+
+  if (!SHA256_RE.test(hash)) {
+    findings.push(finding("bad-hash", `原件哈希无效：${key}`, {cell: key}));
+  } else {
+    const original = indexByHash.get(hash);
+    if (!original) {
+      findings.push(finding("hash-mismatch", `原件哈希未出现在五店机索引：${key}`, {cell: key}));
+    } else {
+      const originalStore = canonicalStoreId(original.storeId);
+      if (originalStore !== route.storeId || clean(original.platform) !== route.platform || clean(original.windowStart) !== windowStart) {
+        findings.push(finding("hash-mismatch", `原件哈希对应店/渠/窗与本格不符：${key}`, {cell: key}));
+      }
+      const capturedMs = parseBeijingMinute(original.capturedAt);
+      if (capturedMs == null || !inWindow(capturedMs, windowStartMs)) {
+        findings.push(finding("late-or-wrong-time", `原件采集时间不在本窗：${key}`, {cell: key}));
+      }
+      if (clean(original.deviceAlias) && clean(original.deviceAlias) !== DEVICE_ALIAS) {
+        findings.push(finding("wrong-device", `原件设备别名不是五店机：${key}`, {cell: key}));
+      }
+    }
+  }
+
+  if (reviewer !== REVIEWER_SEAT || !reviewIndependent || reviewer === member) {
+    findings.push(finding("review-not-independent", `独审未成立：${key} 须由 03 独立复核`, {cell: key}));
+  }
+
+  if (!LIVE_STATES.includes(live)) findings.push(finding("bad-live", `开播状态无效：${key}`, {cell: key}));
+  if (!ADS_STATES.includes(ads)) findings.push(finding("bad-ads", `投放状态无效：${key}`, {cell: key}));
+  if (!REVIEW_STATES.includes(reviewStatus)) findings.push(finding("bad-review", `评价状态无效：${key}`, {cell: key}));
+  if (route.platform === "美团经营宝" && live && live !== "不适用" && live !== "无法确认") {
+    findings.push(finding("bad-live", `美团经营宝开播应为不适用或无法确认：${key}`, {cell: key}));
+  }
+
+  if (route.sharedLogin) {
+    if (receipt.storeVerified !== true) {
+      findings.push(finding("shared-login", `共享登录须重新验店：${key}`, {cell: key}));
+    }
+    if (receipt.usedAccountTotal === true || clean(receipt.storeId) === "PARTYKING") {
+      findings.push(finding("shared-login", `共享登录不得使用 PARTYKING 账号合计：${key}`, {cell: key}));
+    }
+  }
+
+  if (clean(receipt.receiptText)) {
+    const parsed = parseReceiptText(receipt.receiptText);
+    if (!parsed.ok) {
+      findings.push(finding("receipt-text", `${parsed.reason}：${key}`, {cell: key}));
+    } else {
+      if (parsed.taskId !== taskId) findings.push(finding("receipt-text", `回执正文任务号与字段不一致：${key}`, {cell: key}));
+      if (parsed.checkedAt !== checkedAt) findings.push(finding("receipt-text", `回执正文检查时间与字段不一致：${key}`, {cell: key}));
+      const channel = parsed.channels.find((item) => item.platform === route.platform);
+      if (!channel) findings.push(finding("receipt-text", `回执正文缺少渠道 ${route.platform}：${key}`, {cell: key}));
+      else {
+        if (channel.live !== live || channel.ads !== ads || channel.review !== reviewStatus) {
+          findings.push(finding("receipt-text", `回执正文三态与字段不一致：${key}`, {cell: key}));
+        }
+      }
+    }
+  }
+
+  cell.complete = findings.length === 0 && matched.length === 1 && originals.length >= 1;
+  return cell;
+}
+
+export function renderTable(report) {
+  const lines = [];
+  lines.push(`PRISM1222-G05 十路三窗独立验收`);
+  lines.push(`判定：${report.verdict}  业务验收：否  现场核验：${report.fieldVerified ? "索引一致" : "未通过/无法验证"}`);
+  lines.push(`原因：${report.reason || "无"}`);
+  lines.push(`覆盖：路 ${report.coverage?.routesPresent ?? 0}/10  格 ${report.coverage?.cellsComplete ?? 0}/30  回执 ${report.coverage?.receipts ?? 0}  原件 ${report.coverage?.originals ?? 0}`);
+  lines.push("");
+  lines.push("窗开始              店  渠道        成员 开播     投放     评价         独审 哈希  结论");
+  for (const cell of report.cells ?? []) {
+    const hash = cell.originalSha256 ? cell.originalSha256.slice(0, 8) : "--------";
+    const verdict = cell.complete ? "齐" : (cell.findings[0]?.code ?? "缺");
+    lines.push(
+      `${cell.windowStart}  ${cell.storeId}  ${pad(cell.platform, 10)}  ${pad(cell.member || "--", 2)}  ${pad(cell.live || "--", 6)}  ${pad(cell.ads || "--", 6)}  ${pad(cell.reviewStatus || "--", 10)}  ${cell.review?.independent ? "03" : "--"}  ${hash}  ${verdict}`,
+    );
+  }
+  lines.push("");
+  lines.push("报表（与十路分列，不填 30 格）");
+  if (!(report.reports ?? []).length) lines.push("  （无）");
+  for (const row of report.reports ?? []) {
+    lines.push(`  ${row.kind} ${row.storeId || "-"} 业务日=${row.businessDay || "-"} 采集=${row.collectedAt || "-"} 交易日=${row.tradeDay || "-"} 版本=${row.sourceVersion || "-"}`);
+  }
+  lines.push("账号合计（不分摊到分店）");
+  if (!(report.accountTotals ?? []).length) lines.push("  （无）");
+  for (const row of report.accountTotals ?? []) {
+    lines.push(`  ${row.accountAlias || "-"} ${row.brand || "-"} scope=${row.scope} 分摊=${row.attributedToStore ? "是" : "否"}`);
+  }
+  lines.push("");
+  lines.push("发现");
+  if (!(report.findings ?? []).length) lines.push("  （无）");
+  for (const item of report.findings ?? []) {
+    lines.push(`  [${item.code}] ${item.message}`);
+  }
+  return lines.join("\n");
+}
+
+function pad(text, width) {
+  const value = String(text);
+  return value.length >= width ? value : value + " ".repeat(width - value.length);
+}
+
+function readInput(path) {
+  if (!path || path === "-") return JSON.parse(readFileSync(0, "utf8"));
+  return JSON.parse(readFileSync(path, "utf8"));
+}
+
+function parseArgs(argv) {
+  const out = {input: null, json: false, help: false};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") out.help = true;
+    else if (arg === "--json") out.json = true;
+    else if (arg === "--input" || arg === "-i") out.input = argv[++i];
+    else if (!arg.startsWith("-") && !out.input) out.input = arg;
+    else return {error: `未知参数 ${arg}`};
+  }
+  return out;
+}
+
+const HELP = `PRISM1222-G05 十路三窗独立只读验收
+
+用法：
+  node scripts/prism-ops-window-audit.mjs --input <bundle.json>
+  node scripts/prism-ops-window-audit.mjs --input <bundle.json> --json
+
+读取脱敏的五店机原件索引与原任务回执，核六实体十路连续三个北京时间 10 分钟窗共 30 格。
+输出可读表格和可审查 JSON。离线夹具只输出模拟。缺现场来源则无法验证。
+退出码：0=夹具模拟齐或现场索引一致（仍非业务验收）；1=缺格/错店/错时/重复/转发/旧作业/共享登录/无法验证；2=用法或输入错误。
+本工具只读，不写文件，不连设备，不改 F02/F03/F07 或生产。
+`;
+
+export function runCli(argv = process.argv.slice(2), io = process) {
+  const args = parseArgs(argv);
+  if (args.help) {
+    io.stdout.write(HELP);
+    return 0;
+  }
+  if (args.error) {
+    const report = usageError(args.error);
+    io.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return 2;
+  }
+  if (!args.input) {
+    const report = usageError("缺少 --input");
+    io.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return 2;
+  }
+  let input;
+  try {
+    input = readInput(args.input);
+  } catch (error) {
+    const report = usageError(`无法读取输入：${error.message}`);
+    io.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return 2;
+  }
+  const report = auditWindowBundle(input);
+  report.table = renderTable(report);
+  if (args.json) io.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  else io.stdout.write(`${report.table}\n\n${JSON.stringify(report, null, 2)}\n`);
+  return report.exitCode;
+}
+
+const invokedDirectly = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
+if (invokedDirectly) {
+  process.exitCode = runCli();
+}
