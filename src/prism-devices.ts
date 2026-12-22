@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { prismEsc as esc, prismUi, teamGate } from "./prism-team";
 import type { ManagerSnapshot, McpServerConfig, ToolRegistryEntry } from "./types";
+import { currentG07Observation, planG07MirrorStart } from "./prism-g07-collect-session";
 
 type Phone = { id: string; model: string; state: "ready" | "authorize" | "offline" | "other" };
 interface Status {
@@ -262,6 +263,11 @@ export function renderDevices(root: HTMLElement, state?: ManagerSnapshot, openTo
       } else {
         if ((action === "scan" || action === "mirror") && id) {
           await inspect("claim", id, "local-operator");
+        }
+        if (action === "mirror" && id) {
+          const phone = scannedPhones.find(p => p.id === id);
+          const gate = planG07MirrorStart(phone?.model ?? "", currentG07Observation());
+          if (gate.gated && !gate.allow) throw gate.reason;
         }
         show(await inspect(action,id));
       }

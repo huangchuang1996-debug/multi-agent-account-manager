@@ -1,0 +1,26 @@
+{
+  "executorId": "084",
+  "tasks": [
+    {
+      "businessDay": "2026-12-22",
+      "storeId": "S1",
+      "platform": "大众点评",
+      "taskId": "task-g07",
+      "deviceId": "mate50-hash",
+      "timeZone": "Asia/Shanghai",
+      "dueAt": 0,
+      "status": "scheduled",
+      "retryCount": 0
+    }
+  ],
+  "observations": {
+    "2026-12-22|S1|大众点评|task-g07|mate50-hash|Asia/Shanghai": {
+      "now": 1000,
+      "connected": false,
+      "locked": false,
+      "authorized": true,
+      "taskValid": true,
+      "executorId": "084"
+    }
+  }
+}
