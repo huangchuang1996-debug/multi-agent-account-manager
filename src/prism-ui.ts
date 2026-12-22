@@ -90,6 +90,7 @@ import {
 export { showUndoToast as showPrismUndoToast };
 
 import { bindOffice, officePage, connectionsPage, acceptTopic } from "./prism-office";
+import { renderTeamV2Panel, buildMissingPersonaMembers, planTeamV2Migration, validateMemberRoundtrip } from "./prism-team-v2";
 
 export const PRISM_PAGE_TABS = [
   "prism-office", "prism-connect",
@@ -2035,6 +2036,7 @@ function renderNewChat(state: ManagerSnapshot): string {
       <span class="pr-spacer"></span>
       ${perms.canWrite ? `<button class="pr-btn ghost" data-pr-member-add="1" type="button">＋ 新增成员</button>` : ""}</div>
     ${perms.canWrite ? renderMemberEditForm(state) : ""}
+    ${renderTeamV2Panel(state, effectivePrismMembers(state), perms.canWrite)}
     ${query && !members.length && !templates.length && !groups.length ? emptyBox(`没有找到与「${prismPage.newChatQuery.trim()}」相关的成员、岗位或群聊。`) : ""}
     <div class="pr-member-grid">${members.map((m) => {
       const director = perms.canAdmin && m.id === leadMember(state).id;
@@ -3529,6 +3531,74 @@ fail("删除成员", err);
 }
 ctx.rerender();
 });
+});
+
+// ---- 团队 V2：补齐缺失人设成员 / 修复岗位与旧头衔（显式人工动作，逐个落库并回读验证） ----
+document.querySelector("[data-pr-teamv2-seed]")?.addEventListener("click", async () => {
+const state = ctx.getState();
+if (!state) return;
+const now = Date.now();
+const pending = buildMissingPersonaMembers(effectivePrismMembers(state), now);
+if (!pending.length) { ctx.notice("没有缺失的人设成员"); return;}
+// 与成员编辑器同一纪律：成员库仍在兜底态时先把现有兜底成员全部落库，
+// 否则只写新席会让十个默认角色从成员库消失。
+const seedIds = new Set(pending.map((m) => m.id));
+if (!state.prismMembers?.length) {
+for (const m of effectivePrismMembers(state)) {
+if (!seedIds.has(m.id)) {
+await snapshotInvoke(ctx, "save_prism_member", { member: {...m, createdAtMs: m.createdAtMs || now, updatedAtMs: now}});
+}
+}
+}
+let saved = 0, verified = 0;
+const problems: string[] = [];
+for (const m of pending) {
+const roundtrip = validateMemberRoundtrip(m);
+if (!roundtrip.ok) { problems.push(`${m.id} 字段不完整（${roundtrip.lost.join("/")}），未保存`); continue;}
+try {
+await snapshotInvoke(ctx, "save_prism_member", { member: m});
+saved += 1;
+const back = ctx.getState()?.prismMembers?.find((x) => x.id === m.id);
+if (back && back.positionId === m.positionId && back.title === m.title) verified += 1;
+} catch (err) {
+problems.push(`${m.id} 保存失败：${String(err)}`);
+}
+}
+ctx.notice(`人设成员补齐：保存 ${saved}/${pending.length}，回读一致 ${verified}${problems.length ? `；${problems.join("；")}` : ""}`);
+ctx.rerender();
+});
+document.querySelector("[data-pr-teamv2-repair]")?.addEventListener("click", async () => {
+const state = ctx.getState();
+if (!state) return;
+const now = Date.now();
+const plan = planTeamV2Migration(effectivePrismMembers(state), now);
+if (!plan.updates.length) { ctx.notice("没有可自动修复的岗位或旧头衔；待决项须人工确认"); return;}
+// 兜底态保护同上：先把未涉及的兜底成员落库，再写修复项。
+const updateIds = new Set(plan.updates.map((m) => m.id));
+if (!state.prismMembers?.length) {
+for (const m of effectivePrismMembers(state)) {
+if (!updateIds.has(m.id)) {
+await snapshotInvoke(ctx, "save_prism_member", { member: {...m, createdAtMs: m.createdAtMs || now, updatedAtMs: now}});
+}
+}
+}
+let saved = 0, verified = 0;
+const problems: string[] = [];
+for (const m of plan.updates) {
+const roundtrip = validateMemberRoundtrip(m);
+if (!roundtrip.ok) { problems.push(`${m.id} 字段不完整，未保存`); continue;}
+try {
+await snapshotInvoke(ctx, "save_prism_member", { member: m});
+saved += 1;
+const back = ctx.getState()?.prismMembers?.find((x) => x.id === m.id);
+if (back && back.positionId === m.positionId && back.title === m.title) verified += 1;
+} catch (err) {
+problems.push(`${m.id} 保存失败：${String(err)}`);
+}
+}
+const held = plan.actions.filter((a) => a.kind === "needs-decision").length;
+ctx.notice(`岗位修复：保存 ${saved}/${plan.updates.length}，回读一致 ${verified}；自定义名称未动${held ? `；${held} 项旧头衔待人工确认` : ""}${problems.length ? `；${problems.join("；")}` : ""}`);
+ctx.rerender();
 });
 
 // ---- 群编辑（改名/成员/删除） ----
