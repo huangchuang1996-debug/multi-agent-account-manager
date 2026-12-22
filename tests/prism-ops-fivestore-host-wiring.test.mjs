@@ -1,11 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {join} from "node:path";
 
 // 静态接线契约：宿主绑定不能是孤立 helper，必须由 manager 主线在快照到达时调用。
-const root=process.cwd();
-const main=readFileSync(join(root,"src/main.ts"),"utf8");
+const main=readFileSync(new URL("../src/main.ts",import.meta.url),"utf8");
 
 test("manager 主线接线五店机 H48 宿主：导入、排队消费、事件与首启两处调用",()=>{
   assert.match(main,/import\s*\{\s*createOpsFiveStoreH48Host,\s*OPS_H47_ENVELOPE_MARKER\s*\}\s*from\s*"\.\/prism-ops-fivestore-host"/);

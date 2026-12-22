@@ -196,6 +196,7 @@ test("read-only grants count distinct manual adoptions and keep receipt completi
   rows[1].sourceId="source-b";
   assert.match(view(),/data-cycle-action="grant"/);
   rows[0].cycle.grantMs=ms(17);
+  rows[0].cycle.decisionScope={target:"项目甲/只读分析",actions:["read"],createdAtMs:ms(17),expiresAtMs:Date.now()+3600000,revokedAtMs:0,revokeReason:""};
   assert.match(view(),/data-cycle-action="revoke"/);
   assert.doesNotMatch(view(),/免审规则暂停|原拍板人已核实|data-cycle-action="confirm"/);
   const auto=make("c",true);

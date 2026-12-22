@@ -85,7 +85,7 @@ test("需扫码只在已核验环境的官方页证实时显示；重复环境�
 });
 
 test("需扫码/权限平台仍按未登录判定冻结；渲染展示逐平台原因与下一步",()=>{
-  const envs=[env("芝小官",{verifiedAt:Date.now()-60000,platformStates:{"抖音来客":"scan_required","美团经营宝":"authenticated"}})];
+  const envs=[env("芝小官",{verifiedAt:NOW-60000,platformStates:{"抖音来客":"scan_required","美团经营宝":"authenticated"}})];
   const rows=p.advisorCloudRouteRows(envs,NOW);
   assert.equal(row(rows,"芝小官","抖音来客").decision.status,"platform_login_required","扫码平台仍不采");
   assert.equal(row(rows,"芝小官","抖音来客").decision.collectAllowed,false);
@@ -93,7 +93,7 @@ test("需扫码/权限平台仍按未登录判定冻结；渲染展示逐平台�
   memory.clear();
   const s={platform:"macos",localDeviceId:crypto.randomUUID(),settings:{teamModeEnabled:false},providers:[],accounts:[],accountErrors:[],notes:[],cueDirectChats:[],groupChats:[],workOrders:[]};
   const d=p.blankLedger();
-  d.cloudEnvironments=[env("芝小官",{verifiedAt:Date.now()-60000,platformStates:{"抖音来客":"scan_required","美团经营宝":"authenticated"}})];
+  d.cloudEnvironments=[env("芝小官",{verifiedAt:NOW-60000,platformStates:{"抖音来客":"scan_required","美团经营宝":"authenticated"}})];
   p.saveLedger(s,p.ledgerKey(s),d);
   const html=p.renderBusiness(s,"overview");
   assert.match(html,/芝小官 · 抖音来客 · 需扫码/);
