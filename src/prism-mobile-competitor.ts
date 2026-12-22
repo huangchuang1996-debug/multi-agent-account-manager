@@ -99,7 +99,10 @@ export type CompetitorDeviceProof = {
   accessPath: CompetitorAccessPath;
   claimedAt: number;
   userRevoked?: boolean;
+  /** H04: legacy field kept as an active stop-control request, never as a mere physical panel state. */
   screenOffRequested?: boolean;
+  stopControlRequested?: boolean;
+  physicalPanelOff?: boolean;
 };
 export type CompetitorImport = {
   schema: typeof COMPETITOR_BUNDLE_SCHEMA;
@@ -239,6 +242,8 @@ export type HuaweiCompetitorClaimRequest = {
   locked: boolean;
   userRevoked?: boolean;
   screenOffRequested?: boolean;
+  stopControlRequested?: boolean;
+  physicalPanelOff?: boolean;
 };
 
 export function claimHuaweiMate50RS(
@@ -251,7 +256,7 @@ export function claimHuaweiMate50RS(
   }
   if (!isHuaweiMate50RS(request.model || "")) return rejectedClaim("设备不是华为 Mate50 RS，05 不得领取");
   if (request.userRevoked) return rejectedClaim("用户收回后不得领取或继续控制");
-  if (request.screenOffRequested) return rejectedClaim("保持息屏诉求，停控停传，不绕过");
+  if (request.screenOffRequested || request.stopControlRequested) return rejectedClaim("主动停控已请求，停控停传，不绕过；物理面板灭本身不视为收回");
   return claimMobileDevice(current, {
     deviceId: request.deviceId,
     serial: request.serial,
@@ -272,10 +277,12 @@ export function reclaimHuaweiCompetitorDevice(
     locked: boolean;
     userRevoked?: boolean;
     screenOffRequested?: boolean;
+    stopControlRequested?: boolean;
+    physicalPanelOff?: boolean;
   },
 ): { status: "released" | "held" | "invalid"; reason: string; lease: DeviceLease | null } {
   if (observed.userRevoked) return { status: "invalid", reason: "用户收回后领取失效", lease: null };
-  if (observed.screenOffRequested) return { status: "invalid", reason: "保持息屏诉求，锁屏不绕过，停控停传", lease: null };
+  if (observed.screenOffRequested || observed.stopControlRequested) return { status: "invalid", reason: "主动停控已请求，锁屏不绕过，停控停传；物理面板灭不等于收回", lease: null };
   return reclaimMobileDevice(lease, now, observed);
 }
 
@@ -292,6 +299,8 @@ export function performCompetitorFrameAction(args: {
     locked: boolean;
     userRevoked?: boolean;
     screenOffRequested?: boolean;
+    stopControlRequested?: boolean;
+    physicalPanelOff?: boolean;
   };
   state: FrameState;
   action: FrameAction;
@@ -558,10 +567,11 @@ function validateSession(raw: unknown, device: CompetitorDeviceProof, now: numbe
   }
   const terminalAt = validMs(terminalRaw.at, now) ? Number(terminalRaw.at) : (() => { throw Error("终止时间无效"); })();
   if (events.some((event) => event.at > terminalAt)) throw Error("终止后仍有设备事件，断线不重放");
+  const activeStopControl = device.screenOffRequested === true || device.stopControlRequested === true;
   if (device.userRevoked && terminalReason !== "user_revoked") throw Error("用户收回须作为会话终止原因");
-  if (device.screenOffRequested && terminalReason !== "screen_off") throw Error("息屏诉求须作为会话终止原因");
+  if (activeStopControl && terminalReason !== "screen_off") throw Error("主动停控诉求须作为会话终止原因");
   if (terminalReason === "user_revoked" && !device.userRevoked) throw Error("会话称用户收回，但设备证明未记录收回");
-  if (terminalReason === "screen_off" && !device.screenOffRequested) throw Error("会话称息屏终止，但设备证明未记录息屏诉求");
+  if (terminalReason === "screen_off" && !activeStopControl) throw Error("会话称停控终止，但设备证明未记录主动停控诉求；物理面板灭本身不算停控");
   const warnings: string[] = [];
   if (terminalReason !== "released") warnings.push("会话因收回、锁屏、息屏或断线终止，仅采纳终止前证据");
   return { receiptRefs, terminalAt, sessionStartAt: attachInput.at, warnings, operator: attachPath };
@@ -600,6 +610,8 @@ function normalizeDevice(raw: unknown, now: number): CompetitorDeviceProof {
     claimedAt: validMs(raw.claimedAt, now) ? Number(raw.claimedAt) : (() => { throw Error("领取时间无效"); })(),
     userRevoked: raw.userRevoked === true,
     screenOffRequested: raw.screenOffRequested === true,
+    stopControlRequested: raw.stopControlRequested === true,
+    physicalPanelOff: raw.physicalPanelOff === true,
   };
   if (!isHuaweiMate50RS(device.model)) throw Error("设备不是华为 Mate50 RS");
   if (device.holder !== "05") throw Error("设备领取人必须是 05");

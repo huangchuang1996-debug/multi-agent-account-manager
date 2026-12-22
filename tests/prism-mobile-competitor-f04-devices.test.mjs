@@ -39,11 +39,21 @@ test("F04 设备台：扫描后仅 Mate50 RS 显示 05 入口，领取/收回走
   const other = { id: "b".repeat(64), model: "Pixel 8", state: "ready" };
   const calls = [];
   let holder = null;
+  const observation = {
+    deviceId: mate.id,
+    connected: true,
+    locked: false,
+    displayOn: false,
+    foregroundPackage: "com.dianping.v1",
+    foregroundKind: "public-business",
+    observedAtMs: Date.now(),
+  };
   globalThis.mockDevice = async (cmd, args) => {
     assert.equal(cmd, "prism_devices");
     calls.push([args.action, args.device, args.task]);
     if (args.action === "status") return status(null, "");
     if (args.action === "scan") return status([mate, other], "检测完成");
+    if (args.action === "g07-observe") return { ...status(null, "系统观测已读取"), phoneObservation: { ...observation, observedAtMs: Date.now() } };
     if (args.action === "claim") {
       if (holder && holder !== args.task) throw Error("双人争用仅一人得权");
       holder = args.task;
@@ -97,6 +107,13 @@ test("F04 设备台：扫描后仅 Mate50 RS 显示 05 入口，领取/收回走
   assert.notDeepEqual(calls.at(-1), ["claim", mate.id, "05"], "未确认 05 本人直连时不得走后端领取");
   assert.match(nodes.get("output").textContent, /USB relay|他人操作|自主/);
   nodes.get("[data-direct05]").checked = true;
+  observation.locked = true;
+  click(button([], { claim05: mate.id }));
+  await tick();
+  assert.deepEqual(calls.at(-1), ["g07-observe", mate.id, "05"]);
+  assert.equal(calls.some((row) => row[0] === "claim"), false, "锁屏或锁屏未知时不得进入后端领取");
+  assert.match(nodes.get("output").textContent, /锁屏/);
+  observation.locked = false;
   click(button([], { claim05: mate.id }));
   await tick();
   assert.deepEqual(calls.at(-1), ["claim", mate.id, "05"]);
