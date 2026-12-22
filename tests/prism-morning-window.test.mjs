@@ -1,8 +1,11 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {build} from "esbuild";
-const bundle=await build({stdin:{contents:'export * from "./src/prism-business-visual";export * from "./src/prism-business-data";export * from "./src/prism-business-records";export * from "./src/prism-business-panels";',resolveDir:process.cwd()},bundle:true,write:false,platform:"node",format:"esm"});
-const p=await import("data:text/javascript;base64,"+Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
+import {registerTsRuntime} from "./prism-f07-ts-runtime.mjs";
+registerTsRuntime();
+const visual=await import("../src/prism-business-visual.ts");
+const records=await import("../src/prism-business-records.ts");
+const panels=await import("../src/prism-business-panels.ts");
+const p={...visual,...records,...panels};
 const now=Date.parse("2025-01-08T10:00:00+08:00");
 const ledger=(extra={})=>({revision:0,metrics:[],assets:[],plans:[],...extra});
 const render=model=>p.renderOperationsVisual(model);
@@ -26,6 +29,12 @@ test("P0-3 未来日期（相对所选截止日）排除出时间带，且上下
   const rowF=htmlF.split("本地推未来")[1]?.slice(0,700)??"";
   assert.match(rowF,/超出截止日/);
   assert.doesNotMatch(rowF,/visual-ad-track"><i/);
+  // F07 反例：业务日在截止日后时，即使 lastActive 缺失，也不能降级成“窗口未定位”。
+  const futureNoActive=parseAds([base("2025-01-05","2025-01-05T12:00:00+08:00","planFN","本地推未来空","")]);
+  const htmlFN=render(p.operationsVisualModel(ledger({records:futureNoActive}),[],now,"",7,"2025-01-03"));
+  const rowFN=htmlFN.split("本地推未来空")[1]?.slice(0,700)??"";
+  assert.match(rowFN,/超出截止日/);
+  assert.doesNotMatch(rowFN,/窗口未定位/);
   // 下界端点：since=adWindow("2025-01-07")=2024-09-07，恰在端点计入
   const lower=parseAds([base("2025-01-06","2025-01-07T12:00:00+08:00","planL","本地推下界","2024-09-07")]);
   const htmlL=render(p.operationsVisualModel(ledger({records:lower}),[],now));
@@ -39,20 +48,20 @@ test("P0-3 未来日期（相对所选截止日）排除出时间带，且上下
   assert.match(rowU,/visual-ad-track"><i/);
   // 上界之外一天 2025-01-08 不可能（受 captured 约束），但相对短窗口即未来：上面已覆盖
 });
-test("P0-3 同一账号不同业务日的多条回执在时间带中只列最新一条，不混入历史值",()=>{
+test("P0-3/F07 同一账号仍只列一行，但不同业务日保留在日度网格，不被最新回执吞掉",()=>{
   const rows=parseAds([
     base("2025-01-02","2025-01-03T12:00:00+08:00","planA","本地推重","2024-12-20","暂停"),
     base("2025-01-06","2025-01-07T12:00:00+08:00","planA","本地推重","2025-01-05","在投"),
   ]);
   const html=render(p.operationsVisualModel(ledger({records:rows}),[],now));
-  const section=html.split("投放活跃")[1]?.split("</section>")[0]??"";
+  const section=html.split("投放日度")[1]?.split("</section>")[0]??"";
   const rowCount=(section.match(/visual-ad-row/g)??[]).length;
-  assert.equal(rowCount,1,"同账号只应有一行时间带，实际 "+rowCount);
-  // 最新回执的状态（在投）生效，旧的（暂停）不得混入
+  assert.equal(rowCount,1,"同账号只应有一行账号日度网格，实际 "+rowCount);
   assert.match(section,/在投/);
-  assert.doesNotMatch(section,/暂停/);
-  // 明示历史回执被折叠
-  assert.match(section,/回执|最新/);
+  assert.match(section,/暂停/,"历史日状态应保留在日度网格");
+  assert.match(section,/2025-01-02/);
+  assert.match(section,/2025-01-06/);
+  assert.match(section,/不填 0|缺失保持空值/);
 });
 test("P0-3 评价与商品按所选窗口过滤：窗口外历史不计入分布且明示条数",()=>{
   const reviewText="02 评价回执 V1\n"+[
