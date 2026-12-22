@@ -1,6 +1,7 @@
 // D03: 超时补采队列与十分钟增量队列隔离。
 // 仅排队与补采资源保护：磁盘/卷预留 40GiB，不启动真实采集。
 // availableGib 是 D03 兼容字段；F03 起调用方必须把它作为磁盘余量传入，浏览器内存门另由 1536/3072 双门控制。
+// H03: blocked 是持续阻断态——低余量/缺探针每一轮都如实报告并保持 fail-closed；只有真实读数恢复到 40GiB 后才回队。
 
 export const MEMORY_RESERVE_GIB = 40;
 export const TIMEOUT_SAMPLE_SECS = 6300;
@@ -59,10 +60,14 @@ export class IsolatedCollectQueues {
     const result: TickResult = { started: [], continued: [], blocked: [], isolatedTimeouts: [] };
     this.advanceQueue(this.tenMinuteIncremental, nowMs, result);
     if (!Number.isFinite(memory.availableGib) || memory.availableGib < MEMORY_RESERVE_GIB) {
-      const shown = Number.isFinite(memory.availableGib) ? `${memory.availableGib}GiB` : "未知";
-      const reason = `资源不足：补采磁盘可用 ${shown}，须预留 ${MEMORY_RESERVE_GIB}GiB，未启动采集`;
+      const known = Number.isFinite(memory.availableGib);
+      const shown = known ? `${memory.availableGib}GiB` : "未知";
+      const reason = known
+        ? `资源不足：补采磁盘可用 ${shown}，须预留 ${MEMORY_RESERVE_GIB}GiB，未启动采集`
+        : `资源不足：补采磁盘探针缺失或读数非有限（可用 ${shown}），须预留 ${MEMORY_RESERVE_GIB}GiB，未启动采集`;
       for (const job of this.timeoutRecapture) {
-        if (job.status === "queued" || job.status === "running") {
+        // blocked 也必须逐轮报告：调度器据此继续拦阻；只在首轮出现会让下一 tick 误放行。
+        if (job.status === "queued" || job.status === "running" || job.status === "blocked") {
           job.status = "blocked";
           job.reason = reason;
           result.blocked.push({ id: job.id, reason });
@@ -103,7 +108,9 @@ export class IsolatedCollectQueues {
 }
 
 export function classifyCollectQueue(lastStatus: string, notExecuted?: boolean): QueueKind {
-  if (lastStatus === "BROWSER_MEMORY_HELD" || lastStatus === "timeout" || lastStatus === "needs_recheck" || notExecuted === true) {
+  // NEEDS_RECHECK 是调度器归一化后的标准大写形态；漏判会把未知恢复件误入日常增量队列。
+  if (lastStatus === "BROWSER_MEMORY_HELD" || lastStatus === "timeout"
+    || lastStatus === "needs_recheck" || lastStatus === "NEEDS_RECHECK" || notExecuted === true) {
     return "timeout_recapture";
   }
   return "ten_minute_incremental";

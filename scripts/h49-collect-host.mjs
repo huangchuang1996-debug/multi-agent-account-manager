@@ -906,8 +906,8 @@ export async function createH49CollectHost(config, injections = {}) {
     done,
     frozenRoutes,
     asOf: () => beijingDate(now()),
-    // F03/D03：40GiB 是磁盘/卷余量隔离门，绝不把 8GB 五店机内存折算进去。
-    // 探针未报送磁盘字段时保持未接线不拦截；报送低余量则 fail-closed 留队。
+    // F03/D03/H03：40GiB 是磁盘/卷余量隔离门，绝不把 8GB 五店机内存折算进去。
+    // 探针未报送磁盘字段、读数非有限或抛错时对历史补采 fail-closed 留队；十分钟增量不受此门拖住。
     freeDiskGib: () => {
       let snap;
       try { snap = memoryProbe(); } catch { return undefined; }
