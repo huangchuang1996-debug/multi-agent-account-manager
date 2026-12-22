@@ -122,10 +122,56 @@ test("下榜仅在本日该榜已采样时成立，对标类型可分开看",()=
     row({nativeId:"NJ-JY-088",shop:"另一主卡",rank:"6",day:"2026-12-21",captured:"2026-12-21T10:00:00+08:00",proof:"proof-jy-88"}),
   );
   const changes=p.rankChanges(rows);
-  assert.equal(changes.some(c=>c.kind==="下榜"&&c.shop==="金鹰广场店"&&c.day==="2026-12-21"),true);
+  assert.equal(changes.some(c=>c.kind==="下榜"&&c.shop==="金鹰广场店"&&c.day==="2026-12-21"),false);
+  assert.equal(changes.some(c=>c.kind==="未知"&&c.shop==="金鹰广场店"&&c.day==="2026-12-21"),true);
   const scene=p.officialRankBoards(rows,"同场景");
   assert.equal(scene.every(b=>b.rows.every(r=>r.benchKind==="同场景")),true);
   assert.equal(p.officialRankBoards(rows,"内容标杆").length,0);
+});
+
+test("部分名单、缺日与未核记录不能判定下榜，完整可比榜才用当日原件",()=>{
+  const partial=parse(
+    row({nativeId:"NJ-JY-001",shop:"金鹰广场店",rank:"2",day:"2026-12-20",captured:"2026-12-20T10:00:00+08:00",proof:"proof-jy-20"}),
+    row({nativeId:"NJ-JY-088",shop:"另一主卡",rank:"1",day:"2026-12-20",captured:"2026-12-20T10:00:00+08:00",proof:"proof-88-20"}),
+    row({nativeId:"NJ-JY-088",shop:"另一主卡",rank:"1",day:"2026-12-21",captured:"2026-12-21T10:00:00+08:00",proof:"proof-88-21"}),
+  );
+  const partialChanges=p.rankChanges(partial);
+  const partialUnknown=partialChanges.find(c=>c.shop==="金鹰广场店"&&c.day==="2026-12-21");
+  assert.equal(partialChanges.some(c=>c.kind==="下榜"&&c.shop==="金鹰广场店"),false);
+  assert.equal(partialUnknown?.kind,"未知");
+  assert.equal(partialUnknown?.proof,"proof-88-21");
+  assert.notEqual(partialUnknown?.proof,"proof-jy-20");
+
+  const unreviewed=parse(
+    row({day:"2026-12-20",captured:"2026-12-20T10:00:00+08:00",proof:"proof-jy-20"}),
+    row({day:"2026-12-21",captured:"2026-12-21T10:00:00+08:00",reviewed:"待核",detail:"待核",proof:"proof-jy-21"}),
+  );
+  const unreviewedChanges=p.rankChanges(unreviewed);
+  assert.equal(unreviewedChanges.some(c=>c.kind==="下榜"&&c.shop==="金鹰广场店"),false);
+  assert.equal(unreviewedChanges.some(c=>c.kind==="未知"&&c.proof==="proof-jy-21"&&c.day==="2026-12-21"),true);
+
+  const gap=parse(
+    row({nativeId:"NJ-JY-001",shop:"金鹰广场店",rank:"2",day:"2026-12-20",captured:"2026-12-20T10:00:00+08:00",proof:"proof-jy-20"}),
+    row({nativeId:"NJ-JY-088",shop:"另一主卡",rank:"1",day:"2026-12-20",captured:"2026-12-20T10:00:00+08:00",proof:"proof-88-20"}),
+    row({nativeId:"NJ-JY-088",shop:"另一主卡",rank:"1",day:"2026-12-22",captured:"2026-12-22T10:00:00+08:00",proof:"proof-88-22"}),
+    row({nativeId:"NJ-NEW-077",shop:"新上榜店",rank:"2",day:"2026-12-22",captured:"2026-12-22T10:00:00+08:00",proof:"proof-77-22"}),
+  );
+  const gapChanges=p.rankChanges(gap);
+  assert.equal(gapChanges.some(c=>c.kind==="下榜"&&c.shop==="金鹰广场店"&&c.day==="2026-12-22"),false);
+  assert.equal(gapChanges.some(c=>c.kind==="未知"&&c.shop==="金鹰广场店"&&c.day==="2026-12-22"),true);
+
+  const complete=parse(
+    row({nativeId:"NJ-JY-001",shop:"金鹰广场店",rank:"2",day:"2026-12-20",captured:"2026-12-20T10:00:00+08:00",proof:"proof-jy-20"}),
+    row({nativeId:"NJ-JY-088",shop:"另一主卡",rank:"1",day:"2026-12-20",captured:"2026-12-20T10:00:00+08:00",proof:"proof-88-20"}),
+    row({nativeId:"NJ-JY-088",shop:"另一主卡",rank:"1",day:"2026-12-21",captured:"2026-12-21T10:00:00+08:00",proof:"proof-88-21"}),
+    row({nativeId:"NJ-NEW-077",shop:"新上榜店",rank:"2",day:"2026-12-21",captured:"2026-12-21T10:00:00+08:00",proof:"proof-77-21"}),
+  );
+  const completeChanges=p.rankChanges(complete);
+  const dropped=completeChanges.find(c=>c.kind==="下榜"&&c.shop==="金鹰广场店"&&c.day==="2026-12-21");
+  assert.ok(dropped);
+  assert.equal(dropped.proof,"proof-88-21");
+  assert.equal(dropped.prevProof,"proof-jy-20");
+  assert.notEqual(dropped.proof,dropped.prevProof);
 });
 
 test("旧账本无榜单字段仍可回读，写入后恢复校验通过且原门店记忆保留",()=>{

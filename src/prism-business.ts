@@ -2,7 +2,7 @@ import { advisorHistory } from "./prism-business-advisor-history";
 import { advisorCloudBrands, advisorCloudRouteRows, advisorCloudStateCounts, cloudDatetimeLocal, cloudEnvironmentsFromForm, compareCloudPolicyMirror } from "./prism-cloud-routes";
 import { describePeople } from "./prism-business-advisor";
 import { demandText, draftFromTopic, intentEvidence, intentInputs, topicForm } from "./prism-business-topic";
-import { historyPanel, parseRankSamples, rankDelta, type RankSample } from "./prism-business-history";
+import { historyPanel } from "./prism-business-history";
 import { coverageHistory, coverageText, merchantPlatforms } from "./prism-business-coverage";
 import { coveragePanel, recordsPanel, allowedKinds } from "./prism-business-panels";
 import { operationsVisualModel, renderOperationsVisual, visualCollectionNote } from "./prism-business-visual";
@@ -19,6 +19,7 @@ import { teamGate, prismEsc as esc } from "./prism-team";
 import { managedOrder, statusName } from "./prism-plan";
 import { shelf, workingView } from "./prism-portfolio";
 import { businessView, safeExcerpt } from "./prism-memory";
+import { parseRankSamples, rankDelta, type RankSample } from "./prism-business-history";
 import {
   businessDay, channelKey, header, isSensitive, label, latest, ledgerKey, metricKey, newMetrics, observation,
   parseMetrics, previousDay, rate, readLedger, registerReceipt, sameChannel, saveLedger, setFormalBatchListener,

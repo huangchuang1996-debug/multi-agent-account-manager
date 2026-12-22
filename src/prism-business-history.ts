@@ -194,6 +194,18 @@ export function officialRankBoards(rows:RankSample[],bench=""){
   }));
 }
 
+function boardCoverageComplete(todayRows:RankSample[],yesterdayOfficial:RankSample[]){
+  if(!todayRows.length||todayRows.some(r=>!r.reviewed||!r.detailChecked))return false;
+  const official=todayRows.filter(officialReady);
+  if(!official.length||official.some(r=>r.rank===null))return false;
+  const ranks=official.map(r=>r.rank as number).sort((a,b)=>a-b);
+  if(ranks[0]!==1||ranks.some((n,i)=>n!==i+1))return false;
+  const todayIds=new Set(official.map(r=>r.nativeId));
+  const yesterdayIds=yesterdayOfficial.map(r=>r.nativeId);
+  const partial=yesterdayIds.length>0&&[...todayIds].every(id=>yesterdayIds.includes(id))&&todayIds.size<yesterdayIds.length;
+  return !partial;
+}
+
 function metricDelta(label:string,prev:number|null,next:number|null,invert=false){
   if(prev===null||next===null)return label+" 缺数留空";
   if(prev===next)return label+" 持平 "+next;
@@ -212,7 +224,7 @@ export function rankChanges(rows:RankSample[],bench=""):RankChange[]{
     list.push(row);byShop.set(key,list);
   }
   const boardDays=new Map<string,Set<string>>();
-  for(const row of latestRows.filter(officialReady)){
+  for(const row of latestRows){
     const key=boardKey(row),set=boardDays.get(key)??new Set<string>();
     set.add(row.day);boardDays.set(key,set);
   }
@@ -238,7 +250,7 @@ export function rankChanges(rows:RankSample[],bench=""):RankChange[]{
         push(cur,"口径变更","口径 "+prev.definition+" → "+cur.definition+"，指标不做跨口径升降",prev.proof);
         continue;
       }
-      if(officialReady(prev)&&!officialReady(cur))push(cur,"下榜","当日未进入正式排行",prev.proof);
+      if(officialReady(prev)&&!officialReady(cur))push(cur,"未知","当日来源未复核或不可比，不能判定下榜",prev.proof);
       else if(!officialReady(prev)&&officialReady(cur))push(cur,"上榜","进入正式排行，排名 "+show(cur.rank),prev.proof);
       if(officialReady(prev)&&officialReady(cur)){
         const bits=[
@@ -260,14 +272,26 @@ export function rankChanges(rows:RankSample[],bench=""):RankChange[]{
     for(let i=1;i<ordered.length;i++){
       const prevDay=ordered[i-1],day=ordered[i];
       const prevShops=latestRows.filter(r=>officialReady(r)&&boardKey(r)===key&&r.day===prevDay);
-      const todayIds=new Set(latestRows.filter(r=>officialReady(r)&&boardKey(r)===key&&r.day===day).map(r=>r.nativeId));
-      const sampled=latestRows.some(r=>boardKey(r)===key&&r.day===day);
-      if(!sampled)continue;
+      const todayRows=latestRows.filter(r=>boardKey(r)===key&&r.day===day);
+      const todayOfficial=todayRows.filter(officialReady);
+      const todayIds=new Set(todayOfficial.map(r=>r.nativeId));
+      const currentProof=todayRows[0]?.proof||"";
+      const consecutive=previousDay(day)===prevDay;
+      const complete=boardCoverageComplete(todayRows,prevShops);
       for(const gone of prevShops){
-        if(!todayIds.has(gone.nativeId))
+        if(todayIds.has(gone.nativeId))continue;
+        const seenToday=todayRows.find(r=>r.nativeId===gone.nativeId);
+        if(seenToday)continue;
+        if(consecutive&&complete&&currentProof){
           changes.push({city:gone.city,district:gone.district,platform:gone.platform,category:gone.category,board:gone.board,
             cardKind:gone.cardKind,nativeId:gone.nativeId,shop:gone.shop,benchKind:gone.benchKind,kind:"下榜",
-            day,detail:"本日该榜已采样但未见此原生分店",proof:gone.proof,prevProof:gone.proof});
+            day,detail:"本日完整可比榜未见此原生分店",proof:currentProof,prevProof:gone.proof});
+        }else{
+          changes.push({city:gone.city,district:gone.district,platform:gone.platform,category:gone.category,board:gone.board,
+            cardKind:gone.cardKind,nativeId:gone.nativeId,shop:gone.shop,benchKind:gone.benchKind,kind:"未知",
+            day,detail:consecutive?"本日榜单覆盖不完整或来源未复核，不能判定下榜":"跨缺日且无连续完整覆盖，不能判定下榜",
+            proof:seenToday?.proof||currentProof,prevProof:gone.proof});
+        }
       }
     }
   }
