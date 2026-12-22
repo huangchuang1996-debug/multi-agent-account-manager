@@ -453,9 +453,12 @@ export function upsertG07RetryObservation(storage: StorageLike, key: string, tas
 export function tickPersistedG07Retries(storage: StorageLike, key: string, executorId: string) {
   const loaded = loadG07RetryStoreIntoSession(storage, key);
   if (loaded.status !== "accepted") {
+    const skipReceipts: { key: string; action: string; reason: string; nextDueAt?: number | null }[] = [
+      { key: "", action: "skip", reason: loaded.status === "empty" ? "尚无补采台账" : loaded.reason },
+    ];
     return {
       tasks: [],
-      receipts: [{ key: "", action: "skip", reason: loaded.status === "empty" ? "尚无补采台账" : loaded.reason }],
+      receipts: skipReceipts,
       busyWait: false,
       fullBatchRerun: false,
       skipped: true as const,
