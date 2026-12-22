@@ -196,6 +196,7 @@ const APP_COMMANDS: &[&str] = &[
   "save_project_card_prefs",
   "sync_prism_projects",
   "sync_prism_ops_status",
+  "sync_prism_real_link_probe",
   "prism_devices",
   "model_center_status",
   "model_center_ask",

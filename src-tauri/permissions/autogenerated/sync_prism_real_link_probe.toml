@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sync-prism-real-link-probe"
+description = "Enables the sync_prism_real_link_probe command without any pre-configured scope."
+commands.allow = ["sync_prism_real_link_probe"]
+
+[[permission]]
+identifier = "deny-sync-prism-real-link-probe"
+description = "Denies the sync_prism_real_link_probe command without any pre-configured scope."
+commands.deny = ["sync_prism_real_link_probe"]

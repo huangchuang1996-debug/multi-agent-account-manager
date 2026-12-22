@@ -671,6 +671,7 @@ impl SessionManager {
             locked.store.work_orders[index] = backup;
             return Err(error);
         }
+        self.mark_store_dirty();
         Ok(Self::snapshot_from_locked(&locked))
     }
 
@@ -779,6 +780,7 @@ impl SessionManager {
             audit_team_write_locked(locked, "approval_grant_create", "创建工单范围授权");
             Ok(())
         })?;
+        self.mark_store_dirty();
         Ok(Self::snapshot_from_locked(&locked))
     }
 
@@ -824,6 +826,7 @@ impl SessionManager {
             audit_team_write_locked(locked, "approval_grant_revoke", &id);
             Ok(())
         })?;
+        self.mark_store_dirty();
         Ok(Self::snapshot_from_locked(&locked))
     }
 
@@ -872,6 +875,7 @@ impl SessionManager {
             audit_team_write_locked(locked, "approval_grant_handoff", &id);
             Ok(())
         })?;
+        self.mark_store_dirty();
         Ok(Self::snapshot_from_locked(&locked))
     }
 
@@ -914,6 +918,7 @@ impl SessionManager {
             audit_team_write_locked(locked, "approval_grant_complete", &id);
             Ok(())
         })?;
+        self.mark_store_dirty();
         Ok(Self::snapshot_from_locked(&locked))
     }
 
@@ -936,6 +941,9 @@ impl SessionManager {
                 &device_id,
             ))
         });
+        if outcome.is_ok() {
+            self.mark_store_dirty();
+        }
         match outcome {
             Ok(ApprovalReserveOutcome::AutoAllowOnce {
                 decision,
@@ -965,7 +973,7 @@ impl SessionManager {
         let device_id = locked.store.settings.webdav.ensure_device_id();
         let key = action_key.to_string();
         let note_owned = note.to_string();
-        if let Err(error) = persist_approval_mutation_locked(&mut locked, |locked| {
+        let outcome = persist_approval_mutation_locked(&mut locked, |locked| {
             Ok(finalize_approval_action(
                 &mut locked.store.approval_actions,
                 &mut locked.store.approval_events,
@@ -976,7 +984,11 @@ impl SessionManager {
                 now,
                 &device_id,
             ))
-        }) {
+        });
+        if outcome.is_ok() {
+            self.mark_store_dirty();
+        }
+        if let Err(error) = outcome {
             eprintln!("[scoped-approval] persist finalize failed: {error}");
         }
     }
