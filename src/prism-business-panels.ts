@@ -3,6 +3,7 @@ import { businessDay, stores } from "./prism-business-collector";
 import type { Ledger } from "./prism-business-data";
 import { adWindow, currentRecords, rankAds, recordFormats, recordHeader, reviewAction, type OpsRecord, type RecordKind } from "./prism-business-records";
 import { coverageHistory, coverageText, type Coverage } from "./prism-business-coverage";
+import { renderLiveAdsDiagnosis } from "./prism-live-ads-diagnosis";
 
 const stamp=(s:string|null)=>s?esc(s.slice(0,16).replace("T"," ")):"暂无";
 function channelTable(c:Coverage){
@@ -77,6 +78,7 @@ export function recordsPanel(d:Ledger,tab:string,write:boolean,preview:OpsRecord
     <form data-biz-form="recordFilter"><label>查看门店<select name="store"><option value="">所有门店</option>
     ${roster.map(s=>`<option ${store===s?"selected":""} value="${esc(s)}">${esc(s)}</option>`).join("")}</select></label>
     <button class="pr-btn ghost" type="submit">筛选记录</button></form>
+    ${kinds.includes("投放")||kinds.includes("直播")?renderLiveAdsDiagnosis((d.records??[]).filter(r=>roster.includes(r.store)),store):""}
     ${kinds.map(section).join("")}
     ${!write?"":`<details ${pending.length?"open":""}><summary>补录授权回执 · 预览后保存</summary>
       <p>首行填对应回执名。其余每行以门店,平台,业务日期,取数时间,凭证编号开头，后接以下字段。限抖音来客、美团经营宝，日期 YYYY-MM-DD，时间 YYYY-MM-DDTHH:mm:ss+08:00。仅填脱敏别名及摘要，不填原文、联系方式或财务数据。</p>
