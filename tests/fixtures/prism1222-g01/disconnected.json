@@ -1,0 +1,41 @@
+{
+  "mode": "readonly",
+  "host": {
+    "currentUser": "STORE\\\\operator",
+    "interactiveUser": "STORE\\\\operator",
+    "sessionId": 5,
+    "bootId": "boot-2026-12-22T11:37:44",
+    "sshSession": true
+  },
+  "env": {},
+  "sdk": {
+    "candidates": [
+      { "path": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe", "exists": true, "onD": true }
+    ]
+  },
+  "port5037": {
+    "listening": true,
+    "address": "127.0.0.1",
+    "ownerPid": 4400,
+    "ownerName": "adb.exe",
+    "ownerPath": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe",
+    "ownerUser": "STORE\\\\operator"
+  },
+  "processes": {
+    "adb": [
+      { "pid": 4400, "parentPid": 1200, "parentAlive": true, "user": "STORE\\\\operator", "path": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe", "sessionId": 1 }
+    ]
+  },
+  "usb": [],
+  "adbDevices": [],
+  "screen": null,
+  "foreground": null,
+  "packages": [],
+  "previous": {
+    "user": "STORE\\\\operator",
+    "bootId": "boot-2026-12-22T11:37:44",
+    "deviceIdHash": "pending",
+    "daemonListening": true,
+    "sessionId": 4
+  }
+}

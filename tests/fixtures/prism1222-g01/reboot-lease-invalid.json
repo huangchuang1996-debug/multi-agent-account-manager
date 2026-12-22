@@ -1,0 +1,43 @@
+{
+  "mode": "readonly",
+  "host": {
+    "currentUser": "STORE\\\\operator",
+    "interactiveUser": "STORE\\\\operator",
+    "sessionId": 2,
+    "bootId": "boot-2026-12-22T15:01:00",
+    "sshSession": true
+  },
+  "env": {},
+  "sdk": {
+    "candidates": [
+      { "path": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe", "exists": true, "onD": true }
+    ]
+  },
+  "port5037": {
+    "listening": true,
+    "address": "127.0.0.1",
+    "ownerPid": 5100,
+    "ownerName": "adb.exe",
+    "ownerPath": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe",
+    "ownerUser": "STORE\\\\operator"
+  },
+  "processes": {
+    "adb": [
+      { "pid": 5100, "parentPid": 800, "parentAlive": true, "user": "STORE\\\\operator", "path": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe", "sessionId": 1 }
+    ]
+  },
+  "usb": [{ "vid": "12D1", "present": true }],
+  "adbDevices": [
+    { "serial": "FAKE-MATE50-SERIAL", "state": "device", "model": "Mate_50_RS", "transport": "usb" }
+  ],
+  "screen": { "locked": false, "displayOn": false },
+  "foreground": { "package": "com.sankuai.meituan", "kind": "public" },
+  "packages": [],
+  "previous": {
+    "user": "STORE\\\\operator",
+    "bootId": "boot-2026-12-22T11:37:44",
+    "deviceIdHash": "pending",
+    "daemonListening": true,
+    "sessionId": 1
+  }
+}
