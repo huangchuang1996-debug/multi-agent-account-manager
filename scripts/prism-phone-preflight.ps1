@@ -90,15 +90,36 @@ function Test-TrustedSdk($Sdk) {
   return @{ found = $false; trusted = $false; pathRedacted = $null; path = $null; reason = $reason }
 }
 
+function Test-ExplicitPublicPackage($Foreground) {
+  if ($null -eq $Foreground) { return $false }
+  $pkg = [string](Get-MapValue $Foreground 'package' '')
+  return ($pkg -and ($script:PublicPackages -contains $pkg))
+}
+
 function Get-ForegroundKind($Foreground) {
   if ($null -eq $Foreground) { return 'unknown' }
   $kind = [string](Get-MapValue $Foreground 'kind' '')
   $pkg = [string](Get-MapValue $Foreground 'package' '')
+  if (Test-ExplicitPublicPackage $Foreground) { return 'public' }
   if ($kind -eq 'private' -or $kind -eq 'privacy') { return 'private' }
-  if ($kind -eq 'public') { return 'public' }
-  if ($pkg -and ($script:PublicPackages -contains $pkg)) { return 'public' }
-  if ($pkg) { return 'private' }
+  if ($pkg) { return 'other' }
   return 'unknown'
+}
+
+function Test-StaleLease($Previous, [string]$CurrentUser, [string]$BootId, [string]$CurrentHash, [int]$ReadyCount) {
+  if ($null -eq $Previous) {
+    return @{ present = $false; valid = $null; stale = $false; reasons = @() }
+  }
+  $reasons = New-Object System.Collections.Generic.List[string]
+  $prevUser = [string](Get-MapValue $Previous 'user' '')
+  $prevBoot = [string](Get-MapValue $Previous 'bootId' '')
+  $prevHash = [string](Get-MapValue $Previous 'deviceIdHash' '')
+  if (-not $prevUser -or -not $prevBoot -or -not $prevHash) { [void]$reasons.Add('lease_incomplete') }
+  if ($prevBoot -and $BootId -and $prevBoot -ne $BootId) { [void]$reasons.Add('lease_boot_changed') }
+  if ($prevUser -and $prevUser -ne $CurrentUser) { [void]$reasons.Add('lease_user_changed') }
+  if ($prevHash -and $CurrentHash -and $prevHash -ne $CurrentHash) { [void]$reasons.Add('lease_device_changed') }
+  $valid = ($reasons.Count -eq 0) -and ($prevUser -eq $CurrentUser) -and ($prevBoot -eq $BootId) -and ($prevHash -eq $CurrentHash) -and ($ReadyCount -eq 1)
+  return @{ present = $true; valid = $valid; stale = (-not $valid); reasons = @($reasons) }
 }
 
 function Get-PackageReport($Observed) {
@@ -261,10 +282,21 @@ function Invoke-PreflightEvaluate($Obs) {
     if ($displayVal -eq $true) { $displayOn = $true } elseif ($displayVal -eq $false) { $displayOn = $false }
   }
   $fgKind = Get-ForegroundKind $foreground
+  $explicitPublic = Test-ExplicitPublicPackage $foreground
   if ($locked -eq $true) { [void]$stopReasons.Add('locked') }
-  if ($fgKind -eq 'private') { [void]$stopReasons.Add('foreground_private') }
-  if ($listening -and $ready.Count -eq 1 -and ($null -eq $locked -or $fgKind -eq 'unknown')) {
+  if ($listening -and $ready.Count -eq 1) {
+    if ($fgKind -eq 'private') { [void]$stopReasons.Add('foreground_private') }
+    elseif ($fgKind -eq 'other') { [void]$stopReasons.Add('foreground_other') }
+    elseif (-not $explicitPublic -or $fgKind -ne 'public') { [void]$stopReasons.Add('foreground_unknown') }
+  }
+  if ($listening -and $ready.Count -eq 1 -and ($null -eq $locked -or -not $explicitPublic)) {
     [void]$evidence.Add('screen_or_foreground_unknown')
+  }
+
+  $lease = Test-StaleLease $previous $currentUser $bootId $currentHash $ready.Count
+  if ($lease.stale) {
+    [void]$stopReasons.Add('lease_stale')
+    foreach ($lr in @($lease.reasons)) { if ($lr) { [void]$stopReasons.Add([string]$lr) } }
   }
 
   $adbProc = $null
@@ -306,7 +338,7 @@ function Invoke-PreflightEvaluate($Obs) {
   if ($mode -eq 'recover') {
     $block = $null
     foreach ($r in @($stopReasons)) {
-      if (@('user_mismatch','lease_user_changed','sdk_missing','sdk_untrusted','port_changed','port_foreign_owner','port_owner_user_mismatch','port_not_loopback','lease_boot_changed') -contains $r) {
+      if (@('user_mismatch','lease_user_changed','lease_stale','lease_incomplete','sdk_missing','sdk_untrusted','port_changed','port_foreign_owner','port_owner_user_mismatch','port_not_loopback','lease_boot_changed') -contains $r) {
         $block = $r; break
       }
     }
@@ -326,16 +358,14 @@ function Invoke-PreflightEvaluate($Obs) {
   $uniqueStops = @($stopReasons | Select-Object -Unique)
   $ownerTrustedOut = $false
   if ($listening) { $ownerTrustedOut = $ownerTrusted }
-  $f04Ready = ($uniqueStops.Count -eq 0) -and $listening -and ($ready.Count -eq 1) -and ($locked -eq $false) -and ($fgKind -ne 'private') -and $userMatch -and $sdk.trusted -and $ownerTrustedOut
+  $leaseOk = (-not $lease.present) -or ($lease.valid -eq $true)
+  $f04Ready = ($uniqueStops.Count -eq 0) -and $listening -and ($ready.Count -eq 1) -and ($locked -eq $false) -and ($fgKind -eq 'public') -and $explicitPublic -and $leaseOk -and $userMatch -and $sdk.trusted -and $ownerTrustedOut
 
   $sameDevice = $null
-  $leaseValid = $null
+  $leaseValid = $lease.valid
   $prevHashOut = $null
   if ($null -ne $previous) { $prevHashOut = [string](Get-MapValue $previous 'deviceIdHash' '') }
   if ($prevHashOut -and $currentHash) { $sameDevice = ($prevHashOut -eq $currentHash) }
-  if ($null -ne $previous) {
-    $leaseValid = (-not $bootChanged) -and ([string](Get-MapValue $previous 'user' '') -eq $currentUser) -and ((-not $prevHashOut) -or ($prevHashOut -eq $currentHash)) -and ($ready.Count -eq 1)
-  }
 
   $fgPackage = $null
   $rawFgPkg = [string](Get-MapValue $foreground 'package' '')
@@ -412,6 +442,7 @@ function Invoke-PreflightEvaluate($Obs) {
       previousDaemonListening = $(if ($null -ne $previous) { Get-MapValue $previous 'daemonListening' $null } else { $null })
       nextSessionLostService = $nextLost
       leaseValid = $leaseValid
+      leaseStale = [bool]$lease.stale
     }
     recover = $recoverInfo
     stop = ($uniqueStops.Count -gt 0)
@@ -592,7 +623,7 @@ function Get-LiveObservation([switch]$AllowStart) {
       elseif ($windowText -match 'mFocusedApp=AppWindowToken\{[^ ]+ token=Token\{[^ ]+ ActivityRecord\{[^ ]+ [^ ]+ ([^/]+)/') { $focus = $Matches[1] }
       $kind = 'unknown'
       if ($focus) {
-        if ($script:PublicPackages -contains $focus) { $kind = 'public' } else { $kind = 'private' }
+        if ($script:PublicPackages -contains $focus) { $kind = 'public' } else { $kind = 'other' }
       }
       $foreground = @{ package = $focus; kind = $kind }
       foreach ($want in $script:Packages) {

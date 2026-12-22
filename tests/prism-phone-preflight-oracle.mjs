@@ -73,13 +73,31 @@ function packageReport(observed) {
   });
 }
 
+function explicitPublicPackage(fg) {
+  return Boolean(fg?.package && PUBLIC_PACKAGES.has(fg.package));
+}
+
 function foregroundKind(fg) {
-  if (!fg || fg.kind === "unknown" || (!fg.package && !fg.kind)) return "unknown";
+  if (!fg) return "unknown";
+  if (explicitPublicPackage(fg)) return "public";
   if (fg.kind === "private" || fg.kind === "privacy") return "private";
-  if (fg.kind === "public") return "public";
-  if (fg.package && PUBLIC_PACKAGES.has(fg.package)) return "public";
-  if (fg.package) return "private";
+  if (fg.package) return "other";
   return "unknown";
+}
+
+function evaluateLease(previous, host, currentUser, currentHash, readyCount) {
+  if (!previous) return { present: false, valid: null, stale: false, reasons: [] };
+  const reasons = [];
+  if (!previous.user || !previous.bootId || !previous.deviceIdHash) reasons.push("lease_incomplete");
+  if (previous.bootId && host.bootId && previous.bootId !== host.bootId) reasons.push("lease_boot_changed");
+  if (previous.user && previous.user !== currentUser) reasons.push("lease_user_changed");
+  if (previous.deviceIdHash && currentHash && previous.deviceIdHash !== currentHash) reasons.push("lease_device_changed");
+  const valid = reasons.length === 0
+    && previous.user === currentUser
+    && previous.bootId === host.bootId
+    && previous.deviceIdHash === currentHash
+    && readyCount === 1;
+  return { present: true, valid, stale: !valid, reasons };
 }
 
 export function evaluatePreflight(obs) {
@@ -94,6 +112,7 @@ export function evaluatePreflight(obs) {
   const previous = obs?.previous || null;
   const screen = obs?.screen || null;
   const fgKind = foregroundKind(obs?.foreground);
+  const explicitPublic = explicitPublicPackage(obs?.foreground);
   const stopReasons = [];
   const evidence = [];
   const actionsTaken = [];
@@ -160,9 +179,19 @@ export function evaluatePreflight(obs) {
     displayOn = screen.displayOn === true ? true : screen.displayOn === false ? false : null;
   }
   if (locked === true) stopReasons.push("locked");
-  if (fgKind === "private") stopReasons.push("foreground_private");
-  if (listening && classified.ready.length === 1 && (locked === null || fgKind === "unknown")) {
+  if (listening && classified.ready.length === 1) {
+    if (fgKind === "private") stopReasons.push("foreground_private");
+    else if (fgKind === "other") stopReasons.push("foreground_other");
+    else if (!explicitPublic || fgKind !== "public") stopReasons.push("foreground_unknown");
+  }
+  if (listening && classified.ready.length === 1 && (locked === null || !explicitPublic)) {
     evidence.push("screen_or_foreground_unknown");
+  }
+
+  const lease = evaluateLease(previous, host, currentUser, currentHash, classified.ready.length);
+  if (lease.stale) {
+    stopReasons.push("lease_stale");
+    for (const reason of lease.reasons) stopReasons.push(reason);
   }
 
   const parentAlive = obs?.processes?.adb?.[0]?.parentAlive;
@@ -194,7 +223,7 @@ export function evaluatePreflight(obs) {
   let recover = { requested: mode === "recover", allowed: false, started: false, reason: null };
   if (mode === "recover") {
     const recoverBlock = stopReasons.find((r) =>
-      ["user_mismatch", "lease_user_changed", "sdk_missing", "sdk_untrusted", "port_changed",
+      ["user_mismatch", "lease_user_changed", "lease_stale", "lease_incomplete", "sdk_missing", "sdk_untrusted", "port_changed",
         "port_foreign_owner", "port_owner_user_mismatch", "port_not_loopback", "lease_boot_changed"].includes(r));
     if (recoverBlock) {
       recover = { requested: true, allowed: false, started: false, reason: recoverBlock };
@@ -210,11 +239,14 @@ export function evaluatePreflight(obs) {
   }
 
   const uniqueStops = [...new Set(stopReasons)];
+  const leaseOk = !lease.present || lease.valid === true;
   const f04Ready = uniqueStops.length === 0
     && listening
     && classified.ready.length === 1
     && locked === false
-    && fgKind !== "private"
+    && fgKind === "public"
+    && explicitPublic
+    && leaseOk
     && userMatch
     && sdk.trusted
     && ownerTrusted;
@@ -296,9 +328,8 @@ export function evaluatePreflight(obs) {
       sameDevice: previous?.deviceIdHash && currentHash ? previous.deviceIdHash === currentHash : null,
       previousDaemonListening: previous?.daemonListening ?? null,
       nextSessionLostService: previous?.daemonListening === true && daemonDown,
-      leaseValid: previous
-        ? (!bootChanged && previous.user === currentUser && (!previous.deviceIdHash || previous.deviceIdHash === currentHash) && classified.ready.length === 1)
-        : null,
+      leaseValid: lease.valid,
+      leaseStale: lease.stale,
     },
     recover,
     stop: uniqueStops.length > 0,

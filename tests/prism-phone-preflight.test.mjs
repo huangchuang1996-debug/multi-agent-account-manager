@@ -30,6 +30,12 @@ test("PS1 exists and stays default read-only", () => {
   assert.match(src, /port_foreign_owner/);
   assert.match(src, /lease_boot_changed/);
   assert.match(src, /user_mismatch/);
+  assert.match(src, /foreground_unknown/);
+  assert.match(src, /foreground_other/);
+  assert.match(src, /lease_stale/);
+  assert.match(src, /\$fgKind -eq 'public'/);
+  assert.match(src, /\$explicitPublic/);
+  assert.equal(src.includes("$fgKind -ne 'private'"), false);
   for (const banned of [
     "screencap",
     "kill-server",
@@ -178,6 +184,64 @@ test("recover refuses non-5037 port and does not change it", () => {
   assert.ok(report.stopReasons.includes("port_changed"));
   assert.ok(report.stopReasons.includes("recover_refused"));
   assert.equal(report.recover.started, false);
+});
+
+test("unknown or other foreground is not F04 ready even if unlocked", () => {
+  const unknown = evaluatePreflight(load("unknown-foreground-unlocked.json"));
+  assert.equal(unknown.screen.locked, false);
+  assert.equal(unknown.foreground.kind, "unknown");
+  assert.equal(unknown.stop, true);
+  assert.ok(unknown.stopReasons.includes("foreground_unknown"));
+  assert.equal(unknown.f04Handover.ready, false);
+
+  const kindOnly = evaluatePreflight(load("public-kind-without-package.json"));
+  assert.equal(kindOnly.screen.locked, false);
+  assert.notEqual(kindOnly.foreground.kind, "public");
+  assert.equal(kindOnly.stop, true);
+  assert.equal(kindOnly.f04Handover.ready, false);
+
+  const other = evaluatePreflight(load("other-foreground.json"));
+  assert.equal(other.screen.locked, false);
+  assert.equal(other.foreground.kind, "other");
+  assert.ok(other.stopReasons.includes("foreground_other"));
+  assert.equal(other.f04Handover.ready, false);
+});
+
+test("stale lease is checked separately and blocks F04 ready", () => {
+  const report = evaluatePreflight(load("stale-lease-otherwise-ready.json"));
+  assert.equal(report.screen.locked, false);
+  assert.equal(report.foreground.kind, "public");
+  assert.equal(report.sessionCompare.leaseValid, false);
+  assert.equal(report.sessionCompare.leaseStale, true);
+  assert.ok(report.stopReasons.includes("lease_stale"));
+  assert.ok(report.stopReasons.includes("lease_device_changed"));
+  assert.equal(report.f04Handover.ready, false);
+});
+
+test("PowerShell fixture assertions cover the negative cases and match oracle gates", () => {
+  const psTest = readFileSync(join(here, "prism-phone-preflight.test.ps1"), "utf8");
+  for (const name of [
+    "unknown-foreground-unlocked.json",
+    "public-kind-without-package.json",
+    "other-foreground.json",
+    "stale-lease-otherwise-ready.json",
+    "ready-readonly.json",
+  ]) {
+    assert.match(psTest, new RegExp(name.replace(".", "\\.")));
+  }
+  assert.match(psTest, /unknown foreground must not be F04 ready/);
+  assert.match(psTest, /other foreground must not be F04 ready/);
+  assert.match(psTest, /stale lease must not be F04 ready/);
+  assert.match(psTest, /kind=public without package must not be F04 ready/);
+  assert.equal(psTest.includes("adb devices"), false);
+  assert.equal(psTest.includes("get-state"), false);
+
+  const src = readFileSync(ps1Path, "utf8");
+  const oracle = readFileSync(join(here, "prism-phone-preflight-oracle.mjs"), "utf8");
+  for (const token of ["foreground_unknown", "foreground_other", "lease_stale", "explicitPublic"]) {
+    assert.equal(src.includes(token) || src.includes("$" + token) || src.includes(token.replace("explicitPublic", "ExplicitPublic")), true, token);
+    assert.equal(oracle.includes(token), true, `oracle ${token}`);
+  }
 });
 
 test("package catalog is the four F04 platforms", () => {
