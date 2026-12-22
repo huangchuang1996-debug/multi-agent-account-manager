@@ -24424,7 +24424,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const pid = btn.dataset.personaSaveProvider;
       const uuid = btn.dataset.personaSaveUuid;
       if (!pid || !uuid) return;
-      const key = `${pid}:${uuid}`;
       const ta = document.querySelector<HTMLTextAreaElement>(
         `[data-persona-editor-provider="${CSS.escape(pid)}"][data-persona-editor-uuid="${CSS.escape(uuid)}"]`
       );
@@ -24434,8 +24433,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!ta || !sel) return;
       const draftBody = ta.value;
       const draftPersonaId = sel.value;
-      const grpBefore = snapshot?.groupChats.find((g) => g.id === modal.group.id);
-      const expectedBody = grpBefore ? personaConfigFor(grpBefore, key)?.body ?? null : null;
       const currentModal = modal;
       currentModal.saving = true;
       currentModal.error = undefined;
@@ -24448,20 +24445,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             snapshot = s;
           },
         };
-        const result = await saveGroupPersonaConfig(personaCtx, {
+        await saveGroupPersonaConfig(personaCtx, {
           groupId: currentModal.group.id,
-          memberKey: key,
+          member: { providerId: pid as ProviderId, uuid },
           personaId: draftPersonaId,
           body: draftBody,
-          expectedBody,
         });
-        if (!result.ok) {
-          if (result.readback?.mismatch) {
-            currentModal.error = `保存后回读不一致：${result.readback.mismatch}，请重试`;
-          } else if (result.conflict) {
-            currentModal.error = `冲突：${result.conflict}（已按服务端现状显示，请核对后再保存）`;
-          }
-        }
       } catch (err) {
         currentModal.error = String(err);
       } finally {
@@ -24477,7 +24466,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const pid = btn.dataset.personaRevokeProvider;
       const uuid = btn.dataset.personaRevokeUuid;
       if (!pid || !uuid) return;
-      const key = `${pid}:${uuid}`;
       const currentModal = modal;
       currentModal.saving = true;
       currentModal.error = undefined;
@@ -24490,10 +24478,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             snapshot = s;
           },
         };
-        const result = await revokeGroupPersonaConfig(personaCtx, { groupId: currentModal.group.id, memberKey: key });
-        if (!result.ok) {
-          currentModal.error = "撤销后未能回读到配置移除，请重试";
-        }
+        await revokeGroupPersonaConfig(personaCtx, { groupId: currentModal.group.id, member: { providerId: pid as ProviderId, uuid } });
       } catch (err) {
         currentModal.error = String(err);
       } finally {
