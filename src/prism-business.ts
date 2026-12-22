@@ -2,7 +2,7 @@ import { advisorHistory } from "./prism-business-advisor-history";
 import { advisorCloudBrands, advisorCloudRouteRows, advisorCloudStateCounts, cloudDatetimeLocal, cloudEnvironmentsFromForm, compareCloudPolicyMirror } from "./prism-cloud-routes";
 import { describePeople } from "./prism-business-advisor";
 import { demandText, draftFromTopic, intentEvidence, intentInputs, topicForm } from "./prism-business-topic";
-import { historyPanel } from "./prism-business-history";
+import { historyPanel, parseRankSamples, rankDelta, type RankSample } from "./prism-business-history";
 import { coverageHistory, coverageText, merchantPlatforms } from "./prism-business-coverage";
 import { coveragePanel, recordsPanel, allowedKinds } from "./prism-business-panels";
 import { operationsVisualModel, renderOperationsVisual, visualCollectionNote } from "./prism-business-visual";
@@ -218,6 +218,8 @@ let opsCache:FeedCache={};
 let recordPreview:OpsRecord[]=[];
 let recordStore="";
 let historyScope={store:"",platform:""};
+let rankPreview:RankSample[]=[];
+let rankBench="";
 let session="";
 let filter={store:"",channel:"",from:"",to:"",limit:25};
 let preview:Metric[]=[];
@@ -229,7 +231,7 @@ let visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};
 const drafts=new Map<string,Map<string,string>>();
 function resetScope(key:string) {
   if (key===session) return;
-  session=key; backupPending=false; historyScope={store:"",platform:""}; opsCache={}; recordPreview=[]; recordStore=""; feedStatus=""; feedCache={}; drafts.clear(); preview=[]; socialPreview=[]; socialLimit=12; socialFilter=""; filter={store:"",channel:"",from:"",to:"",limit:25}; visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};
+  session=key; backupPending=false; historyScope={store:"",platform:""}; rankPreview=[]; rankBench=""; opsCache={}; recordPreview=[]; recordStore=""; feedStatus=""; feedCache={}; drafts.clear(); preview=[]; socialPreview=[]; socialLimit=12; socialFilter=""; filter={store:"",channel:"",from:"",to:"",limit:25}; visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};
 }
 // The matrix uses the last selected business day, never a running total across platforms.
 // A missing row is unknown even if that same account reported on an earlier day.
@@ -393,7 +395,7 @@ export function renderBusiness(s:ManagerSnapshot,tab:string) {
     const admin=teamGate(s).canAdmin;
     const operational=()=>admin?recordsPanel(d,tab,write,recordPreview,recordStore):card("运营记录","请由当前身份的管理员核对脱敏回执。");
     const body=tab==="reviews"||tab==="ads"?operational():tab==="topics"?socialPanel(d,write,teamGate(s).canAdmin):tab==="assets"?assets(s,d,write):
-      (tab==="overview"||tab==="review"?dailyPanel(s,d)+(tab==="overview"&&admin?historyPanel(d,historyScope.store,historyScope.platform):"")+renderMetrics(d,write)+(tab==="overview"&&admin?operational():"")+socialPanel(d,write,admin):"")+(tab!=="overview"?renderPlans(s,d,tab,write):"");
+      (tab==="overview"||tab==="review"?dailyPanel(s,d)+(tab==="overview"&&admin?historyPanel(d,historyScope.store,historyScope.platform,write&&admin,rankPreview,rankBench):"")+renderMetrics(d,write)+(tab==="overview"&&admin?operational():"")+socialPanel(d,write,admin):"")+(tab!=="overview"?renderPlans(s,d,tab,write):"");
     return `<div class="pr-biz" data-biz-rev="${d.revision}" data-biz-tab="${esc(tab)}"><small>仅存本机当前身份 · 不共享、不派发 · 请勿填写凭据或个人信息</small>${body}</div>`;
   } catch {return card("无法读取本机经营记录","原数据保留，请检查本机存储。");}
 }
@@ -519,6 +521,10 @@ export function bindBusiness(ctx:PrismUiCtx) {
         socialPreview=[];
         root.querySelector<HTMLFormElement>('form[data-biz-form="confirmSocial"]')?.remove();
       }
+      if(name==="rankSamples"&&rankPreview.length){
+        rankPreview=[];
+        root.querySelector<HTMLFormElement>('form[data-biz-form="confirmRankSamples"]')?.remove();
+      }
       if ((name==="preview" || name==="daily") && preview.length) {
         preview=[];
         root.querySelector<HTMLFormElement>('form[data-biz-form="commit"]')?.remove();
@@ -578,6 +584,12 @@ export function bindBusiness(ctx:PrismUiCtx) {
           const store=get("store");
           if(!teamGate(s).canAdmin||!stores.concat(data.extraStores??[]).includes(store))throw Error("请核对门店");
           historyScope={store,platform:get("platform")};drafts.delete(name);ctx.rerender();return;
+        }
+        if(kind==="rankBench"){
+          if(!teamGate(s).canAdmin)throw Error("请核对对标范围");
+          const next=get("bench");
+          if(next&&!["同商圈","同场景","内容标杆"].includes(next))throw Error("对标类型仅限同商圈、同场景、内容标杆");
+          rankBench=next;drafts.delete(name);ctx.rerender();return;
         }
         if(kind==="recordFilter"){
           recordStore=get("store");drafts.delete(name);ctx.rerender();return;
@@ -657,6 +669,20 @@ export function bindBusiness(ctx:PrismUiCtx) {
           if(!socialPreview.length||!get("confirmed"))throw Error("请重新核对授权和预览");
           const records=data.social??[];
           data.social=records.concat(socialDelta(records,socialPreview));
+        }else if(kind==="rankSamples"){
+          if(!teamGate(s).canAdmin)throw Error("仅管理员可导入竞品榜单");
+          if(!file||file.size>1000000)throw Error("请选择 1 MB 以内的 UTF-8 CSV");
+          const rows=parseRankSamples(await file.text());
+          if(file!==el.querySelector<HTMLInputElement>('input[type="file"]')?.files?.[0])throw Error("文件已变化，请重新核对");
+          current();
+          rankPreview=rankDelta(data.rankSamples??[],rows);
+          ctx.notice(rankPreview.length?"请核对待新增的榜单样本":"已全部导入，无需重复写入");
+          ctx.rerender();return;
+        }else if(kind==="confirmRankSamples"){
+          if(!teamGate(s).canAdmin)throw Error("仅管理员可导入竞品榜单");
+          if(!rankPreview.length||!get("confirmed"))throw Error("请重新核对授权和预览");
+          const records=data.rankSamples??[];
+          data.rankSamples=records.concat(rankDelta(records,rankPreview));
         }else if (kind==="daily") {
           if(!teamGate(s).canAdmin)throw Error("仅管理员可补录日报");
           preview=newMetrics(data.metrics,parseDailyReceipt(get("daily"),undefined,Date.now(),data.extraStores));
@@ -731,6 +757,7 @@ export function bindBusiness(ctx:PrismUiCtx) {
         }
         if(kind==="confirmRecords"){recordPreview=[];recordStore="";}
         if(kind==="confirmSocial"){socialPreview=[];socialLimit=12;socialFilter="";}
+        if(kind==="confirmRankSamples"){rankPreview=[];}
         if (kind==="commit") {preview=[];drafts.delete("preview"); filter={store:"",channel:"",from:"",to:"",limit:25}; visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};}
         drafts.delete(name);ctx.notice(backupPending?backupWarning:kind==="topic"?"草稿已保存到内容资产，可在营销策划选择该版本":"已保存并回读本机记录");ctx.rerender();
       } catch(e) {error(e);}
@@ -775,6 +802,8 @@ export function bindBusiness(ctx:PrismUiCtx) {
   if(discard)discard.onclick=()=>{recordPreview=[];drafts.delete("confirmRecords");ctx.rerender();};
   const cancel=root.querySelector<HTMLButtonElement>("[data-social-clear]");
   if(cancel)cancel.onclick=()=>{socialPreview=[];drafts.delete("confirmSocial");ctx.rerender();};
+  const rankCancel=root.querySelector<HTMLButtonElement>("[data-rank-clear]");
+  if(rankCancel)rankCancel.onclick=()=>{rankPreview=[];drafts.delete("confirmRankSamples");ctx.rerender();};
   const show=root.querySelector<HTMLButtonElement>("[data-social-more]");
   if(show)show.onclick=()=>{socialLimit+=12;ctx.rerender();};
   const clear=root.querySelector<HTMLButtonElement>("[data-biz-clear]");
