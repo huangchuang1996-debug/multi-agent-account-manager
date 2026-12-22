@@ -1,0 +1,21 @@
+{
+  "mode": "recover",
+  "host": {
+    "currentUser": "STORE\\\\operator",
+    "interactiveUser": "STORE\\\\operator",
+    "sessionId": 6,
+    "bootId": "boot-2026-12-22T11:37:44",
+    "sshSession": true
+  },
+  "env": { "ANDROID_ADB_SERVER_PORT": "15037" },
+  "sdk": {
+    "candidates": [
+      { "path": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe", "exists": true, "onD": true }
+    ]
+  },
+  "port5037": { "listening": false },
+  "usb": [{ "vid": "12D1", "present": true }],
+  "adbDevices": null,
+  "packages": [],
+  "previous": null
+}

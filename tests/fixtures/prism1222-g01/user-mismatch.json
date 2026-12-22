@@ -1,0 +1,33 @@
+{
+  "mode": "readonly",
+  "host": {
+    "currentUser": "STORE\\\\ssh-user",
+    "interactiveUser": "STORE\\\\operator",
+    "sessionId": 9,
+    "bootId": "boot-2026-12-22T11:37:44",
+    "sshSession": true
+  },
+  "env": {},
+  "sdk": {
+    "candidates": [
+      { "path": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe", "exists": true, "onD": true }
+    ]
+  },
+  "port5037": {
+    "listening": true,
+    "address": "127.0.0.1",
+    "ownerPid": 4400,
+    "ownerName": "adb.exe",
+    "ownerPath": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe",
+    "ownerUser": "STORE\\\\operator"
+  },
+  "processes": { "adb": [] },
+  "usb": [{ "vid": "12D1", "present": true }],
+  "adbDevices": [
+    { "serial": "FAKE-MATE50-SERIAL", "state": "device", "model": "Mate_50_RS", "transport": "usb" }
+  ],
+  "screen": { "locked": false, "displayOn": true },
+  "foreground": { "package": "com.dianping.v1", "kind": "public" },
+  "packages": [],
+  "previous": null
+}

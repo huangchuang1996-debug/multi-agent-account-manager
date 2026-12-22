@@ -1,0 +1,68 @@
+{
+  "offline": {
+    "mode": "readonly",
+    "host": { "currentUser": "STORE\\\\operator", "interactiveUser": "STORE\\\\operator", "sessionId": 3, "bootId": "boot-a", "sshSession": true },
+    "env": {},
+    "sdk": { "candidates": [{ "path": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe", "exists": true, "onD": true }] },
+    "port5037": { "listening": true, "address": "127.0.0.1", "ownerPid": 4400, "ownerName": "adb.exe", "ownerPath": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe", "ownerUser": "STORE\\\\operator" },
+    "usb": [{ "vid": "12D1", "present": true }],
+    "adbDevices": [{ "serial": "FAKE-MATE50-SERIAL", "state": "offline", "model": "Mate_50_RS", "transport": "usb" }],
+    "packages": []
+  },
+  "multi": {
+    "mode": "readonly",
+    "host": { "currentUser": "STORE\\\\operator", "interactiveUser": "STORE\\\\operator", "sessionId": 3, "bootId": "boot-a", "sshSession": true },
+    "env": {},
+    "sdk": { "candidates": [{ "path": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe", "exists": true, "onD": true }] },
+    "port5037": { "listening": true, "address": "127.0.0.1", "ownerPid": 4400, "ownerName": "adb.exe", "ownerPath": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe", "ownerUser": "STORE\\\\operator" },
+    "usb": [{ "vid": "12D1", "present": true }, { "vid": "12D1", "present": true }],
+    "adbDevices": [
+      { "serial": "FAKE-MATE50-SERIAL", "state": "device", "model": "Mate_50_RS", "transport": "usb" },
+      { "serial": "FAKE-OTHER-SERIAL", "state": "device", "model": "Other", "transport": "usb" }
+    ],
+    "screen": { "locked": false, "displayOn": true },
+    "foreground": { "package": "com.dianping.v1", "kind": "public" },
+    "packages": []
+  },
+  "locked": {
+    "mode": "readonly",
+    "host": { "currentUser": "STORE\\\\operator", "interactiveUser": "STORE\\\\operator", "sessionId": 3, "bootId": "boot-a", "sshSession": true },
+    "env": {},
+    "sdk": { "candidates": [{ "path": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe", "exists": true, "onD": true }] },
+    "port5037": { "listening": true, "address": "127.0.0.1", "ownerPid": 4400, "ownerName": "adb.exe", "ownerPath": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe", "ownerUser": "STORE\\\\operator" },
+    "usb": [{ "vid": "12D1", "present": true }],
+    "adbDevices": [{ "serial": "FAKE-MATE50-SERIAL", "state": "device", "model": "Mate_50_RS", "transport": "usb" }],
+    "screen": { "locked": true, "displayOn": false },
+    "foreground": { "package": "com.android.systemui", "kind": "private" },
+    "packages": []
+  },
+  "screenOffUnlocked": {
+    "mode": "readonly",
+    "host": { "currentUser": "STORE\\\\operator", "interactiveUser": "STORE\\\\operator", "sessionId": 3, "bootId": "boot-a", "sshSession": true },
+    "env": {},
+    "sdk": { "candidates": [{ "path": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe", "exists": true, "onD": true }] },
+    "port5037": { "listening": true, "address": "127.0.0.1", "ownerPid": 4400, "ownerName": "adb.exe", "ownerPath": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe", "ownerUser": "STORE\\\\operator" },
+    "usb": [{ "vid": "12D1", "present": true }],
+    "adbDevices": [{ "serial": "FAKE-MATE50-SERIAL", "state": "device", "model": "Mate_50_RS", "transport": "usb" }],
+    "screen": { "locked": false, "displayOn": false },
+    "foreground": { "package": "com.xingin.xhs", "kind": "public" },
+    "packages": [
+      { "id": "com.dianping.v1", "installed": true, "launchComponent": "com.dianping.v1/.NovaMainActivity", "loggedIn": false },
+      { "id": "com.sankuai.meituan", "installed": true, "launchComponent": "unknown", "loggedIn": null },
+      { "id": "com.ss.android.ugc.aweme", "installed": false, "launchComponent": null, "loggedIn": null },
+      { "id": "com.xingin.xhs", "installed": true, "launchComponent": "com.xingin.xhs/.index.v2.IndexActivityV2", "loggedIn": true }
+    ]
+  },
+  "privateForeground": {
+    "mode": "readonly",
+    "host": { "currentUser": "STORE\\\\operator", "interactiveUser": "STORE\\\\operator", "sessionId": 3, "bootId": "boot-a", "sshSession": true },
+    "env": {},
+    "sdk": { "candidates": [{ "path": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe", "exists": true, "onD": true }] },
+    "port5037": { "listening": true, "address": "127.0.0.1", "ownerPid": 4400, "ownerName": "adb.exe", "ownerPath": "D:\\\\Android\\\\Sdk\\\\platform-tools\\\\adb.exe", "ownerUser": "STORE\\\\operator" },
+    "usb": [{ "vid": "12D1", "present": true }],
+    "adbDevices": [{ "serial": "FAKE-MATE50-SERIAL", "state": "device", "model": "Mate_50_RS", "transport": "usb" }],
+    "screen": { "locked": false, "displayOn": true },
+    "foreground": { "package": "com.tencent.mm", "kind": "private" },
+    "packages": []
+  }
+}
