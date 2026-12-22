@@ -4840,4 +4840,56 @@
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
 
+
+  // H08-R4：成员资格过滤纯函数——QA 复现场景的单元级镜像。
+  // 合成数据：G 原有 Lin/Dot 已授权配置，备份来文只剩 Lin——
+  // 保留 Lin 逐字节、Dot 随资格终止；重加 Dot 后过滤仍为空（不复活）。
+  #[test]
+  fn retain_persona_configs_matches_only_still_present_members() {
+    let lin = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-00000000d401".into(),
+    };
+    let dot = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-00000000d402".into(),
+    };
+    let lin_body = "合成 Lin 人设正文【逐字节金丝雀】";
+    let dot_body = "合成 Dot 人设正文";
+    let local = vec![
+      crate::storage::GroupPersonaConfig {
+        member: lin.clone(),
+        persona_id: "linlan".into(),
+        body: lin_body.into(),
+        updated_at_ms: 100,
+      },
+      crate::storage::GroupPersonaConfig {
+        member: dot.clone(),
+        persona_id: "strategy-dot".into(),
+        body: dot_body.into(),
+        updated_at_ms: 200,
+      },
+    ];
+    // 来文成员只剩 Lin：Dot 配置随资格终止，Lin 逐字节保留
+    let retained = SessionManager::retain_persona_configs_for_members(local.clone(), std::slice::from_ref(&lin));
+    assert_eq!(retained.len(), 1, "只保留仍在群内成员的配置");
+    assert_eq!(retained[0].member, lin);
+    assert_eq!(retained[0].body, lin_body, "保留的配置正文逐字节不动");
+    assert_eq!(retained[0].updated_at_ms, 100);
+    // 重加 Dot 不复活：对重加后的成员集过滤【合并后存量】（只剩 Lin）仍无 Dot
+    let after_merge = retained.clone();
+    let readded = vec![lin.clone(), dot.clone()];
+    let revived = SessionManager::retain_persona_configs_for_members(after_merge, &readded);
+    assert!(
+      revived.iter().all(|c| c.member != dot),
+      "Dot 配置一旦随资格终止，重新加回不得复活"
+    );
+    assert_eq!(revived.len(), 1, "Lin 配置不受成员重加影响");
+    // 全空/全留边界
+    let none = SessionManager::retain_persona_configs_for_members(local.clone(), &[]);
+    assert!(none.is_empty(), "群空则配置全灭");
+    let both = SessionManager::retain_persona_configs_for_members(local.clone(), &readded);
+    assert_eq!(both.len(), 2, "两人都在则全保留");
+  }
+
   }

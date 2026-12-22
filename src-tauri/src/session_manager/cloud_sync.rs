@@ -161,6 +161,11 @@ impl SessionManager {
       } else {
         locked.store.group_chats.clone()
       };
+      // H08-R4：同步包属传输数据——人设配置是目标机显式授权的指令依据，
+      // 导出即剥离；接收方本就不采用（merge_incoming_group_chats/GroupUpsert）。
+      for grp in group_chats.iter_mut() {
+        grp.persona_configs.clear();
+      }
       let mut cue_direct_chats = if accounts.len() < total_count {
         let kept_keys = accounts
           .iter()
@@ -361,6 +366,10 @@ impl SessionManager {
       let mut no_direct_chats = Vec::new();
       locked.storage.include_history(&mut group_chats, &mut no_direct_chats)?;
     }
+    // H08-R4：非敏感团队共享快照绝不携带本机人设授权（团队成员各自显式授权）。
+    for grp in group_chats.iter_mut() {
+      grp.persona_configs.clear();
+    }
     let mut payload = crate::sync_bundle::SyncBundlePayload {
       schema_version: 1,
       exported_at_ms: now_ms(),
@@ -518,6 +527,9 @@ impl SessionManager {
         existing.automation.last_daily_report_date = merged_report_date;
         Self::merge_chat_messages(&mut existing.messages, grp.messages);
       } else if !grp.members.is_empty() {
+        // H08-R4：合并侧从不采用来文人设配置（见上），新入群同级——
+        // 同步包传输不构成对本机的指令授权，须在目标机显式授权。
+        grp.persona_configs.clear();
         locked.store.group_chats.push(grp);
         merged_groups += 1;
       }
@@ -2563,6 +2575,9 @@ impl SessionManager {
   ) -> crate::self_hosted_sync::SyncEventPayload {
     let mut slim = g.clone();
     slim.messages.clear();
+    // H08-R4：接收方从不采用来文人设配置（见 GroupUpsert 合并/新建分支），
+    // 随事件发送只增泄露面——载荷一律清空。
+    slim.persona_configs.clear();
     crate::self_hosted_sync::SyncEventPayload::GroupUpsert { group: slim }
   }
 
@@ -3056,6 +3071,14 @@ impl SessionManager {
               .iter_mut()
               .find(|g| g.id == group.id)
             {
+              // H08-R4：同步合并的成员替换与备份导入同纪律——先按来文成员
+              // 过滤本地已授权配置（被移出即终止、重加不复活），再落成员。
+              let synced_members = group.members.clone();
+              let kept_configs = Self::retain_persona_configs_for_members(
+                std::mem::take(&mut existing.persona_configs),
+                &synced_members,
+              );
+              existing.persona_configs = kept_configs;
               existing.name = group.name;
               existing.members = group.members;
               existing.member_roles = group.member_roles;
@@ -3090,6 +3113,9 @@ impl SessionManager {
               Self::merge_chat_messages(&mut existing.messages, group.messages);
               changed = true;
             } else {
+              // H08-R4：同步传输的新人设配置不构成对本机的指令授权——
+              // 与合并侧一致：来文配置一律不采用，须在目标机显式授权。
+              group.persona_configs.clear();
               group.messages.sort_by_key(|m| m.created_at_ms);
               locked.store.group_chats.push(group);
               changed = true;

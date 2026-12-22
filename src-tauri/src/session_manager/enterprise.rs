@@ -1083,6 +1083,11 @@ impl SessionManager {
               // Metadata from the backup; messages merged by id
               // (imported copy wins per message, local-only kept).
               let local_persona_configs = std::mem::take(&mut existing.persona_configs);
+              // H08-R4：成员列表以来文为准后，只保留【本地已授权】且
+              // 【成员仍在来文群内】的配置——被移出成员的配置随资格终止，
+              // 重新加回不复活；来文正文一律不采用（已在入群前清空）。
+              let retained_persona_configs =
+                Self::retain_persona_configs_for_members(local_persona_configs, &incoming.members);
               let mut messages = std::mem::take(&mut existing.messages);
               let mut positions: HashMap<String, usize> = messages
                 .iter()
@@ -1103,7 +1108,7 @@ impl SessionManager {
               }
               *existing = GroupChatRecord {
                 messages,
-                persona_configs: local_persona_configs,
+                persona_configs: retained_persona_configs,
                 ..incoming
               };
             }

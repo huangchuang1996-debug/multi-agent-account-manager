@@ -547,6 +547,19 @@ impl SessionManager {
       && acc.cookie_expires_at_ms.is_none_or(|exp| exp > now)
   }
 
+  /// H08-R4：成员资格变化时的配置保留纯函数（合并/同步/编辑三路共用）——
+  /// 仅保留【此前已授权】且【成员仍在替换后群内】的配置；
+  /// 被移出成员的配置随成员资格一并终止，重新加回不复活。
+  pub(crate) fn retain_persona_configs_for_members(
+    configs: Vec<GroupPersonaConfig>,
+    members: &[AccountKey],
+  ) -> Vec<GroupPersonaConfig> {
+    configs
+      .into_iter()
+      .filter(|c| members.contains(&c.member))
+      .collect()
+  }
+
   pub(super) fn normalize_group_members(
     locked: &InnerState,
     raw_members: Vec<AccountKey>,
@@ -1196,9 +1209,11 @@ impl SessionManager {
         .retain(|tb| valid_members.contains(&tb.member));
       // H08-R3：成员被移出即失去其配置——跨成员变更不继承；
       // 重新加回从零开始，须所有者重新显式授权。
-      locked.store.group_chats[idx]
-        .persona_configs
-        .retain(|c| valid_members.contains(&c.member));
+      let kept_configs = Self::retain_persona_configs_for_members(
+        std::mem::take(&mut locked.store.group_chats[idx].persona_configs),
+        &valid_members,
+      );
+      locked.store.group_chats[idx].persona_configs = kept_configs;
       if locked.store.group_chats[idx]
         .commander
         .as_ref()

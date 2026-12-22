@@ -2829,6 +2829,8 @@ impl SessionManager {
         group.members.retain(|m| m.provider_id != provider_id);
         group.member_roles.retain(|mr| mr.member.provider_id != provider_id);
         group.thread_bindings.retain(|tb| tb.member.provider_id != provider_id);
+        // H08-R4：provider 移除即撤销其全部成员配置，不留复活钩。
+        group.persona_configs.retain(|c| c.member.provider_id != provider_id);
       }
       locked.last_active_per_provider.remove(&provider_id);
       if locked
