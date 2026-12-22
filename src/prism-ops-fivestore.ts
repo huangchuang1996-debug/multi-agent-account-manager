@@ -2,10 +2,19 @@
 // 只做结构化核验与经营适配数据契约：不路由、不调度、不直接触达设备；
 // 传输由 F01/宿主注入，原件索引由授权执行端生成。未知或无法证明一律阻断。
 
-export const OPS_FIVESTORE_PROFILE_SCHEMA = "ops-fivestore-profile-v1";
-export const OPS_FIVESTORE_EXECUTION_SCHEMA = "ops-fivestore-execution-v1";
-export const OPS_FIVESTORE_PROOF_SCHEMA = "ops-fivestore-proof-v1";
-export const OPS_FIVESTORE_BUSINESS_SCHEMA = "ops-fivestore-business-record-v1";
+import {
+  canonicalOpsMachineId,
+  normalizeOpsMachineTransition,
+  opsMachineIdIsGeneric,
+  opsMachineSideById,
+  validateOpsMachineExecutionTiming,
+  type OpsMachineHandoffTransition,
+} from "./prism-ops-machine-handoff";
+
+export const OPS_FIVESTORE_PROFILE_SCHEMA = "ops-fivestore-profile-v2";
+export const OPS_FIVESTORE_EXECUTION_SCHEMA = "ops-fivestore-execution-v2";
+export const OPS_FIVESTORE_PROOF_SCHEMA = "ops-fivestore-proof-v2";
+export const OPS_FIVESTORE_BUSINESS_SCHEMA = "ops-fivestore-business-record-v2";
 export const OPS_FIVESTORE_TIMEOUT_MS = 10 * 60 * 1000;
 export const OPS_FIVESTORE_EXECUTOR_SEATS = ["02", "07", "08", "09"] as const;
 export const OPS_FIVESTORE_READONLY_TOOLS = ["desktop_ui_tree", "desktop_screenshot", "desktop_browser"] as const;
@@ -22,7 +31,7 @@ const FORBIDDEN_PROOF_KEYS = new Set([
 ]);
 const FORBIDDEN_PROOF_KEY_RE = /(?:path|command|cmd|shell|secret|cookie|token|password|api[_-]?key|apikey)/i;
 const ALLOWED_PROOF_KEYS = new Set([
-  "schema", "taskId", "seat", "deviceId", "deviceAlias", "storeId", "storeName", "entityName", "platform", "businessDay",
+  "schema", "taskId", "seat", "deviceId", "deviceAlias", "machineTransitionId", "storeId", "storeName", "entityName", "platform", "businessDay",
   "challengeId", "sourceVersion", "accessMethod", "artifactKind", "artifactHash", "artifactCapturedAtMs", "artifactBytes",
   "independentReadback", "metrics", "summary", "failure",
 ]);
@@ -54,6 +63,7 @@ export interface OpsFiveStoreProfile {
   deviceId: string;
   deviceAlias: string;
   sourceVersion: string;
+  machineTransition: OpsMachineHandoffTransition;
 }
 
 export interface OpsFiveStoreExecutionSpec {
@@ -78,6 +88,7 @@ export interface OpsFiveStoreProof {
   seat: string;
   deviceId: string;
   deviceAlias: string;
+  machineTransitionId: string;
   storeId: string;
   storeName: string;
   entityName: string;
@@ -118,7 +129,11 @@ export interface OpsFiveStoreBusinessRecord {
   artifactHash: string;
   artifactCapturedAtMs: number;
   deviceAlias: string;
+  machineId: string;
+  machineTransitionId: string;
+  machineHandoffEvidenceRef: string;
   challengeId: string;
+  authorizationId: string;
   reviewedBy: "03";
   reviewEvidenceRef: string;
 }
@@ -136,12 +151,7 @@ function text(value: unknown, max = 160) {
 }
 
 function canonicalFiveStoreDeviceId(value: unknown) {
-  const rawText = text(value, 120);
-  if (!rawText) return "";
-  const raw = rawText.toLowerCase().replace(/\s+/g, " ");
-  const aliasCompact = raw.replace(/[^a-z0-9]/g, "");
-  if (raw.includes("五店机") || ["windows", "storemachine", "wudian", "wudianji"].includes(aliasCompact)) return "windows";
-  return raw;
+  return canonicalOpsMachineId(value);
 }
 
 function finiteMs(value: unknown) {
@@ -182,6 +192,8 @@ function routeFor(profile: Pick<OpsFiveStoreProfile, "storeId" | "storeName" | "
 export function normalizeOpsFiveStoreProfile(input: unknown): Result<OpsFiveStoreProfile> {
   if (!isObject(input)) return {ok: false, reason: "经营工单范围不是结构化对象"};
   if (input.schema !== OPS_FIVESTORE_PROFILE_SCHEMA) return {ok: false, reason: "经营工单范围 schema 不符"};
+  const machineTransition = normalizeOpsMachineTransition(input.machineTransition);
+  if (!machineTransition.ok) return {ok: false, reason: `经营工单机器切换记录不可信：${machineTransition.reason}`};
   const profile: OpsFiveStoreProfile = {
     schema: OPS_FIVESTORE_PROFILE_SCHEMA,
     storeId: text(input.storeId, 24),
@@ -192,13 +204,16 @@ export function normalizeOpsFiveStoreProfile(input: unknown): Result<OpsFiveStor
     deviceId: canonicalFiveStoreDeviceId(input.deviceId),
     deviceAlias: text(input.deviceAlias, 120),
     sourceVersion: text(input.sourceVersion, 160),
+    machineTransition: machineTransition.value,
   };
   if (!profile.storeId || !profile.storeName || !profile.entityName || !profile.platform) {
     return {ok: false, reason: "经营工单缺店号、店名、分店或平台"};
   }
   if (!validDay(profile.businessDay)) return {ok: false, reason: "经营工单业务日无效"};
-  if (!profile.deviceId || !profile.deviceAlias) return {ok: false, reason: "授权设备不是已识别五店机"};
-  if (!profile.deviceAlias.includes("五店机")) return {ok: false, reason: "经营工单授权设备必须明确为五店机"};
+  if (!profile.deviceId || !profile.deviceAlias) return {ok: false, reason: "经营工单缺独立执行机器身份或非密设备名"};
+  if (opsMachineIdIsGeneric(profile.deviceId)) return {ok: false, reason: "经营工单执行机器不得用五店机/windows泛称冒充独立身份"};
+  if (!opsMachineSideById(profile.machineTransition, profile.deviceId)) return {ok: false, reason: "经营工单执行机器不在经核切换记录原机/新机两端"};
+  if (opsMachineIdIsGeneric(profile.deviceAlias)) return {ok: false, reason: "经营工单设备别名不得只用五店机/windows泛称"};
   if (!profile.sourceVersion) return {ok: false, reason: "经营工单缺来源版本"};
   if (!routeFor(profile)) return {ok: false, reason: "店号、分店或平台不在六实体十路范围"};
   if (SENSITIVE_RE.test(profile.deviceId) || SENSITIVE_RE.test(profile.deviceAlias) || SENSITIVE_RE.test(profile.sourceVersion)) {
@@ -324,6 +339,13 @@ export function issueOpsFiveStoreExecutionSpec(input: {
   if (!EXECUTOR_SEATS.has(input.seat)) return {ok: false, reason: "经营工单执行席必须是02/07/08/09"};
   if (!readOnlyTools.length || readOnlyTools.some((tool) => !READONLY_TOOLS.has(tool))) return {ok: false, reason: "经营工单缺显式只读工具授权"};
   if (!Number.isFinite(input.now)) return {ok: false, reason: "经营工单签发时间无效"};
+  const machineTiming = validateOpsMachineExecutionTiming({
+    transition: input.profile.machineTransition,
+    machineId: input.profile.deviceId,
+    issuedAtMs: input.now,
+    stageAtMs: input.now,
+  });
+  if (!machineTiming.ok) return {ok: false, reason: machineTiming.reason};
   if (input.profile.businessDay > beijingBusinessDay(input.now)) return {ok: false, reason: "经营工单业务日在未来，不得预支执行"};
   const expiresAtMs = Math.min(input.now + OPS_FIVESTORE_TIMEOUT_MS, input.validUntilMs ?? Number.POSITIVE_INFINITY);
   if (!Number.isFinite(expiresAtMs) || expiresAtMs <= input.now) return {ok: false, reason: "经营工单授权窗口已过期，需重新拍板"};
@@ -372,6 +394,7 @@ export function normalizeOpsFiveStoreProof(input: unknown): Result<OpsFiveStoreP
     seat: text(input.seat, 24),
     deviceId: canonicalFiveStoreDeviceId(input.deviceId),
     deviceAlias: text(input.deviceAlias, 120),
+    machineTransitionId: text(input.machineTransitionId, 160),
     storeId: text(input.storeId, 24),
     storeName: text(input.storeName, 80),
     entityName: text(input.entityName, 120),
@@ -389,8 +412,8 @@ export function normalizeOpsFiveStoreProof(input: unknown): Result<OpsFiveStoreP
     summary: text(input.summary, 500) || undefined,
     failure: text(input.failure, 240) || undefined,
   };
-  if (!proof.taskId || !proof.seat || !proof.deviceId || !proof.deviceAlias || !proof.storeId || !proof.storeName || !proof.entityName || !proof.platform || !proof.businessDay || !proof.challengeId || !proof.sourceVersion) {
-    return {ok: false, reason: "经营回执缺任务、席位、设备、店号、平台、业务日、挑战或来源版本"};
+  if (!proof.taskId || !proof.seat || !proof.deviceId || !proof.deviceAlias || !proof.machineTransitionId || !proof.storeId || !proof.storeName || !proof.entityName || !proof.platform || !proof.businessDay || !proof.challengeId || !proof.sourceVersion) {
+    return {ok: false, reason: "经营回执缺任务、席位、设备、机器切换号、店号、平台、业务日、挑战或来源版本"};
   }
   if ((proof.summary && SENSITIVE_RE.test(proof.summary)) || (proof.failure && SENSITIVE_RE.test(proof.failure))) {
     return {ok: false, reason: "经营回执摘要或失败原因含敏感特征"};
@@ -403,7 +426,7 @@ export function opsFiveStoreEventFingerprint(input: unknown) {
   if (normalized.ok) return stableStringify(normalized.value);
   if (!isObject(input)) return typeof input;
   const subset: Record<string, unknown> = {};
-  for (const key of ["schema", "taskId", "seat", "challengeId", "artifactHash", "sourceVersion", "accessMethod", "artifactKind", "artifactCapturedAtMs", "independentReadback"]) {
+  for (const key of ["schema", "taskId", "seat", "machineTransitionId", "challengeId", "artifactHash", "sourceVersion", "accessMethod", "artifactKind", "artifactCapturedAtMs", "independentReadback"]) {
     const value = input[key];
     if (["string", "number", "boolean"].includes(typeof value) || value === null) subset[key] = value;
   }
@@ -434,7 +457,16 @@ export function validateOpsFiveStoreEventProof(
   expect("一次性挑战", proof.challengeId, spec.challengeId);
   expect("来源版本", proof.sourceVersion, profile.sourceVersion);
   if (mismatches.length) return {ok: false, reason: `经营回执${mismatches.join("、")}不符，已阻断`};
-  if (now > spec.expiresAtMs) return {ok: false, reason: "一次性挑战已过期，旧挑战不得继续生效"};
+  if (proof.machineTransitionId !== profile.machineTransition.transitionId) return {ok: false, reason: "经营回执机器切换号不符，已阻断"};
+  const machineTiming = validateOpsMachineExecutionTiming({
+    transition: profile.machineTransition,
+    machineId: proof.deviceId,
+    issuedAtMs: spec.issuedAtMs,
+    stageAtMs: stage === "claim" || stage === "deliver" ? now : undefined,
+    artifactCapturedAtMs: proof.artifactCapturedAtMs,
+  });
+  if (!machineTiming.ok) return {ok: false, reason: machineTiming.reason};
+  if ((stage === "claim" || stage === "deliver") && now > spec.expiresAtMs) return {ok: false, reason: "一次性挑战已过期，旧挑战不得继续执行"};
   if (proof.failure) return {ok: false, reason: `经营执行失败已显式阻断：${proof.failure}`};
   if (proof.accessMethod === "unavailable") return {ok: false, reason: "无法直连五店机本地原件，已显式阻断"};
   if (proof.accessMethod === "forwarded-attachment" || proof.artifactKind === "forwarded-attachment") {
@@ -448,9 +480,18 @@ export function validateOpsFiveStoreEventProof(
   if (proof.artifactCapturedAtMs <= spec.issuedAtMs) return {ok: false, reason: "原件采集未晚于一次性挑战签发，疑似旧作业伪归属"};
   if (proof.artifactCapturedAtMs > now) return {ok: false, reason: "原件采集时间在未来，已阻断"};
   if (proof.artifactCapturedAtMs > spec.expiresAtMs) return {ok: false, reason: "原件采集晚于一次性挑战有效期，已阻断"};
-  if ((stage === "deliver" || stage === "readback") && now > spec.expiresAtMs) return {ok: false, reason: "经营执行已超时，旧挑战不得继续生效"};
   if (stage === "review" && proof.independentReadback !== true) return {ok: false, reason: "03复核缺独立回读确认"};
   return {ok: true, proof};
+}
+
+
+export function opsFiveStoreLogicalKey(profile: Pick<OpsFiveStoreProfile, "storeId" | "platform" | "businessDay">) {
+  return `${profile.storeId}|${profile.platform}|${profile.businessDay}`;
+}
+
+export function opsFiveStoreSharedLoginGroup(profile: Pick<OpsFiveStoreProfile, "storeId" | "platform">) {
+  if ((profile.storeId === "S5" || profile.storeId === "S6") && profile.platform === "抖音来客") return "partyking-douyin";
+  return "";
 }
 
 export function expectedOpsArtifactRef(artifactHash: string) {
@@ -460,9 +501,11 @@ export function expectedOpsArtifactRef(artifactHash: string) {
 export function buildOpsFiveStoreBusinessRecord(
   spec: OpsFiveStoreExecutionSpec,
   proof: OpsFiveStoreProof,
-  review: {evidenceRef: string; revision: number},
+  review: {evidenceRef: string; revision: number; authorizationId: string},
 ): OpsFiveStoreBusinessRecord | null {
   if (!proof.artifactHash || !proof.artifactCapturedAtMs) return null;
+  const authorizationId = text(review.authorizationId, 160);
+  if (!authorizationId || /\s/.test(authorizationId) || SENSITIVE_RE.test(authorizationId)) return null;
   const metrics = {...(proof.metrics ?? {})};
   const people = metrics.people ?? null;
   const newSaves = metrics.newSaves ?? null;
@@ -491,7 +534,11 @@ export function buildOpsFiveStoreBusinessRecord(
     artifactHash: proof.artifactHash,
     artifactCapturedAtMs: proof.artifactCapturedAtMs,
     deviceAlias: spec.profile.deviceAlias,
+    machineId: spec.profile.deviceId,
+    machineTransitionId: spec.profile.machineTransition.transitionId,
+    machineHandoffEvidenceRef: spec.profile.machineTransition.evidenceRef,
     challengeId: spec.challengeId,
+    authorizationId,
     reviewedBy: "03",
     reviewEvidenceRef: review.evidenceRef,
   };

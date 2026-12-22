@@ -13,7 +13,15 @@ import {
   type H48LoopPayload,
   type H48SeatTransport,
 } from "./prism-h48-loop";
-import { normalizeOpsFiveStoreProfile, validateOpsFiveStoreWorkOrder, type OpsFiveStoreExecutionSpec, type OpsFiveStoreExecutionSpecStore, type OpsFiveStoreProfile } from "./prism-ops-fivestore";
+import { normalizeOpsFiveStoreProfile, opsFiveStoreLogicalKey, opsFiveStoreSharedLoginGroup, validateOpsFiveStoreWorkOrder, type OpsFiveStoreExecutionSpec, type OpsFiveStoreExecutionSpecStore, type OpsFiveStoreProfile } from "./prism-ops-fivestore";
+import {
+  canonicalOpsMachineId,
+  opsMachineEndpointForSide,
+  opsMachineEndpointMatches,
+  opsMachineSideById,
+  opsMachineSideForTime,
+  validateOpsMachineExecutionTiming,
+} from "./prism-ops-machine-handoff";
 import { createOpsFiveStoreBusinessSink } from "./prism-ops-fivestore-business";
 import type {
   AccountKey,
@@ -84,20 +92,23 @@ function seatAliasPattern(seat: string) {
 }
 
 function canonicalOpsDevice(value: unknown) {
-  const raw = clean(value).toLowerCase().replace(/\s+/g, " ");
-  if (!raw) return "";
-  const aliasCompact = raw.replace(/[^a-z0-9]/g, "");
-  if (raw.includes("五店机") || ["windows", "storemachine", "wudian", "wudianji"].includes(aliasCompact)) return "windows";
-  return raw;
+  return canonicalOpsMachineId(value);
 }
 
 function endpointDeviceMatches(endpoint: OpsSeatEndpoint, profile: OpsFiveStoreProfile) {
-  const expected = canonicalOpsDevice(profile.deviceId || profile.deviceAlias);
-  const hostId = canonicalOpsDevice(endpoint.hostDeviceId);
-  const hostName = clean(endpoint.hostDeviceName);
-  const hostNameCanonical = canonicalOpsDevice(hostName);
-  if (expected !== "windows") return !!expected && (hostId === expected || hostNameCanonical === expected);
-  return hostId === "windows" || hostNameCanonical === "windows" || hostName.includes("五店机");
+  const side = opsMachineSideById(profile.machineTransition, profile.deviceId);
+  if (!side) return false;
+  return opsMachineEndpointMatches(
+    opsMachineEndpointForSide(profile.machineTransition, side),
+    endpoint.hostDeviceId,
+    endpoint.hostDeviceName,
+  );
+}
+
+function endpointDirectMachineMatches(endpoint: OpsSeatEndpoint, machineId: unknown) {
+  const expected = canonicalOpsMachineId(machineId);
+  if (!expected) return false;
+  return canonicalOpsMachineId(endpoint.hostDeviceId) === expected || canonicalOpsMachineId(endpoint.hostDeviceName) === expected;
 }
 
 /** 按显式编号别名解析席位端点。无编号同名账号不认；同席多端点/多账号一律歧义阻断。 */
@@ -243,8 +254,46 @@ function grantMismatches(
   return [...new Set(missing)].sort();
 }
 
+type OpsConcurrencyTaskView = {
+  decisionId: string;
+  subtaskId: string;
+  status: string;
+  opsProfile?: OpsFiveStoreProfile;
+  opsExecution?: OpsFiveStoreExecutionSpec;
+};
+
+const OPS_CONCURRENCY_REOPENABLE_STATUSES = new Set(["denied", "revoked"]);
+const OPS_SHARED_LOGIN_BUSY_STATUSES = new Set(["dispatched", "claimed", "executing", "delivered", "readback", "returned", "unknown"]);
+
+function opsTaskExpired(task: OpsConcurrencyTaskView, nowMs: number) {
+  return !!task.opsExecution && nowMs > task.opsExecution.expiresAtMs;
+}
+
+function opsTaskBlocksDuplicate(task: OpsConcurrencyTaskView, nowMs: number) {
+  if (OPS_CONCURRENCY_REOPENABLE_STATUSES.has(task.status)) return false;
+  if (task.status === "reviewed") return true;
+  return !opsTaskExpired(task, nowMs);
+}
+
+function opsTaskBlocksSharedLogin(task: OpsConcurrencyTaskView, nowMs: number) {
+  if (!OPS_SHARED_LOGIN_BUSY_STATUSES.has(task.status)) return false;
+  return !opsTaskExpired(task, nowMs);
+}
+
+function livePriorityConflict(snapshot: ManagerSnapshot) {
+  return (snapshot.workOrders ?? []).find((order) => {
+    if (!activeOrder(order)) return false;
+    if (clean(order.position) === OPS_POSITION || clean(order.workflowMode) === OPS_WORKFLOW_MODE) return false;
+    const text = `${clean(order.title)}
+${clean(order.content)}
+${clean(order.workflowMode)}
+${clean(order.orderType)}`;
+    return /直播|实时|livestream|live[-_ ]?special|\blive\b|\brealtime\b/i.test(text);
+  });
+}
+
 /** 生产审批适配：只读核对宿主快照中已存在的窄授权；不创建、不补批、不消耗授权。 */
-export function createOpsFiveStoreApproval(input: {getSnapshot: SnapshotGetter; now?: () => number}): H48ApprovalContract {
+export function createOpsFiveStoreApproval(input: {getSnapshot: SnapshotGetter; now?: () => number; getOpsTasks?: () => OpsConcurrencyTaskView[]}): H48ApprovalContract {
   const now = input.now ?? (() => Date.now());
   const needsHuman = (reason: string, missingScope: string[] = []): H48ApprovalVerdict => ({decision: "needs_human", reason, missingScope});
   return {
@@ -256,8 +305,6 @@ export function createOpsFiveStoreApproval(input: {getSnapshot: SnapshotGetter; 
       if (!snapshot) return needsHuman("宿主快照不可用，无法核对工单与授权", ["host-snapshot"]);
       const resolved = resolveOpsSeatEndpoint(snapshot, req.seat);
       if (!resolved.endpoint) return needsHuman(resolved.error ?? "执行席端点不可核验", ["seat-endpoint"]);
-      const deviceError = requireOpsDevice(resolved.endpoint, req.opsExecution.profile);
-      if (deviceError) return needsHuman(deviceError, ["device-binding"]);
       const bound = validateBoundWorkOrder(snapshot, {
         workOrderId: req.workOrderId,
         groupId: req.groupId,
@@ -268,11 +315,43 @@ export function createOpsFiveStoreApproval(input: {getSnapshot: SnapshotGetter; 
         account: resolved.endpoint.account,
       });
       if (!bound.order) return needsHuman(bound.error ?? "可信工单绑定失败", ["work-order-binding"]);
+      const nowMs = now();
+      const profile = req.opsExecution.profile;
+      const content = buildOpsFiveStoreDispatchContent(req, bound.order);
+      const group = snapshot.groupChats.find((item) => item.id === clean(req.groupId));
+      const exactDispatch = group ? exactOpsDispatchMessages(group, content, resolved.endpoint.account) : [];
+      if (exactDispatch.length > 1) return needsHuman("同一挑战的派单消息读回不唯一，须人工核销后才能继续", ["ops-dispatch-readback-ambiguous"]);
+      const replayingVerifiedDispatch = exactDispatch.length === 1;
+      if (!replayingVerifiedDispatch) {
+        const deviceError = requireOpsDevice(resolved.endpoint, profile);
+        if (deviceError) return needsHuman(deviceError, ["device-binding"]);
+        const machineTiming = validateOpsMachineExecutionTiming({
+          transition: profile.machineTransition,
+          machineId: profile.deviceId,
+          issuedAtMs: req.opsExecution.issuedAtMs,
+          stageAtMs: nowMs,
+        });
+        if (!machineTiming.ok) return needsHuman(machineTiming.reason, ["machine-handoff-timing"]);
+        const liveOrder = livePriorityConflict(snapshot);
+        if (liveOrder) return needsHuman(`直播优先任务 ${liveOrder.id} 在途，经营采集不得抢占机器`, ["live-priority-active"]);
+        const logicalKey = opsFiveStoreLogicalKey(profile);
+        const sharedGroup = opsFiveStoreSharedLoginGroup(profile);
+        const currentTaskKey = `${req.decisionId}:${req.subtaskId}`;
+        for (const task of input.getOpsTasks?.() ?? []) {
+          if (!task.opsProfile || `${task.decisionId}:${task.subtaskId}` === currentTaskKey) continue;
+          if (opsFiveStoreLogicalKey(task.opsProfile) === logicalKey && opsTaskBlocksDuplicate(task, nowMs)) {
+            return needsHuman(`同一店/平台/业务日已有经营执行 ${task.decisionId}/${task.subtaskId}，切换前后不得重复接单`, ["ops-logical-task-duplicate"]);
+          }
+          if (sharedGroup && opsFiveStoreSharedLoginGroup(task.opsProfile) === sharedGroup && opsTaskBlocksSharedLogin(task, nowMs)) {
+            return needsHuman(`PARTYKING 共享登录正执行 ${task.decisionId}/${task.subtaskId}，S5/S6 必须串行`, ["shared-login-serial-busy"]);
+          }
+        }
+      }
       const grants = snapshot.approvalGrants ?? [];
       const exact = grants.filter((grant) => grant.subtaskId === req.subtaskId);
       const pool = exact.length ? exact : grants;
       const ranked = pool
-        .map((grant) => ({grant, missing: grantMismatches(grant, req, bound.order!, resolved.endpoint!, now())}))
+        .map((grant) => ({grant, missing: grantMismatches(grant, req, bound.order!, resolved.endpoint!, nowMs)}))
         .sort((a, b) => a.missing.length - b.missing.length);
       const best = ranked[0];
       if (!best) return needsHuman("没有与可信工单匹配的有效范围授权，须主理人登记后重试", ["active-approval-grant"]);
@@ -301,7 +380,11 @@ function safeSpecForMessage(spec: OpsFiveStoreExecutionSpec) {
   };
 }
 
-export function buildOpsFiveStoreDispatchContent(req: H48DispatchRequest, order: WorkOrder) {
+type OpsDispatchContentRequest = Pick<H48ApprovalRequest, "decisionId" | "version" | "ruleVersion"> & {
+  opsExecution?: OpsFiveStoreExecutionSpec;
+};
+
+export function buildOpsFiveStoreDispatchContent(req: OpsDispatchContentRequest, order: WorkOrder) {
   const spec = req.opsExecution!;
   return [
     `${OPS_FIVESTORE_DISPATCH_MARKER} task=${spec.taskId}`,
@@ -316,10 +399,18 @@ export function buildOpsFiveStoreDispatchContent(req: H48DispatchRequest, order:
     `只允许只读工具：${spec.readOnlyTools.join(" / ")}；只能读取当前店本地经营原件；禁止任意路径、任意命令。`,
     "转发附件、他人代调、旧挑战、错店/错分店、超 10 分钟或缺独立回读一律不得作为本人实调。",
     `回执必须回到本群并保持 contextKey；首行格式：${OPS_H47_ENVELOPE_MARKER}<单行 JSON>。`,
-    "loop.action 依次使用 claim / deliver；ops 必须是 ops-fivestore-proof-v1，artifactHash 为原件字节的小写 SHA-256 十六进制，artifactRef 必须为 ops-original:<原件哈希>。",
+    "loop.action 依次使用 claim / deliver；ops 必须是 ops-fivestore-proof-v2，artifactHash 为原件字节的小写 SHA-256 十六进制，artifactRef 必须为 ops-original:<原件哈希>。",
     "只回报脱敏指标 people/newSaves/newReviews 与原件哈希，不得回报 cookie/token/密码/验证码/金额/结算/流水。",
     `${OPS_FIVESTORE_WORKORDER_MARKER}${JSON.stringify(safeSpecForMessage(spec))}`,
   ].join("\n");
+}
+
+function exactOpsDispatchMessages(group: GroupChatRecord, content: string, account: AccountKey) {
+  return (group.messages ?? []).filter((message) =>
+    message.role === "user" && !message.sender && message.status === "done" &&
+    message.content === content &&
+    (message.targets ?? []).some((target) => sameAccount(target, account))
+  );
 }
 
 /** 生产群传输：只向已核验席位账号发送原群执行指令，并以返回快照中的用户消息读回作为送达证据。 */
@@ -336,8 +427,6 @@ export function createOpsFiveStoreGroupTransport(input: {invoke: HostInvoke; get
       const resolved = resolveOpsSeatEndpoint(snapshot, req.seat);
       if (!resolved.endpoint) throw new Error(resolved.error ?? "执行席端点不可核验");
       const endpoint = resolved.endpoint;
-      const deviceError = requireOpsDevice(endpoint, req.opsExecution.profile);
-      if (deviceError) throw new Error(deviceError);
       if (!group.members.some((member) => sameAccount(member, endpoint.account))) throw new Error("指定席位账号不在原派单群成员中");
       const bound = validateBoundWorkOrder(snapshot, {
         workOrderId: req.workOrderId,
@@ -350,14 +439,19 @@ export function createOpsFiveStoreGroupTransport(input: {invoke: HostInvoke; get
       });
       if (!bound.order) throw new Error(bound.error ?? "可信工单绑定失败");
       const content = buildOpsFiveStoreDispatchContent(req, bound.order);
-      const exactDispatch = (group.messages ?? []).filter((message) =>
-        message.role === "user" && !message.sender && message.status === "done" &&
-        message.content === content &&
-        (message.targets ?? []).some((target) => sameAccount(target, endpoint.account))
-      );
+      const exactDispatch = exactOpsDispatchMessages(group, content, endpoint.account);
       if (exactDispatch.length === 1) return {accepted: true, receiptId: exactDispatch[0].id};
       if (exactDispatch.length > 1) throw new Error("同一挑战的派单消息读回不唯一，已阻断");
       const atMs = input.now?.() ?? Date.now();
+      const deviceError = requireOpsDevice(endpoint, req.opsExecution.profile);
+      if (deviceError) throw new Error(deviceError);
+      const machineTiming = validateOpsMachineExecutionTiming({
+        transition: req.opsExecution.profile.machineTransition,
+        machineId: req.opsExecution.profile.deviceId,
+        issuedAtMs: req.opsExecution.issuedAtMs,
+        stageAtMs: atMs,
+      });
+      if (!machineTiming.ok) throw new Error(machineTiming.reason);
       if (atMs > req.opsExecution.expiresAtMs) throw new Error("一次性挑战已过期，不得外发旧派单");
       const result = await input.invoke<ManagerSnapshot>("send_group_message", {
         groupId,
@@ -423,7 +517,7 @@ function localPrincipalMessage(message: GroupChatMessage) {
   return message.role === "user" && !message.sender;
 }
 
-function authenticateEnvelope(snapshot: ManagerSnapshot, envelope: H47Envelope, message: GroupChatMessage): string {
+function authenticateEnvelope(snapshot: ManagerSnapshot, envelope: H47Envelope, message: GroupChatMessage, resolveSpecProfile: (challengeId: string) => OpsFiveStoreProfile | undefined = () => undefined, scanAtMs = Date.now()): string {
   if (message.status !== "done") return "只采纳已完成发送状态的结构化回执";
   const action = clean(envelope.loop?.action);
   if (!action) return "H47 信封缺 loop.action";
@@ -440,11 +534,16 @@ function authenticateEnvelope(snapshot: ManagerSnapshot, envelope: H47Envelope, 
     }
     const ops = envelope.loop?.ops;
     if (isObject(ops) && (clean(ops.deviceId) || clean(ops.deviceAlias))) {
-      const deviceError = requireOpsDevice(resolved.endpoint, {
-        deviceId: clean(ops.deviceId),
-        deviceAlias: clean(ops.deviceAlias),
-      } as OpsFiveStoreProfile);
-      if (deviceError) return `回执账号当前宿主与证明授权设备不符：${deviceError}`;
+      const specProfile = resolveSpecProfile(clean(ops.challengeId));
+      if (specProfile) {
+        const scanSide = opsMachineSideForTime(specProfile.machineTransition, scanAtMs);
+        const activeMachine = scanSide ? opsMachineEndpointForSide(specProfile.machineTransition, scanSide) : undefined;
+        if (!activeMachine || !opsMachineEndpointMatches(activeMachine, resolved.endpoint.hostDeviceId, resolved.endpoint.hostDeviceName)) {
+          return `回执账号当前宿主不在经核切换记录当前侧现役执行机 ${activeMachine?.label || activeMachine?.machineId || "未知"}，不得采信或翻案历史证据`;
+        }
+      } else if (!endpointDirectMachineMatches(resolved.endpoint, ops.deviceId)) {
+        return "回执账号当前宿主与证明授权设备不符：缺挑战对应的经核机器绑定";
+      }
     }
     return "";
   }
@@ -606,7 +705,12 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
     if (!snapshot) throw new Error("宿主快照不可用");
     return snapshot;
   };
-  const approval = createOpsFiveStoreApproval({getSnapshot: currentSnapshot, now});
+  const approval = createOpsFiveStoreApproval({
+    getSnapshot: currentSnapshot,
+    now,
+    getOpsTasks: () => loop.snapshot().decisions.flatMap((decision) =>
+      decision.subtasks.map((task) => ({...task, decisionId: decision.decisionId}))),
+  });
   const transport = createOpsFiveStoreGroupTransport({invoke: options.invoke, getSnapshot: currentSnapshot, now, onSnapshot: rememberSnapshot});
   const loop = createH48ExecutionLoop({
     approval,
@@ -664,8 +768,6 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
       const resolved = resolveOpsSeatEndpoint(initialSnapshot, seat);
       if (!resolved.endpoint) return {error: resolved.error ?? "执行席端点不可核验"};
       const endpoint = resolved.endpoint;
-      const deviceError = requireOpsDevice(endpoint, profile);
-      if (deviceError) return {error: deviceError};
       if (!group.members.some((member) => sameAccount(member, endpoint.account))) return {error: "指定席位账号不在原派单群成员中"};
       const content = buildWorkOrderContent({
         decisionId,
@@ -692,6 +794,8 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
         : (snapshot.workOrders ?? []).find(sameOrder);
       if (!order && explicitOrderId) return {error: `指定可信工单 ${explicitOrderId} 不存在`};
       if (!order) {
+        const deviceError = requireOpsDevice(endpoint, profile);
+        if (deviceError) return {error: deviceError};
         const created = await options.invoke<ManagerSnapshot>("create_work_order", {
           title: `五店机经营 ${profile.storeName} ${profile.platform} ${profile.businessDay}`,
           content,
@@ -777,6 +881,16 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
     }
   }
 
+  function hasExpiredPendingOpsTask() {
+    const nowMs = now();
+    return loop.snapshot().decisions.some((decision) => decision.subtasks.some((task) =>
+      !!task.opsProfile
+      && !task.dispatch?.receiptId
+      && ["pending", "needs_human", "dispatch_blocked"].includes(task.status)
+      && opsTaskExpired(task, nowMs)
+    ));
+  }
+
   function blankResult(): OpsFiveStoreHostIngestResult {
     return {scanned: 0, accepted: 0, deduped: 0, rejected: 0, needsHuman: 0, needsClarification: 0, conflict: 0, errors: [], results: []};
   }
@@ -784,11 +898,21 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
   const quarantineStorage = localKeyValueStorage();
   const permanentAuthRejections = readPersistedAuthQuarantine(quarantineStorage);
   const quarantinableAuthError = (reason: string) =>
-    reason.includes("当前宿主与证明授权设备不符") || reason.includes("必须由该席绑定账号在原群发出");
+    reason.includes("当前宿主与证明授权设备不符") || reason.includes("现役执行机") || reason.includes("必须由该席绑定账号在原群发出");
   const quarantineAuthMessage = (key: string) => {
     permanentAuthRejections.add(key);
     persistAuthQuarantine(quarantineStorage, permanentAuthRejections);
   };
+
+  function specProfileByChallenge(challengeId: string) {
+    if (!challengeId) return undefined;
+    for (const decision of loop.snapshot().decisions) {
+      for (const task of decision.subtasks) {
+        if (task.opsExecution?.challengeId === challengeId) return task.opsExecution.profile;
+      }
+    }
+    return undefined;
+  }
 
   async function ingestSnapshotInternal(inputSnapshot?: ManagerSnapshot): Promise<OpsFiveStoreHostIngestResult> {
     const snapshot = inputSnapshot ?? requireSnapshot();
@@ -815,13 +939,14 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
     );
     result.scanned = candidates.length;
     const fingerprint = hostFingerprint(snapshot);
-    const shouldRetry = Boolean(lastFingerprint && lastFingerprint !== fingerprint);
+    const shouldRetry = Boolean(lastFingerprint && lastFingerprint !== fingerprint) || hasExpiredPendingOpsTask();
 
     for (const candidate of candidates) {
       const candidateKey = `${candidate.group.id}/${candidate.message.id}`;
       const activeSnapshot = currentSnapshot() ?? snapshot;
-      let authError = authenticateEnvelope(activeSnapshot, candidate.envelope, candidate.message);
-      if (!authError && permanentAuthRejections.has(candidateKey)) {
+      const alreadyConsumedRoute = loop.hasConsumedRoute(candidate.message.id);
+      let authError = alreadyConsumedRoute ? "" : authenticateEnvelope(activeSnapshot, candidate.envelope, candidate.message, specProfileByChallenge, now());
+      if (!alreadyConsumedRoute && !authError && permanentAuthRejections.has(candidateKey)) {
         authError = "该回执此前因席位/宿主绑定不符被隔离，不得因宿主状态恢复而翻案";
       }
       if (authError) {
@@ -832,21 +957,23 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
         continue;
       }
       let envelope = candidate.envelope;
-      try {
-        const bound = await bindOpsApprovalEnvelope(envelope, candidate.message, candidate.group, activeSnapshot);
-        if (bound.error) {
+      if (!alreadyConsumedRoute) {
+        try {
+          const bound = await bindOpsApprovalEnvelope(envelope, candidate.message, candidate.group, activeSnapshot);
+          if (bound.error) {
+            result.rejected += 1;
+            result.errors.push(`${candidate.group.id}/${candidate.message.id}: ${bound.error}`);
+            result.results.push({messageId: candidate.message.id, status: "rejected", reason: bound.error});
+            continue;
+          }
+          envelope = bound.envelope ?? envelope;
+        } catch (error) {
+          const reason = `宿主工单绑定失败：${errorText(error)}`;
           result.rejected += 1;
-          result.errors.push(`${candidate.group.id}/${candidate.message.id}: ${bound.error}`);
-          result.results.push({messageId: candidate.message.id, status: "rejected", reason: bound.error});
+          result.errors.push(`${candidate.group.id}/${candidate.message.id}: ${reason}`);
+          result.results.push({messageId: candidate.message.id, status: "rejected", reason});
           continue;
         }
-        envelope = bound.envelope ?? envelope;
-      } catch (error) {
-        const reason = `宿主工单绑定失败：${errorText(error)}`;
-        result.rejected += 1;
-        result.errors.push(`${candidate.group.id}/${candidate.message.id}: ${reason}`);
-        result.results.push({messageId: candidate.message.id, status: "rejected", reason});
-        continue;
       }
       const consumed = await loop.consumeH47(envelope);
       if (consumed.status === "accepted") result.accepted += 1;
