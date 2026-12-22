@@ -527,6 +527,16 @@ function deviceMatches(left: unknown, right: unknown): boolean {
   return clean(left).toLowerCase() === clean(right).toLowerCase();
 }
 
+function staleTaskHolderEvidence(order: Record<string, unknown> | undefined, holder: Record<string, unknown>): string {
+  const orderEpoch = clean(order?.workEpoch);
+  if (!orderEpoch) return "";
+  const holderEpoch = clean(holder.workEpoch);
+  if (holderEpoch === orderEpoch) return "";
+  return holderEpoch
+    ? "持单证据属于旧执行代次，本端恢复不得重放"
+    : "持单证据缺同代次持有证据，本端恢复不得重放";
+}
+
 function evaluateCommand(state: unknown, command: MobileTaskCommand, nowMs: number): CommandEvaluation {
   const localDevice = mobileTaskDeviceId(state);
   if (!deviceMatches(command.targetDeviceId, localDevice)) {
@@ -544,6 +554,13 @@ function evaluateCommand(state: unknown, command: MobileTaskCommand, nowMs: numb
   if (command.action === "pause" || command.action === "resume") {
     if (!order) return { verdict: "rejected", reason: "目标工单不存在，不得伪造暂停/恢复" };
     const holder = latestTaskAction(state, command.taskId);
+    if (holder && !clean(holder.deviceId)) {
+      return { verdict: "rejected", reason: "当前持单证据缺持有设备，无法证明本端仍可执行，停止恢复/控制" };
+    }
+    if (holder) {
+      const staleEvidence = staleTaskHolderEvidence(order, holder);
+      if (staleEvidence) return { verdict: "stale_holder", reason: staleEvidence };
+    }
     if (holder && clean(holder.deviceId) && !deviceMatches(holder.deviceId, localDevice)) {
       return { verdict: "stale_holder", reason: `当前合法持单端为${clean(holder.deviceId)}，本端不得恢复旧指令` };
     }
@@ -555,6 +572,13 @@ function evaluateCommand(state: unknown, command: MobileTaskCommand, nowMs: numb
   if (command.action === "revoke") {
     if (!order) return { verdict: "rejected", reason: "目标工单不存在，不得伪造撤销" };
     const holder = latestTaskAction(state, command.taskId);
+    if (holder && !clean(holder.deviceId)) {
+      return { verdict: "rejected", reason: "当前持单证据缺持有设备，无法证明本端仍可撤销，停止恢复/控制" };
+    }
+    if (holder) {
+      const staleEvidence = staleTaskHolderEvidence(order, holder);
+      if (staleEvidence) return { verdict: "stale_holder", reason: staleEvidence };
+    }
     if (holder && clean(holder.deviceId) && !deviceMatches(holder.deviceId, localDevice)) {
       return { verdict: "stale_holder", reason: `当前合法持单端为${clean(holder.deviceId)}，本端不得恢复旧撤销` };
     }
@@ -576,13 +600,18 @@ function evaluateCommand(state: unknown, command: MobileTaskCommand, nowMs: numb
     if (clean(action.status) === "result_unknown") return { verdict: "rejected", reason: "审批回执结果待核查，未确认前不得重放也不得伪装已处理" };
     if (SUCCESS_OR_HELD_ACTION.has(clean(action.status))) return { verdict: "already_processed", reason: "审批动作已有成功/已处理回执，不重复提交" };
     if (FAILED_CLOSED_ACTION.has(clean(action.status))) return { verdict: "rejected", reason: "审批动作已有失败、阻塞或取消终态，不重放也不伪装成功" };
+    if (["reserved", "result_unknown"].includes(clean(action.status)) && !clean(action.deviceId)) {
+      return { verdict: "rejected", reason: "审批动作持有证据缺持有设备，无法证明本端仍持有，停止执行" };
+    }
     if (clean(action.deviceId) && !deviceMatches(action.deviceId, localDevice)) {
       return { verdict: "stale_holder", reason: `审批动作当前由${clean(action.deviceId)}持有，本端恢复不得重放` };
     }
     const orderEpoch = clean(order?.workEpoch);
     const actionEpoch = clean(action.workEpoch);
-    if (orderEpoch && actionEpoch && orderEpoch !== actionEpoch) {
-      return { verdict: "stale_holder", reason: "工单执行代次已切换，旧代次审批不得重放" };
+    if (orderEpoch && actionEpoch !== orderEpoch) {
+      return { verdict: "stale_holder", reason: actionEpoch
+        ? "工单执行代次已切换，旧代次审批不得重放"
+        : "审批动作缺同代次持有证据，旧端恢复不得重放" };
     }
   }
   if (!pendingApprovalMessage(state, command)) {

@@ -10,8 +10,8 @@ use std::time::Duration;
 const MAX_SAFE_JS_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_PROBE_SESSIONS: usize = 20;
 const MAX_PROBE_OBSERVATIONS: usize = 64;
-const REAL_LINK_PROFILE_SCOPE: &str = "prism-real-link-probe-v1";
-const REAL_LINK_PROBE_SCHEMA: &str = "prism-real-link-probe-v1";
+const REAL_LINK_PROFILE_SCOPE: &str = "prism-real-link-probe-v2";
+const REAL_LINK_PROBE_SCHEMA: &str = "prism-real-link-probe-v2";
 const REAL_LINK_PROBE_STORE_ID: &str = "isolated-real-link-probe";
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -36,6 +36,7 @@ struct ProbeCategories {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ProbeObservation {
   device_id: String,
+  endpoint: String,
   generation: u64,
   first_seen_at_ms: u64,
   latency_ms: u64,
@@ -105,6 +106,10 @@ fn valid_digest(value: &str) -> bool {
   (16..=64).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn valid_endpoint(value: &str) -> bool {
+  matches!(value, "macos" | "windows" | "iosNative" | "androidNative" | "feishu")
+}
+
 fn valid_ms(value: u64) -> bool {
   value <= MAX_SAFE_JS_INTEGER
 }
@@ -166,6 +171,7 @@ impl ProbeSession {
     let mut observations = HashSet::new();
     for observation in &self.observations {
       if !valid_id(&observation.device_id, 3, 128)
+        || !valid_endpoint(&observation.endpoint)
         || observation.generation == 0
         || !valid_ms(observation.generation)
         || observation.first_seen_at_ms == 0
@@ -260,7 +266,7 @@ async fn exchange(
     .timeout(Duration::from_secs(20))
     .build()
     .map_err(|_| "初始化多端实链联测连接失败")?;
-  let key = |channel: &str, revision: u64| format!("prism-real-link-probe-v1:{channel}:{revision}");
+  let key = |channel: &str, revision: u64| format!("prism-real-link-probe-v2:{channel}:{revision}");
   let mut expected = None;
   let request = if let Some(v) = upload {
     if v.channel.len() != 64 || v.revision >= MAX_SAFE_JS_INTEGER {

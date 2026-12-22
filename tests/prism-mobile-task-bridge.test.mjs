@@ -807,3 +807,69 @@ test("生产接线：移动 Me 页、原生审批点击与 hive_lark 校验都�
   assert.match(hive, /fn validate_mobile_task_write_fields/);
   assert.match(hive, /validate_task_event_write_fields\(&v\)\?;/);
 });
+
+test("H05：审批持有证据缺设备时不得执行或恢复，必须 fail-closed", async () => {
+  clearStorage();
+  const base = approvalState();
+  const st = {
+    ...base,
+    approvalActions: [{ ...base.approvalActions[0], deviceId: "" }],
+  };
+  const host = hostWith(st);
+  const result = await executeMobileTaskCommand(host, command(), { nowMs: NOW });
+  assert.equal(result.invoked, false);
+  assert.equal(result.status, "rejected");
+  assert.match(result.reason, /持有证据|持有设备|设备证据/);
+  assert.equal(host.calls.some(([cmd]) => cmd.startsWith("resolve_")), false, "缺持有证据不得发送审批决策");
+});
+
+test("H05：工单已进入新代次而审批动作缺同代次证据时按旧端恢复拒绝", async () => {
+  clearStorage();
+  const base = approvalState();
+  const action = { ...base.approvalActions[0] };
+  delete action.workEpoch;
+  const st = {
+    ...base,
+    workOrders: [{ ...base.workOrders[0], workEpoch: "epoch-new" }],
+    approvalActions: [action],
+  };
+  const host = hostWith(st);
+  const result = await executeMobileTaskCommand(host, command(), { nowMs: NOW });
+  assert.equal(result.invoked, false);
+  assert.equal(result.status, "stale_holder");
+  assert.match(result.reason, /代次|持有证据/);
+  assert.equal(host.calls.some(([cmd]) => cmd.startsWith("resolve_")), false);
+});
+
+test("H05：暂停/恢复恢复时缺持有设备证据不得继续写工单", async () => {
+  clearStorage();
+  const base = approvalState();
+  const st = {
+    ...base,
+    approvalActions: [{ ...base.approvalActions[0], deviceId: "" }],
+  };
+  const host = hostWith(st);
+  const result = await executeMobileTaskCommand(host, command({ action: "pause", approvalId: undefined, actionKey: undefined, decision: undefined, route: undefined }), { nowMs: NOW });
+  assert.equal(result.invoked, false);
+  assert.equal(result.status, "rejected");
+  assert.match(result.reason, /持有证据|持有设备|设备证据/);
+  assert.equal(host.calls.some(([cmd]) => cmd === "set_work_order_status"), false);
+});
+
+test("H05：暂停/恢复恢复时持单证据缺同代次也不得写工单", async () => {
+  clearStorage();
+  const base = approvalState();
+  const action = { ...base.approvalActions[0] };
+  delete action.workEpoch;
+  const st = {
+    ...base,
+    workOrders: [{ ...base.workOrders[0], workEpoch: "epoch-new" }],
+    approvalActions: [action],
+  };
+  const host = hostWith(st);
+  const result = await executeMobileTaskCommand(host, command({ action: "pause", approvalId: undefined, actionKey: undefined, decision: undefined, route: undefined }), { nowMs: NOW });
+  assert.equal(result.invoked, false);
+  assert.equal(result.status, "stale_holder");
+  assert.match(result.reason, /代次|持有证据/);
+  assert.equal(host.calls.some(([cmd]) => cmd === "set_work_order_status"), false);
+});

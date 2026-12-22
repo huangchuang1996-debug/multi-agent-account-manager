@@ -377,6 +377,66 @@ function qualifyEvent(ev, ctx, reasons) {
   return reasons.length === 0;
 }
 
+function finiteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function eventOrderSequence(ev) {
+  for (const key of ["serverSeq", "sequence", "eventSeq", "serverReceivedSeq"]) {
+    if (finiteNumber(ev[key])) return ev[key];
+  }
+  return null;
+}
+
+function compareHandoffOrder(before, after) {
+  const beforeSeq = eventOrderSequence(before);
+  const afterSeq = eventOrderSequence(after);
+  if (beforeSeq !== null && afterSeq !== null) {
+    if (afterSeq > beforeSeq) return {state: "ordered", proof: "sequence"};
+    if (afterSeq < beforeSeq) return {state: "out-of-order", proof: "sequence"};
+    return {state: "unproven", proof: "sequence"};
+  }
+  const deltaMs = after.atMs - before.atMs;
+  const uncertaintyMs = Math.abs(Number(before.clockSkewMs) || 0) + Math.abs(Number(after.clockSkewMs) || 0);
+  if (deltaMs < -uncertaintyMs) return {state: "out-of-order", proof: "clock", deltaMs, uncertaintyMs};
+  if (deltaMs <= uncertaintyMs) return {state: "unproven", proof: "clock", deltaMs, uncertaintyMs};
+  return {state: "ordered", proof: "clock", deltaMs, uncertaintyMs};
+}
+
+function releaseLikeHandoffEvent(ev) {
+  return ev.released === true || ev.offline === true || ev.holder === false;
+}
+
+function validateSameGenerationHolderSuccession(qualified, reasons) {
+  const groups = new Map();
+  for (const ev of qualified) {
+    const key = `${clean(ev.taskId)}|${ev.generation}`;
+    const list = groups.get(key) ?? [];
+    list.push(ev);
+    groups.set(key, list);
+  }
+  for (const events of groups.values()) {
+    const holderEvents = events.filter((ev) => ev.holder === true);
+    const holderDevices = new Set(holderEvents.map((ev) => clean(ev.device)).filter(Boolean));
+    if (holderDevices.size <= 1) continue;
+    let provenTransitions = 0;
+    for (const target of holderEvents) {
+      const previousDevices = new Set([...holderDevices].filter((device) => device !== clean(target.device)));
+      if (!previousDevices.size) continue;
+      const releasedBefore = events.some((candidate) =>
+        previousDevices.has(clean(candidate.device))
+          && handoffKey(candidate) === handoffKey(target)
+          && releaseLikeHandoffEvent(candidate)
+          && compareHandoffOrder(candidate, target).state === "ordered"
+      );
+      if (releasedBefore) provenTransitions += 1;
+    }
+    if (provenTransitions < holderDevices.size - 1) {
+      reasons.push("same-generation-concurrent-holders");
+    }
+  }
+}
+
 function auditSync(input, ctx) {
   const items = [];
   const events = Array.isArray(input.events) ? input.events : [];
@@ -410,8 +470,8 @@ function auditSync(input, ctx) {
     for (const ev of matched) {
       const local = [];
       qualifyEvent(ev, ctx, local);
-      if (duplicateFails.some((d) => d.eventId && d.eventId === clean(ev.eventId) && d.codes.includes("duplicate-conflict"))) {
-        local.push("duplicate-conflict");
+      for (const dup of duplicateFails.filter((d) => d.eventId && d.eventId === clean(ev.eventId))) {
+        local.push(...dup.codes);
       }
       if (local.length) reasons.push(...local);
       else qualified.push(ev);
@@ -479,15 +539,22 @@ function auditSync(input, ctx) {
 
     if (spec.scenario === "claim-single-holder") {
       const holders = new Map();
+      let hasExplicitHolderEvidence = false;
       for (const ev of qualified) {
         const key = `${clean(ev.taskId)}|${ev.generation}`;
-        const holder = clean(ev.holderDevice) || clean(ev.device);
+        const explicitHolder = clean(ev.holderDevice);
+        if (explicitHolder) hasExplicitHolderEvidence = true;
+        if ((ev.claimed === true || ev.holder === true) && !explicitHolder) {
+          reasons.push("missing-holder-evidence");
+        }
+        const holder = explicitHolder || clean(ev.device);
         const set = holders.get(key) ?? new Set();
         if (ev.claimed === true || ev.holder === true) set.add(holder);
         holders.set(key, set);
         const writers = Array.isArray(ev.writers) ? ev.writers.map(clean).filter(Boolean) : [];
         if (new Set(writers).size > 1) reasons.push("same-task-dual-write");
       }
+      if (!hasExplicitHolderEvidence) reasons.push("missing-holder-evidence");
       for (const set of holders.values()) {
         if (set.size !== 1) reasons.push(set.size === 0 ? "missing-holder" : "same-task-dual-write");
       }
@@ -533,29 +600,44 @@ function auditSync(input, ctx) {
       for (const ev of [...macOffline, ...winContinue]) {
         if (!handoffToken(ev)) reasons.push("missing-handoff-correlation");
       }
-      let matched = null;
-      for (const mac of macOffline) {
-        for (const win of winContinue) {
-          if (handoffKey(mac) && handoffKey(mac) === handoffKey(win)) {
-            matched = {mac, win, key: handoffKey(mac)};
-            break;
+      const handoffGroups = new Map();
+      for (const ev of qualified) {
+        const key = handoffKey(ev);
+        if (!key || key.includes("null") || key.includes("undefined")) continue;
+        const list = handoffGroups.get(key) ?? [];
+        list.push(ev);
+        handoffGroups.set(key, list);
+      }
+      const pairedGroups = [];
+      for (const [key, events] of handoffGroups.entries()) {
+        const macs = events.filter((ev) => clean(ev.device) === "macos" && ev.offline === true);
+        const wins = events.filter((ev) => clean(ev.device) === "windows" && ev.continued === true && ev.holder === true);
+        if (macs.length && wins.length) pairedGroups.push({key, events, macs, wins});
+      }
+      if (macOffline.length && winContinue.length && pairedGroups.length === 0) reasons.push("unrelated-handoff-events");
+      for (const group of pairedGroups) {
+        for (const win of group.wins) {
+          const states = group.macs.map((mac) => compareHandoffOrder(mac, win).state);
+          if (!states.includes("ordered")) {
+            reasons.push(states.includes("out-of-order") ? "handoff-out-of-order" : "handoff-order-unproven");
           }
         }
-        if (matched) break;
-      }
-      if (macOffline.length && winContinue.length && !matched) reasons.push("unrelated-handoff-events");
-      if (matched) {
-        const sameHandoff = qualified.filter((ev) => handoffKey(ev) === matched.key);
-        const holders = new Set(sameHandoff.filter((ev) => ev.holder === true).map((ev) => clean(ev.device)));
+        const holders = new Set(group.events.filter((ev) => ev.holder === true).map((ev) => clean(ev.device)));
         if (holders.size > 1) reasons.push("same-task-dual-write");
-        if (matched.mac.holder === true) reasons.push("offline-mac-still-holder");
-        if (clean(matched.win.device) !== "windows" || matched.win.holder !== true) reasons.push("windows-continue-not-observed");
-        const ios = sameHandoff.find((ev) => clean(ev.device) === "iosNative");
-        if (ios && ios.holder === true && matched.win.holder === true) reasons.push("same-task-dual-write");
-      } else {
+        for (const mac of group.macs) {
+          if (mac.holder === true) reasons.push("offline-mac-still-holder");
+        }
+        for (const win of group.wins) {
+          if (clean(win.device) !== "windows" || win.holder !== true) reasons.push("windows-continue-not-observed");
+        }
+        const ios = group.events.find((ev) => clean(ev.device) === "iosNative");
+        if (ios && ios.holder === true && group.wins.some((win) => win.holder === true)) reasons.push("same-task-dual-write");
+      }
+      if (pairedGroups.length === 0) {
         const holders = new Set(qualified.filter((ev) => ev.holder === true).map((ev) => clean(ev.device)));
         if (holders.size > 1) reasons.push("same-task-dual-write");
       }
+      validateSameGenerationHolderSuccession(qualified, reasons);
     }
 
     const uniqueReasons = [...new Set(reasons)];

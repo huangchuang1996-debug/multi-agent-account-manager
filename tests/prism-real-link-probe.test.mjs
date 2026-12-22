@@ -8,7 +8,7 @@ import {
   canonicalRealLinkProbeBoard,
   applyRealLinkProbeMutation,
   collectRealLinkObservation,
-  realLinkVisibilitySummary,
+  realLinkTransportFreshnessSummary,
   runRealLinkProbeRound,
 } from "../src/prism-real-link-probe.ts";
 
@@ -58,7 +58,7 @@ test("隔离联测代次:CAS 领取只保留单一持有人,撤销终态不可�
   assert.ok(sameBoard(stale.board,before),"过期代次不得写入");
 
   const observedAfterRevokePrep=applyRealLinkProbeMutation(claimed.board,{
-    type:"observe",sessionId,deviceId:"device-c",storeId:REAL_LINK_PROBE_STORE_ID,expectedGeneration:2,categories:categories("b"),nowMs:1150,
+    type:"observe",sessionId,deviceId:"device-c",endpoint:"macos",storeId:REAL_LINK_PROBE_STORE_ID,expectedGeneration:2,categories:categories("b"),nowMs:1150,
   });
   assert.equal(observedAfterRevokePrep.status,"observed");
   assert.equal(observedAfterRevokePrep.session.generation,2,"观测不推进业务代次");
@@ -79,7 +79,7 @@ test("隔离联测代次:CAS 领取只保留单一持有人,撤销终态不可�
   assert.equal(revive.changed,false,"撤销终态不得被领取/恢复");
 
   const terminalObservation=applyRealLinkProbeMutation(revoked.board,{
-    type:"observe",sessionId,deviceId:"device-c",storeId:REAL_LINK_PROBE_STORE_ID,expectedGeneration:3,categories:categories("c"),nowMs:1230,
+    type:"observe",sessionId,deviceId:"device-c",endpoint:"macos",storeId:REAL_LINK_PROBE_STORE_ID,expectedGeneration:3,categories:categories("c"),nowMs:1230,
   });
   assert.equal(terminalObservation.status,"observed");
   assert.equal(terminalObservation.session.observations.at(-1).latencyMs,30,"撤销后观测按撤销代次计时");
@@ -104,14 +104,14 @@ test("隔离联测 schema:跨店、未知字段、非法代次和自由文本敏
 
   const unknown=structuredClone(valid);
   unknown.sessions[0].observations.push({
-    deviceId:"device-a",generation:1,firstSeenAtMs:1001,latencyMs:1,categories:categories(),
+    deviceId:"device-a",endpoint:"macos",generation:1,firstSeenAtMs:1001,latencyMs:1,categories:categories(),
     note:"customer cookie token free text",
   });
   assert.throws(()=>validateRealLinkProbeBoard(unknown),/未知字段|schema|无效/,"自由文本/未知字段不得进入上行板");
 
   const badDigest=structuredClone(valid);
   badDigest.sessions[0].observations.push({
-    deviceId:"device-a",generation:1,firstSeenAtMs:1001,latencyMs:1,
+    deviceId:"device-a",endpoint:"macos",generation:1,firstSeenAtMs:1001,latencyMs:1,
     categories:{...categories(),task:{count:1,newestAtMs:1000,digest:"not-hex-digest"}},
   });
   assert.throws(()=>validateRealLinkProbeBoard(badDigest),/digest|摘要|无效/);
@@ -145,15 +145,15 @@ test("五类观测只上传计数/时间/不可逆摘要,并给出 10 秒可见�
     assert.equal(wire.includes(leaked),false,"观测不得泄露业务原文或原始标识: "+leaked);
   }
 
-  const visibility=realLinkVisibilitySummary(state,10000);
+  const visibility=realLinkTransportFreshnessSummary(state,10000);
   assert.equal(visibility.budgetMs,REAL_LINK_VISIBILITY_BUDGET_MS);
   assert.equal(visibility.lastSyncAgeMs,100);
-  assert.equal(visibility.withinBudget,true);
+  assert.equal(visibility.transportWithinBudget,true);
   assert.equal(visibility.connected,true);
   assert.equal(visibility.latestSeq,9);
 
-  const stale=realLinkVisibilitySummary({settings:{webdav:{lastSyncAtMs:1}},selfHostedSyncStatus:{connected:false,connecting:false,latestSeq:0,lastError:null}},30000);
-  assert.equal(stale.withinBudget,false);
+  const stale=realLinkTransportFreshnessSummary({settings:{webdav:{lastSyncAtMs:1}},selfHostedSyncStatus:{connected:false,connecting:false,latestSeq:0,lastError:null}},30000);
+  assert.equal(stale.transportWithinBudget,false);
   assert.ok(stale.lastSyncAgeMs>REAL_LINK_VISIBILITY_BUDGET_MS);
 });
 
@@ -177,7 +177,7 @@ function memoryCas(){
 test("联测 CAS 往返:跨端领取/观测/撤销写后回读,冲突只重读不覆盖",async()=>{
   const cas=memoryCas();
   const started=await runRealLinkProbeRound(cas.transport,{
-    intent:"sync",deviceId:"device-a",storeId:REAL_LINK_PROBE_STORE_ID,categories:categories("a"),nowMs:1000,sessionId:"rl-cas-0001",
+    intent:"sync",deviceId:"device-a",endpoint:"macos",storeId:REAL_LINK_PROBE_STORE_ID,categories:categories("a"),nowMs:1000,sessionId:"rl-cas-0001",
   });
   assert.equal(started.status,"started");
   assert.equal(started.revision,1);
@@ -185,7 +185,7 @@ test("联测 CAS 往返:跨端领取/观测/撤销写后回读,冲突只重读�
   assert.equal(started.generation,1);
 
   const claimed=await runRealLinkProbeRound(cas.transport,{
-    intent:"sync",deviceId:"device-b",storeId:REAL_LINK_PROBE_STORE_ID,categories:categories("b"),nowMs:1050,
+    intent:"sync",deviceId:"device-b",endpoint:"windows",storeId:REAL_LINK_PROBE_STORE_ID,categories:categories("b"),nowMs:1050,
   });
   assert.equal(claimed.status,"claimed");
   assert.equal(claimed.revision,2);
@@ -193,16 +193,17 @@ test("联测 CAS 往返:跨端领取/观测/撤销写后回读,冲突只重读�
   assert.equal(claimed.generation,2);
 
   const observed=await runRealLinkProbeRound(cas.transport,{
-    intent:"sync",deviceId:"device-a",storeId:REAL_LINK_PROBE_STORE_ID,categories:categories("a"),nowMs:1080,
+    intent:"sync",deviceId:"device-a",endpoint:"macos",storeId:REAL_LINK_PROBE_STORE_ID,categories:categories("a"),nowMs:1080,
   });
   assert.equal(observed.status,"observed");
   assert.equal(observed.revision,3,"观测本身也是一次 CAS 代写并回读");
   assert.equal(observed.generation,2,"观测不得推进领取/撤销代次");
   assert.equal(observed.latencyMs,30);
-  assert.equal(observed.withinBudget,true);
+  assert.equal(observed.localWithinBudget,true);
+  assert.equal(observed.withinBudget,false,"只有桌面两端回读时不得宣称同事件三端 10 秒可见");
 
   const revoked=await runRealLinkProbeRound(cas.transport,{
-    intent:"revoke",deviceId:"device-a",storeId:REAL_LINK_PROBE_STORE_ID,categories:categories("a"),nowMs:1200,
+    intent:"revoke",deviceId:"device-a",endpoint:"macos",storeId:REAL_LINK_PROBE_STORE_ID,categories:categories("a"),nowMs:1200,
   });
   assert.equal(revoked.status,"revoked");
   assert.equal(revoked.state,"revoked");
@@ -214,7 +215,7 @@ test("联测 CAS 往返:跨端领取/观测/撤销写后回读,冲突只重读�
 
   const race=memoryCas();
   await runRealLinkProbeRound(race.transport,{
-    intent:"sync",deviceId:"device-a",storeId:REAL_LINK_PROBE_STORE_ID,categories:categories("a"),nowMs:2000,sessionId:"rl-race-0001",
+    intent:"sync",deviceId:"device-a",endpoint:"macos",storeId:REAL_LINK_PROBE_STORE_ID,categories:categories("a"),nowMs:2000,sessionId:"rl-race-0001",
   });
   const originalWrite=race.transport.write;
   let interfered=false;
@@ -231,7 +232,7 @@ test("联测 CAS 往返:跨端领取/观测/撤销写后回读,冲突只重读�
     return originalWrite(view,next);
   };
   const recovered=await runRealLinkProbeRound(race.transport,{
-    intent:"sync",deviceId:"device-b",storeId:REAL_LINK_PROBE_STORE_ID,categories:categories("b"),nowMs:2020,
+    intent:"sync",deviceId:"device-b",endpoint:"windows",storeId:REAL_LINK_PROBE_STORE_ID,categories:categories("b"),nowMs:2020,
   });
   assert.equal(recovered.conflictRecovered,true);
   assert.equal(recovered.holderDeviceId,"device-c","冲突恢复只能重读对方先写结果");
