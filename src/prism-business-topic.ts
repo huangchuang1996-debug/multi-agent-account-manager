@@ -120,12 +120,13 @@ export function intentEvidence(d:Ledger,p:Campaign,m:Metric|undefined,get:Get){
 export function assertTopicReviewClose(plan:Campaign,assetBody:string|undefined,action:string,now=Date.now()){
   if(!assetBody?.startsWith("选题草稿 · "))return;
   if(action==="补查")return;
-  if(!plan.review||now<plan.review)throw Error("未到观察窗口，不得结案");
+  const actual=plan.receipt?.actual;
+  if(!Number.isFinite(actual)||!actual||actual<=0)throw Error("缺少实际发布时间，不得结案");
   const period=/观察期 (\d+) 天/.exec(assetBody)?.[1];
-  if(period&&plan.receipt){
-    const elapsed=Math.round((plan.review-plan.receipt.actual)/86400000);
-    if(elapsed<Number(period))throw Error("复盘窗口短于选题观察期，须按同口径等长窗口比较");
-  }
+  if(!period)throw Error("观察期缺失或与复盘窗口不一致，须按同口径等长窗口比较");
+  const need=Number(period)*86400000;
+  if(!plan.review||plan.review-actual!==need)throw Error("观察期与复盘窗口不一致，须按同口径等长窗口比较");
+  if(now-actual<need||now<plan.review)throw Error("未到观察窗口，不得结案");
 }
 
 export function assertTopicPlanMatch(body:string,store:string,platform:string,account:string){
