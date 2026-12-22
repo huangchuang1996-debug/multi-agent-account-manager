@@ -335,6 +335,7 @@ export interface H48RouteEvidence {
   contextKey: string;
   chatId: string;
   threadId?: string | null;
+  createTimeMs?: number;
 }
 
 export interface H48ClaimEvidence {
@@ -1379,11 +1380,13 @@ export function createH48ExecutionLoop(deps: H48Deps = {}, restoredSnapshot?: H4
       routeIdentity(task.route).chatId !== routeIdentity(currentRoute).chatId ||
       routeIdentity(task.route).contextKey !== routeIdentity(currentRoute).contextKey
     )) return {error: "经营回执必须回到原派单群，跨群或跨上下文不得入账"};
+    const eventAtMs = typeof currentRoute.createTimeMs === "number" && Number.isFinite(currentRoute.createTimeMs) ? Math.floor(currentRoute.createTimeMs) : 0;
+    if (!eventAtMs) return {error: "经营回执缺可信原群创建时间，无法判定机器切换侧，已阻断"};
     const validated = validateOpsFiveStoreEventProof(
       payload.action as "claim" | "deliver" | "readback" | "review",
       task.opsExecution,
       payload.ops,
-      now(),
+      eventAtMs,
     );
     if (!validated.ok || !validated.proof) return {error: validated.ok ? "经营回执缺结构化证明" : validated.reason};
     const proof = validated.proof;
@@ -1417,6 +1420,7 @@ export function createH48ExecutionLoop(deps: H48Deps = {}, restoredSnapshot?: H4
     const record = buildOpsFiveStoreBusinessRecord(task.opsExecution, task.delivery.ops, {
       evidenceRef: payload.evidenceRef ?? "",
       revision: currentRevisionNumber(task),
+      authorizationId: task.approval?.approvalId ?? "",
     });
     if (!record) return deps.simulatedOnly === false ? "经营工单缺可入账经营指标，03通过不得冒充经营实绩" : undefined;
     if (deps.simulatedOnly === false && !deps.businessSink) return "真实模式缺经营入账出口，03通过不得冒充经营实绩";
@@ -1841,6 +1845,10 @@ export function createH48ExecutionLoop(deps: H48Deps = {}, restoredSnapshot?: H4
   }
 
   return {
+    hasConsumedRoute(messageId: string): boolean {
+      return state.routeKeys.has(`h47:${cleanId(messageId)}`);
+    },
+
     async consumeH47(envelope: H47Envelope): Promise<H48ConsumeResult> {
       if (envelope.schema !== "h47-envelope-v1" || envelope.nonSensitive !== true || !cleanId(envelope.messageId)) {
         return {status: "rejected", reason: "H47信封格式不符"};
@@ -1853,6 +1861,7 @@ export function createH48ExecutionLoop(deps: H48Deps = {}, restoredSnapshot?: H4
         contextKey: envelope.contextKey,
         chatId: envelope.chatId,
         threadId: envelope.threadId ?? null,
+        createTimeMs: envelope.createTime,
       };
       const payload = parseH47LoopPayload(envelope);
       if (!payload || !cleanId(payload.action) || !cleanId(payload.decisionId)) {

@@ -23,12 +23,22 @@ const ROOT_ID="m-approve";
 const SEAT02={providerId:"muse",uuid:"u-02"};
 const SEAT03={providerId:"muse",uuid:"u-03"};
 const MARKER="PRISM-H47-ENVELOPE ";
+const SWITCH=BASE-3600000;
+function machineTransition(over={}){
+  return {
+    schema:"ops-fivestore-machine-transition-v1",transitionId:"h02-host-handoff",verificationStatus:"verified",
+    effectiveAtMs:SWITCH,verifiedAtMs:SWITCH+60000,evidenceRef:"offline-host-handoff#switch",
+    legacy:{machineId:"084",label:"原机084",hostDeviceIds:["084"],hostDeviceNames:["原机084"]},
+    next:{machineId:"Lenovo",label:"Lenovo五店机",hostDeviceIds:["lenovo","win-dev-5"],hostDeviceNames:["Lenovo","Lenovo五店机"]},
+    ...over,
+  };
+}
 
 function profile(platform="抖音来客",over={}){
   return {
-    schema:"ops-fivestore-profile-v1",
+    schema:"ops-fivestore-profile-v2",
     storeId:"S1",storeName:"苏杭汇",entityName:"昆山首创奥特莱斯店",
-    platform,businessDay:DAY,deviceId:"windows",deviceAlias:"五店机",
+    platform,businessDay:DAY,deviceId:"Lenovo",deviceAlias:"Lenovo五店机",machineTransition:machineTransition(),
     sourceVersion:platform==="抖音来客"?"laike-2026-12-22-r1":"jingyingbao-2026-12-22-r1",
     ...over,
   };
@@ -134,7 +144,8 @@ function artifactHash(spec,suffix="main"){
 }
 function proof(spec,over={}){
   return {
-    schema:"ops-fivestore-proof-v1",taskId:spec.taskId,seat:spec.seat,deviceId:spec.profile.deviceId,deviceAlias:spec.profile.deviceAlias,
+    schema:"ops-fivestore-proof-v2",taskId:spec.taskId,seat:spec.seat,deviceId:spec.profile.deviceId,deviceAlias:spec.profile.deviceAlias,
+    machineTransitionId:spec.profile.machineTransition.transitionId,
     storeId:spec.profile.storeId,storeName:spec.profile.storeName,entityName:spec.profile.entityName,platform:spec.profile.platform,
     businessDay:spec.profile.businessDay,challengeId:spec.challengeId,sourceVersion:spec.profile.sourceVersion,
     accessMethod:"direct-local-original",artifactKind:"local-original",artifactHash:artifactHash(spec),artifactCapturedAtMs:spec.issuedAtMs+1,
@@ -157,8 +168,8 @@ function makeHost(state,{withGrant=true,clearStorage=true,getSnapshot,challengeP
 function addInitialApproval(state){
   addUserEnvelope(state,ROOT_ID,approvalEnvelope(),BASE);
 }
-function opsTask(host,subtaskId="ST-OPS"){
-  return host.loop.snapshot().decisions.find(d=>d.decisionId===DECISION)?.subtasks.find(t=>t.subtaskId===subtaskId);
+function opsTask(host,subtaskId="ST-OPS",decisionId=DECISION){
+  return host.loop.snapshot().decisions.find(d=>d.decisionId===decisionId)?.subtasks.find(t=>t.subtaskId===subtaskId);
 }
 async function completeThroughReview(state,host,{subtaskId="ST-OPS",idPrefix="",clock,reviewAccount=SEAT03}={}){
   const task=opsTask(host,subtaskId);
@@ -211,6 +222,8 @@ test("生产宿主绑定正例：可信工单、范围授权、原群传输、03
   assert.match(send.args.content,/PRISM-F02-OPS-DISPATCH/);
   assert.match(send.args.content,/ops-ch-host-1/);
   assert.match(send.args.content,/SHA-256/);
+  assert.match(send.args.content,/ops-fivestore-proof-v2/);
+  assert.doesNotMatch(send.args.content,/ops-fivestore-proof-v1/);
   assert.match(send.args.content,/只读/);
   assert.match(send.args.content,/转发附件/);
   assert.match(send.args.content,/禁止任意路径、任意命令/);
@@ -625,7 +638,7 @@ test("07席在五店机目录中有唯一 Muse 端点时，宿主同样建可信
   const env=approvalEnvelope();
   env.seats=["07"];
   env.loop.subtasks[0].seat="07";
-  env.loop.subtasks[0].opsProfile=profile("抖音来客",{deviceId:"win-dev-5"});
+  env.loop.subtasks[0].opsProfile=profile("抖音来客",{deviceId:"Lenovo"});
   addUserEnvelope(state,ROOT_ID,env,BASE);
   const {host,calls}=makeHost(state);
   const result=await host.ingestSnapshot(state);
@@ -634,4 +647,256 @@ test("07席在五店机目录中有唯一 Muse 端点时，宿主同样建可信
   assert.equal(state.workOrders.length,1);
   assert.equal(state.workOrders[0].account.uuid,"u-07");
   assert.equal(calls.filter(c=>c.cmd==="send_group_message").length,1);
+});
+
+function clonedApprovalEnvelope(decisionId,mutate=(env)=>env){
+  const env=structuredClone(approvalEnvelope());
+  env.messageId=`external-approve-${decisionId}`;
+  env.loop.decisionId=decisionId;
+  mutate(env);
+  return env;
+}
+function addDecisionRecord(state,decisionId){
+  state.decisions.push({id:decisionId,submittedBy:"owner",createdAtMs:BASE-2000,groupId:GROUP,sourceId:null,brief:{title:"虚构机器交接",area:"经营",evidence:"",proposal:"",impact:"",question:""},history:[{result:"adopt",by:"owner",atMs:BASE-1000,note:""}]});
+}
+function partyProfile(storeId,over={}){
+  const row=storeId==="S5"
+    ?{storeId:"S5",storeName:"PARTYKING星悦里",entityName:"工业园区星悦里"}
+    :{storeId:"S6",storeName:"PARTYKING钜潮荟",entityName:"昆山钜潮荟"};
+  return profile("抖音来客",row);
+}
+
+test("H02 经核切换后原机 084 不得继续签发或外发经营挑战",async()=>{
+  const state=makeSnapshot();
+  state.teamSeatDirectory[0].hostDeviceId="084";
+  state.teamSeatDirectory[0].hostDeviceName="原机084";
+  const env=approvalEnvelope();
+  env.loop.subtasks[0].opsProfile=profile("抖音来客",{deviceId:"084",deviceAlias:"原机084"});
+  addUserEnvelope(state,ROOT_ID,env,BASE);
+  const {host,calls}=makeHost(state);
+  const result=await host.ingestSnapshot(state);
+  assert.equal(calls.filter(c=>c.cmd==="send_group_message").length,0,JSON.stringify(result));
+  assert.equal(opsTask(host)?.status,"dispatch_blocked");
+  assert.match(opsTask(host)?.dispatch?.lastError??"",/切换|原机|签发/);
+});
+
+test("H02 切换前后同一店平台业务日不得跨机重复接单；原挑战过期后才允许新机补接",async()=>{
+  const state=makeSnapshot();
+  state.approvalGrants[0].validFromMs=SWITCH-7200000;
+  state.approvalGrants[0].expiresAtMs=BASE+7200000;
+  state.teamSeatDirectory[0].hostDeviceId="084";
+  state.teamSeatDirectory[0].hostDeviceName="原机084";
+  const legacyDecision="D-H02-LEGACY";
+  const lenovoDecision="D-H02-LENOVO";
+  addDecisionRecord(state,legacyDecision);
+  addDecisionRecord(state,lenovoDecision);
+  state.approvalGrants.push({...grant({id:"grant-lenovo-dup",decisionId:lenovoDecision,workOrderId:"wo-ops-2",workEpoch:"m-approve-lenovo",validFromMs:SWITCH-7200000,expiresAtMs:BASE+7200000})});
+  state.approvalGrants[0].decisionId=legacyDecision;
+  state.approvalGrants[0].workEpoch="m-approve-legacy";
+
+  const legacyEnv=clonedApprovalEnvelope(legacyDecision,(env)=>{
+    env.loop.subtasks[0].opsProfile=profile("抖音来客",{deviceId:"084",deviceAlias:"原机084"});
+  });
+  addUserEnvelope(state,"m-approve-legacy",legacyEnv,SWITCH-300000);
+  const {host,calls,clock}=makeHost(state);
+  clock.now=SWITCH-300000;
+  const first=await host.ingestSnapshot(state);
+  assert.deepEqual(first.errors,[]);
+  assert.equal(opsTask(host,"ST-OPS",legacyDecision)?.status,"dispatched",JSON.stringify(first));
+  assert.equal(calls.filter(c=>c.cmd==="send_group_message").length,1);
+
+  state.teamSeatDirectory[0].hostDeviceId="win-dev-5";
+  state.teamSeatDirectory[0].hostDeviceName="Lenovo五店机";
+  const lenovoEnv=clonedApprovalEnvelope(lenovoDecision,(env)=>{
+    env.loop.subtasks[0].opsProfile=profile("抖音来客",{deviceId:"Lenovo",deviceAlias:"Lenovo五店机"});
+  });
+  addUserEnvelope(state,"m-approve-lenovo",lenovoEnv,SWITCH+60000);
+  clock.now=SWITCH+60000;
+  const second=await host.ingestSnapshot(state);
+  assert.equal(calls.filter(c=>c.cmd==="send_group_message").length,1,JSON.stringify(second));
+  const dupTask=host.loop.snapshot().decisions.find(d=>d.decisionId===lenovoDecision)?.subtasks[0];
+  assert.equal(dupTask?.status,"needs_human");
+  assert.match(dupTask?.approval?.reason??"",/重复接单|同一店|业务日|切换/);
+
+  clock.now=SWITCH+700000;
+  const rescanned=await host.ingestSnapshot(state);
+  assert.deepEqual(rescanned.errors,[]);
+  assert.equal(host.loop.snapshot().decisions.find(d=>d.decisionId===lenovoDecision)?.subtasks[0]?.status,"dispatch_blocked",`${JSON.stringify(rescanned)} last=${host.loop.snapshot().decisions.find(d=>d.decisionId===lenovoDecision)?.subtasks[0]?.dispatch?.lastError}`);
+  assert.match(host.loop.snapshot().decisions.find(d=>d.decisionId===lenovoDecision)?.subtasks[0]?.dispatch?.lastError??"",/过期|有效期/);
+  assert.equal(calls.filter(c=>c.cmd==="send_group_message").length,1,"过期旧挑战不得外发");
+  const renewed=await host.ingestSnapshot(state);
+  assert.deepEqual(renewed.errors,[]);
+  assert.equal(host.loop.snapshot().decisions.find(d=>d.decisionId===lenovoDecision)?.subtasks[0]?.status,"dispatched",`${JSON.stringify(renewed)} last=${host.loop.snapshot().decisions.find(d=>d.decisionId===lenovoDecision)?.subtasks[0]?.dispatch?.lastError}`);
+  assert.equal(calls.filter(c=>c.cmd==="send_group_message").length,2);
+});
+
+test("H02 PARTYKING 共享登录 S5/S6 必须串行：第二店先阻断，首店03通过后同 decision 可补派",async()=>{
+  const state=makeSnapshot();
+  state.approvalGrants=[
+    grant({id:"grant-s5",subtaskId:"ST-S5",storeId:"S5",workOrderId:"wo-ops-1"}),
+    grant({id:"grant-s6",subtaskId:"ST-S6",storeId:"S6",workOrderId:"wo-ops-2"}),
+  ];
+  const env=approvalEnvelope();
+  delete env.loop.scope.storeId;
+  delete env.loop.scope.store;
+  delete env.loop.scope.entity;
+  env.loop.subtasks=[
+    {subtaskId:"ST-S5",seat:"02",action:"读取并核验当前店本地经营原件",tool:"desktop_ui_tree",resource:"current-store-local-original",deliverable:"脱敏经营指标与原件哈希",opsProfile:partyProfile("S5")},
+    {subtaskId:"ST-S6",seat:"02",action:"读取并核验当前店本地经营原件",tool:"desktop_ui_tree",resource:"current-store-local-original",deliverable:"脱敏经营指标与原件哈希",opsProfile:partyProfile("S6")},
+  ];
+  addUserEnvelope(state,ROOT_ID,env,BASE);
+  const {host,calls,clock}=makeHost(state);
+  const first=await host.ingestSnapshot(state);
+  assert.deepEqual(first.errors,[]);
+  assert.equal(opsTask(host,"ST-S5")?.status,"dispatched",JSON.stringify(first));
+  assert.equal(opsTask(host,"ST-S6")?.status,"needs_human");
+  assert.match(opsTask(host,"ST-S6")?.approval?.reason??"",/共享登录|串行/);
+  assert.equal(calls.filter(c=>c.cmd==="send_group_message").length,1);
+
+  const reviewed=await completeThroughReview(state,host,{subtaskId:"ST-S5",idPrefix:"s5-",clock});
+  assert.deepEqual(reviewed.errors,[]);
+  assert.equal(opsTask(host,"ST-S5")?.status,"reviewed");
+  if(opsTask(host,"ST-S6")?.status!=="dispatched"){
+    const retry=await host.loop.retrySubtask(DECISION,"ST-S6");
+    assert.equal(retry.status,"accepted",JSON.stringify(retry));
+  }
+  assert.equal(opsTask(host,"ST-S6")?.status,"dispatched");
+  assert.equal(calls.filter(c=>c.cmd==="send_group_message").length,2);
+});
+
+test("H02 直播优先任务在途时经营采集不得抢占机器",async()=>{
+  const state=makeSnapshot();
+  state.workOrders.push({
+    id:"wo-live-1",dedupeKey:"live-1",title:"抖音直播护航",content:"直播进行中和直播后复盘优先",sourceKind:"group",groupId:GROUP,
+    account:SEAT02,status:"in_progress",workflowMode:"live-special",rootMsgId:"live-root",decisionId:"",ruleVersion:"",storeId:"S1",platform:"抖音来客",
+    lastError:null,position:"ops-live",createdAtMs:BASE-1000,updatedAtMs:BASE-1000,
+  });
+  state.approvalGrants[0].workOrderId="wo-ops-2";
+  addInitialApproval(state);
+  const {host,calls}=makeHost(state);
+  const result=await host.ingestSnapshot(state);
+  assert.equal(calls.filter(c=>c.cmd==="send_group_message").length,0,JSON.stringify(result));
+  assert.equal(opsTask(host)?.status,"needs_human");
+  assert.match(opsTask(host)?.approval?.reason??"",/直播|抢占|优先/);
+});
+
+test("H02 已03通过的同店同平台同业务日不得借机器切换重复接单；必须显式撤销或修订原任务",async()=>{
+  const state=makeSnapshot();
+  state.approvalGrants[0].validFromMs=SWITCH-7200000;
+  state.approvalGrants[0].expiresAtMs=BASE+7200000;
+  state.teamSeatDirectory[0].hostDeviceId="084";
+  state.teamSeatDirectory[0].hostDeviceName="原机084";
+  const legacyDecision="D-H02-LEGACY-DONE";
+  const lenovoDecision="D-H02-LENOVO-DUP-DONE";
+  addDecisionRecord(state,legacyDecision);
+  addDecisionRecord(state,lenovoDecision);
+  state.approvalGrants[0].decisionId=legacyDecision;
+  state.approvalGrants[0].workEpoch="m-approve-legacy-done";
+  state.approvalGrants.push({...grant({id:"grant-lenovo-after-done",decisionId:lenovoDecision,workOrderId:"wo-ops-2",workEpoch:"m-approve-lenovo-after-done",validFromMs:SWITCH-7200000,expiresAtMs:BASE+7200000})});
+
+  const legacyEnv=clonedApprovalEnvelope(legacyDecision,(env)=>{
+    env.loop.subtasks[0].opsProfile=profile("抖音来客",{deviceId:"084",deviceAlias:"原机084"});
+  });
+  addUserEnvelope(state,"m-approve-legacy-done",legacyEnv,SWITCH-300000);
+  const {host,calls,clock}=makeHost(state);
+  clock.now=SWITCH-300000;
+  const first=await host.ingestSnapshot(state);
+  assert.deepEqual(first.errors,[]);
+  const legacyTask=opsTask(host,"ST-OPS",legacyDecision);
+  assert.equal(legacyTask?.status,"dispatched",JSON.stringify(first));
+  const spec=legacyTask.opsExecution;
+  const op=proof(spec,{artifactCapturedAtMs:spec.issuedAtMs+1});
+  const ref=p.ops.expectedOpsArtifactRef(op.artifactHash);
+  const ev=(action,fields,atMs)=>{
+    const env=eventEnvelope(action,{subtaskId:"ST-OPS",...fields},atMs);
+    env.loop.decisionId=legacyDecision;
+    return env;
+  };
+  addSeatEnvelope(state,"m-legacy-done-claim",ev("claim",{actorSeat:"02",evidenceRef:"legacy-done-claim",ops:op},SWITCH-240000),SEAT02,SWITCH-240000);
+  addSeatEnvelope(state,"m-legacy-done-deliver",ev("deliver",{actorSeat:"02",evidenceRef:"legacy-done-deliver",artifactRef:ref,receiptText:"02门店回执 V1\n任务号：legacy-done\n检查时间：2026-12-22T18:56+08:00",ops:op},SWITCH-230000),SEAT02,SWITCH-230000);
+  addUserEnvelope(state,"m-legacy-done-readback",ev("readback",{actorSeat:"system",evidenceRef:"legacy-done-readback",artifactRef:ref,readbackText:"原件引用一致",ops:op},SWITCH-220000),SWITCH-220000);
+  clock.now=SWITCH-220000;
+  const executed=await host.ingestSnapshot(state);
+  assert.deepEqual(executed.errors,[]);
+  assert.equal(opsTask(host,"ST-OPS",legacyDecision)?.status,"readback",JSON.stringify(executed));
+
+  state.teamSeatDirectory[0].hostDeviceId="win-dev-5";
+  state.teamSeatDirectory[0].hostDeviceName="Lenovo五店机";
+  clock.now=SWITCH+60000;
+  addSeatEnvelope(state,"m-legacy-done-review",ev("review",{actorSeat:"03",reviewerSeat:"03",evidenceRef:"legacy-done-review-independent",verdict:"pass",note:"03切换后复核",ops:{...op,independentReadback:true}},SWITCH+50000),SEAT03,SWITCH+50000);
+  const reviewed=await host.ingestSnapshot(state);
+  assert.deepEqual(reviewed.errors,[]);
+  assert.equal(opsTask(host,"ST-OPS",legacyDecision)?.status,"reviewed",JSON.stringify(reviewed));
+
+  const lenovoEnv=clonedApprovalEnvelope(lenovoDecision,(env)=>{
+    env.loop.subtasks[0].opsProfile=profile("抖音来客",{deviceId:"Lenovo",deviceAlias:"Lenovo五店机"});
+  });
+  addUserEnvelope(state,"m-approve-lenovo-after-done",lenovoEnv,SWITCH+60000);
+  const dup=await host.ingestSnapshot(state);
+  const dupTask=host.loop.snapshot().decisions.find(d=>d.decisionId===lenovoDecision)?.subtasks[0];
+  assert.equal(dupTask?.status,"needs_human",JSON.stringify(dup));
+  assert.match(dupTask?.approval?.reason??"",/重复接单|同一店|业务日|已完成|03/);
+  assert.equal(calls.filter(c=>c.cmd==="send_group_message").length,1,"已03通过的逻辑格不得再次派单");
+});
+
+test("H02 直播优先识别沿用既有采集事实源：live/realtime/实时窗口也算在途直播优先",async()=>{
+  for(const workflowMode of ["live","realtime","实时"]){
+    const state=makeSnapshot();
+    state.workOrders.push({
+      id:`wo-live-${workflowMode}`,dedupeKey:`live-${workflowMode}`,title:"窗口采集",content:"非日报窗口优先",sourceKind:"group",groupId:GROUP,
+      account:SEAT02,status:"in_progress",workflowMode,rootMsgId:"live-root",decisionId:"",ruleVersion:"",storeId:"S1",platform:"抖音来客",
+      lastError:null,position:"ops-live",createdAtMs:BASE-1000,updatedAtMs:BASE-1000,
+    });
+    state.approvalGrants[0].workOrderId="wo-ops-2";
+    addInitialApproval(state);
+    const {host,calls}=makeHost(state);
+    const result=await host.ingestSnapshot(state);
+    assert.equal(calls.filter(c=>c.cmd==="send_group_message").length,0,`${workflowMode}:${JSON.stringify(result)}`);
+    assert.match(opsTask(host)?.approval?.reason??"",/直播|抢占|优先/);
+  }
+});
+
+test("H02 重启后跨切换重扫：切换前084合法执行证据不得因席位当前在Lenovo而被误杀",async()=>{
+  const state=makeSnapshot();
+  state.approvalGrants[0].validFromMs=SWITCH-7200000;
+  state.approvalGrants[0].expiresAtMs=BASE+7200000;
+  state.teamSeatDirectory[0].hostDeviceId="084";
+  state.teamSeatDirectory[0].hostDeviceName="原机084";
+  const legacyDecision="D-H02-LEGACY-RESTART";
+  addDecisionRecord(state,legacyDecision);
+  state.approvalGrants[0].decisionId=legacyDecision;
+  state.approvalGrants[0].workEpoch="m-approve-legacy-restart";
+  const legacyEnv=clonedApprovalEnvelope(legacyDecision,(env)=>{
+    env.loop.subtasks[0].opsProfile=profile("抖音来客",{deviceId:"084",deviceAlias:"原机084"});
+  });
+  addUserEnvelope(state,"m-approve-legacy-restart",legacyEnv,SWITCH-300000);
+  const firstHarness=makeHost(state);
+  firstHarness.clock.now=SWITCH-300000;
+  const first=await firstHarness.host.ingestSnapshot(state);
+  assert.deepEqual(first.errors,[]);
+  const spec=opsTask(firstHarness.host,"ST-OPS",legacyDecision)?.opsExecution;
+  assert.ok(spec);
+  const op=proof(spec,{artifactCapturedAtMs:spec.issuedAtMs+1});
+  const ref=p.ops.expectedOpsArtifactRef(op.artifactHash);
+  const ev=(action,fields,atMs)=>{
+    const env=eventEnvelope(action,{subtaskId:"ST-OPS",...fields},atMs);
+    env.loop.decisionId=legacyDecision;
+    return env;
+  };
+  addSeatEnvelope(state,"m-legacy-restart-claim",ev("claim",{actorSeat:"02",evidenceRef:"legacy-restart-claim",ops:op},SWITCH-240000),SEAT02,SWITCH-240000);
+  addSeatEnvelope(state,"m-legacy-restart-deliver",ev("deliver",{actorSeat:"02",evidenceRef:"legacy-restart-deliver",artifactRef:ref,receiptText:"02门店回执 V1\n任务号：legacy-restart\n检查时间：2026-12-22T18:56+08:00",ops:op},SWITCH-230000),SEAT02,SWITCH-230000);
+  addUserEnvelope(state,"m-legacy-restart-readback",ev("readback",{actorSeat:"system",evidenceRef:"legacy-restart-readback",artifactRef:ref,readbackText:"原件引用一致",ops:op},SWITCH-220000),SWITCH-220000);
+  firstHarness.clock.now=SWITCH-220000;
+  const executed=await firstHarness.host.ingestSnapshot(state);
+  assert.deepEqual(executed.errors,[]);
+  assert.equal(opsTask(firstHarness.host,"ST-OPS",legacyDecision)?.status,"readback");
+
+  state.teamSeatDirectory[0].hostDeviceId="win-dev-5";
+  state.teamSeatDirectory[0].hostDeviceName="Lenovo五店机";
+  addSeatEnvelope(state,"m-legacy-restart-review",ev("review",{actorSeat:"03",reviewerSeat:"03",evidenceRef:"legacy-restart-review-independent",verdict:"pass",note:"03切换后复核",ops:{...op,independentReadback:true}},SWITCH+50000),SEAT03,SWITCH+50000);
+  const restarted=makeHost(state,{clearStorage:false});
+  restarted.clock.now=SWITCH+60000;
+  const replay=await restarted.host.ingestSnapshot(state);
+  assert.deepEqual(replay.errors,[]);
+  assert.equal(opsTask(restarted.host,"ST-OPS",legacyDecision)?.status,"reviewed",JSON.stringify(replay));
 });

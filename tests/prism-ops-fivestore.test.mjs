@@ -18,15 +18,26 @@ const DAY="2026-12-22";
 const GROUP="oc_ops_original";
 const CONTEXT="ctx-ops-original";
 const STORE={storeId:"S1",storeName:"苏杭汇",entityName:"昆山首创奥特莱斯店"};
+const SWITCH=BASE-3600000;
+function machineTransition(over={}){
+  return {
+    schema:"ops-fivestore-machine-transition-v1",transitionId:"h02-core-handoff",verificationStatus:"verified",
+    effectiveAtMs:SWITCH,verifiedAtMs:SWITCH+60000,evidenceRef:"offline-core-handoff#switch",
+    legacy:{machineId:"084",label:"原机084",hostDeviceIds:["084"],hostDeviceNames:["原机084"]},
+    next:{machineId:"Lenovo",label:"Lenovo五店机",hostDeviceIds:["lenovo","win-dev-5"],hostDeviceNames:["Lenovo","Lenovo五店机"]},
+    ...over,
+  };
+}
 
 function profile(platform,over={}){
   return {
-    schema:"ops-fivestore-profile-v1",
+    schema:"ops-fivestore-profile-v2",
     ...STORE,
     platform,
     businessDay:DAY,
-    deviceId:"windows",
-    deviceAlias:"五店机",
+    deviceId:"Lenovo",
+    deviceAlias:"Lenovo五店机",
+    machineTransition:machineTransition(),
     sourceVersion:platform==="抖音来客"?"laike-2026-12-22-r1":"jingyingbao-2026-12-22-r1",
     ...over,
   };
@@ -85,11 +96,12 @@ function artifactHash(spec,suffix="main"){
 }
 function proof(spec,over={}){
   return {
-    schema:"ops-fivestore-proof-v1",
+    schema:"ops-fivestore-proof-v2",
     taskId:spec.taskId,
     seat:spec.seat,
     deviceId:spec.profile.deviceId,
     deviceAlias:spec.profile.deviceAlias,
+    machineTransitionId:spec.profile.machineTransition.transitionId,
     storeId:spec.profile.storeId,
     storeName:spec.profile.storeName,
     entityName:spec.profile.entityName,
@@ -145,11 +157,11 @@ test("苏杭汇来客+经营宝正例：派单携带挑战，五店机本人实�
     const approved=await approveOps(h,decisionId,platform);
     assert.equal(approved.result.status,"accepted",approved.result.reason);
     const spec=approved.spec;
-    assert.equal(spec.schema,"ops-fivestore-execution-v1");
+    assert.equal(spec.schema,"ops-fivestore-execution-v2");
     assert.equal(spec.profile.storeId,"S1");
     assert.equal(spec.profile.entityName,"昆山首创奥特莱斯店");
     assert.equal(spec.profile.platform,platform);
-    assert.equal(spec.profile.deviceId,"windows");
+    assert.equal(spec.profile.deviceId,"Lenovo");
     assert.equal(spec.expiresAtMs,spec.issuedAtMs+600000,"执行窗固定10分钟");
     assert.ok(!seenChallenges.has(spec.challengeId),"每次派单挑战必须一次性");
     seenChallenges.add(spec.challengeId);
@@ -532,11 +544,73 @@ test("02/07/08/09 四个经营执行席都可按同一契约签发挑战并派�
   }
 });
 
-test("授权设备可精确到宿主设备ID，不必退化为泛泛 windows 别名",async()=>{
-  const exactProfile=profile("抖音来客",{deviceId:"win-dev-5",deviceAlias:"五店机"});
+test("授权设备必须显式为切换记录端点；主机硬件 ID 只作端点匹配证据不作机器身份",async()=>{
+  const exactProfile=profile("抖音来客",{deviceId:"Lenovo",deviceAlias:"Lenovo五店机"});
   const validated=p.ops.validateOpsFiveStoreWorkOrder(exactProfile,{
     seat:"02",action:"读取并核验当前店本地经营原件",tool:"desktop_ui_tree",resource:"current-store-local-original",scope:scope("抖音来客"),
   });
   assert.equal(validated.ok,true,validated.reason);
-  assert.equal(validated.value.deviceId,"win-dev-5");
+  assert.equal(validated.value.deviceId,"Lenovo");
+  assert.ok(validated.value.machineTransition.next.hostDeviceIds.includes("win-dev-5"));
+});
+
+test("H02 经营实绩必须沉淀审批授权号；缺授权号不得生成经营记录",async()=>{
+  const h=harness();
+  const decisionId="D-H02-AUTH-RECORD";
+  const approved=await approveOps(h,decisionId,"抖音来客");
+  assert.equal(approved.result.status,"accepted",approved.result.reason);
+  const spec=approved.spec;
+  const {op}=await passOps(h,decisionId,spec);
+  const task=opsTask(h,decisionId);
+  assert.ok(task.approval?.approvalId,"闭环前置：审批通过必须已有授权号");
+  assert.equal(task.businessRecord?.authorizationId,task.approval.approvalId);
+  const missing=p.ops.buildOpsFiveStoreBusinessRecord(spec,op,{evidenceRef:"review-independent",revision:1,authorizationId:""});
+  assert.equal(missing,null,"缺授权号不得生成经营记录");
+  const direct=p.ops.buildOpsFiveStoreBusinessRecord(spec,op,{evidenceRef:"review-independent",revision:1,authorizationId:"auth-direct"});
+  assert.equal(direct?.authorizationId,"auth-direct");
+});
+
+test("H02 机器切换边界按原群回执创建时间判定：切换前发出、切换后扫到的合法交付不被误杀",async()=>{
+  const h=harness();
+  h.clock.now=SWITCH-60_000;
+  const decisionId="D-H02-ENVELOPE-TIME";
+  const approved=await approveOps(h,decisionId,"抖音来客",{profile:{deviceId:"084",deviceAlias:"原机084"},messageId:"om_env_time_approve"});
+  assert.equal(approved.result.status,"accepted",approved.result.reason);
+  const spec=approved.spec;
+  assert.equal(spec.profile.deviceId,"084");
+  const op=proof(spec,{artifactCapturedAtMs:SWITCH-10_000});
+  const ref=p.ops.expectedOpsArtifactRef(op.artifactHash);
+  const timed=(action,fields,id,createTime,eventOp=op)=>{
+    const env=eventEnvelope(h,decisionId,action,spec,eventOp,fields,id);
+    env.createTime=createTime;
+    return env;
+  };
+  h.clock.now=SWITCH+5_000;
+  const claim=await h.loop.consumeH47(timed("claim",{actorSeat:"02",evidenceRef:"env-time-claim"},"om_env_time_claim",SWITCH-20_000));
+  assert.equal(claim.status,"accepted",claim.reason);
+  const deliver=await h.loop.consumeH47(timed("deliver",{actorSeat:"02",evidenceRef:"env-time-deliver",artifactRef:ref,receiptText:`02门店回执 V1\n任务号：${spec.taskId}\n检查时间：2026-12-22T18:59+08:00\n渠道：抖音来客｜直播=不适用｜投放=不适用｜负面=无新增｜入口=可读｜平台更新=未知｜缺因=`},"om_env_time_deliver",SWITCH-2_000));
+  assert.equal(deliver.status,"accepted",deliver.reason);
+  const readback=await h.loop.consumeH47(timed("readback",{actorSeat:"system",evidenceRef:"env-time-readback",artifactRef:ref,readbackText:"回读一致"},"om_env_time_readback",SWITCH+1_000));
+  assert.equal(readback.status,"accepted",readback.reason);
+  const review=await h.loop.consumeH47(timed("review",{actorSeat:"03",reviewerSeat:"03",evidenceRef:"env-time-review",verdict:"pass",note:"03切换后复核"},"om_env_time_review",SWITCH+2_000,{...op,independentReadback:true}));
+  assert.equal(review.status,"accepted",review.reason);
+  assert.equal(opsTask(h,decisionId).status,"reviewed");
+});
+
+test("H02 一次性挑战只约束领取/交付执行窗，不禁止03在窗外做独立复核",async()=>{
+  const h=harness();
+  const decisionId="D-H02-REVIEW-AFTER-EXPIRY";
+  const approved=await approveOps(h,decisionId,"抖音来客");
+  assert.equal(approved.result.status,"accepted",approved.result.reason);
+  const spec=approved.spec;
+  const op=proof(spec);
+  const ref=p.ops.expectedOpsArtifactRef(op.artifactHash);
+  h.clock.now=spec.issuedAtMs+10;
+  assert.equal((await h.loop.consumeH47(eventEnvelope(h,decisionId,"claim",spec,op,{actorSeat:"02",evidenceRef:"late-review-claim"},"om_late_review_claim"))).status,"accepted");
+  assert.equal((await h.loop.consumeH47(eventEnvelope(h,decisionId,"deliver",spec,op,{actorSeat:"02",evidenceRef:"late-review-deliver",artifactRef:ref,receiptText:`02门店回执 V1\n任务号：${spec.taskId}\n检查时间：2026-12-22T20:00+08:00\n渠道：抖音来客｜直播=不适用｜投放=不适用｜负面=无新增｜入口=可读｜平台更新=未知｜缺因=`},"om_late_review_deliver"))).status,"accepted");
+  h.clock.now=spec.expiresAtMs+60_000;
+  assert.equal((await h.loop.consumeH47(eventEnvelope(h,decisionId,"readback",spec,op,{actorSeat:"system",evidenceRef:"late-review-readback",artifactRef:ref,readbackText:"窗外回读仍核对同一原件"},"om_late_review_readback"))).status,"accepted");
+  const review=await h.loop.consumeH47(eventEnvelope(h,decisionId,"review",spec,{...op,independentReadback:true},{actorSeat:"03",reviewerSeat:"03",evidenceRef:"late-review-independent",verdict:"pass",note:"03窗外独立复核"},"om_late_review_pass"));
+  assert.equal(review.status,"accepted",review.reason);
+  assert.equal(opsTask(h,decisionId).status,"reviewed");
 });
