@@ -94,6 +94,30 @@ test("选题页本机回读、显式转交智库，未点击不触发",()=>{
   assert.equal(p.acceptTopic(s,"local",events[0].detail),true);
   assert.match(p.officePage(s,"local"),/样本一/);
 });
+test("同一作品跨日净增长按采样日排序，重复和同日更正只计一次，负增长与低样本分开",()=>{
+  const first=note(4,99);
+  const later=note(4,80).replace("2025-03-15","2025-03-16");
+  const mid=note(4,90).replace("2025-03-15","2025-03-15");
+  const shuffled=p.parseSocial(csv(later,first,later,mid),day);
+  const collapsed=p.collapseSocial(shuffled);
+  assert.equal(collapsed.length,2);
+  assert.equal(collapsed.find(r=>r.captured==="2025-03-15").likes,90);
+  const growth=p.socialGrowth(shuffled).find(g=>g.id==="x4");
+  assert.equal(growth.samples,2);
+  assert.equal(growth.from,"2025-03-15");
+  assert.equal(growth.to,"2025-03-16");
+  assert.equal(growth.likes,-10);
+  assert.equal(growth.net,-10);
+  assert.equal(growth.status,"负增长");
+  assert.match(growth.text,/不能推断到店或成交/);
+  const low=p.socialGrowth(p.parseSocial(csv(first),day))[0];
+  assert.equal(low.status,"低样本");
+  assert.equal(low.net,null);
+  const analyzed=p.analyzeSocial(shuffled);
+  assert.match(analyzed.find(x=>x.r.id==="x4").detail,/中位数|对照不足|净增长|负增长/);
+  assert.equal(p.analyzeSocial(p.parseSocial(csv(...rows),day))[0].ratio,5);
+  assert.throws(()=>p.socialDelta(p.parseSocial(csv(first),day),p.parseSocial(csv(note(4,70)),day)));
+});
 test("本机离线 CLI 合并去重、分析、导入往返",{skip:Number(process.versions.node.split(".")[0])<22},()=>{
   const dir=mkdtempSync(join(tmpdir(),"prism-data-"));
   try{

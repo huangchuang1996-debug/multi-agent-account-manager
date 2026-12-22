@@ -7,22 +7,35 @@ type Candidate=ReturnType<typeof analyzeSocial>[number];
 type Get=(key:string)=>string;
 const targets=["询问地址","预约咨询","到店路线点击"];
 const options=(values:string[])=>values.map(v=>`<option>${esc(v)}</option>`).join("");
+export const reviewSeat="03";
+export const visualSeat="Dot";
+export function seatForPlatform(platform:string){
+  if(platform==="抖音")return "01";
+  if(platform==="小红书")return "04";
+  throw Error("仅抖音分配 01、小红书分配 04");
+}
 export function demandText(r:Social){
   return r.demand?r.demand.category+" · "+r.demand.summary+" · 评论凭证 "+r.demand.proof:"缺少已核评论依据，需求待核";
 }
 export function topicForm(d:Ledger,r:Social){
   const kind=r.format==="视频"?"脚本":"图文";
   const key=[r.platform,r.id,r.captured].join("/");
+  const owner=seatForPlatform(r.platform);
   return `<details><summary>转为本机${kind}草稿</summary>
-    <p>先核对原作凭证，再填自家门店的场景、素材和对照。只保存到内容资产，原作授权范围不变。</p>
+    <p>先由 03 核对原作出处和脱敏评论，再填自家门店、账号、场景、素材和对照。抖音改编交 01，小红书改编交 04，视觉原件交 Dot。只保存到内容资产，不自动发送，发布须另走原审批。</p>
     <form data-biz-form="topic:${esc(key)}" autocomplete="off">
       <label>目标门店<select name="store" required><option value="">请选择</option>${options(stores.concat(d.extraStores??[]))}</select></label>
+      <label>目标账号别名<input name="account" maxlength="60" required placeholder="脱敏账号别名"></label>
+      <label>改编负责人<input name="owner" maxlength="8" required value="${esc(owner)}" readonly></label>
+      <label>视觉负责人<input name="visual" maxlength="8" required value="${visualSeat}" readonly></label>
       <label>目标人群和场景<input name="audience" maxlength="80" required placeholder="例如周末带孩子聚餐的家庭"></label>
       <label>自有素材或产品凭证编号<input name="proof" maxlength="60" required></label>
       <label>到店意向指标<select name="intent">${options(targets)}</select></label>
       <label>试验版 · ${kind==="脚本"?"前三秒":"图文首屏"}<input name="trial" required maxlength="100" placeholder="准备让顾客先看到什么"></label>
       <label>对照版 · 只改首屏<input name="control" required maxlength="100" placeholder="如沿用原有门店全景"></label>
       <label>对照周期<select name="window"><option>3 天</option><option>7 天</option><option>14 天</option></select></label>
+      <label><input type="checkbox" name="originChecked" required>03 已核原作出处 ${esc(r.origin)} · ${esc(r.proof)}</label>
+      <label><input type="checkbox" name="commentChecked" required>03 已核脱敏评论证据或确认需求待核</label>
       <label><input type="checkbox" name="confirmed" required>已核对素材来源和使用范围</label>
       <button class="pr-btn ghost" type="submit">保存${kind}草稿</button>
     </form>
@@ -31,34 +44,49 @@ export function topicForm(d:Ledger,r:Social){
 export function draftFromTopic(d:Ledger,item:Candidate,get:Get,now=Date.now()){
   const r=item.r;
   const store=get("store"),intent=get("intent"),period=get("window");
+  const owner=seatForPlatform(r.platform);
   const inputs=[get("audience"),get("trial"),get("control")];
-  if(!get("confirmed")||!stores.concat(d.extraStores??[]).includes(store)||!targets.includes(intent)||
+  if(!get("confirmed")||!get("originChecked")||!get("commentChecked")||!stores.concat(d.extraStores??[]).includes(store)||!targets.includes(intent)||
     !["3 天","7 天","14 天"].includes(period)||inputs.some(v=>!v||v.length>100||isSensitive(v)||/[<>\r\n]/.test(v)))
-    throw Error("请补全门店、场景、首屏和来源核对信息");
+    throw Error("请补全门店、场景、首屏、03 出处与评论核对及来源确认");
+  if(get("owner")&&get("owner")!==owner)throw Error("改编负责人与平台分工不一致，抖音交 01、小红书交 04");
+  if(get("visual")&&get("visual")!==visualSeat)throw Error("视觉原件交 Dot，不改派其他席");
+  const account=label(get("account"));
   const [audience,trial,control]=inputs;
   if(trial.normalize("NFKC").trim()===control.normalize("NFKC").trim())throw Error("试验版和对照版需要不同的首屏");
   const own=label(get("proof"));
   const kind=r.format==="视频"?"脚本":"图文";
   const name=store+" · "+r.platform+" · "+r.topic+" #"+r.id;
-  const body=[
+  const previous=d.assets.filter(a=>a.name===name&&a.kind===kind&&!a.group);
+  const version=Math.max(0,...previous.map(a=>a.version))+1;
+  const review=r.demand?"已核脱敏评论 "+r.demand.proof:"评论依据不足，需求待核";
+  const draftBody=(ver:number)=>[
     "选题草稿 · "+store+" · "+r.platform+" · "+audience,
     "来源 · "+r.origin+" · "+r.proof+" · #"+r.id+" · 采集 "+r.captured+" · 发布 "+r.published,
     "原作标题摘录 · "+r.title,"首屏观察 · "+(r.opening||"未提供"),"评论需求 · "+demandText(r),
     "选题依据 · "+item.verdict+" · "+item.detail,
     "创意假设 · "+item.idea,
+    "改编任务 · 负责人 "+owner+" · 视觉 "+visualSeat+" · 独审 "+reviewSeat+" · 店 "+store+" · 账号 "+account+" · 观察期 "+period+" · 版本 v"+ver+" · 独审状态 已核出处与"+review,
+    "跨日净增长 · "+(item.growth?.text??"低样本 · 仅 1 个采样日，不计跨日净增长"),
     kind==="脚本"?"前三秒 · "+trial:"图文首屏 · "+trial,
     (kind==="脚本"?"中段镜头":"正文配图")+" · 用自有素材 "+own+" 回答"+(r.demand?"「"+r.demand.summary+"」":"待核实的顾客问题"),
     "结尾 · 检查是否交代"+(intent==="预约咨询"?"预约方式":"地址和到店路线"),
     "对照版 · "+control+"。保留相同正文、素材、发布时间段与流量来源，只改变首屏。",
     "观察 · 两版各追踪 "+period+"，按每千次有效曝光的"+intent+"次数比较。缺少分母或原始凭证时暂缓判断。",
-    "反例 · 若仅收藏上涨，意向未升，或活动、投放、人群同时变化，不能归因给首屏。意向不代表实际核销。"
+    "反例 · 若仅收藏上涨，意向未升，或活动、投放、人群同时变化，不能归因给首屏。意向不代表实际核销。",
+    "复盘 · 只对比同口径等长窗口。未到观察窗口不得结案。",
+    "边界 · 不自动发送。授权发布须另走原审批。互动不能推断到店或成交。"
   ].join("\n");
-  const previous=d.assets.filter(a=>a.name===name&&a.kind===kind&&!a.group);
-  if(previous.some(a=>a.body===body))throw Error("相同选题草稿已保存，请到内容资产查看");
-  return {id:crypto.randomUUID(),group:"",kind,name,version:Math.max(0,...previous.map(a=>a.version))+1,body,at:now};
+  const body=draftBody(version);
+  const sameContent=(text:string)=>text.replace(/版本 v\d+/,"版本 v*")===body.replace(/版本 v\d+/,"版本 v*");
+  if(previous.some(a=>sameContent(a.body)))throw Error("相同选题草稿已保存，请到内容资产查看");
+  const trialLine=(kind==="脚本"?"前三秒 · ":"图文首屏 · ")+trial;
+  if(previous.some(a=>a.body.includes(" · 账号 "+account+" · ")&&a.body.includes("采集 "+r.captured)&&a.body.includes("观察期 "+period)&&a.body.includes(trialLine)&&a.body.includes("对照版 · "+control+"。")))
+    throw Error("同一作品、门店、账号和观察期已交接，请勿重复保存");
+  return {id:crypto.randomUUID(),group:"",kind,name,version,body,at:now};
 }
 
-export const intentInputs=`<small class="biz-wide">收藏与评论不能证明到店。可选填同店、同账号、同口径的对照作品，按发布后相同天数比较当日意向。不同活动、时段或投放会影响结果。</small>
+export const intentInputs=`<small class="biz-wide">收藏与评论不能证明到店或成交。可选填同店、同账号、同口径的对照作品，按发布后相同天数比较当日意向。不同活动、时段或投放会影响结果。未到观察窗口不得结案。</small>
   <label>意向口径<select name="intent"><option value="">暂无意向依据</option>${options(targets)}</select></label>
   <label>当前作品当日意向次数<input name="intentCount" type="number" min="0" step="1"></label>
   <label>对照作品编号<input name="controlPost" maxlength="64"></label>
@@ -86,5 +114,25 @@ export function intentEvidence(d:Ledger,p:Campaign,m:Metric|undefined,get:Get){
   return ["意向人工回录 · "+proof+" · 每千次曝光的"+intent+"次数",
     "#"+m.post+" "+m.day+" "+counts[0]+"/"+m.views+" = "+rate(counts[0],m.views),
     "对照 #"+post+" "+day+" "+counts[1]+"/"+compare.views+" = "+rate(counts[1],compare.views)+" · "+compare.source,
-    "反例或干扰 · "+counter+"。仅供观察，无法证明首屏带来实际到店。"].join(" ｜ ");
+    "反例或干扰 · "+counter+"。仅供观察，无法证明首屏带来实际到店或成交。"].join(" ｜ ");
+}
+
+export function assertTopicReviewClose(plan:Campaign,assetBody:string|undefined,action:string,now=Date.now()){
+  if(!assetBody?.startsWith("选题草稿 · "))return;
+  if(action==="补查")return;
+  const actual=plan.receipt?.actual;
+  if(!Number.isFinite(actual)||!actual||actual<=0)throw Error("缺少实际发布时间，不得结案");
+  const period=/观察期 (\d+) 天/.exec(assetBody)?.[1];
+  if(!period)throw Error("观察期缺失或与复盘窗口不一致，须按同口径等长窗口比较");
+  const need=Number(period)*86400000;
+  if(!plan.review||plan.review-actual!==need)throw Error("观察期与复盘窗口不一致，须按同口径等长窗口比较");
+  if(now-actual<need||now<plan.review)throw Error("未到观察窗口，不得结案");
+}
+
+export function assertTopicPlanMatch(body:string,store:string,platform:string,account:string){
+  if(!body.startsWith("选题草稿 · "))return;
+  if(!body.startsWith("选题草稿 · "+store+" · "+platform+" · "))
+    throw Error("计划门店或平台与选题草稿不一致，请核对目标和素材使用范围");
+  if(account&&!body.includes(" · 账号 "+account+" · "))
+    throw Error("计划账号与选题草稿不一致，请勿跨店或跨账号交接");
 }
