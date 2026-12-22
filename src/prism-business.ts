@@ -5,10 +5,11 @@ import { demandText, draftFromTopic, intentEvidence, intentInputs, topicForm } f
 import { historyPanel } from "./prism-business-history";
 import { coverageHistory, coverageText, merchantPlatforms } from "./prism-business-coverage";
 import { coveragePanel, recordsPanel, allowedKinds } from "./prism-business-panels";
+import { bindVerifiedMoney, moneyDelta, parseLiveAdsMoney, type DiagMoney } from "./prism-live-ads-diagnosis";
 import { operationsVisualModel, renderOperationsVisual, visualCollectionNote } from "./prism-business-visual";
 import { businessActionRoster } from "./prism-business-roster";
 import { mergeVerifiedPeople } from "./prism-cloud-ingest";
-import { businessFormalLiveStatus, receiveBusinessFormalBatch, renderBusinessFormalStatus } from "./prism-business-formal";
+import { businessFormalLiveStatus, receiveBusinessFormalBatch, renderBusinessFormalStatus, renderFormalIntakeHistory } from "./prism-business-formal";
 import { parseRecords, recordDelta, type OpsRecord } from "./prism-business-records";
 import { analyzeSocial, parseSocial, socialDelta, socialHeader, enrichedSocialHeader, type Social } from "./prism-business-social";
 import { FORMAL_BATCH_REQUEST, FORMAL_BATCH_REPLY, extraStores, existingOperations, formalBatchRequestTarget, formalIntakeStatusLine, operationStatus, type FeedCache, manualSource, parseDailyReceipt, stores, storeOnly, syncOperations, syncDailyReceipts } from "./prism-business-feed";
@@ -111,7 +112,7 @@ function dailyPanel(s:ManagerSnapshot,d:Ledger) {
   });
   const formal=businessFormalLiveStatus(s,{people});
   const formalPanel=renderBusinessFormalStatus(formal);
-  return card(roster.length===5?"五店日报":"门店日报",`${gap?`<p role="status"><b>${esc(gap)}</b></p>`:""}${visual}${peoplePanel}${formalPanel}${coveragePanel(d)}
+  return card(roster.length===5?"五店日报":"门店日报",`${gap?`<p role="status"><b>${esc(gap)}</b></p>`:""}${visual}${peoplePanel}${formalPanel}${renderFormalIntakeHistory(d)}${coveragePanel(d)}
     <p data-biz-feed-state>${esc(feedStatus)}</p>
     ${teamGate(s).teamMode?"":`<div class="biz-daily"><span role="status" data-daily-status>检查本机日报…</span>
       <button class="pr-btn ghost" type="button" data-daily-toggle disabled>定时取数</button></div>`}
@@ -216,6 +217,7 @@ function baseline(rows:Metric[],m:Metric) {
 }
 let opsCache:FeedCache={};
 let recordPreview:OpsRecord[]=[];
+let moneyPreview:DiagMoney[]=[];
 let recordStore="";
 let historyScope={store:"",platform:""};
 let session="";
@@ -229,7 +231,7 @@ let visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};
 const drafts=new Map<string,Map<string,string>>();
 function resetScope(key:string) {
   if (key===session) return;
-  session=key; backupPending=false; historyScope={store:"",platform:""}; opsCache={}; recordPreview=[]; recordStore=""; feedStatus=""; feedCache={}; drafts.clear(); preview=[]; socialPreview=[]; socialLimit=12; socialFilter=""; filter={store:"",channel:"",from:"",to:"",limit:25}; visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};
+  session=key; backupPending=false; historyScope={store:"",platform:""}; opsCache={}; recordPreview=[]; moneyPreview=[]; recordStore=""; feedStatus=""; feedCache={}; drafts.clear(); preview=[]; socialPreview=[]; socialLimit=12; socialFilter=""; filter={store:"",channel:"",from:"",to:"",limit:25}; visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};
 }
 // The matrix uses the last selected business day, never a running total across platforms.
 // A missing row is unknown even if that same account reported on an earlier day.
@@ -391,7 +393,7 @@ export function renderBusiness(s:ManagerSnapshot,tab:string) {
   try {
     const d=relevant(s,readLedger(s)),write=teamGate(s).canWrite;
     const admin=teamGate(s).canAdmin;
-    const operational=()=>admin?recordsPanel(d,tab,write,recordPreview,recordStore):card("运营记录","请由当前身份的管理员核对脱敏回执。");
+    const operational=()=>admin?recordsPanel(d,tab,write,recordPreview,recordStore,moneyPreview):card("运营记录","请由当前身份的管理员核对脱敏回执。");
     const body=tab==="reviews"||tab==="ads"?operational():tab==="topics"?socialPanel(d,write,teamGate(s).canAdmin):tab==="assets"?assets(s,d,write):
       (tab==="overview"||tab==="review"?dailyPanel(s,d)+(tab==="overview"&&admin?historyPanel(d,historyScope.store,historyScope.platform):"")+renderMetrics(d,write)+(tab==="overview"&&admin?operational():"")+socialPanel(d,write,admin):"")+(tab!=="overview"?renderPlans(s,d,tab,write):"");
     return `<div class="pr-biz" data-biz-rev="${d.revision}" data-biz-tab="${esc(tab)}"><small>仅存本机当前身份 · 不共享、不派发 · 请勿填写凭据或个人信息</small>${body}</div>`;
@@ -419,7 +421,7 @@ export function bindBusiness(ctx:PrismUiCtx) {
   const root=document.querySelector<HTMLElement>("[data-biz-rev]");
   // 1245C: 注册批次入账刷新——旁聊同步与程序化入口共用一个微任务合并通知。
   setFormalBatchListener(root&&active?()=>{if(root.isConnected&&session===ledgerKey(active))ctx.rerender();}:undefined);
-  if (active && !preview.length && !recordPreview.length) {
+  if (active && !preview.length && !recordPreview.length && !moneyPreview.length) {
     try {
       const now=Date.now();
       const ops=syncOperations(active,now,root?undefined:opsCache);
@@ -515,6 +517,10 @@ export function bindBusiness(ctx:PrismUiCtx) {
         recordPreview=[];
         root.querySelector<HTMLFormElement>('form[data-biz-form="confirmRecords"]')?.remove();
       }
+      if(name==="liveAdsMoney"&&moneyPreview.length){
+        moneyPreview=[];
+        root.querySelector<HTMLFormElement>('form[data-biz-form="confirmLiveAdsMoney"]')?.remove();
+      }
       if(name==="social"&&socialPreview.length){
         socialPreview=[];
         root.querySelector<HTMLFormElement>('form[data-biz-form="confirmSocial"]')?.remove();
@@ -595,6 +601,18 @@ export function bindBusiness(ctx:PrismUiCtx) {
           }
           if(!get("confirmed")||!add.length)throw Error("请先核对记录与授权");
           data.records=(data.records??[]).concat(add);
+        }else if(kind==="liveAdsMoney"||kind==="confirmLiveAdsMoney"){
+          if(!teamGate(s).canAdmin)throw Error("仅管理员可补录已核金额");
+          const incoming=kind==="liveAdsMoney"?parseLiveAdsMoney(get("money"),data.extraStores):moneyPreview;
+          if(!incoming.length)throw Error("请提供已核金额");
+          const bound=bindVerifiedMoney(data.records??[],incoming);
+          if(kind==="liveAdsMoney"){
+            moneyPreview=moneyDelta(data.liveAdsMoney??[],incoming);
+            ctx.notice(bound.rejected.length?"部分金额未接入："+bound.rejected.map(x=>x.reason).join("；"):moneyPreview.length?"请核对金额、账号及原件":"金额已存在，无需重复导入");
+            ctx.rerender();return;
+          }
+          if(!get("confirmed")||!moneyPreview.length)throw Error("请先核对金额与授权");
+          data.liveAdsMoney=(data.liveAdsMoney??[]).concat(moneyDelta(data.liveAdsMoney??[],moneyPreview));
         }else if(kind==="channels"){
           if(!teamGate(s).canAdmin)throw Error("仅管理员可配置门店");
           data.extraChannels=(data.extraStores??[]).map((store,i)=>{
@@ -730,6 +748,7 @@ export function bindBusiness(ctx:PrismUiCtx) {
           throw saveError;
         }
         if(kind==="confirmRecords"){recordPreview=[];recordStore="";}
+        if(kind==="confirmLiveAdsMoney"){moneyPreview=[];}
         if(kind==="confirmSocial"){socialPreview=[];socialLimit=12;socialFilter="";}
         if (kind==="commit") {preview=[];drafts.delete("preview"); filter={store:"",channel:"",from:"",to:"",limit:25}; visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};}
         drafts.delete(name);ctx.notice(backupPending?backupWarning:kind==="topic"?"草稿已保存到内容资产，可在营销策划选择该版本":"已保存并回读本机记录");ctx.rerender();
