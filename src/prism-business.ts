@@ -389,14 +389,14 @@ function socialPanel(d:Ledger,write:boolean,admin:boolean) {
     ${d.assets.some(a=>a.body.startsWith("选题草稿 · "))?`<details open><summary>最近保存的选题草稿</summary>${d.assets.filter(a=>a.body.startsWith("选题草稿 · ")).slice(-3).reverse().map(a=>`<details><summary>${esc(assetTitle(a))}</summary><pre>${esc(a.body)}</pre></details>`).join("")}
       <button type="button" class="pr-btn ghost" data-desktop-tab="prism-marketing" data-biz-target="plan">前往营销策划，锁定草稿版本</button></details>`:""}
     <details><summary>判断依据</summary><p>同平台、类型、主题、采集日及发布时长分组。每篇只取最新一次，点赞、收藏、评论之和与至少三篇其他完整样本的中位数比较，达到两倍列为候选。同一作品按不同采样日计算净增长，重复记录和同日更正只计一次。缺数、基线为零、对照不足或仅一个采样日不把增长当结论。未校正粉丝体量和投放，标题与互动拆解仅供试验。互动不能推断到店或成交。</p></details>
-    ${rows.length?form("socialFilter",select("platform","平台",[["","全部平台"],["小红书","小红书"],["抖音","抖音"]],socialFilter),"查看"):""}
+    ${rows.length?form("socialFilter",select("platform","平台",[["","全部平台"],["小红书","小红书"],["抖音","抖音"],["视频号","视频号"]],socialFilter),"查看"):""}
     ${visible.slice(0,socialLimit).map(({entry,index})=>{
       const {r,verdict,detail,idea}=entry;
       return `<article><b>${esc(verdict)} · ${esc(r.title)}</b><p>${esc(detail)}</p>
         <p>跨日净增长 · ${esc(entry.growth?.text||"低样本 · 仅 1 个采样日，不计跨日净增长")}</p>
         <p>原作首屏 · ${esc(r.opening||"未核对画面")}<br>评论需求 · ${esc(demandText(r))}</p>
         <p>创意假设 · ${esc(idea)}</p>
-        <small>${esc(r.origin)} · ${esc(r.proof)} · #${esc(r.id)} · 发布 ${esc(r.published)} · 改编 ${esc(r.platform==="抖音"?"01":"04")} · 视觉 Dot · 独审 03</small>
+        <small>${esc(r.origin)} · ${esc(r.proof)} · #${esc(r.id)} · 发布 ${esc(r.published)} · 改编按店/平台/账号校验 · 视觉 Dot · 独审 03</small>
         ${write&&admin?`<button type="button" class="pr-btn ghost" data-social-think="${index}">带证据进入智库</button>${topicForm(d,r)}`:""}</article>`;
     }).join("")}
     ${visible.length>socialLimit?'<button type="button" class="pr-btn ghost" data-social-more>查看更多作品</button>':""}`);

@@ -9,10 +9,36 @@ const targets=["询问地址","预约咨询","到店路线点击"];
 const options=(values:string[])=>values.map(v=>`<option>${esc(v)}</option>`).join("");
 export const reviewSeat="03";
 export const visualSeat="Dot";
-export function seatForPlatform(platform:string){
-  if(platform==="抖音")return "01";
-  if(platform==="小红书")return "04";
-  throw Error("仅抖音分配 01、小红书分配 04");
+const creationPlatforms=["抖音","小红书","视频号"];
+const normalizeAccount=(account:string)=>account.normalize("NFKC").replace(/[\s()（）·._-]+/g,"").toUpperCase();
+const researchAccount=(account:string)=>/研究/.test(account)||/(?:^|[^\d])05(?:[^\d]|$)/.test(normalizeAccount(account));
+const suhangDouyinSlot=(account:string)=>{
+  const compact=normalizeAccount(account);
+  if(/(?:^|抖音)C(?:号)?$/.test(compact))return "C";
+  if(/(?:^|抖音)A(?:号)?$/.test(compact))return "A";
+  if(/(?:^|抖音)B(?:号)?$/.test(compact))return "B";
+  return "";
+};
+export type SocialOwner="04"|"07"|"08"|"09";
+export function ownerForSocialRoute(store:string,platform:string,account:string):SocialOwner{
+  const target=label(account);
+  if(researchAccount(target))throw Error("05 研究号只作隔离研究，不承担创作发布");
+  if(!creationPlatforms.includes(platform))throw Error("创作平台仅限抖音、小红书、视频号");
+  if(store==="PARTYKING")throw Error("PARTYKING 社媒负责人未指定，禁止默认派单");
+  if(store==="苏杭汇"){
+    if(platform==="抖音"){
+      const slot=suhangDouyinSlot(target);
+      if(slot==="C")throw Error("苏杭汇抖音 C 暂停，不得派生创作任务");
+      if(!slot)throw Error("苏杭汇抖音账号须明确为独立 A 或 B，C 暂停");
+      return "04";
+    }
+    return "04";
+  }
+  if(store==="江南公社")return "07";
+  if(store==="海屿季"&&platform==="抖音")return "08";
+  if(store==="芝小官"&&platform==="抖音")return "09";
+  if(store==="海屿季"||store==="芝小官")throw Error(store+" 仅指定抖音社媒账号，其他平台禁止默认派单");
+  throw Error("该店此平台未指定社媒负责人，禁止默认派单");
 }
 export function demandText(r:Social){
   return r.demand?r.demand.category+" · "+r.demand.summary+" · 评论凭证 "+r.demand.proof:"缺少已核评论依据，需求待核";
@@ -20,13 +46,12 @@ export function demandText(r:Social){
 export function topicForm(d:Ledger,r:Social){
   const kind=r.format==="视频"?"脚本":"图文";
   const key=[r.platform,r.id,r.captured].join("/");
-  const owner=seatForPlatform(r.platform);
   return `<details><summary>转为本机${kind}草稿</summary>
-    <p>先由 03 核对原作出处和脱敏评论，再填自家门店、账号、场景、素材和对照。抖音改编交 01，小红书改编交 04，视觉原件交 Dot。只保存到内容资产，不自动发送，发布须另走原审批。</p>
+    <p>先由 03 核对原作出处和脱敏评论，再填自家门店、账号、场景、素材和对照。改编负责人按店/平台/账号校验：苏杭汇社媒归 04（抖音 A、B 独立，C 暂停）；江南公社三平台归 07；海屿季 08、芝小官 09 仅抖音；05 研究号隔离，01 不承担创作，PARTYKING 未指定社媒负责人时禁止默认。视觉原件交 Dot。只保存到内容资产，不自动发送，发布须另走原审批。</p>
     <form data-biz-form="topic:${esc(key)}" autocomplete="off">
       <label>目标门店<select name="store" required><option value="">请选择</option>${options(stores.concat(d.extraStores??[]))}</select></label>
       <label>目标账号别名<input name="account" maxlength="60" required placeholder="脱敏账号别名"></label>
-      <label>改编负责人<input name="owner" maxlength="8" required value="${esc(owner)}" readonly></label>
+      <label>改编负责人<input name="owner" maxlength="8" required placeholder="按店/平台/账号校验"></label>
       <label>视觉负责人<input name="visual" maxlength="8" required value="${visualSeat}" readonly></label>
       <label>目标人群和场景<input name="audience" maxlength="80" required placeholder="例如周末带孩子聚餐的家庭"></label>
       <label>自有素材或产品凭证编号<input name="proof" maxlength="60" required></label>
@@ -44,14 +69,14 @@ export function topicForm(d:Ledger,r:Social){
 export function draftFromTopic(d:Ledger,item:Candidate,get:Get,now=Date.now()){
   const r=item.r;
   const store=get("store"),intent=get("intent"),period=get("window");
-  const owner=seatForPlatform(r.platform);
   const inputs=[get("audience"),get("trial"),get("control")];
   if(!get("confirmed")||!get("originChecked")||!get("commentChecked")||!stores.concat(d.extraStores??[]).includes(store)||!targets.includes(intent)||
     !["3 天","7 天","14 天"].includes(period)||inputs.some(v=>!v||v.length>100||isSensitive(v)||/[<>\r\n]/.test(v)))
     throw Error("请补全门店、场景、首屏、03 出处与评论核对及来源确认");
-  if(get("owner")&&get("owner")!==owner)throw Error("改编负责人与平台分工不一致，抖音交 01、小红书交 04");
-  if(get("visual")&&get("visual")!==visualSeat)throw Error("视觉原件交 Dot，不改派其他席");
   const account=label(get("account"));
+  const owner=ownerForSocialRoute(store,r.platform,account);
+  if(get("owner")!==owner)throw Error(owner==="04"?"改编负责人与店/平台/账号分工不一致；01 不承担创作":"改编负责人与店/平台/账号分工不一致");
+  if(get("visual")&&get("visual")!==visualSeat)throw Error("视觉原件交 Dot，不改派其他席");
   const [audience,trial,control]=inputs;
   if(trial.normalize("NFKC").trim()===control.normalize("NFKC").trim())throw Error("试验版和对照版需要不同的首屏");
   const own=label(get("proof"));
@@ -131,6 +156,7 @@ export function assertTopicReviewClose(plan:Campaign,assetBody:string|undefined,
 
 export function assertTopicPlanMatch(body:string,store:string,platform:string,account:string){
   if(!body.startsWith("选题草稿 · "))return;
+  ownerForSocialRoute(store,platform,account);
   if(!body.startsWith("选题草稿 · "+store+" · "+platform+" · "))
     throw Error("计划门店或平台与选题草稿不一致，请核对目标和素材使用范围");
   if(account&&!body.includes(" · 账号 "+account+" · "))

@@ -52,7 +52,8 @@ export function storeEvents(d:Ledger,store:string,platform="",now=Date.now()){
 }
 
 // F04 负责原始采样。这里只接收脱敏后的四平台公开榜单样本，做跨日对照。
-export const rankHeader="城市,商圈,平台,品类,榜单,原生分店ID,分店别名,品牌别名,卡片类型,场景,对标类型,采样日期,采样时间,来源复核,详情核对,口径版本,排名,热度,星级,评价量,收藏,打卡,套餐,价格,广告,原件引用";
+export const legacyRankHeader="城市,商圈,平台,品类,榜单,原生分店ID,分店别名,品牌别名,卡片类型,场景,对标类型,采样日期,采样时间,来源复核,详情核对,口径版本,排名,热度,星级,评价量,收藏,打卡,套餐,价格,广告,原件引用";
+export const rankHeader=legacyRankHeader+",完整范围证明";
 export const rankPlatforms=["点评","美团","抖音","小红书"] as const;
 export const rankCardKinds=["主卡","折叠店","同品牌多店","推广位"] as const;
 export const rankBenchKinds=["同商圈","同场景","内容标杆"] as const;
@@ -61,7 +62,7 @@ export type RankSample={
   nativeId:string;shop:string;brand:string;cardKind:string;scene:string;benchKind:string;
   day:string;captured:string;reviewed:boolean;detailChecked:boolean;definition:string;
   rank:number|null;heat:number|null;stars:number|null;reviews:number|null;saves:number|null;checkins:number|null;
-  packageName:string;price:number|null;ad:string;proof:string;
+  packageName:string;price:number|null;ad:string;proof:string;coverageProof?:string;
 };
 export type RankChange={
   city:string;district:string;platform:string;category:string;board:string;cardKind:string;
@@ -94,7 +95,7 @@ function split(line:string){
   const col=/(?:"((?:[^"]|"")*)"|([^",]*))(,|$)/y;
   do{
     const match=col.exec(line);
-    if(!match||parts.length>=26)throw Error("核对列数和引号，单条记录请勿换行");
+    if(!match||parts.length>=27)throw Error("核对列数和引号，单条记录请勿换行");
     parts.push((match[1]?.replace(/""/g,'"')??match[2]).trim());
     if(!match[3])break;
   }while(true);
@@ -106,7 +107,7 @@ const boardKey=(r:Pick<RankSample,"city"|"district"|"platform"|"category"|"board
 const snapKey=(r:RankSample)=>shopKey(r)+"/"+r.day+"/"+r.captured;
 const payload=(r:RankSample)=>JSON.stringify([r.city,r.district,r.platform,r.category,r.board,r.nativeId,r.shop,r.brand,
   r.cardKind,r.scene,r.benchKind,r.day,r.captured,r.reviewed,r.detailChecked,r.definition,r.rank,r.heat,r.stars,
-  r.reviews,r.saves,r.checkins,r.packageName,r.price,r.ad,r.proof]);
+  r.reviews,r.saves,r.checkins,r.packageName,r.price,r.ad,r.proof,r.coverageProof??""]);
 const officialReady=(r:RankSample)=>!!r.nativeId&&r.reviewed&&r.detailChecked&&r.cardKind!=="推广位"&&r.ad!=="是";
 const show=(n:number|null)=>n===null?"—":String(n);
 
@@ -114,14 +115,16 @@ export function parseRankSamples(text:string,now=Date.now()):RankSample[]{
   if(text.length>1000000)throw Error("请选择 1 MB 以内的 UTF-8 CSV");
   const lines=text.replace(/^\uFEFF/,"").trimEnd().split(/\r?\n/);
   const header=split(lines.shift()||"").join(",");
-  if(header!==rankHeader||!lines.length||lines.length>1000)throw Error("请使用指定 UTF-8 表头，每次 1 至 1000 行");
+  const legacy=header===legacyRankHeader;
+  if(![rankHeader,legacyRankHeader].includes(header)||!lines.length||lines.length>1000)throw Error("请使用指定 UTF-8 表头，每次 1 至 1000 行");
   const seen=new Set<string>();
-  return lines.map((line,i)=>{
+  const rows=lines.map((line,i)=>{
     try{
       const row=split(line);
-      if(row.length!==26)throw Error("列数应为 26");
+      const expected=legacy?26:27;
+      if(row.length!==expected)throw Error("列数应为 "+expected);
       const [city,district,platform,category,board,id,shop,brand,cardKind,scene,benchKind,day,captured,
-        reviewed,detail,definition,rank,heat,star,reviews,saves,checkins,pkg,price,ad,proof]=row;
+        reviewed,detail,definition,rank,heat,star,reviews,saves,checkins,pkg,price,ad,proof,coverage]=row;
       if(!(rankPlatforms as readonly string[]).includes(platform))throw Error("平台仅限点评、美团、抖音、小红书");
       if(!(rankCardKinds as readonly string[]).includes(cardKind))throw Error("卡片类型仅限主卡、折叠店、同品牌多店、推广位");
       if(!(rankBenchKinds as readonly string[]).includes(benchKind))throw Error("对标类型仅限同商圈、同场景、内容标杆");
@@ -134,6 +137,7 @@ export function parseRankSamples(text:string,now=Date.now()):RankSample[]{
       }
       if(pkg&&!safeText(pkg,40))throw Error("套餐须为脱敏摘要，缺失留空");
       if(!/^[\p{L}\d][\p{L}\d._-]*$/u.test(proof))throw Error("原件引用须为可回查的脱敏编号");
+      if(coverage&&(!safeText(coverage,40)||!/^[\p{L}\d][\p{L}\d._-]*$/u.test(coverage)))throw Error("完整范围证明须为可回查的脱敏编号，缺失留空");
       if(!validDate(day)||!/^20\d\d-\d\d-\d\dT[0-2]\d:[0-5]\d:[0-5]\d\+08:00$/.test(captured)||
         !Number.isFinite(Date.parse(captured))||Date.parse(captured)>now||businessDay(Date.parse(captured))!==captured.slice(0,10)||
         day!==captured.slice(0,10)||day>today(now))
@@ -142,7 +146,7 @@ export function parseRankSamples(text:string,now=Date.now()):RankSample[]{
         city,district,platform,category,board,nativeId:nativeId(id),shop,brand,cardKind,scene,benchKind,day,captured,
         reviewed:reviewed==="已核",detailChecked:detail==="已核",definition,
         rank:count(rank),heat:count(heat),stars:stars(star),reviews:count(reviews),saves:count(saves),checkins:count(checkins),
-        packageName:pkg,price:count(price),ad,proof,
+        packageName:pkg,price:count(price),ad,proof,coverageProof:coverage||undefined,
       };
       if(sample.rank!==null&&sample.rank<1)throw Error("排名从 1 起，缺失留空");
       const key=snapKey(sample);
@@ -151,6 +155,15 @@ export function parseRankSamples(text:string,now=Date.now()):RankSample[]{
       return sample;
     }catch(e){throw Error("第 "+(i+2)+" 行 · "+(e as Error).message);}
   });
+  const coverageByCapture=new Map<string,string>();
+  for(const row of rows){
+    const key=[boardKey(row),row.day,row.captured].join("/");
+    const proof=row.coverageProof??"";
+    const old=coverageByCapture.get(key);
+    if(old&&proof&&old!==proof)throw Error("同一榜单同一采样时点的覆盖证明不一致");
+    coverageByCapture.set(key,old||proof);
+  }
+  return rows;
 }
 
 export function rankDelta(existing:RankSample[],incoming:RankSample[]){
@@ -194,16 +207,15 @@ export function officialRankBoards(rows:RankSample[],bench=""){
   }));
 }
 
-function boardCoverageComplete(todayRows:RankSample[],yesterdayOfficial:RankSample[]){
-  if(!todayRows.length||todayRows.some(r=>!r.reviewed||!r.detailChecked))return false;
+function boardCoverageComplete(todayRows:RankSample[]){
+  if(!todayRows.length||todayRows.some(r=>!r.reviewed||!r.detailChecked))return {complete:false,proof:""};
   const official=todayRows.filter(officialReady);
-  if(!official.length||official.some(r=>r.rank===null))return false;
-  const ranks=official.map(r=>r.rank as number).sort((a,b)=>a-b);
-  if(ranks[0]!==1||ranks.some((n,i)=>n!==i+1))return false;
-  const todayIds=new Set(official.map(r=>r.nativeId));
-  const yesterdayIds=yesterdayOfficial.map(r=>r.nativeId);
-  const partial=yesterdayIds.length>0&&[...todayIds].every(id=>yesterdayIds.includes(id))&&todayIds.size<yesterdayIds.length;
-  return !partial;
+  if(!official.length||official.some(r=>r.rank===null))return {complete:false,proof:""};
+  const ranks=official.flatMap(r=>r.rank===null?[]:[r.rank]).sort((a,b)=>a-b);
+  if(ranks[0]!==1||ranks.some((n,i)=>n!==i+1))return {complete:false,proof:""};
+  const proof=todayRows[0].coverageProof??"";
+  if(!proof||todayRows.some(r=>(r.coverageProof??"")!==proof))return {complete:false,proof:""};
+  return {complete:true,proof};
 }
 
 function metricDelta(label:string,prev:number|null,next:number|null,invert=false){
@@ -275,22 +287,23 @@ export function rankChanges(rows:RankSample[],bench=""):RankChange[]{
       const todayRows=latestRows.filter(r=>boardKey(r)===key&&r.day===day);
       const todayOfficial=todayRows.filter(officialReady);
       const todayIds=new Set(todayOfficial.map(r=>r.nativeId));
-      const currentProof=todayRows[0]?.proof||"";
+      const firstToday=todayRows[0];
+      if(!firstToday)continue;
       const consecutive=previousDay(day)===prevDay;
-      const complete=boardCoverageComplete(todayRows,prevShops);
+      const coverage=boardCoverageComplete(todayRows);
       for(const gone of prevShops){
         if(todayIds.has(gone.nativeId))continue;
         const seenToday=todayRows.find(r=>r.nativeId===gone.nativeId);
         if(seenToday)continue;
-        if(consecutive&&complete&&currentProof){
+        if(consecutive&&coverage.complete){
           changes.push({city:gone.city,district:gone.district,platform:gone.platform,category:gone.category,board:gone.board,
             cardKind:gone.cardKind,nativeId:gone.nativeId,shop:gone.shop,benchKind:gone.benchKind,kind:"下榜",
-            day,detail:"本日完整可比榜未见此原生分店",proof:currentProof,prevProof:gone.proof});
+            day,detail:"本日完整范围证明覆盖的正式榜未见此原生分店",proof:coverage.proof,prevProof:gone.proof});
         }else{
           changes.push({city:gone.city,district:gone.district,platform:gone.platform,category:gone.category,board:gone.board,
             cardKind:gone.cardKind,nativeId:gone.nativeId,shop:gone.shop,benchKind:gone.benchKind,kind:"未知",
-            day,detail:consecutive?"本日榜单覆盖不完整或来源未复核，不能判定下榜":"跨缺日且无连续完整覆盖，不能判定下榜",
-            proof:currentProof,prevProof:gone.proof});
+            day,detail:consecutive?"本日缺少一致完整范围证明、覆盖不完整或来源未复核，不能判定下榜":"跨缺日且无连续完整覆盖，不能判定下榜",
+            proof:firstToday.proof,prevProof:gone.proof});
         }
       }
     }
@@ -301,7 +314,7 @@ export function rankChanges(rows:RankSample[],bench=""):RankChange[]{
 function rankImportBlock(write:boolean,preview:RankSample[]){
   if(!write)return "<small>竞品榜单导入仅管理员可操作。只存脱敏摘要，不含设备序列号。</small>";
   return `<details ${preview.length?"open":""}><summary>导入四平台公开竞品榜单样本</summary>
-    <p>F04 采样之后在此导入。按城市、商圈、平台、品类、榜单、原生分店ID和采样时点区分主卡、折叠店、同品牌多店与推广位。缺数留空。无原生ID或来源未复核不进正式排行。</p>
+    <p>F04 采样之后在此导入。按城市、商圈、平台、品类、榜单、原生分店ID和采样时点区分主卡、折叠店、同品牌多店与推广位。缺数留空。无原生ID或来源未复核不进正式排行；只有同一采样时点一致填写完整范围证明，且名次连续、来源与详情均已核，才可能判定下榜。</p>
     <code>${rankHeader}</code>
     <form data-biz-form="rankSamples" autocomplete="off">
       <label>榜单 CSV<input type="file" name="file" accept=".csv,text/csv" required></label>

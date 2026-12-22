@@ -18,11 +18,11 @@ const row=(over={})=>{
     city:"南京",district:"金鹰商圈",platform:"点评",category:"火锅",board:"商圈热门榜",
     nativeId:"NJ-JY-001",shop:"金鹰广场店",brand:"示例品牌",cardKind:"主卡",scene:"到店",benchKind:"同商圈",
     day:"2026-12-20",captured:"2026-12-20T10:00:00+08:00",reviewed:"已核",detail:"已核",definition:"公开榜V1",
-    rank:"3",heat:"80",stars:"4.6",reviews:"120",saves:"30",checkins:"15",pkg:"双人套餐",price:"198",ad:"否",proof:"proof-jy-20",
+    rank:"3",heat:"80",stars:"4.6",reviews:"120",saves:"30",checkins:"15",pkg:"双人套餐",price:"198",ad:"否",proof:"proof-jy-20",coverageProof:"",
     ...over,
   };
   return [r.city,r.district,r.platform,r.category,r.board,r.nativeId,r.shop,r.brand,r.cardKind,r.scene,r.benchKind,
-    r.day,r.captured,r.reviewed,r.detail,r.definition,r.rank,r.heat,r.stars,r.reviews,r.saves,r.checkins,r.pkg,r.price,r.ad,r.proof].join(",");
+    r.day,r.captured,r.reviewed,r.detail,r.definition,r.rank,r.heat,r.stars,r.reviews,r.saves,r.checkins,r.pkg,r.price,r.ad,r.proof,r.coverageProof].join(",");
 };
 const csv=(...rows)=>[header,...rows].join("\n");
 const parse=(...rows)=>p.parseRankSamples(csv(...rows),NOW);
@@ -163,13 +163,13 @@ test("部分名单、缺日与未核记录不能判定下榜，完整可比榜�
   const complete=parse(
     row({nativeId:"NJ-JY-001",shop:"金鹰广场店",rank:"2",day:"2026-12-20",captured:"2026-12-20T10:00:00+08:00",proof:"proof-jy-20"}),
     row({nativeId:"NJ-JY-088",shop:"另一主卡",rank:"1",day:"2026-12-20",captured:"2026-12-20T10:00:00+08:00",proof:"proof-88-20"}),
-    row({nativeId:"NJ-JY-088",shop:"另一主卡",rank:"1",day:"2026-12-21",captured:"2026-12-21T10:00:00+08:00",proof:"proof-88-21"}),
-    row({nativeId:"NJ-NEW-077",shop:"新上榜店",rank:"2",day:"2026-12-21",captured:"2026-12-21T10:00:00+08:00",proof:"proof-77-21"}),
+    row({nativeId:"NJ-JY-088",shop:"另一主卡",rank:"1",day:"2026-12-21",captured:"2026-12-21T10:00:00+08:00",proof:"proof-88-21",coverageProof:"board-proof-21"}),
+    row({nativeId:"NJ-NEW-077",shop:"新上榜店",rank:"2",day:"2026-12-21",captured:"2026-12-21T10:00:00+08:00",proof:"proof-77-21",coverageProof:"board-proof-21"}),
   );
   const completeChanges=p.rankChanges(complete);
   const dropped=completeChanges.find(c=>c.kind==="下榜"&&c.shop==="金鹰广场店"&&c.day==="2026-12-21");
   assert.ok(dropped);
-  assert.equal(dropped.proof,"proof-88-21");
+  assert.equal(dropped.proof,"board-proof-21");
   assert.equal(dropped.prevProof,"proof-jy-20");
   assert.notEqual(dropped.proof,dropped.prevProof);
 });

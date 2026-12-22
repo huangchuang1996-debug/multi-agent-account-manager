@@ -50,8 +50,8 @@ export function parseSocial(text:string,now=Date.now()):Social[]{
     try{
       const row=split(line);
       const [platform,id,format,topic,title,published,captured,l,s,c,origin,proof,opening,category,summary,commentProof]=row;
-      if(row.length!==(header===socialHeader?12:16)||!["小红书","抖音"].includes(platform)||!["视频","图文"].includes(format)||!["公开","授权"].includes(origin))
-        throw Error("请核对平台、类型、来源与列数");
+      if(row.length!==(header===socialHeader?12:16)||!["小红书","抖音","视频号"].includes(platform)||!["视频","图文"].includes(format)||!["公开","授权"].includes(origin))
+        throw Error("请核对平台（小红书、抖音或视频号）、类型、来源与列数");
       if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)||/^1[3-9]\d{9}$/.test(id)||!safe(proof,40)||!/^[\p{L}\d][\p{L}\d._-]*$/u.test(proof))
         throw Error("请使用作品编号和脱敏凭证编号");
       if(!safe(topic,32)||!safe(title,120))throw Error("主题限 32 字、标题限 120 字，请移除链接、联系方式与敏感内容");
