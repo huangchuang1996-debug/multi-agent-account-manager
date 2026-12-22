@@ -3,7 +3,7 @@ import { businessDay, stores } from "./prism-business-collector";
 import type { Ledger } from "./prism-business-data";
 import { adWindow, currentRecords, rankAds, recordFormats, recordHeader, reviewAction, type OpsRecord, type RecordKind } from "./prism-business-records";
 import { coverageHistory, coverageText, type Coverage } from "./prism-business-coverage";
-import { renderLiveAdsDiagnosis } from "./prism-live-ads-diagnosis";
+import { bindVerifiedMoney, LIVE_ADS_MONEY_FORMAT, LIVE_ADS_MONEY_HEADER, renderLiveAdsDiagnosis, type DiagMoney } from "./prism-live-ads-diagnosis";
 
 const stamp=(s:string|null)=>s?esc(s.slice(0,16).replace("T"," ")):"暂无";
 function channelTable(c:Coverage){
@@ -53,7 +53,7 @@ function recordItem(r:OpsRecord){
 export function allowedKinds(tab:string):RecordKind[]{
   return tab==="reviews"?["评价"]:tab==="ads"?["投放","商品","直播"]:["缺口","商品","直播"];
 }
-export function recordsPanel(d:Ledger,tab:string,write:boolean,preview:OpsRecord[],store:string){
+export function recordsPanel(d:Ledger,tab:string,write:boolean,preview:OpsRecord[],store:string,moneyPreview:DiagMoney[]=[]){
   const kinds=allowedKinds(tab);
   const roster=[...stores,...d.extraStores??[]];
   const visible=currentRecords(d.records??[]).filter(r=>roster.includes(r.store)&&kinds.includes(r.kind)&&(!store||r.store===store));
@@ -78,7 +78,21 @@ export function recordsPanel(d:Ledger,tab:string,write:boolean,preview:OpsRecord
     <form data-biz-form="recordFilter"><label>查看门店<select name="store"><option value="">所有门店</option>
     ${roster.map(s=>`<option ${store===s?"selected":""} value="${esc(s)}">${esc(s)}</option>`).join("")}</select></label>
     <button class="pr-btn ghost" type="submit">筛选记录</button></form>
-    ${kinds.includes("投放")||kinds.includes("直播")?renderLiveAdsDiagnosis((d.records??[]).filter(r=>roster.includes(r.store)),store):""}
+    ${kinds.includes("投放")||kinds.includes("直播")?(()=>{
+      const source=(d.records??[]).filter(r=>roster.includes(r.store));
+      const bound=bindVerifiedMoney(source,[...(d.liveAdsMoney??[]),...moneyPreview]);
+      return renderLiveAdsDiagnosis(source,store,Date.now(),bound.accepted)+
+        `<details ${bound.rejected.length?"open":""}><summary>金额未接入 ${bound.rejected.length} 条</summary>
+        ${bound.rejected.map(x=>`<p>${esc([x.store,x.platform,x.account,x.id,x.reason,x.proof].filter(Boolean).join(" · "))}</p>`).join("")||"<p>无未接入金额。</p>"}</details>`+
+        (!write?"":`<details ${moneyPreview.length?"open":""}><summary>补录已核金额 · 预览后保存</summary>
+        <p>共享投放/直播回执不含金额。此处只收已核消耗、余额、成交额、核销额，缺项留空，不填 0。账号须与已核回执一致。PARTYKING 共用汇总与待核账号不接入分店诊断。不改预算。</p>
+        <code>${LIVE_ADS_MONEY_HEADER}<br>${LIVE_ADS_MONEY_FORMAT}</code>
+        <form data-biz-form="liveAdsMoney"><label class="biz-wide">已核金额<textarea name="money" rows="3" maxlength="64000" required></textarea></label>
+          <button class="pr-btn ghost" type="submit">检查金额</button></form>
+        ${moneyPreview.length?`<h4>待接入金额 ${moneyPreview.length} 条</h4>
+          <form data-biz-form="confirmLiveAdsMoney"><label><input type="checkbox" name="confirmed" required>已核对账号、原件及金额口径</label>
+          <button class="pr-btn ghost" type="submit">保存金额</button></form>`:""}</details>`);
+    })():""}
     ${kinds.map(section).join("")}
     ${!write?"":`<details ${pending.length?"open":""}><summary>补录授权回执 · 预览后保存</summary>
       <p>首行填对应回执名。其余每行以门店,平台,业务日期,取数时间,凭证编号开头，后接以下字段。限抖音来客、美团经营宝，日期 YYYY-MM-DD，时间 YYYY-MM-DDTHH:mm:ss+08:00。仅填脱敏别名及摘要，不填原文、联系方式或财务数据。</p>

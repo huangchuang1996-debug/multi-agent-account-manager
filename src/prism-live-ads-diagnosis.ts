@@ -1,4 +1,4 @@
-import { businessDay, previousDay } from "./prism-business-collector";
+import { businessDay, label, previousDay, stores } from "./prism-business-collector";
 import { currentRecords, type OpsRecord } from "./prism-business-records";
 
 // 独立只读诊断：只消费已有直播/投放回执与可选金额旁路，不改共享解析、不写预算、不连平台。
@@ -33,7 +33,11 @@ export type DiagMoney = {
   gmv: number | null;
   redeemAmount: number | null;
   proof: string;
+  verified: boolean;
 };
+export const LIVE_ADS_MONEY_HEADER = "02 已核金额 V1";
+export const LIVE_ADS_MONEY_FORMAT = "门店,平台,账号别名,计划或场次编号,业务日期,取数时间,凭证编号,消耗,余额,成交额,核销额,金额已核或待核";
+export type MoneyBind = { accepted: DiagMoney[]; rejected: { store: string; platform: string; account: string; id: string; reason: string; proof: string }[] };
 
 export type DiagFinding = {
   key: string;
@@ -412,7 +416,7 @@ function timelinePoints(records: LaneRecord[], money: DiagMoney[]) {
 export function diagnoseLiveAds(records: OpsRecord[], options: { now?: number; store?: string; money?: DiagMoney[] } = {}): DiagReport {
   const now = options.now ?? Date.now();
   const today = businessDay(now);
-  const money = options.money ?? [];
+  const money = (options.money ?? []).filter(m => m.verified !== false);
   const laneRows = records.filter((r): r is LaneRecord => (r.kind === "投放" || r.kind === "直播") && (!options.store || r.store === options.store));
   const excluded = currentRecords(laneRows).flatMap(r => {
     const reason = exclusionReason(r);
@@ -502,6 +506,80 @@ export function renderLiveAdsDiagnosis(records: OpsRecord[], store = "", now = D
       ${report.roiRows.map(r => `<p>${esc([r.lane, r.store, r.account, r.id, r.day].filter(Boolean).join(" · "))} · 消耗 ${show(r.spend)} · 成交额 ${show(r.gmv)} · 核销额 ${show(r.redeemAmount)} · 成交额ROI ${showRate(r.roiGmv)} · 核销额ROI ${showRate(r.roiRedeem)} · 原件 ${esc(r.proof)}</p>`).join("") || "<p>暂无已核分店 ROI 行。</p>"}
     </details>
   </section>`;
+}
+
+function moneyAmount(value: string) {
+  if (!value) return null;
+  if (!/^(0|[1-9]\d{0,11})$/.test(value)) throw Error("金额仅限非负整数，缺失留空");
+  return Number(value);
+}
+function moneyDate(day: string, max?: string) {
+  if (!/^20\d\d-\d\d-\d\d$/.test(day) || !Number.isFinite(Date.parse(day)) || new Date(day).toISOString().slice(0, 10) !== day || (max && day > max)) throw Error("日期无效");
+  return day;
+}
+export function parseLiveAdsMoney(text: string, extra: string[] = [], now = Date.now()): DiagMoney[] {
+  if (text.length > 64000) throw Error("请拆分金额回执");
+  const lines = text.trim().split(/\r?\n/);
+  if (lines.shift() !== LIVE_ADS_MONEY_HEADER || !lines.length || lines.length > 300) throw Error("缺少正确的已核金额首行或超过 300 行");
+  const allowed = [...stores, ...extra];
+  return lines.map((line, index) => {
+    try {
+      const cells = line.split(",").map(v => v.trim());
+      if (cells.length !== 12) throw Error("列数错误");
+      const [store, platform, account, id, day, captured, proof, spend, balance, gmv, redeemAmount, verified] = cells;
+      if (!allowed.includes(store) || !["抖音来客", "美团经营宝"].includes(platform) || (store === "PARTYKING" && platform === "美团经营宝")) throw Error("门店或平台不适用");
+      if (!/^20\d\d-\d\d-\d\dT[0-2]\d:[0-5]\d:[0-5]\d\+08:00$/.test(captured) || !Number.isFinite(Date.parse(captured)) || Date.parse(captured) > now || businessDay(Date.parse(captured)) !== captured.slice(0, 10)) throw Error("取数时间无效");
+      if (verified !== "金额已核" && verified !== "待核") throw Error("核验状态不在允许范围");
+      return {
+        store, platform, account: account ? label(account) : "", id: label(id), day: moneyDate(day, captured.slice(0, 10)), captured,
+        proof: label(proof), spend: moneyAmount(spend), balance: moneyAmount(balance), gmv: moneyAmount(gmv), redeemAmount: moneyAmount(redeemAmount),
+        verified: verified === "金额已核",
+      };
+    } catch (e) {
+      throw Error("第 " + (index + 2) + " 行 · " + (e instanceof Error ? e.message : "字段无效"));
+    }
+  });
+}
+export function moneyIdentity(m: DiagMoney) {
+  return JSON.stringify([m.store, m.platform, m.account ?? "", m.id, m.day, m.captured]);
+}
+export function moneyDelta(existing: DiagMoney[], incoming: DiagMoney[]) {
+  const seen = new Map<string, string>();
+  for (const row of existing.concat(incoming)) {
+    const key = moneyIdentity(row);
+    const value = JSON.stringify({ ...row, proof: undefined });
+    if (seen.has(key) && seen.get(key) !== value) throw Error("同次金额取数冲突，请核对原记录");
+    seen.set(key, value);
+  }
+  const known = new Set(existing.map(moneyIdentity));
+  return incoming.filter(row => {
+    const key = moneyIdentity(row);
+    if (known.has(key)) return false;
+    known.add(key);
+    return true;
+  });
+}
+export function bindVerifiedMoney(records: OpsRecord[], money: DiagMoney[]): MoneyBind {
+  const latest = currentRecords(records.filter(r => r.kind === "投放" || r.kind === "直播"));
+  const accepted: DiagMoney[] = [];
+  const rejected: MoneyBind["rejected"] = [];
+  for (const row of money) {
+    const account = row.account ?? "";
+    const reject = (reason: string) => rejected.push({ store: row.store, platform: row.platform, account, id: row.id, reason, proof: row.proof });
+    if (!row.verified) { reject("金额待核，不参与消耗、余额或 ROI"); continue; }
+    if (row.store === PARTY_SHARED) { reject("PARTYKING 共用汇总金额不参与分店归因"); continue; }
+    const match = latest.find(r => r.store === row.store && r.platform === row.platform && r.id === row.id && r.day === row.day);
+    if (!match) { reject("无对应已核直播或投放回执"); continue; }
+    if (match.kind === "投放") {
+      if (!match.verified) { reject("账号归属待核，金额不参与分店归因"); continue; }
+      if (account !== match.account) { reject("账号不符"); continue; }
+    } else if (account && account !== match.id) {
+      reject("账号不符");
+      continue;
+    }
+    accepted.push({ ...row, account: match.kind === "投放" ? match.account : account });
+  }
+  return { accepted, rejected };
 }
 
 export function partySharedStore() {

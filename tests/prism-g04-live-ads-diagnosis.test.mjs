@@ -233,3 +233,71 @@ test("stable funnel is not labelled as drop", () => {
   const report = p.diagnoseLiveAds(rows, { now });
   assert.equal(report.open.some(f => f.kind === "点击到核销漏斗异常" && f.id === "planOK"), false);
 });
+
+const moneyText = rows => "02 已核金额 V1\n" + rows.map(r => r.join(",")).join("\n");
+const moneyRow = ({
+  store = "苏杭汇", platform = "抖音来客", account = "本地推甲", id, day, captured, proof,
+  spend = "", balance = "", gmv = "", redeem = "", verified = "金额已核",
+} = {}) => [store, platform, account, id, day, captured, proof, spend, balance, gmv, redeem, verified];
+
+test("panel absent money keeps spend, balance and ROI unreachable as missing", () => {
+  const rows = parseAds([
+    adRow({ day: "2026-12-21", captured: "2026-12-21T12:00:00+08:00", proof: "凭证缺项", plan: "planAbs", click: "40", redeem: "8" }),
+  ]);
+  const html = p.recordsPanel(ledger(rows), "ads", true, [], "");
+  assert.match(html, /data-g04-diagnosis="readonly"/);
+  assert.match(html, /消耗缺数/);
+  assert.match(html, /余额缺数/);
+  assert.match(html, /成交额ROI —/);
+  assert.match(html, /核销额ROI —/);
+  assert.doesNotMatch(html, /消耗突变 ·/);
+  assert.match(html, /02 已核金额 V1/);
+  assert.match(html, /data-biz-form="liveAdsMoney"/);
+});
+
+test("panel positive verified money reaches spend mutation, balance and split ROI", () => {
+  const rows = parseAds([
+    adRow({ day: "2026-12-20", captured: "2026-12-20T12:00:00+08:00", proof: "凭证正前", plan: "planPos", click: "40", redeem: "8" }),
+    adRow({ day: "2026-12-21", captured: "2026-12-21T12:20:00+08:00", proof: "凭证正后", plan: "planPos", click: "40", redeem: "8" }),
+  ]);
+  const money = p.parseLiveAdsMoney(moneyText([
+    moneyRow({ id: "planPos", day: "2026-12-20", captured: "2026-12-20T12:00:00+08:00", proof: "核验正前", spend: "100", balance: "80", gmv: "400", redeem: "150" }),
+    moneyRow({ id: "planPos", day: "2026-12-21", captured: "2026-12-21T12:20:00+08:00", proof: "核验正后", spend: "180", balance: "10", gmv: "360", redeem: "90" }),
+  ]), [], now);
+  const bound = p.bindVerifiedMoney(rows, money);
+  assert.equal(bound.accepted.length, 2);
+  assert.equal(bound.rejected.length, 0);
+  const html = p.recordsPanel({ ...ledger(rows), liveAdsMoney: money }, "ads", false, [], "");
+  assert.match(html, /消耗突变/);
+  assert.match(html, /消耗 180/);
+  assert.match(html, /余额 10/);
+  assert.match(html, /成交额 360/);
+  assert.match(html, /核销额 90/);
+  assert.match(html, /成交额ROI 200.0%/);
+  assert.match(html, /核销额ROI 50.0%/);
+  assert.doesNotMatch(html, /消耗缺数 · 苏杭汇 · 抖音来客 · 本地推甲 · planPos/);
+});
+
+test("panel account mismatch and unverified money do not feed branch spend diagnosis", () => {
+  const rows = parseAds([
+    adRow({ day: "2026-12-21", captured: "2026-12-21T12:00:00+08:00", proof: "凭证本户", plan: "planMis", account: "本地推甲", click: "40", redeem: "8" }),
+  ]);
+  const mismatch = p.parseLiveAdsMoney(moneyText([
+    moneyRow({ id: "planMis", account: "错户乙", day: "2026-12-21", captured: "2026-12-21T12:00:00+08:00", proof: "核验错户", spend: "180", balance: "10", gmv: "360", redeem: "90" }),
+  ]), [], now);
+  const pending = p.parseLiveAdsMoney(moneyText([
+    moneyRow({ id: "planMis", day: "2026-12-21", captured: "2026-12-21T12:05:00+08:00", proof: "核验待核", spend: "180", balance: "10", gmv: "360", redeem: "90", verified: "待核" }),
+  ]), [], now);
+  const htmlMis = p.recordsPanel({ ...ledger(rows), liveAdsMoney: mismatch }, "ads", false, [], "");
+  assert.match(htmlMis, /账号不符/);
+  assert.match(htmlMis, /消耗缺数/);
+  assert.doesNotMatch(htmlMis, /消耗 180/);
+  assert.doesNotMatch(htmlMis, /成交额ROI 200.0%/);
+  const htmlPending = p.recordsPanel({ ...ledger(rows), liveAdsMoney: pending }, "ads", false, [], "");
+  assert.match(htmlPending, /金额待核/);
+  assert.match(htmlPending, /消耗缺数/);
+  assert.doesNotMatch(htmlPending, /核销额ROI 50.0%/);
+  assert.throws(() => p.parseLiveAdsMoney(moneyText([
+    moneyRow({ id: "planMis", day: "2026-12-21", captured: "2026-12-21T12:00:00+08:00", proof: "核验坏值", spend: "-1", balance: "10", gmv: "360", redeem: "90" }),
+  ]), [], now));
+});
