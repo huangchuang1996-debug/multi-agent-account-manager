@@ -1,6 +1,6 @@
 import type { ManagerSnapshot } from "./types";
 
-export const REAL_LINK_PROBE_SCHEMA = "prism-real-link-probe-v1";
+export const REAL_LINK_PROBE_SCHEMA = "prism-real-link-probe-v2";
 export const REAL_LINK_PROBE_STORE_ID = "isolated-real-link-probe";
 export const REAL_LINK_PROBE_ACTIVE_MS = 120_000;
 export const REAL_LINK_VISIBILITY_BUDGET_MS = 10_000;
@@ -13,8 +13,12 @@ const DEVICE_ID_RE = /^[A-Za-z0-9_-]{3,128}$/;
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{6,128}$/;
 const DIGEST_RE = /^[0-9a-f]{16,64}$/;
 const CATEGORY_KEYS = ["task", "messageReceipt", "approval", "fileIndex", "memberStatus"] as const;
+export const REAL_LINK_ENDPOINTS = ["macos", "windows", "iosNative", "androidNative", "feishu"] as const;
+export const REAL_LINK_REQUIRED_ENDPOINTS = ["macos", "windows", "iosNative"] as const;
 
 export type RealLinkProbeCategoryKey = (typeof CATEGORY_KEYS)[number];
+export type RealLinkProbeEndpoint = (typeof REAL_LINK_ENDPOINTS)[number];
+export type RealLinkProbeRequiredEndpoint = (typeof REAL_LINK_REQUIRED_ENDPOINTS)[number];
 
 export interface RealLinkProbeCategoryObservation {
   count: number;
@@ -26,6 +30,7 @@ export type RealLinkProbeCategorySet = Record<RealLinkProbeCategoryKey, RealLink
 
 export interface RealLinkProbeObservation {
   deviceId: string;
+  endpoint: RealLinkProbeEndpoint;
   generation: number;
   firstSeenAtMs: number;
   latencyMs: number;
@@ -67,6 +72,7 @@ export type RealLinkProbeMutation =
       type: "observe";
       sessionId: string;
       deviceId: string;
+      endpoint: RealLinkProbeEndpoint;
       storeId: string;
       expectedGeneration: number;
       categories: RealLinkProbeCategorySet;
@@ -110,6 +116,7 @@ export interface RealLinkProbeCasTransport {
 export interface RealLinkProbeRoundInput {
   intent: "sync" | "revoke";
   deviceId: string;
+  endpoint: RealLinkProbeEndpoint;
   storeId: string;
   categories: RealLinkProbeCategorySet;
   nowMs: number;
@@ -125,11 +132,41 @@ export interface RealLinkProbeRoundResult {
   revision: number;
   latencyMs: number | null;
   withinBudget: boolean | null;
+  localLatencyMs: number | null;
+  localWithinBudget: boolean | null;
+  eventVisibility: RealLinkEventVisibilitySummary;
   conflictRecovered: boolean;
   board: RealLinkProbeBoard;
 }
 
-export interface RealLinkVisibilitySummary {
+export interface RealLinkEndpointVisibility {
+  endpoint: RealLinkProbeRequiredEndpoint;
+  observed: boolean;
+  deviceIds: string[];
+  observationCount: number;
+  bestLatencyMs: number | null;
+  newestFirstSeenAtMs: number | null;
+  withinBudget: boolean;
+}
+
+export interface RealLinkEventVisibilitySummary {
+  budgetMs: number;
+  sessionId: string;
+  taskId: string | null;
+  generation: number;
+  eventKey: string;
+  state: RealLinkProbeSession["state"] | null;
+  holderDeviceId: string | null;
+  endpoints: Record<RealLinkProbeRequiredEndpoint, RealLinkEndpointVisibility>;
+  missingEndpoints: RealLinkProbeRequiredEndpoint[];
+  allRequiredLanded: boolean;
+  withinBudget: boolean;
+  maxLatencyMs: number | null;
+  feishuObserved: boolean;
+  staleObservationCount: number;
+}
+
+export interface RealLinkTransportFreshnessSummary {
   budgetMs: number;
   connected: boolean;
   connecting: boolean;
@@ -139,7 +176,7 @@ export interface RealLinkVisibilitySummary {
   lastSyncAtMs: number | null;
   lastSyncAgeMs: number | null;
   lastRemoteExportedAtMs: number | null;
-  withinBudget: boolean;
+  transportWithinBudget: boolean;
 }
 
 function invalid(message: string): Error {
@@ -165,6 +202,10 @@ function validDeviceId(value: unknown): value is string {
 
 function validSessionId(value: unknown): value is string {
   return typeof value === "string" && SESSION_ID_RE.test(value);
+}
+
+function validEndpoint(value: unknown): value is RealLinkProbeEndpoint {
+  return typeof value === "string" && (REAL_LINK_ENDPOINTS as readonly string[]).includes(value);
 }
 
 function assertStore(storeId: unknown): asserts storeId is string {
@@ -258,10 +299,11 @@ function validateSession(session: unknown): asserts session is RealLinkProbeSess
   }
   const seen = new Set<string>();
   for (const observation of session.observations) {
-    if (!isRecord(observation) || !onlyKeys(observation, ["deviceId", "generation", "firstSeenAtMs", "latencyMs", "categories"])) {
+    if (!isRecord(observation) || !onlyKeys(observation, ["deviceId", "endpoint", "generation", "firstSeenAtMs", "latencyMs", "categories"])) {
       throw invalid("观测含未知字段");
     }
     if (!validDeviceId(observation.deviceId)) throw invalid("观测设备标识无效");
+    if (!validEndpoint(observation.endpoint)) throw invalid("观测端点无效");
     if (
       !safeInt(observation.generation, 1) ||
       !safeInt(observation.firstSeenAtMs, 1) ||
@@ -340,6 +382,9 @@ export function applyRealLinkProbeMutation(
   if (!validDeviceId(mutation.deviceId) || !safeInt(mutation.nowMs, 1)) {
     throw invalid("设备标识或时间无效");
   }
+  if (mutation.type === "observe" && !validEndpoint(mutation.endpoint)) {
+    throw invalid("观测端点无效");
+  }
   const board = clone(inputBoard);
   board.updatedAtMs = mutation.nowMs;
 
@@ -401,11 +446,13 @@ export function applyRealLinkProbeMutation(
     (item) => item.deviceId === mutation.deviceId && item.generation === session.generation
   );
   if (existing) {
-    const same = JSON.stringify(existing.categories) === JSON.stringify(mutation.categories);
+    const same = existing.endpoint === mutation.endpoint
+      && JSON.stringify(existing.categories) === JSON.stringify(mutation.categories);
     return mutationResult(inputBoard, false, same ? "duplicate" : "observation-conflict", clone(session));
   }
   session.observations.push({
     deviceId: mutation.deviceId,
+    endpoint: mutation.endpoint,
     generation: session.generation,
     firstSeenAtMs: mutation.nowMs,
     latencyMs: Math.max(0, mutation.nowMs - session.updatedAtMs),
@@ -446,6 +493,7 @@ function prepareRound(
       type: "observe",
       sessionId: session.sessionId,
       deviceId: input.deviceId,
+      endpoint: input.endpoint,
       storeId: input.storeId,
       expectedGeneration: revoked.session!.generation,
       categories: input.categories,
@@ -468,6 +516,7 @@ function prepareRound(
       type: "observe",
       sessionId: session!.sessionId,
       deviceId: input.deviceId,
+      endpoint: input.endpoint,
       storeId: input.storeId,
       expectedGeneration: session!.generation,
       categories: input.categories,
@@ -493,6 +542,7 @@ function prepareRound(
       type: "observe",
       sessionId: session.sessionId,
       deviceId: input.deviceId,
+      endpoint: input.endpoint,
       storeId: input.storeId,
       expectedGeneration: claimed.session!.generation,
       categories: input.categories,
@@ -505,6 +555,7 @@ function prepareRound(
     type: "observe",
     sessionId: session.sessionId,
     deviceId: input.deviceId,
+    endpoint: input.endpoint,
     storeId: input.storeId,
     expectedGeneration: session.generation,
     categories: input.categories,
@@ -519,6 +570,82 @@ function isCasConflict(error: unknown): boolean {
   return status === 409 || /409|另一台设备|conflict|版本已改变/i.test(message);
 }
 
+function emptyEndpointVisibility(endpoint: RealLinkProbeRequiredEndpoint): RealLinkEndpointVisibility {
+  return {
+    endpoint,
+    observed: false,
+    deviceIds: [],
+    observationCount: 0,
+    bestLatencyMs: null,
+    newestFirstSeenAtMs: null,
+    withinBudget: false,
+  };
+}
+
+function emptyEventVisibility(sessionId: string, generation = 0): RealLinkEventVisibilitySummary {
+  return {
+    budgetMs: REAL_LINK_VISIBILITY_BUDGET_MS,
+    sessionId,
+    taskId: null,
+    generation,
+    eventKey: `${sessionId}/${generation}`,
+    state: null,
+    holderDeviceId: null,
+    endpoints: {
+      macos: emptyEndpointVisibility("macos"),
+      windows: emptyEndpointVisibility("windows"),
+      iosNative: emptyEndpointVisibility("iosNative"),
+    },
+    missingEndpoints: [...REAL_LINK_REQUIRED_ENDPOINTS],
+    allRequiredLanded: false,
+    withinBudget: false,
+    maxLatencyMs: null,
+    feishuObserved: false,
+    staleObservationCount: 0,
+  };
+}
+
+export function realLinkEventVisibilitySummary(
+  inputBoard: RealLinkProbeBoard,
+  sessionId: string,
+  generation?: number
+): RealLinkEventVisibilitySummary {
+  const board = canonicalRealLinkProbeBoard(inputBoard);
+  const session = findSession(board, sessionId);
+  const eventGeneration = generation ?? session?.generation ?? 0;
+  const summary = emptyEventVisibility(sessionId, eventGeneration);
+  if (!session) return summary;
+  summary.taskId = session.taskId;
+  summary.state = session.state;
+  summary.holderDeviceId = session.claim?.deviceId ?? null;
+
+  const sameEvent = session.observations.filter((item) => item.generation === eventGeneration);
+  summary.staleObservationCount = session.observations.length - sameEvent.length;
+  summary.feishuObserved = sameEvent.some((item) => item.endpoint === "feishu");
+  for (const endpoint of REAL_LINK_REQUIRED_ENDPOINTS) {
+    const matches = sameEvent.filter((item) => item.endpoint === endpoint);
+    const target = summary.endpoints[endpoint];
+    target.observationCount = matches.length;
+    target.deviceIds = [...new Set(matches.map((item) => item.deviceId))].sort();
+    target.observed = matches.length > 0;
+    if (matches.length) {
+      target.bestLatencyMs = Math.min(...matches.map((item) => item.latencyMs));
+      target.newestFirstSeenAtMs = Math.max(...matches.map((item) => item.firstSeenAtMs));
+      target.withinBudget = target.bestLatencyMs <= REAL_LINK_VISIBILITY_BUDGET_MS;
+    }
+  }
+  summary.missingEndpoints = REAL_LINK_REQUIRED_ENDPOINTS.filter(
+    (endpoint) => !summary.endpoints[endpoint].observed
+  );
+  summary.allRequiredLanded = summary.missingEndpoints.length === 0;
+  summary.withinBudget = summary.allRequiredLanded
+    && REAL_LINK_REQUIRED_ENDPOINTS.every((endpoint) => summary.endpoints[endpoint].withinBudget);
+  summary.maxLatencyMs = summary.allRequiredLanded
+    ? Math.max(...REAL_LINK_REQUIRED_ENDPOINTS.map((endpoint) => summary.endpoints[endpoint].bestLatencyMs ?? 0))
+    : null;
+  return summary;
+}
+
 function roundResult(
   prepared: RealLinkProbeMutationResult & { roundStatus: RealLinkProbeRoundResult["status"] },
   revision: number,
@@ -531,6 +658,10 @@ function roundResult(
     (item) => item.deviceId === deviceId && item.generation === session.generation
   );
   const latencyMs = observation?.latencyMs ?? null;
+  const eventVisibility = session
+    ? realLinkEventVisibilitySummary(board, session.sessionId, session.generation)
+    : emptyEventVisibility("", 0);
+  const localWithinBudget = latencyMs === null ? null : latencyMs <= REAL_LINK_VISIBILITY_BUDGET_MS;
   return {
     status: prepared.roundStatus,
     sessionId: session?.sessionId ?? null,
@@ -539,7 +670,10 @@ function roundResult(
     holderDeviceId: session?.claim?.deviceId ?? null,
     revision,
     latencyMs,
-    withinBudget: latencyMs === null ? null : latencyMs <= REAL_LINK_VISIBILITY_BUDGET_MS,
+    withinBudget: eventVisibility.allRequiredLanded ? eventVisibility.withinBudget : false,
+    localLatencyMs: latencyMs,
+    localWithinBudget,
+    eventVisibility,
     conflictRecovered,
     board,
   };
@@ -550,6 +684,7 @@ export async function runRealLinkProbeRound(
   input: RealLinkProbeRoundInput
 ): Promise<RealLinkProbeRoundResult> {
   assertStore(input.storeId);
+  if (!validEndpoint(input.endpoint)) throw invalid("联测端点无效");
   let view = await transport.read();
   let board = canonicalRealLinkProbeBoard(view.data ?? emptyRealLinkProbeBoard(input.nowMs));
   let conflictRecovered = false;
@@ -693,10 +828,10 @@ export function collectRealLinkObservation(
   };
 }
 
-export function realLinkVisibilitySummary(
+export function realLinkTransportFreshnessSummary(
   state: Partial<ManagerSnapshot>,
   nowMs = Date.now()
-): RealLinkVisibilitySummary {
+): RealLinkTransportFreshnessSummary {
   const webdav = state.settings?.webdav;
   const status = state.selfHostedSyncStatus;
   const lastSyncAtMs = finiteMs(webdav?.lastSyncAtMs) || null;
@@ -711,6 +846,6 @@ export function realLinkVisibilitySummary(
     lastSyncAtMs,
     lastSyncAgeMs,
     lastRemoteExportedAtMs: finiteMs(webdav?.lastRemoteExportedAtMs) || null,
-    withinBudget: lastSyncAgeMs !== null && lastSyncAgeMs <= REAL_LINK_VISIBILITY_BUDGET_MS,
+    transportWithinBudget: lastSyncAgeMs !== null && lastSyncAgeMs <= REAL_LINK_VISIBILITY_BUDGET_MS,
   };
 }

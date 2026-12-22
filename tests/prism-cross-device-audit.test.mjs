@@ -87,8 +87,8 @@ function buildPositive(root) {
       ev("attachment-readback", {eventId: "evt-att-1", device: "macos", receiptId: "rcpt-att-1", attachmentSha256: attachHash, readbackSha256: attachHash, readbackOpened: true}),
       ev("phone-pause", {eventId: "evt-pause-ios", device: "iosNative", receiptId: "rcpt-pause-1", paused: true}),
       ev("phone-pause", {eventId: "evt-pause-mac", device: "macos", receiptId: "rcpt-pause-2", paused: true}),
-      ev("mac-offline-windows-continue", {eventId: "evt-mac-off", device: "macos", receiptId: "rcpt-t6-1", handoffId: "handoff-t6-1", correlationId: "handoff-t6-1", offline: true, holder: false}),
-      ev("mac-offline-windows-continue", {eventId: "evt-win-go", device: "windows", receiptId: "rcpt-t6-2", handoffId: "handoff-t6-1", correlationId: "handoff-t6-1", continued: true, holder: true}),
+      ev("mac-offline-windows-continue", {eventId: "evt-mac-off", device: "macos", receiptId: "rcpt-t6-1", handoffId: "handoff-t6-1", correlationId: "handoff-t6-1", offline: true, holder: false, atMs: NOW - 1100}),
+      ev("mac-offline-windows-continue", {eventId: "evt-win-go", device: "windows", receiptId: "rcpt-t6-2", handoffId: "handoff-t6-1", correlationId: "handoff-t6-1", continued: true, holder: true, atMs: NOW - 1000}),
     ],
   };
 }
@@ -343,4 +343,111 @@ test("CLI 错误路径：非法 JSON、未知参数、缺失文件返回 2；--h
   const help = cli(["--help"]);
   assert.equal(help.status, 0);
   assert.match(help.stdout, /离线通过不等于实机通过/);
+});
+
+test("H05 反例：Mac 离线后 Windows 续行倒序不得通过", () => {
+  withRoot((root, input) => {
+    const mac = input.events.find((e) => e.eventId === "evt-mac-off");
+    const win = input.events.find((e) => e.eventId === "evt-win-go");
+    mac.atMs = NOW - 1000;
+    win.atMs = NOW - 2000;
+    const result = audit.auditCrossDevice(input, {originalsRoot: root, now: NOW});
+    assert.equal(result.ok, false);
+    const t6 = result.items.find((i) => i.id === "T6-mac-offline-win");
+    assert.equal(t6.status, "fail");
+    assert.ok(t6.reasons.includes("handoff-out-of-order"), JSON.stringify(t6.reasons));
+  });
+});
+
+test("H05 时钟偏差边界：交接间隔等于偏差上界不算有序，超过才可证", () => {
+  withRoot((root, input) => {
+    const mac = input.events.find((e) => e.eventId === "evt-mac-off");
+    const win = input.events.find((e) => e.eventId === "evt-win-go");
+    mac.clockSkewMs = 100;
+    win.clockSkewMs = -100;
+    mac.atMs = NOW - 1000;
+    win.atMs = NOW - 800;
+    const result = audit.auditCrossDevice(input, {originalsRoot: root, now: NOW});
+    assert.equal(result.ok, false);
+    const t6 = result.items.find((i) => i.id === "T6-mac-offline-win");
+    assert.ok(t6.reasons.includes("handoff-order-unproven"), JSON.stringify(t6.reasons));
+  });
+  withRoot((root, input) => {
+    const mac = input.events.find((e) => e.eventId === "evt-mac-off");
+    const win = input.events.find((e) => e.eventId === "evt-win-go");
+    mac.clockSkewMs = 100;
+    win.clockSkewMs = -100;
+    mac.atMs = NOW - 1000;
+    win.atMs = NOW - 799;
+    const result = audit.auditCrossDevice(input, {originalsRoot: root, now: NOW});
+    const t6 = result.items.find((i) => i.id === "T6-mac-offline-win");
+    assert.equal(t6.status, "pass", JSON.stringify(t6.reasons));
+  });
+});
+
+test("H05 反例：同代次第二交接缺前持有者释放证据按并发持有失败", () => {
+  withRoot((root, input) => {
+    const win = input.events.find((e) => e.eventId === "evt-win-go");
+    input.events.push({
+      ...win,
+      eventId: "evt-ios-go-second-handoff",
+      device: "iosNative",
+      receiptId: "rcpt-t6-second",
+      handoffId: "handoff-t6-2",
+      correlationId: "handoff-t6-2",
+      atMs: win.atMs + 100,
+    });
+    const result = audit.auditCrossDevice(input, {originalsRoot: root, now: NOW});
+    assert.equal(result.ok, false);
+    const t6 = result.items.find((i) => i.id === "T6-mac-offline-win");
+    assert.ok(t6.reasons.includes("same-generation-concurrent-holders"), JSON.stringify(t6.reasons));
+  });
+});
+
+test("H05 正例：同代次第二交接有前持有者释放且顺序可证时不误判并发", () => {
+  withRoot((root, input) => {
+    const win = input.events.find((e) => e.eventId === "evt-win-go");
+    input.events.push({
+      ...win,
+      eventId: "evt-win-release-second-handoff",
+      receiptId: "rcpt-t6-release",
+      handoffId: "handoff-t6-2",
+      correlationId: "handoff-t6-2",
+      continued: false,
+      holder: false,
+      released: true,
+      atMs: win.atMs + 50,
+    });
+    input.events.push({
+      ...win,
+      eventId: "evt-ios-go-second-handoff",
+      device: "iosNative",
+      receiptId: "rcpt-t6-second",
+      handoffId: "handoff-t6-2",
+      correlationId: "handoff-t6-2",
+      atMs: win.atMs + 100,
+    });
+    const result = audit.auditCrossDevice(input, {originalsRoot: root, now: NOW});
+    const t6 = result.items.find((i) => i.id === "T6-mac-offline-win");
+    assert.equal(t6.status, "pass", JSON.stringify(t6.reasons));
+  });
+});
+
+test("H05 反例：缺有效持有证据或重复回调证据不得计通过", () => {
+  withRoot((root, input) => {
+    input.events = input.events.map((ev) => ev.scenario === "claim-single-holder" ? {...ev, holderDevice: ""} : ev);
+    const result = audit.auditCrossDevice(input, {originalsRoot: root, now: NOW});
+    assert.equal(result.ok, false);
+    const claim = result.items.find((i) => i.id === "T5-claim-holder");
+    assert.ok(claim.reasons.includes("missing-holder-evidence"), JSON.stringify(claim.reasons));
+  });
+  withRoot((root, input) => {
+    const dup = input.events.find((e) => e.eventId === "evt-online-mac");
+    input.events.push({...dup});
+    const result = audit.auditCrossDevice(input, {originalsRoot: root, now: NOW});
+    assert.equal(result.ok, false);
+    assert.ok(result.duplicates.some((d) => d.codes.includes("duplicate-event")));
+    const online = result.items.find((i) => i.id === "T5-online-10s");
+    assert.ok(online.reasons.includes("duplicate-event"), JSON.stringify(online.reasons));
+  });
 });

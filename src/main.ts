@@ -38,9 +38,10 @@ import {
   canonicalRealLinkProbeBoard,
   collectRealLinkObservation,
   emptyRealLinkProbeBoard,
-  realLinkVisibilitySummary,
+  realLinkTransportFreshnessSummary,
   runRealLinkProbeRound,
   type RealLinkProbeCasView,
+  type RealLinkProbeEndpoint,
   type RealLinkProbeRoundResult,
 } from "./prism-real-link-probe";
 import {
@@ -7679,13 +7680,21 @@ function formatGroupPickerHint(
   return t("支持网页账号与 API / CLI 混合协同（已选 {0}/30）。", selectedCount);
 }
 
+function realLinkEndpointForPlatform(platform: ManagerSnapshot["platform"]): RealLinkProbeEndpoint | null {
+  if (platform === "macos") return "macos";
+  if (platform === "windows") return "windows";
+  if (platform === "ios") return "iosNative";
+  if (platform === "android") return "androidNative";
+  return null;
+}
+
 function renderRealLinkProbePanel(
   state: ManagerSnapshot,
   busyAny: boolean,
   result: RealLinkProbeRoundResult | null,
   probeBusy: boolean
 ): string {
-  const visibility = realLinkVisibilitySummary(state);
+  const visibility = realLinkTransportFreshnessSummary(state);
   const observation = collectRealLinkObservation(state);
   const categoryLine = [
     { label: t("工单"), item: observation.task },
@@ -7700,7 +7709,7 @@ function renderRealLinkProbePanel(
   const visibilityText =
     visibility.lastSyncAgeMs === null
       ? t("等待首次同步")
-      : visibility.withinBudget
+      : visibility.transportWithinBudget
         ? t("10 秒内")
         : t("超过 10 秒");
   const statusLabels: Record<string, string> = {
@@ -7717,24 +7726,48 @@ function renderRealLinkProbePanel(
     "no-active-session": t("无进行中联测"),
   };
   const statusLabel = (status: string): string => statusLabels[status] ?? status;
+  const eventVisibility = result?.eventVisibility ?? null;
+  const hasEventVisibility = Boolean(eventVisibility?.sessionId);
+  const endpointDetail = eventVisibility && hasEventVisibility
+    ? [
+        ["macos", t("Mac")],
+        ["windows", t("Windows")],
+        ["iosNative", t("原生 iOS")],
+      ]
+        .map(([endpoint, label]) => {
+          const item = eventVisibility.endpoints[endpoint as "macos" | "windows" | "iosNative"];
+          return item.observed
+            ? `${label} ${item.bestLatencyMs ?? "-"}ms`
+            : `${label} ${t("未落地")}`;
+        })
+        .join(" · ") + (eventVisibility.feishuObserved ? ` · ${t("飞书已单列，不计入 iOS")}` : "")
+    : t("尚无本轮同事件回执");
+  const eventVisibilityText = eventVisibility && hasEventVisibility
+    ? eventVisibility.withinBudget
+      ? t("同代次三端均在 10 秒内")
+      : eventVisibility.allRequiredLanded
+        ? t("同代次三端已落地但未全在 10 秒内")
+        : t("同代次三端未齐：缺 {0}", eventVisibility.missingEndpoints.join("/"))
+    : t("等待同事件三端回执");
   const resultHtml = result
     ? `<div class="modal-hint">${tHtml(
-        "本轮：{0} · rev {1} · 代次 {2} · 状态 {3} · 持有人 {4} · 可见 {5}",
+        "本轮：{0} · rev {1} · 代次 {2} · 状态 {3} · 持有人 {4} · 本端落地 {5}",
         statusLabel(result.status),
         result.revision,
         result.generation ?? "-",
         result.state ?? "-",
         result.holderDeviceId ?? "-",
-        result.latencyMs === null ? "-" : `${result.latencyMs}ms`
-      )}${result.withinBudget === true ? tHtml("（10 秒内）") : result.withinBudget === false ? tHtml("（超过 10 秒）") : ""}${
+        result.localLatencyMs === null ? "-" : `${result.localLatencyMs}ms`
+      )}${result.withinBudget === true ? tHtml("（同事件三端 10 秒内）") : tHtml("（同事件三端未齐或未证 10 秒）")}${
         result.conflictRecovered ? tHtml(" · 已按 CAS 重读他端先写结果") : ""
       }</div>`
-    : `<div class="modal-hint">${tHtml("两台桌面端登录同一同步账号后，在一端点“联测/观测”，另一端再点一次即可验证跨端领取；点“撤销联测”后另一端再观测撤销终态。")}</div>`;
+    : `<div class="modal-hint">${tHtml("两台桌面端登录同一同步账号后，在一端点“联测/观测”，另一端再点一次即可验证跨端领取；点“撤销联测”后另一端再观测撤销终态。三端可见必须按同一事件/代次分别回读，飞书只单列核验，不能替代原生 iOS。")}</div>`;
   return `
     <div class="real-link-probe-panel">
       <div class="sync-section-title">${tHtml("多端实链联测（隔离）")}</div>
       <div class="modal-hint">${tHtml("只使用隔离 store：{0}；不创建、修改或删除真实工单、门店、消息或审批。跨店输入会被拒绝。", REAL_LINK_PROBE_STORE_ID)}</div>
-      <div class="modal-hint">${tHtml("10 秒可见性计时：{0} · {1} · seq {2} · 实时通道 {3}", syncAge, visibilityText, visibility.latestSeq, visibility.connected ? t("已连接") : visibility.connecting ? t("连接中") : t("未连接"))}</div>
+      <div class="modal-hint">${tHtml("同步通道新鲜度（不代表同单落地）：{0} · {1} · seq {2} · 实时通道 {3}", syncAge, visibilityText, visibility.latestSeq, visibility.connected ? t("已连接") : visibility.connecting ? t("连接中") : t("未连接"))}</div>
+      <div class="modal-hint">${tHtml("同事件/代次三端落地：{0} · {1}", eventVisibilityText, endpointDetail)}</div>
       <div class="modal-hint">${tHtml("五类观测（计数与摘要，不上传原文）：{0}", categoryLine)}</div>
       <div class="sync-ops-row">
         <button id="sync-real-link-probe-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${probeBusy ? t("联测中...") : t("联测 / 观测")}</button>
@@ -20452,6 +20485,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!/^[A-Za-z0-9_-]{3,128}$/.test(deviceId)) {
         throw new Error(t("本机同步设备标识不可用，请先保存同步设置"));
       }
+      const endpoint = realLinkEndpointForPlatform(live.platform);
+      if (!endpoint) {
+        throw new Error(t("当前平台不能作为受验端；联测要求 macOS、Windows、原生 iOS 或 Android 分别回读"));
+      }
       const owner = live.settings.teamModeEnabled
         ? `team:${live.teamSession?.username ?? ""}`
         : "single";
@@ -20482,6 +20519,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const result = await runRealLinkProbeRound(transport, {
         intent,
         deviceId,
+        endpoint,
         storeId: REAL_LINK_PROBE_STORE_ID,
         categories,
         nowMs,

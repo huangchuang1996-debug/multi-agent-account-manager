@@ -29,7 +29,10 @@ test("sync_prism_real_link_probe 从桌面 caller 到打包权限完整贯通且
   assert.ok(main.includes('id="sync-real-link-revoke-btn"'),"同步弹窗缺少撤销联测入口");
   assert.ok(main.includes("realLinkProbeBusy"),"联测 busy 状态未接入 modal");
   assert.ok(main.includes("realLinkProbeResult"),"联测观测结果未接入 modal");
-  assert.ok(main.includes("realLinkVisibilitySummary"),"10 秒可见性计时未接入渲染");
+  assert.ok(main.includes("realLinkTransportFreshnessSummary"),"同步通道新鲜度未接入渲染");
+  assert.ok(main.includes("eventVisibility"),"同一事件/代次三端落地回执未接入渲染");
+  assert.ok(main.includes("realLinkEndpointForPlatform"),"生产 caller 未按真实平台端点上报");
+  assert.ok(main.includes("同步通道新鲜度（不代表同单落地）"),"最近同步时间不得再冒充同单 10 秒可见");
   assert.ok(main.includes("collectRealLinkObservation"),"五类状态观测未接入生产 caller");
 
   // command 链：窗口边界先于管理员边界，管理员边界先于业务调用。
@@ -64,7 +67,7 @@ test("sync_prism_real_link_probe 从桌面 caller 到打包权限完整贯通且
   for(const needle of[
     "deny_unknown_fields",
     "struct RealLinkProbeBoard",
-    "prism-real-link-probe-v1",
+    "prism-real-link-probe-v2",
     "isolated-real-link-probe",
     "/v1/projects/",
     "expectedRevision",
@@ -72,6 +75,9 @@ test("sync_prism_real_link_probe 从桌面 caller 到打包权限完整贯通且
     "decrypt_sync_event_json",
     "另一台设备已更新",
     "工作区或同步账号已变更",
+    "endpoint",
+    "iosNative",
+    "feishu",
   ])assert.ok(backend.includes(needle),"后端联测 CAS/schema 缺关键约束: "+needle);
 });
 
