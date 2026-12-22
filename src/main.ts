@@ -33,6 +33,17 @@ import "./prism-chat.css";
 import { bindSeatEvidence } from "./prism-chat-seat";
 import { shelf as chatProjectShelf } from "./prism-portfolio";
 import {
+  REAL_LINK_PROBE_COMMAND,
+  REAL_LINK_PROBE_STORE_ID,
+  canonicalRealLinkProbeBoard,
+  collectRealLinkObservation,
+  emptyRealLinkProbeBoard,
+  realLinkVisibilitySummary,
+  runRealLinkProbeRound,
+  type RealLinkProbeCasView,
+  type RealLinkProbeRoundResult,
+} from "./prism-real-link-probe";
+import {
   beginChatSend, bindChatTools, canRetrySeat, clearChatTopic, directDraftKey, dotImageLookup, dotManualOriginalAccept, dotManualOriginalNote, draftScope,
   groupDraftKey, needsReceiptCheck, observeChat, recentRoot, resetEditors, roundHasReplies,
 } from "./prism-chat";
@@ -677,6 +688,8 @@ type ModalMode =
       teamNonSensitiveBusy?: boolean;
       selfHostedAuthBusy?: boolean;
       selfHostedPullEventsBusy?: boolean;
+      realLinkProbeBusy?: boolean;
+      realLinkProbeResult?: RealLinkProbeRoundResult | null;
       selfHostedDevicesBusy?: boolean;
       selfHostedDevicesOpen?: boolean;
       selfHostedDevices?: SelfHostedDeviceInfo[] | null;
@@ -7596,6 +7609,72 @@ function formatGroupPickerHint(
   return t("支持网页账号与 API / CLI 混合协同（已选 {0}/30）。", selectedCount);
 }
 
+function renderRealLinkProbePanel(
+  state: ManagerSnapshot,
+  busyAny: boolean,
+  result: RealLinkProbeRoundResult | null,
+  probeBusy: boolean
+): string {
+  const visibility = realLinkVisibilitySummary(state);
+  const observation = collectRealLinkObservation(state);
+  const categoryLine = [
+    { label: t("工单"), item: observation.task },
+    { label: t("消息回执"), item: observation.messageReceipt },
+    { label: t("审批"), item: observation.approval },
+    { label: t("文件索引"), item: observation.fileIndex },
+    { label: t("成员状态"), item: observation.memberStatus },
+  ]
+    .map(({ label, item }) => `${label} ${item.count} · #${item.digest.slice(0, 8)}`)
+    .join(" · ");
+  const syncAge = visibility.lastSyncAgeMs === null ? t("未观测") : `${visibility.lastSyncAgeMs}ms`;
+  const visibilityText =
+    visibility.lastSyncAgeMs === null
+      ? t("等待首次同步")
+      : visibility.withinBudget
+        ? t("10 秒内")
+        : t("超过 10 秒");
+  const statusLabels: Record<string, string> = {
+    started: t("已发起"),
+    claimed: t("已领取"),
+    held: t("他端持有"),
+    observed: t("已观测"),
+    duplicate: t("已是最新"),
+    "observation-conflict": t("观测冲突"),
+    revoked: t("已撤销"),
+    missing: t("未找到会话"),
+    "stale-generation": t("代次过期"),
+    "revoked-terminal": t("撤销终态"),
+    "no-active-session": t("无进行中联测"),
+  };
+  const statusLabel = (status: string): string => statusLabels[status] ?? status;
+  const resultHtml = result
+    ? `<div class="modal-hint">${tHtml(
+        "本轮：{0} · rev {1} · 代次 {2} · 状态 {3} · 持有人 {4} · 可见 {5}",
+        statusLabel(result.status),
+        result.revision,
+        result.generation ?? "-",
+        result.state ?? "-",
+        result.holderDeviceId ?? "-",
+        result.latencyMs === null ? "-" : `${result.latencyMs}ms`
+      )}${result.withinBudget === true ? tHtml("（10 秒内）") : result.withinBudget === false ? tHtml("（超过 10 秒）") : ""}${
+        result.conflictRecovered ? tHtml(" · 已按 CAS 重读他端先写结果") : ""
+      }</div>`
+    : `<div class="modal-hint">${tHtml("两台桌面端登录同一同步账号后，在一端点“联测/观测”，另一端再点一次即可验证跨端领取；点“撤销联测”后另一端再观测撤销终态。")}</div>`;
+  return `
+    <div class="real-link-probe-panel">
+      <div class="sync-section-title">${tHtml("多端实链联测（隔离）")}</div>
+      <div class="modal-hint">${tHtml("只使用隔离 store：{0}；不创建、修改或删除真实工单、门店、消息或审批。跨店输入会被拒绝。", REAL_LINK_PROBE_STORE_ID)}</div>
+      <div class="modal-hint">${tHtml("10 秒可见性计时：{0} · {1} · seq {2} · 实时通道 {3}", syncAge, visibilityText, visibility.latestSeq, visibility.connected ? t("已连接") : visibility.connecting ? t("连接中") : t("未连接"))}</div>
+      <div class="modal-hint">${tHtml("五类观测（计数与摘要，不上传原文）：{0}", categoryLine)}</div>
+      <div class="sync-ops-row">
+        <button id="sync-real-link-probe-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${probeBusy ? t("联测中...") : t("联测 / 观测")}</button>
+        <button id="sync-real-link-revoke-btn" class="btn danger" type="button" ${busyAny ? "disabled" : ""}>${probeBusy ? t("联测中...") : t("撤销联测")}</button>
+      </div>
+      ${resultHtml}
+    </div>
+  `;
+}
+
 function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   const platform = state.platform;
   if (modal.kind === "none") {
@@ -7651,6 +7730,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         modal.webdavAutoSaving ||
         modal.selfHostedAuthBusy ||
         modal.selfHostedPullEventsBusy ||
+        modal.realLinkProbeBusy ||
         modal.selfHostedDevicesBusy ||
         modal.selfHostedLogoutBusy ||
         Boolean(modal.selfHostedRevokingId) ||
@@ -7980,6 +8060,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 <button id="sync-sh-logout-btn" class="btn danger" type="button" ${busyAny ? "disabled" : ""}>${modal.selfHostedLogoutBusy ? t("退出中...") : t("退出账号")}</button>
               </div>
               ${devicesHtml}
+              ${renderRealLinkProbePanel(state, busyAny, modal.realLinkProbeResult ?? null, modal.realLinkProbeBusy === true)}
             </div>
             ${modal.webdavHint ? `<div class="modal-hint">${escapeHtml(tBackend(modal.webdavHint))}</div>` : ""}
           </div>
@@ -8029,6 +8110,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <div class="sync-ops-row">
                 <button id="sync-sh-submit-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.selfHostedAuthBusy ? t("连接中...") : modal.selfHostedAuthMode === "register" ? t("注册并连接同步") : t("登录并连接同步")}</button>
               </div>
+              ${renderRealLinkProbePanel(state, busyAny, modal.realLinkProbeResult ?? null, modal.realLinkProbeBusy === true)}
             </div>
             ${modal.webdavHint ? `<div class="modal-hint">${escapeHtml(tBackend(modal.webdavHint))}</div>` : ""}
           </div>
@@ -20273,6 +20355,75 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
       }
     }
+  });
+
+  const runRealLinkProbe = async (intent: "sync" | "revoke") => {
+    const cur = modal;
+    if (cur.kind !== "sync" || cur.realLinkProbeBusy) return;
+    cur.realLinkProbeBusy = true;
+    cur.error = undefined;
+    cur.webdavHint = undefined;
+    render();
+    try {
+      const live = snapshot ?? state;
+      const deviceId = (live.settings.webdav?.syncDeviceId || live.localDeviceId || "").trim();
+      if (!/^[A-Za-z0-9_-]{3,128}$/.test(deviceId)) {
+        throw new Error(t("本机同步设备标识不可用，请先保存同步设置"));
+      }
+      const owner = live.settings.teamModeEnabled
+        ? `team:${live.teamSession?.username ?? ""}`
+        : "single";
+      if (owner === "team:") throw new Error(t("请先登录团队管理员账号"));
+      const nowMs = Date.now();
+      const categories = collectRealLinkObservation(live, nowMs);
+      const transport = {
+        read: async (): Promise<RealLinkProbeCasView> => {
+          const reply = await invoke<RealLinkProbeCasView>(REAL_LINK_PROBE_COMMAND, {
+            owner,
+            upload: null,
+          });
+          return {
+            revision: reply.revision,
+            channel: reply.channel,
+            data: canonicalRealLinkProbeBoard(reply.data ?? emptyRealLinkProbeBoard(nowMs)),
+          };
+        },
+        write: async (
+          view: { revision: number; channel: string },
+          data: RealLinkProbeCasView["data"]
+        ): Promise<{ revision: number; channel: string }> =>
+          invoke<{ revision: number; channel: string }>(REAL_LINK_PROBE_COMMAND, {
+            owner,
+            upload: { revision: view.revision, channel: view.channel, data },
+          }),
+      };
+      const result = await runRealLinkProbeRound(transport, {
+        intent,
+        deviceId,
+        storeId: REAL_LINK_PROBE_STORE_ID,
+        categories,
+        nowMs,
+      });
+      if (modal === cur) {
+        cur.realLinkProbeResult = result;
+        cur.webdavHint = t("实链联测完成：{0} · rev {1}", result.status, result.revision);
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      if (modal === cur) {
+        cur.realLinkProbeBusy = false;
+        render();
+      }
+    }
+  };
+
+  document.querySelector("#sync-real-link-probe-btn")?.addEventListener("click", () => {
+    void runRealLinkProbe("sync");
+  });
+
+  document.querySelector("#sync-real-link-revoke-btn")?.addEventListener("click", () => {
+    void runRealLinkProbe("revoke");
   });
 
   document.querySelector("#sync-sh-devices-btn")?.addEventListener("click", async () => {
