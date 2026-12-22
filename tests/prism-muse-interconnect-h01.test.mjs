@@ -214,3 +214,72 @@ test("H01 正：建单接线携带所属群线程并回读确认",async()=>{
   assert.equal(calls[0][1].sourceKind,"group","接线必须传 group sourceKind");
   assert.equal(calls[0][1].groupId,"g1","接线必须传绑定群线程");
 });
+
+
+test("H01-R1 反：迟来的旧轮回执不得覆盖最新有效请求",()=>{
+  const s=state({groupChats:[group("g1",["u01","u02"],[
+    msg("m800","u01",probe("T80","01","02","request"),{createdAtMs:800}),
+    msg("m810","u01",probe("T81","01","02","request"),{createdAtMs:810}),
+    msg("m820","u02",probe("T80","01","02","ack"),{createdAtMs:820}),
+  ])]});
+  const pair=pairOf(p.buildMuseInterconnectModel(s),"01","02");
+  assert.equal(pair.msgForward.token,"T81","必须锚定最新有效请求 T81");
+  assert.equal(pair.msgForward.state,"unacknowledged","T81 尚无应答，旧轮 T80 回执不得顶替");
+  assert.equal(pair.connection,"unknown","旧轮回执不得升级原生实证");
+});
+
+test("H01-R1 正：T81正确回执到达后正常核销，乱序输入同样核销",()=>{
+  const events=[
+    msg("m800","u01",probe("T80","01","02","request"),{createdAtMs:800}),
+    msg("m810","u01",probe("T81","01","02","request"),{createdAtMs:810}),
+    msg("m820","u02",probe("T80","01","02","ack"),{createdAtMs:820}),
+    msg("m830","u02",probe("T81","01","02","ack"),{createdAtMs:830}),
+  ];
+  for(const messages of [events,[events[3],events[2],events[0],events[1]]]){
+    const pair=pairOf(p.buildMuseInterconnectModel(state({groupChats:[group("g1",["u01","u02"],messages)]})),"01","02");
+    assert.equal(pair.msgForward.token,"T81");
+    assert.equal(pair.msgForward.state,"verified","T81 正确回执到达后必须可核销");
+    assert.equal(pair.connection,"native-proven");
+  }
+});
+
+test("H01-R1 反：同一时间戳多个请求轮次歧义不得核销",()=>{
+  const s=state({groupChats:[group("g1",["u01","u02"],[
+    msg("m840","u01",probe("T90","01","02","request"),{createdAtMs:840}),
+    msg("m841","u01",probe("T91","01","02","request"),{createdAtMs:840}),
+    msg("m842","u02",probe("T91","01","02","ack"),{createdAtMs:850}),
+  ])]});
+  const pair=pairOf(p.buildMuseInterconnectModel(s),"01","02");
+  assert.equal(pair.msgForward.state,"duplicate","同时间戳不能判断最新有效请求时须失败关闭");
+  assert.equal(pair.connection,"unknown");
+  assert.match(pair.msgForward.detail,/同时|歧义/);
+});
+
+test("H01-R1 反：孤立、跨线程、缺状态、重发、错席均不误升级",()=>{
+  const scenarios=[
+    ["孤立回执",state({groupChats:[group("g1",["u01","u02"],[msg("m850","u02",probe("T92","01","02","ack"),{createdAtMs:850})])]}),"error"],
+    ["跨线程回执",state({groupChats:[
+      group("g1",["u01","u02"],[msg("m860","u01",probe("T93","01","02","request"),{createdAtMs:860})]),
+      group("g2",["u01","u02"],[msg("m861","u02",probe("T93","01","02","ack"),{createdAtMs:861})]),
+    ]}),"unacknowledged"],
+    ["缺状态请求",state({groupChats:[group("g1",["u01","u02"],[
+      msg("m870","u01",probe("T94","01","02","request"),{createdAtMs:870,status:undefined}),
+      msg("m871","u02",probe("T94","01","02","ack"),{createdAtMs:871}),
+    ])]}),"pending"],
+    ["同轮重发",state({groupChats:[group("g1",["u01","u02"],[
+      msg("m880","u01",probe("T95","01","02","request"),{createdAtMs:880}),
+      msg("m881","u01",probe("T95","01","02","request"),{createdAtMs:881}),
+      msg("m882","u02",probe("T95","01","02","ack"),{createdAtMs:882}),
+    ])]}),"duplicate"],
+    ["本轮错席回执",state({groupChats:[group("g1",["u01","u02","u03"],[
+      msg("m890","u01",probe("T96","01","02","request"),{createdAtMs:890}),
+      msg("m891","u03",probe("T96","01","02","ack"),{createdAtMs:891}),
+    ])]}),"wrong-seat"],
+  ];
+  for(const [label,s,want] of scenarios){
+    const pair=pairOf(p.buildMuseInterconnectModel(s),"01","02");
+    assert.equal(pair.msgForward.state,want,label);
+    assert.notEqual(pair.msgForward.state,"verified",label+"不得核销");
+    assert.equal(pair.connection,"unknown",label+"不得升级原生实证");
+  }
+});
