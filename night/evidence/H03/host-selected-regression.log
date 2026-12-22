@@ -1,0 +1,17 @@
+✔ 对上 E ebc2e54(H51E1/H51E2)：HELD 投影恢复，未知先只读核证实未产出转单路续跑，已采不重跑，每键至多一次 (50.244666ms)
+✔ 部分行补缺：未知退出部分批——有效行工件回放零执行补缺，缺行证实未产出才单路补采 (13.789584ms)
+✔ 内存恢复单路续跑：多路 HELD 恢复严格串行，低水位不放行，水位回升逐路补齐 (15.482917ms)
+✔ 旧作业防重：旧营业日 HELD 出队不执行不覆写，已采键不重跑，仅当日缺路补采 (5.160083ms)
+A_count 1 B_concurrent 0 B_standalone 0 B_coalesced undefined
+✔ independent states A has one held route, B empty (11.959583ms)
+✔ F03 宿主补采隔离：内存达标但磁盘余量低于 40GiB 时不执行，显式留队 (2.990083ms)
+✔ H03 宿主缺磁盘探针：内存达标也不得默认放行历史补采 (2.851334ms)
+✔ F03 宿主容量等待行为：持续低内存最多候 300 秒，超时显式未执行 (5.536667ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 112.695333

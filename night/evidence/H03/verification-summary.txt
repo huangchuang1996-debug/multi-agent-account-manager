@@ -1,0 +1,11 @@
+H03 verification summary
+baseline=bd2b19029dccff73a46590c5bfcaf3924b354e80
+production_commit=9b9ef7faa6fe854f240ef4a5372e87fde9731093
+red_final=pass 1 / fail 8 (expected red on unmodified F03 objects)
+h03_targeted=pass 9 / fail 0
+scheduler_regression=pass 14 / fail 0
+queues_d03_regression=pass 5 / fail 0
+host_selected_regression=pass 8 / fail 0
+f03_capacity_regression=pass 7 / fail 0
+total_green_targeted_and_regressions=43
+not_run=full host CLI suite, tsc/vite/cargo builds, browser automation, real Windows/Mac devices, production scheduler, merchant network

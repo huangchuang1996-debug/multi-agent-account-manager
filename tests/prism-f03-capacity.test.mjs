@@ -58,6 +58,7 @@ test("F03 8GB 五店机：2GiB 可用内存不被 40GiB 磁盘预留误判为补
   let runs = 0;
   const wired = P.wireCollectScheduler({
     probe: () => healthy8gb,
+    freeDiskGib: () => 64,
     makeJob: () => ({run: async () => { runs++; return {rc: 0, output: "fixture-collected"}; }}),
     asOf: () => "2026-12-20",
     now: vnow(),
@@ -86,6 +87,7 @@ test("F03 反例：800MiB/1000MiB 双门不达标时不执行，显式留队而�
   let runs = 0;
   const wired = P.wireCollectScheduler({
     probe: () => lowMemory,
+    freeDiskGib: () => 64,
     makeJob: () => ({run: async () => { runs++; return {rc: 0}; }}),
     asOf: () => "2026-12-20",
     now: vnow(),

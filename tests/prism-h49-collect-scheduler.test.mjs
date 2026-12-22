@@ -41,6 +41,7 @@ const wire = (probe, over = {}) => {
     minRecoveryProbes: over.minRecoveryProbes ?? 2,
     minStableMs: over.minStableMs,
     probeMaxAgeMs: over.probeMaxAgeMs,
+    freeDiskGib: over.freeDiskGib ?? (() => 64),
     done: over.done,
     lockFile: over.lockFile,
     persistOutcome: over.persistOutcome ?? ((o) => { ledger.push(o); }),

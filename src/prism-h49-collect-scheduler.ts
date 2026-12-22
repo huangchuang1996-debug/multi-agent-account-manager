@@ -11,7 +11,7 @@
 //
 // ── M(宿主方)绑定契约义务 ──
 //   1. probe 必须返回真实物理可用+提交余量,且携带 capturedAtMs 时戳(供 probeMaxAgeMs
-//      拒陈旧/采样空洞);探针缺失/抛错/非有限一律视为不达标。
+//      拒陈旧/采样空洞);内存/磁盘探针缺失、抛错或非有限一律视为不达标。
 //   2. minRecoveryProbes≥2 多探针 + minStableMs 稳定时长——单探针零时长仅为测试压缩形态。
 //   3. lockFile: 多实例或与原任务并存时必配——进程内串行管道不防跨实例并发。
 //   4. persistOutcome 幂等落账(键 businessKey)并把 status 写回 slot 持久态——重启后
@@ -42,7 +42,6 @@ import type {
 } from "./prism-h49-collect-controller.js";
 import {
   IsolatedCollectQueues,
-  MEMORY_RESERVE_GIB,
   TIMEOUT_SAMPLE_SECS,
   classifyCollectQueue,
 } from "./prism-ops-collect-queues.js";
@@ -62,8 +61,8 @@ export interface CollectSchedulerDeps {
   persistOutcome?: (o: CollectOutcome) => void | Promise<void>; // 终态幂等落账(契约义务 4)
   expectedDay?: () => string | undefined;                       // 期望营业日供给(as_of-1)
   isDone?: (businessKey: string) => boolean;                    // H51E2 已核键(与控制器共享 done 集)
-  freeDiskGib?: () => number;                                   // D03/F03: 补采队列 40GiB 磁盘预留探针；缺省不额外拦截既有调度
-  availableGib?: () => number;                                  // 兼容旧调用名：语义同 freeDiskGib，绝不可用浏览器内存冒充
+  freeDiskGib?: () => number | undefined;                       // D03/F03/H03: 补采队列 40GiB 磁盘预留探针；缺失/异常对历史补采 fail-closed
+  availableGib?: () => number | undefined;                      // 兼容旧调用名：语义同 freeDiskGib，绝不可用浏览器内存冒充
   now?: () => number;
 }
 
@@ -235,6 +234,25 @@ export class H49CollectScheduler {
     return p;
   }
 
+  // H03: 磁盘余量是独立真实探针。回调缺失、返回 undefined/NaN 或抛错都不得按 40GiB 默认放行；
+  // 队列层收到 NaN 后只对 timeout_recapture fail-closed，十分钟增量不受此门拖住。
+  private diskAvailableGib(): number {
+    let value: number | undefined;
+    try {
+      value = this.deps.freeDiskGib?.();
+    } catch {
+      return Number.NaN;
+    }
+    if (value === undefined) {
+      try {
+        value = this.deps.availableGib?.();
+      } catch {
+        return Number.NaN;
+      }
+    }
+    return typeof value === "number" && Number.isFinite(value) ? value : Number.NaN;
+  }
+
   private async runTick(): Promise<TickReport> {
     const tickId = ++this.tickSeq;
     const evicted = this.evictStale();
@@ -246,12 +264,8 @@ export class H49CollectScheduler {
       const started = this.startedAt.get(job.id);
       if (started) job.elapsedSecs = Math.max(0, Math.floor((now - started) / 1000));
     }
-    const freeDiskGib = this.deps.freeDiskGib?.();
-    const availableGib = freeDiskGib !== undefined ? freeDiskGib : this.deps.availableGib?.();
-    const queueTick = availableGib === undefined
-      ? { started: [] as string[], continued: [] as string[], blocked: [] as Array<{ id: string; reason: string }>, isolatedTimeouts: [] as string[] }
-      : this.queues.tick(now, { availableGib });
-    if (availableGib === undefined) this.queues.tick(now, { availableGib: MEMORY_RESERVE_GIB });
+    const availableGib = this.diskAvailableGib();
+    const queueTick = this.queues.tick(now, { availableGib });
     for (const s of batch) {
       const t = collectSlotKey(s);
       const act = this.active.get(t);
@@ -315,7 +329,8 @@ export interface CollectHostBinding {
   minStableMs?: number;                                         // 义务2: 按抖动窗
   waitPollMs?: number;
   waitTimeoutMs?: number;
-  freeDiskGib?: () => number;                                   // 可选真实磁盘余量探针；缺省绝不把 8GB 内存当 40GiB 磁盘
+  freeDiskGib?: () => number | undefined;                       // 可选真实磁盘余量探针；缺失对历史补采 fail-closed
+  availableGib?: () => number | undefined;                      // D03 兼容调用名；语义同 freeDiskGib
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -352,6 +367,7 @@ export function wireCollectScheduler(binding: CollectHostBinding): WiredCollect 
     isDone: (k) => done.has(k),
     now: binding.now,
     freeDiskGib: binding.freeDiskGib,
+    availableGib: binding.availableGib,
   });
   return { controller, scheduler, expectedDay };
 }
