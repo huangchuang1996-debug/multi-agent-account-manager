@@ -1,0 +1,78 @@
+{
+  "schema": "prism-dual-machine-verification-plan-v1",
+  "offlineOnly": true,
+  "deploymentClaimed": false,
+  "serverAvailability": "unverified",
+  "scope": {
+    "nodes": ["lenovo", "084"],
+    "excluded": [
+      "105 training machine",
+      "seven-cloud 01/02/03/04/05/10/11",
+      "新版七云训练机"
+    ],
+    "note": "本计划只规定未来获授权后的证据门槛；不保存主机地址、账号、凭据或真实出口值。旧七云清单保留历史分母，不得替代 Lenovo+084 新目标。"
+  },
+  "trafficMatrix": {
+    "merchant-domestic": {
+      "connected": "084",
+      "separated": "local-direct",
+      "meaning": "联通时商家国内流量经 084；分离时各机国内直连。联通态出现直连即阻断。"
+    },
+    "overseas": {
+      "connected": "vultr",
+      "separated": "vultr",
+      "meaning": "国外目的地在两种拓扑下均走既有 Vultr。"
+    },
+    "muse": {
+      "connected": "vultr",
+      "separated": "vultr",
+      "meaning": "Muse 流量在两种拓扑下均走既有 Vultr。"
+    },
+    "prism": {
+      "connected": "vultr",
+      "separated": "vultr",
+      "meaning": "折光控制/同步流量在两种拓扑下均走既有 Vultr。"
+    }
+  },
+  "inputSchema": "prism-dual-machine-readonly-v1",
+  "requiredNodeEvidence": [
+    "主机身份与授权窗口",
+    "独立管理通道可达且与业务通道独立",
+    "真实 appId/processName/serviceUnit 与独立 PID 证据",
+    "制品版本、64位SHA-256、来源、signed-valid 与 installable 证据",
+    "备份能力、恢复能力、回退版本与回退制品 SHA-256",
+    "inFlightWrites=0",
+    "四路流量各自新鲜 evidenceId、observedAt、observedEgress 与 managementIndependent=true"
+  ],
+  "forbiddenEvidence": [
+    "七云或训练机节点冒充双机证据",
+    "unknown、直连错配、过期或未来时间证据",
+    "整机路由、默认网关、netsh、iptables、pfctl 或 route add/delete/change 指令",
+    "密码、私钥、token、secret 等敏感文本",
+    "模拟、离线测试、编译或分支交付冒充 real-device 验收"
+  ],
+  "checks": [
+    {"id": "DM-1", "name": "部署前", "operation": "核 Lenovo 与 084 主机身份、授权、制品、备份、回退锚点、在途写和独立管理通道"},
+    {"id": "DM-2", "name": "安装启动", "operation": "逐机安装候选制品，回读版本、SHA-256、进程/PID、健康接口与同单回执"},
+    {"id": "DM-3", "name": "联通国内商家路", "operation": "Lenovo+084 联通时，两机 merchant-domestic 均回读 084；local-direct 或 unknown 立即阻断"},
+    {"id": "DM-4", "name": "分离国内商家路", "operation": "两机分离时 merchant-domestic 分别回读 local-direct，并保留同时间证据"},
+    {"id": "DM-5", "name": "境外路", "operation": "overseas 在两种拓扑均回读 vultr，禁止静默直连"},
+    {"id": "DM-6", "name": "Muse 路", "operation": "muse 在两种拓扑均回读 vultr，记录独立 evidenceId"},
+    {"id": "DM-7", "name": "折光路", "operation": "prism 在两种拓扑均回读 vultr，管理通道独立性另列"},
+    {"id": "DM-8", "name": "故障隔离", "operation": "在可回退隔离条件下断开一路，验证该路停止并告警、无静默直连、管理通道仍可用"},
+    {"id": "DM-9", "name": "重启恢复", "operation": "维护窗口内重启服务或主机，复查版本、进程、四路出口、同步和未决任务去重"},
+    {"id": "DM-10", "name": "交班回退", "operation": "rollbackOrder 必须等于实际 applyOrder 的逆序；逐机恢复后重新回读完整四路矩阵"}
+  ],
+  "rollback": {
+    "schema": "prism-dual-machine-rollback-v1",
+    "rule": "不预设固定生产执行先后；实际 applyOrder 必须在批准文件中显式记录，rollbackOrder 必须是其精确逆序",
+    "stages": [
+      "冻结写入和扩面，确认在途写为零",
+      "采集双机当前版本、进程、备份和四路路由矩阵",
+      "按 applyOrder 逆序逐机恢复上一制品并回读",
+      "重新验证完整四路路由矩阵，禁止沿用回滚前缓存",
+      "全部通过才解除冻结；任一失败保持停止扩面并保留独立管理通道"
+    ]
+  },
+  "offlineCommand": "node scripts/prism-dual-machine-route-check.mjs --inventory /path/to/prism-dual-machine-readonly-v1.json --json"
+}

@@ -1,0 +1,95 @@
+{
+  "schema": "prism-seven-cloud-deployment-gaps-v1",
+  "integrationCommit": "960762fb1a909c3acc1384c2b4bdebc9242ea7d1",
+  "buildBranchCommit": "6e6df9fcc3e2691e083bfe4c750d502841e3a398",
+  "acceptanceTotalItems": 187,
+  "acceptancePassCount": 0,
+  "deploymentClaimed": false,
+  "serverAvailability": "unverified",
+  "gaps": [
+    {
+      "id": "ssh-management-endpoints-missing",
+      "status": "blocked",
+      "summary": "八机独立 SSH 用户、主机、端口、known_hosts 与管理身份尚未由授权操作员提供",
+      "requiredEvidence": "prism-seven-cloud-ssh-v1 非密配置、操作员批准文件、八机只读授权范围"
+    },
+    {
+      "id": "remote-helper-and-artifact-source-missing",
+      "status": "blocked",
+      "summary": "远端 prism-ssh-mgmt-v1 helper、制品库 manifest、SHA-256 来源与有效签名证据均未核实",
+      "requiredEvidence": "helper 版本、制品版本、64 位 SHA-256、来源 manifest、签名证据引用"
+    },
+    {
+      "id": "process-and-egress-probes-unverified",
+      "status": "blocked",
+      "summary": "真实业务进程名、服务单元、PID 证据以及每台机器境内外两路独立出口探针尚无实测来源",
+      "requiredEvidence": "八机只读清单 prism-fleet-readonly-v1，含 16 个新鲜目的地证据"
+    },
+    {
+      "id": "executor-authority-snapshot-missing",
+      "status": "blocked",
+      "summary": "七云与五店机执行权、租约、代次、在途写冲突快照尚未从既有授权管理面导出",
+      "requiredEvidence": "assessExecutorAuthority 可消费的完整八机快照"
+    },
+    {
+      "id": "backup-restore-authorization-missing",
+      "status": "blocked",
+      "summary": "逐台备份写入位置、恢复授权、可回退版本和回退制品摘要尚未确认",
+      "requiredEvidence": "备份清单、回读校验、恢复授权和维护窗口"
+    },
+    {
+      "id": "nonlocal-build-resource-unconfirmed",
+      "status": "blocked",
+      "summary": "候选构建 workflow 已改为人工输入完整 commit+tree 并离线静态核验，但既有获授权且明确无额外费用的非本机构建资源仍未确认；workflow 未运行",
+      "requiredEvidence": "资源授权、费用边界、激活路径、候选 commit+tree 双人核对记录和实际 runner 证据"
+    },
+    {
+      "id": "typescript-node-types-and-typecheck-unverified",
+      "status": "blocked",
+      "summary": "typefix 已固定 @types/node 与锁文件并移除一个未用变量；但同一候选提交在获授权非本机环境的 npm ci/tsc 尚未实测，其余既有诊断未核销",
+      "requiredEvidence": "按同一候选 SHA 在获授权且无额外费用环境执行 npm ci 后的 typescript-typecheck.log、诊断差异和回归记录"
+    },
+    {
+      "id": "macos-signing-notarization-missing",
+      "status": "blocked",
+      "summary": "macOS 有效签名、公证与 Gatekeeper 安装证据缺失",
+      "requiredEvidence": "签名身份、公证结果、包哈希、架构和系统版本"
+    },
+    {
+      "id": "windows-authenticode-missing",
+      "status": "blocked",
+      "summary": "Windows Authenticode 有效签名与 SmartScreen 分项证据缺失",
+      "requiredEvidence": "有效证书链、签名状态、包哈希、架构和系统版本"
+    },
+    {
+      "id": "ios-signing-provisioning-missing",
+      "status": "blocked",
+      "summary": "iOS 当前脚本剥签；无 embedded.mobileprovision、设备资格、签名有效期或授权外部重签路径",
+      "requiredEvidence": "描述文件、设备资格、签名有效期、重签后 IPA 哈希"
+    },
+    {
+      "id": "isolated-device-authorization-missing",
+      "status": "blocked",
+      "summary": "macOS、Windows、iOS 隔离真机及维护窗口授权尚未提供",
+      "requiredEvidence": "设备清单、授权范围、冷启升级重启回退窗口和独立复核人"
+    },
+    {
+      "id": "production-change-window-missing",
+      "status": "blocked",
+      "summary": "五店机、云 01/02/03/04/05/10/11 的灰度维护窗口和在途业务冻结边界未批准",
+      "requiredEvidence": "逐台窗口、停止扩面条件、回退锚点和保留管理通道证明"
+    },
+    {
+      "id": "rebranded-signed-installers-missing",
+      "status": "blocked",
+      "summary": "折光更名后的 macOS/Windows/iOS 同一候选提交签名安装包、哈希、安装和回落实物证据缺失；当前改动只是离线配置修正",
+      "requiredEvidence": "同一候选 commit+tree 的三端制品、有效签名/公证或平台供应证据、SHA-256、隔离安装、旧版升级和回退演练记录"
+    },
+    {
+      "id": "dual-machine-lenovo-084-inputs-missing",
+      "status": "blocked",
+      "summary": "Lenovo+084 双机目标的主机身份、独立管理通道、制品、备份、四路路由矩阵和回滚批准文件均未提供；105 训练机与七云不得替代",
+      "requiredEvidence": "prism-dual-machine-readonly-v1 双机快照、显式 applyOrder/rollbackOrder、维护窗口、四路新鲜证据和独立复核"
+    }
+  ]
+}

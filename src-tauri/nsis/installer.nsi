@@ -40,7 +40,9 @@ ${StrLoc}
 
 !define MANUFACTURER "{{manufacturer}}"
 !define PRODUCTNAME "{{product_name}}"
-!define INSTALLDIRNAME "Diehao"
+!define LEGACYPRODUCTNAME "叠号"
+!define INSTALLDIRNAME "{{product_name}}"
+!define LEGACYINSTALLDIRNAME "Diehao"
 !define VERSION "{{version}}"
 !define VERSIONWITHBUILD "{{version_with_build}}"
 !define HOMEPAGE "{{homepage}}"
@@ -66,8 +68,10 @@ ${StrLoc}
 !define WEBVIEW2INSTALLERPATH "{{webview2_installer_path}}"
 !define MINIMUMWEBVIEW2VERSION "{{minimum_webview2_version}}"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCTNAME}"
+!define LEGACYUNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACYPRODUCTNAME}"
 !define MANUKEY "Software\${MANUFACTURER}"
 !define MANUPRODUCTKEY "${MANUKEY}\${PRODUCTNAME}"
+!define LEGACYMANUPRODUCTKEY "${MANUKEY}\${LEGACYPRODUCTNAME}"
 !define UNINSTALLERSIGNCOMMAND "{{uninstaller_sign_cmd}}"
 !define ESTIMATEDSIZE "{{estimated_size}}"
 !define STARTMENUFOLDER "{{start_menu_folder}}"
@@ -77,6 +81,7 @@ Var UpdateMode
 Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
+Var LegacyMode
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -217,6 +222,50 @@ Function FindWixInstall
   wix_loop_done:
 FunctionEnd
 
+Function DetectLegacyNsisInstall
+  StrCpy $LegacyMode 0
+  ReadRegStr $R0 SHCTX "${LEGACYUNINSTKEY}" ""
+  ReadRegStr $R1 SHCTX "${LEGACYUNINSTKEY}" "UninstallString"
+  ${If} "$R0$R1" != ""
+    StrCpy $LegacyMode 1
+  ${EndIf}
+FunctionEnd
+
+Function MaybeUninstallLegacyNsisSilent
+  ; Custom pages are skipped in true silent mode. Without this bridge a silent
+  ; rebranded upgrade could leave the legacy 叠号 Add/Remove Programs entry
+  ; beside the new 折光 entry. /UPDATE makes the legacy uninstaller preserve
+  ; the unchanged bundle-id data directories; /S keeps the migration unattended.
+  ${IfNot} ${Silent}
+    Return
+  ${EndIf}
+  Call DetectLegacyNsisInstall
+  ${If} $LegacyMode <> 1
+    Return
+  ${EndIf}
+  ReadRegStr $4 SHCTX "${LEGACYMANUPRODUCTKEY}" ""
+  ${If} $4 == ""
+    ReadRegStr $4 SHCTX "${LEGACYUNINSTKEY}" "InstallLocation"
+  ${EndIf}
+  ReadRegStr $R1 SHCTX "${LEGACYUNINSTKEY}" "UninstallString"
+  StrCpy $R1 "$R1 /UPDATE /S"
+  ${If} $4 != ""
+    StrCpy $R1 "$R1 _?=$4"
+  ${EndIf}
+  ClearErrors
+  ExecWait '$R1' $0
+  ${If} ${Errors}
+    Abort
+  ${EndIf}
+  ${If} $0 <> 0
+    Abort
+  ${EndIf}
+  ${If} $4 != ""
+    Delete "$4\uninstall.exe"
+    RMDir "$4"
+  ${EndIf}
+FunctionEnd
+
 Function PageReinstall
   ; Uninstall previous WiX installation if exists.
   Call FindWixInstall
@@ -225,9 +274,15 @@ Function PageReinstall
     Goto compare_version
   ${EndIf}
 
-  ; Check if there is an existing installation, if not, abort the reinstall page
+  ; Check the current branded installation first, then the legacy 叠号 key.
+  ; The bundle identifier and user data namespace stay unchanged; only the
+  ; installer/display branding is migrated.
+  StrCpy $LegacyMode 0
   ReadRegStr $R0 SHCTX "${UNINSTKEY}" ""
   ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
+  ${If} "$R0$R1" == ""
+    Call DetectLegacyNsisInstall
+  ${EndIf}
   ${IfThen} "$R0$R1" == "" ${|} Abort ${|}
 
   ; Compare this installar version with the existing installation
@@ -236,6 +291,8 @@ Function PageReinstall
   StrCpy $R4 "$(older)"
   ${If} $WixMode = 1
     ReadRegStr $R0 HKLM "$R6" "DisplayVersion"
+  ${ElseIf} $LegacyMode = 1
+    ReadRegStr $R0 SHCTX "${LEGACYUNINSTKEY}" "DisplayVersion"
   ${Else}
     ReadRegStr $R0 SHCTX "${UNINSTKEY}" "DisplayVersion"
   ${EndIf}
@@ -333,6 +390,13 @@ Function PageLeaveReinstall
     Goto reinst_uninstall
   ${EndIf}
 
+  ; A renamed NSIS installation must not remain side-by-side under the old
+  ; 叠号 Add/Remove Programs entry. Always run the legacy uninstaller in
+  ; update mode so the unchanged bundle-id data directories are preserved.
+  ${If} $LegacyMode = 1
+    Goto reinst_uninstall
+  ${EndIf}
+
   ; In update mode, always proceeds without uninstalling
   ${If} $UpdateMode = 1
     Goto reinst_done
@@ -368,6 +432,20 @@ Function PageLeaveReinstall
 
     ${If} $WixMode = 1
       ReadRegStr $R1 HKLM "$R6" "UninstallString"
+      ExecWait '$R1' $0
+    ${ElseIf} $LegacyMode = 1
+      ReadRegStr $4 SHCTX "${LEGACYMANUPRODUCTKEY}" ""
+      ${If} $4 == ""
+        ReadRegStr $4 SHCTX "${LEGACYUNINSTKEY}" "InstallLocation"
+      ${EndIf}
+      ReadRegStr $R1 SHCTX "${LEGACYUNINSTKEY}" "UninstallString"
+      ; Migration is always an update of the same bundle-id data namespace.
+      ; Do not offer the legacy uninstaller's delete-data path here.
+      StrCpy $R1 "$R1 /UPDATE"
+      ${IfThen} $PassiveMode = 1 ${|} StrCpy $R1 "$R1 /P" ${|} ; append /P
+      ${If} $4 != ""
+        StrCpy $R1 "$R1 _?=$4" ; append legacy uninstall directory
+      ${EndIf}
       ExecWait '$R1' $0
     ${Else}
       ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
@@ -576,6 +654,9 @@ Function .onInit
     ${Else}
       ReadRegStr $R0 SHCTX "${UNINSTKEY}" "DisplayVersion"
     ${EndIf}
+    ${If} $R0 == ""
+      ReadRegStr $R0 SHCTX "${LEGACYUNINSTKEY}" "DisplayVersion"
+    ${EndIf}
     nsis_tauri_utils::SemverCompare "${VERSION}" $R0
     Pop $R0
     ; If downgrading
@@ -689,6 +770,8 @@ Section WebView2
 SectionEnd
 
 Section Install
+  Call MaybeUninstallLegacyNsisSilent
+
   SetOutPath $INSTDIR
 
   !ifmacrodef NSIS_HOOK_PREINSTALL
@@ -957,6 +1040,12 @@ SectionEnd
 
 Function RestorePreviousInstallLocation
   ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
+  ${If} $4 == ""
+    ReadRegStr $4 SHCTX "${LEGACYMANUPRODUCTKEY}" ""
+  ${EndIf}
+  ${If} $4 == ""
+    ReadRegStr $4 SHCTX "${LEGACYUNINSTKEY}" "InstallLocation"
+  ${EndIf}
   StrCmp $4 "" +2 0
     StrCpy $INSTDIR $4
 FunctionEnd
@@ -976,6 +1065,11 @@ Function CreateOrUpdateStartMenuShortcut
   ; We used to use product name as MAINBINARYNAME
   ; migrate old shortcuts to target the new MAINBINARYNAME
   StrCpy $R0 0
+
+  ; Remove superseded legacy-brand shortcuts after the legacy uninstall or
+  ; before creating their 折光 replacements. User data is outside these links.
+  Delete "$SMPROGRAMS\$AppStartMenuFolder\${LEGACYPRODUCTNAME}.lnk"
+  Delete "$SMPROGRAMS\${LEGACYPRODUCTNAME}.lnk"
 
   !insertmacro IsShortcutTarget "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\$OldMainBinaryName"
   Pop $0
@@ -1017,6 +1111,7 @@ FunctionEnd
 Function CreateOrUpdateDesktopShortcut
   ; We used to use product name as MAINBINARYNAME
   ; migrate old shortcuts to target the new MAINBINARYNAME
+  Delete "$DESKTOP\${LEGACYPRODUCTNAME}.lnk"
   !insertmacro IsShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\$OldMainBinaryName"
   Pop $0
   ${If} $0 = 1

@@ -464,6 +464,11 @@ export function validateManifest(manifest, { root = null, sourceVersions = null 
   const id = manifest?.identity;
   check('identity.appName', id?.appName === IDENTITY.appName,
     id?.appName === IDENTITY.appName ? `appName=${IDENTITY.appName}` : `identity.appName ${id?.appName} != ${IDENTITY.appName}`);
+  const manifestProductName = manifest?.app?.productName ?? null;
+  check('identity.productName', manifestProductName === IDENTITY.appName,
+    manifestProductName === IDENTITY.appName
+      ? `productName=${IDENTITY.appName}`
+      : `app.productName ${manifestProductName} != ${IDENTITY.appName}; legacy or missing product names cannot ship as this release line`);
   const strategy = id?.dataDir?.strategy;
   check('identity.dataDir.strategy', DATA_DIR_STRATEGIES.includes(strategy),
     DATA_DIR_STRATEGIES.includes(strategy) ? `strategy=${strategy}` : `dataDir.strategy ${strategy} not in ${DATA_DIR_STRATEGIES.join('/')}`);

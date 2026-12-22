@@ -1,3 +1,5 @@
+import {appendFileSync, mkdirSync} from "node:fs";
+import {dirname} from "node:path";
 // Offline fetch mock for QA05 CLI tests. Never opens a real network socket.
 const scenario = process.env.PRISM_QA05_FETCH ?? "ok";
 const digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -18,6 +20,14 @@ for (const id of ["01", "02", "03", "04", "05", "10", "11"]) {
     egress: id === "10" || id === "11" ? "vultr" : "five-store",
     managementReachable: true,
   };
+}
+
+
+const tracePath = process.env.PRISM_QA05_TRACE;
+function traceOperation(operation, url) {
+  if (!tracePath) return;
+  mkdirSync(dirname(tracePath), {recursive: true});
+  appendFileSync(tracePath, `${JSON.stringify({operation, url: String(url), at: Date.now()})}\n`);
 }
 
 function jsonResponse(status, body, extra = {}) {
@@ -64,6 +74,7 @@ globalThis.fetch = async (url, init = {}) => {
 
   const href = String(url);
   if (href === "https://artifacts.example.invalid/prism-cloud-agent") {
+    traceOperation("artifact-manifest", href);
     return jsonResponse(200, {version: "pkg-e04-2", sha256: digest});
   }
   const hostId = hostIdFrom(href);
@@ -73,9 +84,11 @@ globalThis.fetch = async (url, init = {}) => {
     return jsonResponse(200, {hostId, alias: `cloud-${hostId}`, interface: "prism-mgmt-v1"});
   }
   if (href.endsWith("/v1/backup")) {
+    traceOperation("backup", href);
     return jsonResponse(200, {...vm});
   }
   if (href.endsWith("/v1/stage-install")) {
+    traceOperation("stage-install", href);
     const body = init.body ? JSON.parse(String(init.body)) : {};
     if (scenario === "delay-install") {
       await new Promise(resolve => setTimeout(resolve, 8_000));

@@ -31,7 +31,7 @@ function fixture(files) {
 const BASE_FILES = {
   'package.json': JSON.stringify({ name: 'x', version: '1.2.3' }),
   'src-tauri/tauri.conf.json': JSON.stringify({
-    productName: '叠号',
+    productName: '折光',
     version: '1.2.3',
     identifier: 'com.ldjx.accountmanager',
   }),
@@ -114,7 +114,7 @@ test('gitInfo degrades cleanly outside a repository', () => {
 
 test('readTauriIdentity extracts productName and identifier', () => {
   const id = readTauriIdentity(fixture(BASE_FILES));
-  assert.equal(id.productName, '叠号');
+  assert.equal(id.productName, '折光');
   assert.equal(id.identifier, 'com.ldjx.accountmanager');
 });
 
@@ -124,7 +124,7 @@ test('buildManifest emits updater-compatible top level plus provenance', () => {
     commit: 'abc123',
     branch: 'devin/h50-n-release',
     dirty: false,
-    productName: '叠号',
+    productName: '折光',
     identifier: 'com.ldjx.accountmanager',
     buildInputs: { 'package.json': 'f'.repeat(64) },
     artifacts: [

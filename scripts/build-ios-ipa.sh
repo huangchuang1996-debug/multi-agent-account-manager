@@ -35,7 +35,11 @@ import re
 import sys
 
 path = pathlib.Path(sys.argv[1])
-app_version = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))["version"]
+config = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+app_version = config["version"]
+product_name = str(config.get("productName") or "").strip()
+if not product_name:
+    raise SystemExit("tauri.conf.json productName is empty")
 text = path.read_text(encoding="utf-8")
 orig = text
 
@@ -65,13 +69,26 @@ for sdk_dep in ("CoreFoundation.framework", "SystemConfiguration.framework", "li
         if anchor in text:
             text = text.replace(anchor, f"{anchor}      {dep_line}\n", 1)
 
-text = text.replace("      PRODUCT_NAME: 叠号\n", "      PRODUCT_NAME: AccountManager\n")
-if "        CFBundleDisplayName:" not in text:
+text = re.sub(
+    r"(?m)^(      PRODUCT_NAME:\s*).+$",
+    r"\1AccountManager",
+    text,
+)
+display_value = json.dumps(product_name, ensure_ascii=False)
+if re.search(r"(?m)^\s*CFBundleDisplayName:", text):
+    text = re.sub(
+        r"(?m)^(\s*CFBundleDisplayName:\s*).*$",
+        lambda match: match.group(1) + display_value,
+        text,
+    )
+else:
     text = text.replace(
         "        LSRequiresIPhoneOS: true\n",
-        "        CFBundleDisplayName: 叠号\n        LSRequiresIPhoneOS: true\n",
+        f"        CFBundleDisplayName: {display_value}\n        LSRequiresIPhoneOS: true\n",
         1,
     )
+if f"CFBundleDisplayName: {display_value}" not in text:
+    raise SystemExit("failed to write CFBundleDisplayName from productName")
 for key in ("LSSupportsOpeningDocumentsInPlace", "UIFileSharingEnabled"):
     if f"        {key}:" not in text:
         anchor = "        LSRequiresIPhoneOS: true\n"
@@ -196,5 +213,5 @@ rm -rf "$PAYLOAD_DIR/$APP_BASENAME/_CodeSignature"
 )
 rm -rf "$PAYLOAD_DIR"
 
-echo "Generated unsigned IPA: $IPA_PATH"
+echo "Generated unsigned IPA compile artifact (not installable evidence): $IPA_PATH"
 ls -lh "$IPA_PATH"
