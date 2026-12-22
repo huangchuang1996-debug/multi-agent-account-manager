@@ -6,6 +6,10 @@ export type Social = {
   platform:string; id:string; format:string; topic:string; title:string; published:string; captured:string;
   likes:number|null; saves:number|null; comments:number|null; origin:string; proof:string;
 };
+export type SocialGrowth = {
+  key:string; platform:string; id:string; samples:number; from:string; to:string;
+  likes:number|null; saves:number|null; comments:number|null; net:number|null; status:string; text:string;
+};
 const day=86400000;
 const today=(now:number)=>new Date(now+8*3600000).toISOString().slice(0,10);
 const validDate=(v:string)=>/^20\d\d-\d\d-\d\d$/.test(v)&&Number.isFinite(Date.parse(v))&&new Date(v).toISOString().slice(0,10)===v;
@@ -19,6 +23,7 @@ const rowId=(r:Social)=>r.platform+"/"+r.id;
 const snapshot=(r:Social)=>rowId(r)+"/"+r.captured;
 const fields=(r:Social)=>[r.platform,r.id,r.format,r.topic,r.title,r.published,r.captured,r.likes,r.saves,r.comments,r.origin,r.proof];
 const extraFields=(r:Social)=>[r.opening??"",r.demand?.category??"",r.demand?.summary??"",r.demand?.proof??""];
+const sameRow=(a:Social,b:Social)=>JSON.stringify([fields(a),extraFields(a)])===JSON.stringify([fields(b),extraFields(b)]);
 export function socialCsv(rows:Social[]){
   const enriched=rows.some(r=>r.opening||r.demand);
   const cells=(r:Social)=>enriched?fields(r).concat(extraFields(r)):fields(r);
@@ -66,14 +71,27 @@ export function parseSocial(text:string,now=Date.now()):Social[]{
     }catch(e){throw Error("第 "+(i+2)+" 行 · "+(e as Error).message);}
   });
 }
+export function collapseSocial(rows:Social[]){
+  const kept=new Map<string,Social>();
+  const order:string[]=[];
+  for(const row of rows){
+    const key=snapshot(row);
+    const old=kept.get(key);
+    if(!old){kept.set(key,row);order.push(key);continue;}
+    if(old.published!==row.published||old.format!==row.format||old.topic!==row.topic)
+      throw Error("同一作品的发布日期、类型或主题不一致，请核对 #"+row.id);
+    kept.set(key,row);
+  }
+  return order.map(key=>kept.get(key)!);
+}
 export function socialDelta(existing:Social[],incoming:Social[]){
-  const known=new Map(existing.map(r=>[snapshot(r),r]));
-  const works=new Map(existing.map(r=>[rowId(r),r]));
+  const known=new Map(collapseSocial(existing).map(r=>[snapshot(r),r]));
+  const works=new Map(collapseSocial(existing).map(r=>[rowId(r),r]));
   const delta:Social[]=[];
   for(const r of incoming){
     const old=known.get(snapshot(r));
     if(old){
-      if(JSON.stringify([fields(old),extraFields(old)])!==JSON.stringify([fields(r),extraFields(r)]))
+      if(!sameRow(old,r))
         throw Error("同平台、作品、日期有冲突，请核对 "+r.platform+" #"+r.id);
       continue;
     }
@@ -93,9 +111,36 @@ function hypothesis(r:Social){
     r.saves>r.comments?"收藏多于评论，可测试可复用的步骤清单":r.comments>r.saves?"评论多于收藏，可测试结尾提出具体选择题":"收藏和评论持平，暂无明显倾向";
   return tactic+"。"+interaction+"。";
 }
+const delta=(next:number|null,prev:number|null)=>next===null||prev===null?null:next-prev;
+const signed=(v:number|null)=>v===null?"—":(v>0?"+":"")+v;
+export function socialGrowth(rows:Social[]):SocialGrowth[]{
+  const works=new Map<string,Social[]>();
+  for(const row of collapseSocial(rows)){
+    const key=rowId(row);
+    if(!works.has(key))works.set(key,[]);
+    works.get(key)!.push(row);
+  }
+  return [...works.entries()].map(([key,list])=>{
+    const days=list.slice().sort((a,b)=>a.captured.localeCompare(b.captured)||a.proof.localeCompare(b.proof));
+    const latest=days.at(-1)!;
+    if(days.length<2){
+      const text="低样本 · 仅 "+days.length+" 个采样日，不计跨日净增长";
+      return {key,platform:latest.platform,id:latest.id,samples:days.length,from:latest.captured,to:latest.captured,
+        likes:null,saves:null,comments:null,net:null,status:"低样本",text};
+    }
+    const prev=days.at(-2)!;
+    const likes=delta(latest.likes,prev.likes),saves=delta(latest.saves,prev.saves),comments=delta(latest.comments,prev.comments);
+    const net=likes===null||saves===null||comments===null?null:likes+saves+comments;
+    const status=net===null?"指标缺失":net<0?"负增长":net===0?"持平":"净增长";
+    const text=status+" · "+prev.captured+"→"+latest.captured+" · 赞 "+signed(likes)+" / 藏 "+signed(saves)+" / 评 "+signed(comments)+
+      " · 合计 "+signed(net)+" · 采样日 "+days.length+" · 互动变化不能推断到店或成交";
+    return {key,platform:latest.platform,id:latest.id,samples:days.length,from:prev.captured,to:latest.captured,likes,saves,comments,net,status,text};
+  });
+}
 export function analyzeSocial(rows:Social[]){
+  const cleaned=collapseSocial(rows);
   const latest=new Map<string,Social>();
-  for(const row of rows){
+  for(const row of cleaned){
     const old=latest.get(rowId(row));
     if(!old||old.captured<row.captured)latest.set(rowId(row),row);
   }
@@ -114,6 +159,7 @@ export function analyzeSocial(rows:Social[]){
     groups.get(k)!.push(total);
   }
   for(const values of groups.values())values.sort((a,b)=>a-b);
+  const growth=new Map(socialGrowth(cleaned).map(g=>[g.key,g]));
   return [...latest.values()].map(r=>{
     const total=sum(r),k=group(r),scores=groups.get(k)??[];
     const n=scores.length-(total===null?0:1);
@@ -122,10 +168,12 @@ export function analyzeSocial(rows:Social[]){
     const median=n>=3?(at(Math.floor((n-1)/2))+at(Math.floor(n/2)))/2:null;
     const ratio=total===null||!median?null:total/median;
     const verdict=total===null?"指标缺失":median===null?"对照不足":!median?"基线为零":ratio!>=2?"爆款候选":"常规样本";
+    const g=growth.get(rowId(r));
     const detail=k+" · 赞 "+(r.likes??"—")+" / 藏 "+(r.saves??"—")+" / 评 "+(r.comments??"—")+" · 互动合计 "+(total??"—")+
-      " · 其他完整作品 "+n+" 篇 · 中位数 "+(median??"—")+" · 倍数 "+(ratio===null?"—":ratio.toFixed(2));
+      " · 其他完整作品 "+n+" 篇 · 中位数 "+(median??"—")+" · 倍数 "+(ratio===null?"—":ratio.toFixed(2))+
+      " · "+(g?.text??"低样本 · 仅 1 个采样日，不计跨日净增长");
     const idea=hypothesis(r);
     const evidence=detail+"。"+verdict+"。"+idea+"来源 "+r.origin+" "+r.proof+" · 作品 #"+r.id+" · 发布 "+r.published+"。仅作选题假设，未经平台复核。";
-    return {r,verdict,ratio,detail,idea,evidence};
+    return {r,verdict,ratio,detail,idea,evidence,growth:g};
   }).sort((a,b)=>(b.ratio??-1)-(a.ratio??-1)||b.r.captured.localeCompare(a.r.captured));
 }
