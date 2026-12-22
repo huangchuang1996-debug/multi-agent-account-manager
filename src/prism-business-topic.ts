@@ -9,36 +9,45 @@ const targets=["询问地址","预约咨询","到店路线点击"];
 const options=(values:string[])=>values.map(v=>`<option>${esc(v)}</option>`).join("");
 export const reviewSeat="03";
 export const visualSeat="Dot";
-const creationPlatforms=["抖音","小红书","视频号"];
+const creationPlatforms=["抖音","小红书","视频号"] as const;
+type CreationPlatform=typeof creationPlatforms[number];
 const normalizeAccount=(account:string)=>account.normalize("NFKC").replace(/[\s()（）·._-]+/g,"").toUpperCase();
 const researchAccount=(account:string)=>/研究/.test(account)||/(?:^|[^\d])05(?:[^\d]|$)/.test(normalizeAccount(account));
-const suhangDouyinSlot=(account:string)=>{
-  const compact=normalizeAccount(account);
-  if(/(?:^|抖音)C(?:号)?$/.test(compact))return "C";
-  if(/(?:^|抖音)A(?:号)?$/.test(compact))return "A";
-  if(/(?:^|抖音)B(?:号)?$/.test(compact))return "B";
-  return "";
-};
 export type SocialOwner="04"|"07"|"08"|"09";
+type SocialAccountRoute={
+  store:string;platform:CreationPlatform;account:string;owner:SocialOwner;status:"active"|"paused";
+};
+const socialAccountRoutes:readonly SocialAccountRoute[]=[
+  {store:"苏杭汇",platform:"抖音",account:"苏杭汇抖音A",owner:"04",status:"active"},
+  {store:"苏杭汇",platform:"抖音",account:"苏杭汇抖音B",owner:"04",status:"active"},
+  {store:"苏杭汇",platform:"抖音",account:"苏杭汇抖音C",owner:"04",status:"paused"},
+  {store:"苏杭汇",platform:"小红书",account:"苏杭汇小红书",owner:"04",status:"active"},
+  {store:"苏杭汇",platform:"视频号",account:"苏杭汇视频号",owner:"04",status:"active"},
+  {store:"江南公社",platform:"抖音",account:"江南公社抖音",owner:"07",status:"active"},
+  {store:"江南公社",platform:"小红书",account:"江南公社小红书",owner:"07",status:"active"},
+  {store:"江南公社",platform:"视频号",account:"江南公社视频号",owner:"07",status:"active"},
+  {store:"海屿季",platform:"抖音",account:"海屿季抖音",owner:"08",status:"active"},
+  {store:"芝小官",platform:"抖音",account:"芝小官抖音",owner:"09",status:"active"},
+];
+const sameAccount=(a:string,b:string)=>normalizeAccount(a)===normalizeAccount(b);
+if(new Set(socialAccountRoutes.map(route=>normalizeAccount(route.account))).size!==socialAccountRoutes.length)
+  throw Error("社媒账号路由表存在歧义别名");
 export function ownerForSocialRoute(store:string,platform:string,account:string):SocialOwner{
   const target=label(account);
   if(researchAccount(target))throw Error("05 研究号只作隔离研究，不承担创作发布");
-  if(!creationPlatforms.includes(platform))throw Error("创作平台仅限抖音、小红书、视频号");
+  if(!(creationPlatforms as readonly string[]).includes(platform))throw Error("创作平台仅限抖音、小红书、视频号");
   if(store==="PARTYKING")throw Error("PARTYKING 社媒负责人未指定，禁止默认派单");
-  if(store==="苏杭汇"){
-    if(platform==="抖音"){
-      const slot=suhangDouyinSlot(target);
-      if(slot==="C")throw Error("苏杭汇抖音 C 暂停，不得派生创作任务");
-      if(!slot)throw Error("苏杭汇抖音账号须明确为独立 A 或 B，C 暂停");
-      return "04";
-    }
-    return "04";
+  const claimed=socialAccountRoutes.find(route=>sameAccount(route.account,target));
+  if(claimed&&(claimed.store!==store||claimed.platform!==platform))
+    throw Error("目标账号属于其他门店或平台，禁止串店、跨平台派单");
+  const route=claimed&&claimed.store===store&&claimed.platform===platform?claimed:undefined;
+  if(!route){
+    if(store==="海屿季"||store==="芝小官")throw Error(store+" 仅指定抖音社媒账号，其他平台禁止默认派单");
+    if(store==="苏杭汇"||store==="江南公社")throw Error("目标账号未列入该店此平台明确别名，禁止默认派单");
+    throw Error("该店此平台未指定社媒负责人，禁止默认派单");
   }
-  if(store==="江南公社")return "07";
-  if(store==="海屿季"&&platform==="抖音")return "08";
-  if(store==="芝小官"&&platform==="抖音")return "09";
-  if(store==="海屿季"||store==="芝小官")throw Error(store+" 仅指定抖音社媒账号，其他平台禁止默认派单");
-  throw Error("该店此平台未指定社媒负责人，禁止默认派单");
+  if(route.status==="paused")throw Error("苏杭汇抖音 C 暂停，不得派生创作任务");
+  return route.owner;
 }
 export function demandText(r:Social){
   return r.demand?r.demand.category+" · "+r.demand.summary+" · 评论凭证 "+r.demand.proof:"缺少已核评论依据，需求待核";

@@ -23,9 +23,9 @@ test("按店平台账号路由：04/07/08/09 各归本店，05 隔离，01 不�
   assert.equal(p.ownerForSocialRoute("苏杭汇","抖音","苏杭汇抖音B"),"04");
   assert.equal(p.ownerForSocialRoute("苏杭汇","小红书","苏杭汇小红书"),"04");
   assert.equal(p.ownerForSocialRoute("苏杭汇","视频号","苏杭汇视频号"),"04");
-  assert.equal(p.ownerForSocialRoute("江南公社","抖音","江南抖音"),"07");
-  assert.equal(p.ownerForSocialRoute("江南公社","小红书","江南小红书"),"07");
-  assert.equal(p.ownerForSocialRoute("江南公社","视频号","江南视频号"),"07");
+  assert.equal(p.ownerForSocialRoute("江南公社","抖音","江南公社抖音"),"07");
+  assert.equal(p.ownerForSocialRoute("江南公社","小红书","江南公社小红书"),"07");
+  assert.equal(p.ownerForSocialRoute("江南公社","视频号","江南公社视频号"),"07");
   assert.equal(p.ownerForSocialRoute("海屿季","抖音","海屿季抖音"),"08");
   assert.equal(p.ownerForSocialRoute("芝小官","抖音","芝小官抖音"),"09");
   for(const [store,platform,account,pattern] of [
@@ -38,7 +38,7 @@ test("按店平台账号路由：04/07/08/09 各归本店，05 隔离，01 不�
     ["苏杭汇","小红书","05研究号",/05|研究号|隔离/],
     ["江南公社","抖音","研究号05",/05|研究号|隔离/],
   ])assert.throws(()=>p.ownerForSocialRoute(store,platform,account),pattern);
-  for(const [store,platform,account] of [["苏杭汇","抖音","苏杭汇抖音A"],["江南公社","视频号","江南视频号"],["海屿季","抖音","海屿季抖音"]])
+  for(const [store,platform,account] of [["苏杭汇","抖音","苏杭汇抖音A"],["江南公社","视频号","江南公社视频号"],["海屿季","抖音","海屿季抖音"]])
     assert.notEqual(p.ownerForSocialRoute(store,platform,account),"01");
 });
 
@@ -65,7 +65,7 @@ test("视频号纳入竞品样本并按店路由，江南三平台归 07，海�
   const video=social("视频号","V1");
   const su=draftFor(video,input({platform:"视频号",account:"苏杭汇视频号",owner:"04"}));
   assert.match(su.body,/负责人 04/);
-  const jn=draftFor(video,input({store:"江南公社",account:"江南视频号",owner:"07"}));
+  const jn=draftFor(video,input({store:"江南公社",account:"江南公社视频号",owner:"07"}));
   assert.match(jn.body,/负责人 07/);
   const dy=social("抖音","D2");
   assert.match(draftFor(dy,input({store:"海屿季",account:"海屿季抖音",owner:"08"})).body,/负责人 08/);
@@ -81,6 +81,64 @@ test("选题表单不再把抖音固定派给 01，文案说明按店平台账�
   assert.doesNotMatch(html,/抖音改编交 01|抖音交 01/);
   assert.match(html,/按店\/平台\/账号|按店平台账号/);
   assert.match(html,/PARTYKING 未指定社媒负责人时禁止默认/);
+});
+
+
+test("R1 独立复现：串店账号即使 owner 正确也不得生成正文",()=>{
+  for(const [store,platform,account,owner] of [
+    ["苏杭汇","抖音","江南公社抖音A","04"],
+    ["江南公社","小红书","苏杭汇视频号","07"],
+    ["海屿季","抖音","芝小官抖音","08"],
+  ])assert.throws(()=>draftFor(social(platform,"test"+owner),input({store,account,owner})),/账号|归属|明确|禁止|未指定/);
+});
+
+test("R1 路由使用明确账号归属，未知、串店、跨平台和歧义别名不默认派发",()=>{
+  for(const [store,platform,account,owner] of [
+    ["苏杭汇","抖音","苏杭汇抖音A","04"],
+    ["苏杭汇","抖音","苏杭汇抖音B","04"],
+    ["苏杭汇","小红书","苏杭汇小红书","04"],
+    ["苏杭汇","视频号","苏杭汇视频号","04"],
+    ["江南公社","抖音","江南公社抖音","07"],
+    ["江南公社","小红书","江南公社小红书","07"],
+    ["江南公社","视频号","江南公社视频号","07"],
+    ["海屿季","抖音","海屿季抖音","08"],
+    ["芝小官","抖音","芝小官抖音","09"],
+  ])assert.equal(p.ownerForSocialRoute(store,platform,account),owner);
+  for(const [store,platform,account] of [
+    ["苏杭汇","抖音","江南公社抖音A"],
+    ["苏杭汇","抖音","江南公社抖音"],
+    ["江南公社","小红书","苏杭汇视频号"],
+    ["江南公社","小红书","江南公社视频号"],
+    ["江南公社","视频号","江南公社小红书"],
+    ["海屿季","抖音","芝小官抖音"],
+    ["芝小官","抖音","海屿季抖音"],
+    ["苏杭汇","小红书","测试号"],
+    ["江南公社","抖音","江南公社抖音A"],
+  ])assert.throws(()=>p.ownerForSocialRoute(store,platform,account),/账号|归属|明确|禁止|未指定|暂停/);
+});
+
+test("R1 同店错平台账号不得用于真实建稿",()=>{
+  assert.throws(()=>draftFor(social("小红书","test07x","图文"),input({store:"江南公社",account:"江南公社视频号",owner:"07"})),/账号|归属|明确|禁止|未指定/);
+});
+
+test("R1 计划衔接入口同样拒绝串店、跨平台、暂停 C 和 05 研究号",()=>{
+  const body=(store,platform,account,owner)=>[
+    "选题草稿 · "+store+" · "+platform+" · 周末亲子",
+    "改编任务 · 负责人 "+owner+" · 视觉 Dot · 独审 03 · 店 "+store+" · 账号 "+account+" · 观察期 7 天 · 版本 v1",
+  ].join("\n");
+  for(const [store,platform,account,owner] of [
+    ["苏杭汇","抖音","苏杭汇抖音A","04"],
+    ["江南公社","小红书","江南公社小红书","07"],
+    ["海屿季","抖音","海屿季抖音","08"],
+  ])p.assertTopicPlanMatch(body(store,platform,account,owner),store,platform,account);
+  for(const [store,platform,account,owner] of [
+    ["苏杭汇","抖音","江南公社抖音A","04"],
+    ["江南公社","小红书","苏杭汇视频号","07"],
+    ["海屿季","抖音","芝小官抖音","08"],
+    ["江南公社","小红书","江南公社视频号","07"],
+    ["苏杭汇","抖音","苏杭汇抖音C","04"],
+    ["江南公社","抖音","05研究号","07"],
+  ])assert.throws(()=>p.assertTopicPlanMatch(body(store,platform,account,owner),store,platform,account),/账号|归属|明确|禁止|未指定|暂停|研究号/);
 });
 
 test("真实选题表单提交苏杭汇抖音 A 才保存 04 草稿，不经过孤立 helper",async()=>{
@@ -103,6 +161,8 @@ test("真实选题表单提交苏杭汇抖音 A 才保存 04 草稿，不经过�
       await el.onsubmit({preventDefault(){}});
     };
     await submit(input({owner:"01"}));
+    assert.equal(p.readLedger(s).assets.length,0);
+    await submit(input({account:"江南公社抖音A"}));
     assert.equal(p.readLedger(s).assets.length,0);
     await submit(input());
     const assets=p.readLedger(s).assets;
