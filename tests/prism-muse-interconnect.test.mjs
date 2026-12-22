@@ -59,8 +59,8 @@ test("F01 正：消息双向核销，请求/回执按方向分列一一对应",(
 test("F01 正：工单往返分列——审结+独立回执才核销，反向在途互不混淆",()=>{
   const s=nineSeatState({
     workOrders:[
-      order("o200",woProbe("W1","01","02"),"u02","done",{createdAtMs:200}),
-      order("o201",woProbe("W2","02","01"),"u01","in_progress",{createdAtMs:201}),
+      order("o200",woProbe("W1","01","02"),"u02","done",{createdAtMs:200,sourceKind:"group",groupId:"g1"}),
+      order("o201",woProbe("W2","02","01"),"u01","in_progress",{createdAtMs:201,sourceKind:"group",groupId:"g1"}),
     ],
     groupChats:[group("g1",["u01","u02"],[
       msg("m210","u02",`PRISM-F01 probe=W1 lane=work-order from=01 to=02 kind=ack`,{createdAtMs:210}),
@@ -190,12 +190,14 @@ test("F01 正：远端心跳席位计入，本机回显去重不双算，远端�
 });
 
 test("F01 正：核销工单草案定向唯一端点；路由工单草案走01入口规则",()=>{
-  const s=nineSeatState();
+  const s=nineSeatState({groupChats:[group("g1",["u01","u02"])]});
   const draft=p.buildMuseVerificationWorkOrderDraft(s,{from:"01",to:"02"});
   assert.equal(draft.ok,true);
   assert.equal(draft.args.account.uuid,"u02","工单必须定向02席账号");
   assert.equal(draft.args.position,"ops-executor");
   assert.match(draft.args.content,/lane=work-order from=01 to=02/);
+  assert.equal(draft.args.sourceKind,"group","核销单必须绑定群线程");
+  assert.equal(draft.args.groupId,"g1");
   assert.doesNotMatch(draft.args.content,/https?:\/\//);
   const routed=p.buildMuseRoutedWorkOrderDraft(s,{kind:"visual-copy",title:"做封面"});
   assert.equal(routed.ok,true);
@@ -243,7 +245,7 @@ test("F01 正：同群查找恰好一个才可用，零/多不猜；断线重试
 });
 
 test("F01 正：建单回读——新单计创建、同内容在途计去重、读不到即抛错不假装成功",async()=>{
-  const s=nineSeatState();
+  const s=nineSeatState({groupChats:[group("g1",["u01","u02"])]});
   const draft=p.buildMuseVerificationWorkOrderDraft(s,{from:"01",to:"02"});
   assert.equal(draft.ok,true);
   // invoke 前的 before 与 invoke 返回的 after 分开模拟，贴近真实后端行为
@@ -341,7 +343,7 @@ test("F01 假阳性5：审结单本身不算证据——无独立回执不得核
 
 test("F01 假阳性6：错 token / 时序不成立 / 在途回执均不得核销工单",()=>{
   const mk=(retMsg)=>nineSeatState({
-    workOrders:[order("o660",woProbe("W66","01","02"),"u02","done",{createdAtMs:660})],
+    workOrders:[order("o660",woProbe("W66","01","02"),"u02","done",{createdAtMs:660,sourceKind:"group",groupId:"g1"})],
     groupChats:[group("g1",["u01","u02"],retMsg?[retMsg]:[])],
   });
   // 错 token：回执对应不上本单
@@ -359,7 +361,7 @@ test("F01 假阳性6：错 token / 时序不成立 / 在途回执均不得核销
 
 test("F01 假阳性7：错席回执与重复回执如实入表",()=>{
   const mk=(retSender,extra=[])=>nineSeatState({
-    workOrders:[order("o680",woProbe("W68","01","02"),"u02","done",{createdAtMs:680})],
+    workOrders:[order("o680",woProbe("W68","01","02"),"u02","done",{createdAtMs:680,sourceKind:"group",groupId:"g1"})],
     groupChats:[group("g1",["u01","u02","u03"],[
       msg("m681",retSender,woAckLine("W68","01","02"),{createdAtMs:681}),...extra])],
   });
@@ -379,8 +381,8 @@ test("F01 正：完好往返——同线程有序done消息对+独立回执工�
       msg("m705","u01",woAckLine("W71","02","01"),{createdAtMs:705}),
     ])],
     workOrders:[
-      order("o700",woProbe("W70","01","02"),"u02","done",{createdAtMs:690}),
-      order("o701",woProbe("W71","02","01"),"u01","done",{createdAtMs:691}),
+      order("o700",woProbe("W70","01","02"),"u02","done",{createdAtMs:690,sourceKind:"group",groupId:"g1"}),
+      order("o701",woProbe("W71","02","01"),"u01","done",{createdAtMs:691,sourceKind:"group",groupId:"g1"}),
     ],
   });
   const model=p.buildMuseInterconnectModel(s);
@@ -408,7 +410,7 @@ test("F01 06保护：涉06对子不提供群探针，违规证据照实扫描但
   assert.equal(p.planMuseRoute({kind:"coordination",channel:"06-independent-sidechat"}).executorSeat,"06");
   assert.equal(p.planMuseRoute({kind:"coordination",channel:"group"}).status,"rejected");
   // 涉06核销单草案被拒，不诱导入群回执
-  const s=nineSeatState();
+  const s=nineSeatState({groupChats:[group("g1",["u01","u02"])]});
   const d=p.buildMuseVerificationWorkOrderDraft(s,{from:"01",to:"06"});
   assert.equal(d.ok,false);
   assert.match(d.error,/06 仅专用旁聊/);
@@ -420,8 +422,8 @@ test("F01 反：核销重开新一轮时旧回执不顶用",()=>{
   // 第一轮工单完成并回执；第二轮同 token 新单创建后，旧回执早于新单创建，不得核销新轮
   const s=nineSeatState({
     workOrders:[
-      order("o710",woProbe("W72","01","02"),"u02","done",{createdAtMs:700,updatedAtMs:710}),
-      order("o711",woProbe("W72","01","02"),"u02","done",{createdAtMs:720,updatedAtMs:725}),
+      order("o710",woProbe("W72","01","02"),"u02","done",{createdAtMs:700,updatedAtMs:710,sourceKind:"group",groupId:"g1"}),
+      order("o711",woProbe("W72","01","02"),"u02","done",{createdAtMs:720,updatedAtMs:725,sourceKind:"group",groupId:"g1"}),
     ],
     groupChats:[group("g1",["u01","u02"],[
       msg("m711","u02",woAckLine("W72","01","02"),{createdAtMs:711}),
@@ -433,8 +435,8 @@ test("F01 反：核销重开新一轮时旧回执不顶用",()=>{
   // 在途新单优先于历史终态
   const act=nineSeatState({
     workOrders:[
-      order("o712",woProbe("W73","01","02"),"u02","done",{createdAtMs:700,updatedAtMs:710}),
-      order("o713",woProbe("W73","01","02"),"u02","pending",{createdAtMs:720,updatedAtMs:720}),
+      order("o712",woProbe("W73","01","02"),"u02","done",{createdAtMs:700,updatedAtMs:710,sourceKind:"group",groupId:"g1"}),
+      order("o713",woProbe("W73","01","02"),"u02","pending",{createdAtMs:720,updatedAtMs:720,sourceKind:"group",groupId:"g1"}),
     ],
     groupChats:[group("g1",["u01","u02"],[
       msg("m713","u02",woAckLine("W73","01","02"),{createdAtMs:711}),
