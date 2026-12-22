@@ -99,6 +99,13 @@ import {
   renderPrismSidebar,
   teamPerms,
 } from "./prism-ui";
+import {
+  bindMobileTaskBridge,
+  pollMobileTaskBridge,
+  renderMobileTaskBridgeSection,
+  submitNativeMobileApprovalDecision,
+  type MobileTaskBridgeHost,
+} from "./prism-mobile-task-bridge";
 import type {
   AccountKey,
   AccountRecord,
@@ -7356,6 +7363,69 @@ async function callCommand(
   }
 }
 
+function mobileTaskBridgeCtx(): MobileTaskBridgeHost {
+  return {
+    invoke: <T,>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args),
+    getState: () => snapshot,
+    setState: (next) => {
+      if (next && typeof next === "object") snapshot = next as ManagerSnapshot;
+    },
+    notice: (msg) => showInlineNotice(msg),
+    rerender: () => rerenderPreservingScroll(),
+  };
+}
+
+async function resolveGroupApprovalDecision(
+  state: ManagerSnapshot,
+  groupId: string,
+  msgId: string,
+  decision: string,
+  inputText: string | null,
+): Promise<ManagerSnapshot> {
+  if (isMobilePlatform(state.platform)) {
+    const approvalId = state.groupChats.find((group) => group.id === groupId)
+      ?.messages.find((message) => message.id === msgId)?.pendingApproval?.approvalId;
+    return await submitNativeMobileApprovalDecision(mobileTaskBridgeCtx(), {
+      route: { kind: "group", groupId, msgId },
+      decision,
+      inputText,
+      approvalId,
+    }) as ManagerSnapshot;
+  }
+  return await invoke<ManagerSnapshot>("resolve_group_approval", {
+    groupId,
+    msgId,
+    decision,
+    inputText,
+  });
+}
+
+async function resolveDirectApprovalDecision(
+  state: ManagerSnapshot,
+  providerId: string,
+  uuid: string,
+  msgId: string,
+  decision: string,
+): Promise<ManagerSnapshot> {
+  if (isMobilePlatform(state.platform)) {
+    const approvalId = state.cueDirectChats?.find((chat) =>
+      (chat.providerId ?? "cue") === providerId && chat.accountUuid === uuid
+    )?.messages.find((message) => message.id === msgId)?.pendingApproval?.approvalId;
+    return await submitNativeMobileApprovalDecision(mobileTaskBridgeCtx(), {
+      route: { kind: "direct", providerId, uuid, msgId },
+      decision,
+      inputText: null,
+      approvalId,
+    }) as ManagerSnapshot;
+  }
+  return await invoke<ManagerSnapshot>("resolve_direct_approval", {
+    providerId,
+    uuid,
+    msgId,
+    decision,
+  });
+}
+
 function prismCtx(): PrismCtx {
   return {
     invoke: <T,>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args),
@@ -12325,6 +12395,8 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
           }
         </div>
 
+        ${renderMobileTaskBridgeSection(state)}
+
         <div class="me-section-title">${tHtml("偏好与系统")}</div>
         <div class="me-section">
           <button id="settings-btn" class="me-cell" type="button">
@@ -16039,12 +16111,13 @@ function bindGroupMessageRegionEvents(
     if (inp) inp.value = "";
     const seqBefore = snapshotEventSeq;
     try {
-      const nextSnap = await invoke<ManagerSnapshot>("resolve_group_approval", {
-        groupId: state.activeGroupId,
+      const nextSnap = await resolveGroupApprovalDecision(
+        state,
+        state.activeGroupId,
         msgId,
         decision,
-        inputText: inputText != null ? inputText : null,
-      });
+        inputText != null ? inputText : null,
+      );
       if (snapshotEventSeq === seqBefore) {
         snapshot = nextSnap;
       }
@@ -16495,6 +16568,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     rerender: () => rerenderPreservingScroll(),
     notice: (msg) => showInlineNotice(msg),
   });
+  if (isMobilePlatform(state.platform)) {
+    const mobileTaskBridgeRoot = document.querySelector<HTMLElement>("[data-mobile-task-bridge]");
+    const mobileTaskCtx = mobileTaskBridgeCtx();
+    if (mobileTaskBridgeRoot) bindMobileTaskBridge(mobileTaskBridgeRoot, mobileTaskCtx);
+    void pollMobileTaskBridge(mobileTaskCtx).catch(() => {
+      // 后台节流轮询失败只保留待显式核验；不在渲染循环里伪装成功或刷屏报错。
+    });
+  }
   const openAccountModal = async () => {
     if (modal.kind !== "none") return;
     const acct = snapshot?.cloudAccount;
@@ -17996,12 +18077,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (inp) inp.value = "";
     const seqBefore = snapshotEventSeq;
     try {
-      const nextSnap = await invoke<ManagerSnapshot>("resolve_group_approval", {
-        groupId: state.activeGroupId,
+      const nextSnap = await resolveGroupApprovalDecision(
+        state,
+        state.activeGroupId,
         msgId,
         decision,
-        inputText: inputText != null ? inputText : null,
-      });
+        inputText != null ? inputText : null,
+      );
       if (snapshotEventSeq === seqBefore) {
         snapshot = nextSnap;
       }
@@ -21940,12 +22022,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const decision = btn.dataset.approveDecision ?? "";
         if (!msgId || !decision) return;
         void runCueStageAction(async () => {
-          snapshot = await invoke<ManagerSnapshot>("resolve_direct_approval", {
-            providerId: activeDirectPid,
-            uuid: activeCueUuid,
+          snapshot = await resolveDirectApprovalDecision(
+            state,
+            activeDirectPid,
+            activeCueUuid,
             msgId,
             decision,
-          });
+          );
         });
       });
     });
