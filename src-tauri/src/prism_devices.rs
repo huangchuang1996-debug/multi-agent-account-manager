@@ -4,7 +4,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
   path::{Path, PathBuf},
-  process::{Command, Stdio},
+  process::{Child, Command, Stdio},
   sync::{Arc, LazyLock, Mutex},
   time::{Duration, Instant},
 };
@@ -71,6 +71,9 @@ pub(crate) struct DeviceStatus {
   phones: Option<Vec<Phone>>,
   template_paths: std::collections::BTreeMap<&'static str, PathBuf>,
   notice: String,
+  phone_observation: Option<PhoneObservation>,
+  g07_projection: Option<G07ProjectionView>,
+  host_name: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -80,6 +83,32 @@ struct Phone {
   state: &'static str,
   #[serde(skip)]
   serial: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PhoneObservation {
+  device_id: String,
+  connected: bool,
+  locked: Option<bool>,
+  display_on: Option<bool>,
+  foreground_package: Option<String>,
+  foreground_kind: Option<String>,
+  observed_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct G07ProjectionView {
+  role: &'static str,
+  device_id: String,
+  running: bool,
+  panel_off_method: Option<&'static str>,
+  started_at_ms: Option<u64>,
+  control_running: bool,
+  view_only_running: bool,
+  viewer_control: bool,
+  view_only_parameters: Vec<&'static str>,
 }
 
 // Never return USB serial numbers or Wi-Fi addresses to JS, even as error text.
@@ -194,6 +223,321 @@ fn scan(adb: &Path) -> Result<Vec<Phone>, String> {
   Ok(parse_phones(&list))
 }
 
+fn now_ms() -> u64 {
+  std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_millis() as u64)
+    .unwrap_or(0)
+}
+
+fn host_name() -> Option<String> {
+  std::env::var("COMPUTERNAME")
+    .or_else(|_| std::env::var("HOSTNAME"))
+    .ok()
+    .map(|v| v.trim().to_string())
+    .filter(|v| !v.is_empty() && v.len() <= 64 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)))
+}
+
+fn wait_child_output(mut child: Child, timeout: Duration, error: &'static str) -> Result<std::process::Output, String> {
+  let started = Instant::now();
+  loop {
+    match child.try_wait() {
+      Ok(Some(_)) => break,
+      Ok(None) if started.elapsed() < timeout => std::thread::sleep(Duration::from_millis(50)),
+      _ => {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error.into());
+      }
+    }
+  }
+  child.wait_with_output().map_err(|_| error.into())
+}
+
+fn adb_shell_capture(adb: &Path, serial: &str, args: &[&str]) -> Result<String, String> {
+  const ERROR: &str = "未能读取已授权安卓系统状态。";
+  let mut command = process(adb);
+  command.arg("-s").arg(serial).arg("shell");
+  for arg in args {
+    command.arg(arg);
+  }
+  let child = command
+    .stdout(Stdio::piped())
+    .spawn()
+    .map_err(|_| ERROR)?;
+  let output = wait_child_output(child, Duration::from_secs(5), ERROR)?;
+  if !output.status.success() {
+    return Err(ERROR.into());
+  }
+  Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn parse_on_off(text: &str) -> Option<bool> {
+  for line in text.lines() {
+    let lower = line.trim().to_ascii_lowercase();
+    for key in ["mscreenstate=", "display state=", "display_power_state="] {
+      if let Some(pos) = lower.find(key) {
+        let tail = lower[pos + key.len()..].trim_start();
+        if tail.starts_with("on") {
+          return Some(true);
+        }
+        if tail.starts_with("off") || tail.starts_with("doze") {
+          return Some(false);
+        }
+      }
+    }
+  }
+  None
+}
+
+fn parse_lock_state(text: &str) -> Option<bool> {
+  let mut authoritative_false = false;
+  for line in text.lines() {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("mdreaminglockscreen=true") {
+      return Some(true);
+    }
+    for key in ["mshowinglockscreen=", "keyguardshowing=", "mkeyguardshowing="] {
+      if let Some(pos) = lower.find(key) {
+        let tail = lower[pos + key.len()..].trim_start();
+        if tail.starts_with("true") {
+          return Some(true);
+        }
+        if tail.starts_with("false") {
+          authoritative_false = true;
+        }
+      }
+    }
+  }
+  authoritative_false.then_some(false)
+}
+
+fn valid_package(package: &str) -> bool {
+  package.len() >= 3
+    && package.len() <= 128
+    && package.contains('.')
+    && package.bytes().all(|b| b.is_ascii_alphanumeric() || b"._".contains(&b))
+}
+
+fn package_before_slash(text: &str) -> Option<String> {
+  for token in text.split(|c: char| c.is_whitespace() || c == '{' || c == '}' || c == '(' || c == ')') {
+    let Some((raw, _)) = token.split_once('/') else {
+      continue;
+    };
+    let package = raw.rsplit(|c| c == '=' || c == ':' || c == ',').next().unwrap_or(raw);
+    if valid_package(package) {
+      return Some(package.to_string());
+    }
+  }
+  None
+}
+
+fn parse_foreground_package(text: &str) -> Option<String> {
+  text
+    .lines()
+    .filter(|line| line.contains("mCurrentFocus") || line.contains("topResumedActivity") || line.contains("mResumedActivity"))
+    .find_map(package_before_slash)
+}
+
+fn launcher_package(adb: &Path, serial: &str) -> Option<String> {
+  let output = adb_shell_capture(
+    adb,
+    serial,
+    [
+      "cmd",
+      "package",
+      "resolve-activity",
+      "--brief",
+      "-a",
+      "android.intent.action.MAIN",
+      "-c",
+      "android.intent.category.HOME",
+    ]
+    .as_slice(),
+  )
+  .ok()?;
+  output.lines().rev().find_map(package_before_slash)
+}
+
+fn observe_phone(adb: &Path, serial: &str, device_id: &str) -> PhoneObservation {
+  let window = adb_shell_capture(adb, serial, ["dumpsys", "window"].as_slice()).ok();
+  let display = adb_shell_capture(adb, serial, ["dumpsys", "display"].as_slice()).ok();
+  let activity = adb_shell_capture(adb, serial, ["dumpsys", "activity", "activities"].as_slice()).ok();
+  let foreground_package = activity.as_deref().and_then(parse_foreground_package);
+  let home = launcher_package(adb, serial);
+  let foreground_kind = foreground_package.as_deref().map(|package| {
+    if Some(package) == home.as_deref() {
+      "launcher".to_string()
+    } else if G07_PUBLIC_PACKAGES.contains(&package) {
+      "public-business".to_string()
+    } else {
+      "other".to_string()
+    }
+  });
+  PhoneObservation {
+    device_id: device_id.to_string(),
+    connected: window.is_some() || display.is_some() || activity.is_some(),
+    locked: window.as_deref().and_then(parse_lock_state),
+    display_on: display.as_deref().and_then(parse_on_off),
+    foreground_package,
+    foreground_kind,
+    observed_at_ms: now_ms(),
+  }
+}
+
+fn is_huawei_mate50_rs(model: &str) -> bool {
+  let normalized: String = model
+    .chars()
+    .filter(|c| c.is_ascii_alphanumeric())
+    .map(|c| c.to_ascii_lowercase())
+    .collect();
+  if !normalized.contains("mate50rs") {
+    return false;
+  }
+  let rest = normalized.replacen("mate50rs", "", 1);
+  matches!(
+    rest.as_str(),
+    "" | "huawei" | "porsche" | "porschedesign" | "huaweiporsche" | "huaweiporschedesign" | "porschehuawei" | "porschedesignhuawei"
+  )
+}
+
+const G07_PUBLIC_PACKAGES: &[&str] = &[
+  "com.dianping.v1",
+  "com.sankuai.meituan",
+  "com.ss.android.ugc.aweme",
+  "com.xingin.xhs",
+];
+const G07_SCRCPY_PANEL_OFF: &[&str] = &["--turn-screen-off", "--no-power-on"];
+const G07_SCRCPY_VIEW_ONLY: &[&str] = &["--no-control"];
+
+struct G07ProjectionProcess {
+  child: Child,
+  started_at_ms: u64,
+}
+
+static G07_PROJECTIONS: LazyLock<Mutex<std::collections::BTreeMap<String, G07ProjectionProcess>>> =
+  LazyLock::new(|| Mutex::new(std::collections::BTreeMap::new()));
+
+fn g07_projection_running(child: &mut Child) -> bool {
+  matches!(child.try_wait(), Ok(None))
+}
+
+fn g07_projection_model(device_id: &str, running: bool, started_at_ms: Option<u64>) -> G07ProjectionView {
+  G07ProjectionView {
+    role: "084-controller",
+    device_id: device_id.to_string(),
+    running,
+    panel_off_method: running.then_some("scrcpy-turn-screen-off"),
+    started_at_ms,
+    control_running: running,
+    view_only_running: false,
+    viewer_control: false,
+    view_only_parameters: G07_SCRCPY_VIEW_ONLY.to_vec(),
+  }
+}
+
+fn g07_projection_view(device_id: &str) -> Option<G07ProjectionView> {
+  let key = format!("{device_id}:controller");
+  let mut projections = G07_PROJECTIONS.lock().ok()?;
+  let mut remove_dead = false;
+  let mut running = false;
+  let mut started_at_ms = None;
+  if let Some(entry) = projections.get_mut(&key) {
+    running = g07_projection_running(&mut entry.child);
+    started_at_ms = running.then_some(entry.started_at_ms);
+    remove_dead = !running;
+  }
+  if remove_dead {
+    projections.remove(&key);
+  }
+  running.then(|| g07_projection_model(device_id, true, started_at_ms))
+}
+
+fn stop_g07_projections(device_id: &str) -> Result<bool, String> {
+  let prefix = format!("{device_id}:");
+  let mut projections = G07_PROJECTIONS.lock().map_err(|_| "本任务投映登记不可用。")?;
+  let keys: Vec<String> = projections.keys().filter(|key| key.starts_with(&prefix)).cloned().collect();
+  let mut stopped = false;
+  for key in keys {
+    if let Some(mut entry) = projections.remove(&key) {
+      let _ = entry.child.kill();
+      let _ = entry.child.wait();
+      stopped = true;
+    }
+  }
+  Ok(stopped)
+}
+
+fn spawn_g07_controller(scrcpy: &Path, adb: &Path, serial: &str) -> Result<Child, String> {
+  let mut command = process(scrcpy);
+  command
+    .env("ADB", adb)
+    .arg("-s")
+    .arg(serial)
+    .arg("--no-clipboard-autosync")
+    .arg("--no-audio")
+    .arg("--window-title")
+    .arg("Prism G07 084 controlled");
+  for arg in G07_SCRCPY_PANEL_OFF {
+    command.arg(arg);
+  }
+  let mut child = command.spawn().map_err(|_| "无法启动 G07 单控黑屏投映。")?;
+  std::thread::sleep(Duration::from_millis(400));
+  if !g07_projection_running(&mut child) {
+    return Err("G07 投映已退出，请检查设备授权和 scrcpy 版本。".into());
+  }
+  Ok(child)
+}
+
+fn start_g07_projection(scrcpy: &Path, adb: &Path, serial: &str, device_id: &str) -> Result<G07ProjectionView, String> {
+  let key = format!("{device_id}:controller");
+  let mut projections = G07_PROJECTIONS.lock().map_err(|_| "本任务投映登记不可用。")?;
+  if let Some(entry) = projections.get_mut(&key) {
+    if g07_projection_running(&mut entry.child) {
+      return Ok(g07_projection_model(device_id, true, Some(entry.started_at_ms)));
+    }
+    projections.remove(&key);
+  }
+  let child = spawn_g07_controller(scrcpy, adb, serial)?;
+  let started_at_ms = now_ms();
+  projections.insert(key, G07ProjectionProcess { child, started_at_ms });
+  Ok(g07_projection_model(device_id, true, Some(started_at_ms)))
+}
+
+fn observed_claim_facts(device_id: &str, holder: &str) -> Result<(bool, bool, String), String> {
+  if holder != "05" {
+    return Ok((true, false, device_id.to_string()));
+  }
+  let adb = binary("adb").ok_or("需要先安装安卓平台工具。")?;
+  let phones = scan(&adb)?;
+  let phone = phones
+    .iter()
+    .find(|phone| phone.id == device_id && phone.state == "ready")
+    .ok_or("这台设备已断开、未授权或标识冲突，请重新检测。")?;
+  if !is_huawei_mate50_rs(&phone.model) {
+    return Err("设备不是华为 Mate50 RS，05 不得领取".into());
+  }
+  let observation = observe_phone(&adb, &phone.serial, device_id);
+  Ok((
+    observation.connected,
+    observation.locked != Some(false),
+    phone.serial.clone(),
+  ))
+}
+
+fn lease_valid_for(device_id: &str, holder: &str) -> bool {
+  let Ok(leases) = DEVICE_LEASES.lock() else {
+    return false;
+  };
+  leases
+    .get(device_id)
+    .is_some_and(|lease| lease.holder == holder && now_ms() < lease.expires_at_ms && lease.connected && !lease.locked)
+}
+
+fn public_business_package(package: Option<&str>) -> bool {
+  package.is_some_and(|package| G07_PUBLIC_PACKAGES.contains(&package))
+}
+
 fn selected(phones: &[Phone], id: Option<&str>) -> Result<String, String> {
   let mut matches = phones.iter().filter(|p| Some(p.id.as_str()) == id);
   match (matches.next(), matches.next()) {
@@ -218,6 +562,9 @@ fn local_with_holder(action: &str, id: Option<&str>, holder: Option<&str>) -> Re
     phones: None,
     template_paths: Default::default(),
     notice: String::new(),
+    phone_observation: None,
+    g07_projection: None,
+    host_name: host_name(),
   };
   match action {
     "claim" | "release" | "reclaim" => {
@@ -227,12 +574,10 @@ fn local_with_holder(action: &str, id: Option<&str>, holder: Option<&str>) -> Re
         return Err("设备或领取人缺失".into());
       }
       let mut leases = DEVICE_LEASES.lock().map_err(|_| "设备领取登记不可用。")?;
-      let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+      let now = now_ms();
       if action == "claim" {
-        match claim_device_lease(leases.get(device_id), device_id, device_id, holder, now, 30_000, true, false) {
+        let (connected, locked, serial) = observed_claim_facts(device_id, holder)?;
+        match claim_device_lease(leases.get(device_id), device_id, &serial, holder, now, 30_000, connected, locked) {
           DeviceClaimResult::Granted(lease) => {
             leases.insert(device_id.to_string(), lease);
             status.notice = format!("已领取设备 {device_id}");
@@ -240,7 +585,8 @@ fn local_with_holder(action: &str, id: Option<&str>, holder: Option<&str>) -> Re
           DeviceClaimResult::Rejected(reason) => return Err(reason.into()),
         }
       } else if action == "reclaim" {
-        reclaim_device_lease(leases.get(device_id), now, device_id, true, false).map_err(|e| e.to_string())?;
+        let (connected, locked, serial) = observed_claim_facts(device_id, holder)?;
+        reclaim_device_lease(leases.get(device_id), now, &serial, connected, locked).map_err(|e| e.to_string())?;
         status.notice = "领取仍有效".into();
       } else {
         if leases.get(device_id).is_some_and(|lease| lease.holder != holder) {
@@ -258,25 +604,134 @@ fn local_with_holder(action: &str, id: Option<&str>, holder: Option<&str>) -> Re
         }
       }
     }
+    "g07-observe" => {
+      let device_id = id.unwrap_or("").trim();
+      if device_id.is_empty() {
+        return Err("缺少设备标识，不能读取 G07 系统观测。".into());
+      }
+      let adb = binary("adb").ok_or("需要先安装安卓平台工具。")?;
+      let phones = scan(&adb)?;
+      let serial = selected(&phones, id)?;
+      status.phone_observation = Some(observe_phone(&adb, &serial, device_id));
+      status.g07_projection = g07_projection_view(device_id);
+      status.phones = Some(phones);
+      status.notice = "已读取本机授权系统观测；未解锁、未唤醒、未传输画面。".into();
+    }
+    "g07-stop-projection" => {
+      let device_id = id.unwrap_or("").trim();
+      if device_id.is_empty() {
+        return Err("缺少设备标识，不能收起本任务投映。".into());
+      }
+      let stopped = stop_g07_projections(device_id)?;
+      status.g07_projection = g07_projection_view(device_id);
+      if let Some(adb) = binary("adb") {
+        if let Ok(phones) = scan(&adb) {
+          status.phones = Some(phones);
+        }
+      }
+      status.notice = if stopped {
+        "已收起本任务自己的投映并停控；未触碰其他工作窗口。".into()
+      } else {
+        "本任务没有仍在运行的投映；不补发控制动作。".into()
+      };
+    }
+    "g07-wrap-home" => {
+      let device_id = id.unwrap_or("").trim();
+      if device_id.is_empty() {
+        return Err("缺少设备标识，不能安全收尾。".into());
+      }
+      stop_g07_projections(device_id)?;
+      let adb = binary("adb").ok_or("需要先安装安卓平台工具。")?;
+      let phones = scan(&adb)?;
+      let serial = selected(&phones, id)?;
+      if serial.contains(':') {
+        return Err("网络连接设备不得用于 G07 收尾；仅允许本机直连授权设备。".into());
+      }
+      if !lease_valid_for(device_id, holder.unwrap_or("")) {
+        return Err("05 领取已失效或持有人不符，禁止迟到 Home 或继续占用。".into());
+      }
+      let before = observe_phone(&adb, &serial, device_id);
+      if !before.connected {
+        return Err("收尾前设备连接未确认，禁止迟到操作。".into());
+      }
+      if before.locked != Some(false) {
+        return Err("锁屏或锁屏状态未知，禁止绕过锁屏收尾。".into());
+      }
+      if before.display_on != Some(false) {
+        return Err("物理面板未确认熄灭，禁止把收尾当作安全黑屏状态。".into());
+      }
+      if !public_business_package(before.foreground_package.as_deref()) {
+        return Err("前台不是已授权公开业务页，禁止抢操作回桌面。".into());
+      }
+      adb_shell_capture(&adb, &serial, ["input", "keyevent", "KEYCODE_HOME"].as_slice())
+        .map_err(|_| "Home 动作未确认执行，未记为安全收尾。")?;
+      std::thread::sleep(Duration::from_millis(700));
+      let after = observe_phone(&adb, &serial, device_id);
+      let launcher = after.foreground_kind.as_deref() == Some("launcher");
+      status.phone_observation = Some(after.clone());
+      status.g07_projection = None;
+      if !launcher {
+        return Err("已停止本任务画面传输，但 Home 后未回读到系统桌面；未记为收尾成功。".into());
+      }
+      if after.display_on != Some(false) {
+        return Err("已回读系统桌面，但物理面板未保持熄灭或状态未知；未记为安全收尾。".into());
+      }
+      status.notice = "已先停止本任务画面传输，再回系统桌面并完成回读；桌面未向两端传输。".into();
+    }
     "scan" | "mirror" => {
       let adb = binary("adb").ok_or("需要先安装安卓平台工具。")?;
       let phones = scan(&adb)?;
       if action == "mirror" {
+        let device_id = id.unwrap_or("").trim();
+        let model = phones
+          .iter()
+          .find(|phone| Some(phone.id.as_str()) == id)
+          .map(|phone| phone.model.clone())
+          .unwrap_or_default();
         let serial = selected(&phones, id)?;
         let bin = binary("scrcpy").ok_or("需要先安装 scrcpy。")?;
-        let mut child = process(&bin)
-          .env("ADB", adb)
-          .args(["-s", &serial, "--no-clipboard-autosync", "--no-audio"])
-          .spawn()
-          .map_err(|_| "无法启动安卓镜像。")?;
-        std::thread::sleep(Duration::from_millis(400));
-        if !matches!(child.try_wait(), Ok(None)) {
-          return Err("镜像已退出，请检查设备授权和 scrcpy 版本。".into());
+        if is_huawei_mate50_rs(&model) {
+          if holder != Some("05") || !lease_valid_for(device_id, "05") {
+            return Err("Mate50 RS 仅在 05 有效领取后可启动 G07 单控黑屏投映。".into());
+          }
+          if serial.contains(':') {
+            return Err("网络连接设备不得用于 G07 采集；仅允许本机直连授权设备。".into());
+          }
+          let before = observe_phone(&adb, &serial, device_id);
+          if !before.connected {
+            return Err("启动前设备连接未确认。".into());
+          }
+          if before.locked != Some(false) {
+            return Err("锁屏或锁屏状态未知，禁止启动黑屏采集投映。".into());
+          }
+          if !public_business_package(before.foreground_package.as_deref()) {
+            return Err("前台不是已授权公开业务页，禁止启动采集投映。".into());
+          }
+          let projection = start_g07_projection(&bin, &adb, &serial, device_id)?;
+          std::thread::sleep(Duration::from_millis(500));
+          let after = observe_phone(&adb, &serial, device_id);
+          if after.display_on != Some(false) {
+            let _ = stop_g07_projections(device_id);
+            return Err("物理面板未确认熄灭，已撤画面停控；不用亮度、遮罩或黑帧替代。".into());
+          }
+          status.phone_observation = Some(after);
+          status.g07_projection = Some(projection);
+          status.notice = "已按官方参数启动 084 单控黑屏投映；可信双端必须由获准系统观测另行证明，未把本机实例冒充双端。".into();
+        } else {
+          let mut child = process(&bin)
+            .env("ADB", adb)
+            .args(["-s", &serial, "--no-clipboard-autosync", "--no-audio"])
+            .spawn()
+            .map_err(|_| "无法启动安卓镜像。")?;
+          std::thread::sleep(Duration::from_millis(400));
+          if !matches!(child.try_wait(), Ok(None)) {
+            return Err("镜像已退出，请检查设备授权和 scrcpy 版本。".into());
+          }
+          std::thread::spawn(move || {
+            let _ = child.wait();
+          });
+          status.notice = "已启动镜像程序，请在窗口确认画面。关闭该窗口可结束操控。".into();
         }
-        std::thread::spawn(move || {
-          let _ = child.wait();
-        });
-        status.notice = "已启动镜像程序，请在窗口确认画面。关闭该窗口可结束操控。".into();
       }
       status.phones = Some(phones);
     }

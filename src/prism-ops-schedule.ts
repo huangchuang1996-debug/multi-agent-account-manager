@@ -3,7 +3,13 @@ import { ledgerKey } from "./prism-business-data";
 import { opsStatusSyncConfigured, recordOpsStatusProjection, syncStoredOpsStatus } from "./prism-ops-status-sync";
 import { teamGate } from "./prism-team";
 import { consumeOpsReportStatus } from "./prism-ops-report-d02";
-import { summarizeG07Retries, tickStoredG07RetriesIfObserved } from "./prism-g07-collect-session";
+import { summarizeG07Retries } from "./prism-g07-collect-session";
+import {
+  g07RetryStorageKey,
+  installG07RetrySnapshot,
+  resolveG07ExecutorHost,
+  tickPersistedG07Retries,
+} from "./prism-h04-phone-integration";
 
 type OpsStatus={
   enabled:boolean;
@@ -194,10 +200,45 @@ export function bindOpsSchedule(ctx:PrismUiCtx) {
   if (!node || !state || teamGate(state).teamMode || !teamGate(state).canAdmin) return;
   const key=ledgerKey(state);
   node.className="biz-daily";
-  node.innerHTML='<span role="status">核对 02 六店巡检…</span><button type="button" class="pr-btn ghost" disabled>查看巡检状态</button><small>仅固定模板只读任务。每 10 分钟排队六店检查；当前云端串行时显式显示等待，不把已发送当已实收。21:30 评价只拟稿。生产启用按钮本阶段保持关闭。</small><small data-g07-retry></small>';
+  node.innerHTML='<span role="status">核对 02 六店巡检…</span><button type="button" class="pr-btn ghost" disabled>查看巡检状态</button><small>仅固定模板只读任务。每 10 分钟排队六店检查；当前云端串行时显式显示等待，不把已发送当已实收。21:30 评价只拟稿。生产启用按钮本阶段保持关闭。</small><small data-g07-retry></small><details class="pr-g07-retry"><summary>G07 手机缺连接补采台账</summary><p>只纳入 prism-h04-phone-retry-ledger-v1。仅缺连接补一次；Lenovo 只看，未知主机不执行。</p><textarea data-g07-ledger rows="4" maxlength="30000" placeholder="粘贴获准调度系统生成的补采任务与观测 JSON"></textarea><button type="button" class="pr-btn ghost" data-g07-import>校验并纳入补采台账</button><small data-g07-import-status></small></details>';
   const g07Retry=node.querySelector<HTMLElement>("[data-g07-retry]");
-  tickStoredG07RetriesIfObserved("084");
-  if(g07Retry)g07Retry.textContent=summarizeG07Retries();
+  const retryKey=g07RetryStorageKey(key);
+  const executorId=resolveG07ExecutorHost(state);
+  const storage=typeof localStorage==="undefined"?null:localStorage;
+  const refreshG07Retry=()=>{
+    if(!storage){
+      if(g07Retry)g07Retry.textContent="G07 补采台账不可用：本机存储不可读";
+      return null;
+    }
+    const result=tickPersistedG07Retries(storage,retryKey,executorId);
+    const executorNote=executorId==="unknown"?"；本机执行身份未知，只显示不执行":executorId==="Lenovo"?"；Lenovo 只看，不执行补采":"";
+    if(g07Retry)g07Retry.textContent=summarizeG07Retries()+executorNote;
+    return result;
+  };
+  refreshG07Retry();
+  const importButton=node.querySelector<HTMLButtonElement>("[data-g07-import]");
+  const importStatus=node.querySelector<HTMLElement>("[data-g07-import-status]");
+  if(importButton)importButton.onclick=()=>{
+    if(!storage){
+      if(importStatus)importStatus.textContent="本机存储不可读，未纳入。";
+      return;
+    }
+    const input=node.querySelector<HTMLTextAreaElement>("[data-g07-ledger]");
+    const rawText=input?.value.trim()??"";
+    if(!rawText){
+      if(importStatus)importStatus.textContent="请粘贴获准补采台账 JSON。";
+      return;
+    }
+    try{
+      const installed=installG07RetrySnapshot(storage,retryKey,JSON.parse(rawText),Date.now());
+      if(installed.status==="rejected")throw Error(installed.reason);
+      const ticked=refreshG07Retry();
+      const actions=(ticked?.receipts??[]).map(row=>`${row.action}${row.nextDueAt?`@${row.nextDueAt}`:""}`).join("、")||"无到期动作";
+      if(importStatus)importStatus.textContent=`已纳入 ${installed.tasks.length} 项补采任务；本轮 ${actions}`;
+    }catch(error){
+      if(importStatus)importStatus.textContent=`补采台账拒绝：${error instanceof Error?error.message:String(error)}`;
+    }
+  };
   const button=node.querySelector("button")!;
   const split=document.createElement("button");
   split.type="button";

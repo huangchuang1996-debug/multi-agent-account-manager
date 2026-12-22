@@ -31,6 +31,7 @@ export type G07StopReason =
   | "second_controller"
   | "takeover_conflict"
   | "user_reclaimed"
+  | "stop_control_requested"
   | "phone_on_two_hosts"
   | "fake_panel_off"
   | "g01_preflight_blocked"
@@ -63,6 +64,7 @@ export type G07Observation = {
   dualChannel?: "authorized-intranet" | "os-native-cast" | "two-scrcpy-instances" | "none";
   takeoverConflict?: boolean;
   userReclaimed?: boolean;
+  stopControlRequested?: boolean;
   g01Ready?: boolean;
   f04Claimed?: boolean;
   liveTaskAlive?: boolean;
@@ -121,6 +123,7 @@ export function evaluateG07CollectGate(obs: G07Observation): G07Gate {
   if (!obs.identityKnown || !obs.holder) reasons.push("identity_unknown");
   if (obs.unlockedByOwner !== true) reasons.push("owner_unlock_missing");
   if (obs.userReclaimed) reasons.push("user_reclaimed");
+  if (obs.stopControlRequested) reasons.push("stop_control_requested");
   if (obs.takeoverConflict) reasons.push("takeover_conflict");
   if (!obs.connected) reasons.push("disconnected");
   if (obs.locked === true) reasons.push("locked");
@@ -311,6 +314,7 @@ export type G07RetryTask = {
   nextDueAt?: number;
   lastDetectAt?: number;
   executorId?: string;
+  terminalOutcome?: "completed" | "partial" | "failed" | "cancelled";
 };
 
 export type G07RetryObservation = {
