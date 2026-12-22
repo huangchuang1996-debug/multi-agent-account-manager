@@ -231,6 +231,15 @@ export class SyncHubDO {
         PRIMARY KEY(user_id, chunk_index)
       );
 
+      CREATE TABLE IF NOT EXISTS project_shelves (
+        user_id TEXT NOT NULL,
+        profile TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        ciphertext TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY(user_id, profile)
+      );
+
       CREATE TABLE IF NOT EXISTS events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id TEXT NOT NULL,
@@ -833,6 +842,110 @@ export class SyncHubDO {
           createdAtMs: Number(r.created_at_ms),
         })),
       });
+    }
+
+    if (path.startsWith("/v1/projects/")) {
+      const auth = await this.authenticate(request, url);
+      if (auth.err) return auth.err;
+      const profile = decodeURIComponent(path.slice("/v1/projects/".length)).trim().toLowerCase();
+      if (!SHA256_HEX_RE.test(profile)) {
+        return jsonError(400, "bad_profile", "项目工作区无效");
+      }
+      const channel = await sha256HexText(`${auth.userId}:${profile}`);
+
+      if (method === "GET") {
+        const rows = this.sql
+          .exec(
+            "SELECT revision, ciphertext FROM project_shelves WHERE user_id = ? AND profile = ?",
+            auth.userId,
+            profile
+          )
+          .toArray();
+        const row = rows[0];
+        return jsonResp(200, {
+          channel,
+          revision: row ? Number(row.revision) : 0,
+          ciphertext: row ? String(row.ciphertext) : null,
+        });
+      }
+
+      if (method === "PUT") {
+        const cfg = this.getConfig();
+        const parsed = await readJsonBody(request, cfg.maxSnapshotBytes);
+        if (parsed.err) return parsed.err;
+        const body = parsed.data;
+        const keys = Object.keys(body).sort().join(",");
+        if (keys !== "channel,ciphertext,expectedRevision") {
+          return jsonError(400, "bad_body", "项目同步请求字段无效");
+        }
+        const expectedRevision = Number(body.expectedRevision);
+        if (
+          !Number.isSafeInteger(expectedRevision) ||
+          expectedRevision < 0 ||
+          expectedRevision >= 9_007_199_254_740_991 ||
+          typeof body.channel !== "string" ||
+          body.channel !== channel
+        ) {
+          return jsonError(409, "wrong_channel", "工作区或版本已改变，请重新同步");
+        }
+        if (typeof body.ciphertext !== "string" || body.ciphertext.length === 0) {
+          return jsonError(413, "bad_size", "项目同步数据超出限制");
+        }
+        const ciphertextBytes = new TextEncoder().encode(body.ciphertext).length;
+        if (ciphertextBytes > Math.min(cfg.maxSnapshotBytes, 1024 * 1024)) {
+          return jsonError(413, "bad_size", "项目同步数据超出限制");
+        }
+
+        let outcome;
+        try {
+          outcome = this.ctx.storage.transactionSync(() => {
+            const rows = this.sql
+              .exec(
+                "SELECT revision FROM project_shelves WHERE user_id = ? AND profile = ?",
+                auth.userId,
+                profile
+              )
+              .toArray();
+            const row = rows[0];
+            const currentRevision = row ? Number(row.revision) : 0;
+            if (expectedRevision === 0) {
+              if (row) return { conflict: currentRevision };
+              this.sql.exec(
+                "INSERT INTO project_shelves (user_id, profile, revision, ciphertext, updated_at_ms) VALUES (?, ?, 1, ?, ?)",
+                auth.userId,
+                profile,
+                body.ciphertext,
+                Date.now()
+              );
+              return { revision: 1 };
+            }
+            if (!row || currentRevision !== expectedRevision) {
+              return { conflict: currentRevision };
+            }
+            this.sql.exec(
+              "UPDATE project_shelves SET revision = revision + 1, ciphertext = ?, updated_at_ms = ? WHERE user_id = ? AND profile = ? AND revision = ?",
+              body.ciphertext,
+              Date.now(),
+              auth.userId,
+              profile,
+              expectedRevision
+            );
+            return { revision: expectedRevision + 1 };
+          });
+        } catch {
+          return jsonError(500, "project_db", "项目服务暂不可用");
+        }
+        if (Object.hasOwn(outcome, "conflict")) {
+          return jsonResp(409, {
+            error: "project_conflict",
+            message: "另一台设备刚更新了项目，请重新同步",
+            currentRevision: outcome.conflict,
+          });
+        }
+        return jsonResp(200, { channel, revision: outcome.revision });
+      }
+
+      return jsonError(405, "method_not_allowed", "项目同步端点不支持此方法");
     }
 
     if (path === "/v1/ws" && method === "GET") {
