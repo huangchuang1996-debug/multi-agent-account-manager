@@ -41,7 +41,7 @@ ${StrLoc}
 !define MANUFACTURER "{{manufacturer}}"
 !define PRODUCTNAME "{{product_name}}"
 !define LEGACYPRODUCTNAME "叠号"
-!define INSTALLDIRNAME "{{product_name}}"
+!define INSTALLDIRNAME "Prism"
 !define LEGACYINSTALLDIRNAME "Diehao"
 !define VERSION "{{version}}"
 !define VERSIONWITHBUILD "{{version_with_build}}"

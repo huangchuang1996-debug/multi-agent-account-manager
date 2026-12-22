@@ -42,14 +42,14 @@ test('negative: legacy display name or changed bundle identifier fails closed', 
   assert.ok(idResult.errors.some((line) => line.includes('identity.bundleIdentifier.legacy-kept')));
 });
 
-test('negative: desktop overlay version conflict and hardcoded iOS legacy name are rejected', async () => {
+test('negative: desktop overlay version removal and hardcoded iOS legacy name are rejected', async () => {
   const { validatePackagingContract, sources } = await loadContract();
   const desktop = JSON.parse(sources['src-tauri/tauri.desktop.conf.json']);
-  desktop.version = '4.0.0';
+  delete desktop.version;
   const conflict = { ...sources, 'src-tauri/tauri.desktop.conf.json': `${JSON.stringify(desktop, null, 2)}\n` };
   const conflictResult = validatePackagingContract(conflict);
   assert.equal(conflictResult.ok, false);
-  assert.ok(conflictResult.errors.some((line) => line.includes('version.desktop-overlay-no-conflict')));
+  assert.ok(conflictResult.errors.some((line) => line.includes('version.desktop-overlay-preserved')));
 
   const hardcodedIos = { ...sources, 'scripts/build-ios-ipa.sh': sources['scripts/build-ios-ipa.sh'].replace('json.dumps(product_name', 'json.dumps("叠号"') };
   const iosResult = validatePackagingContract(hardcodedIos);
@@ -64,7 +64,17 @@ test('negative: hardcoded old workflow lock or Diehao install dir cannot pass', 
   assert.equal(workflowResult.ok, false);
   assert.ok(workflowResult.errors.some((line) => line.includes('workflow.no-hardcoded-integration-lock')));
 
-  const nsis = { ...sources, 'src-tauri/nsis/installer.nsi': sources['src-tauri/nsis/installer.nsi'].replace('!define INSTALLDIRNAME "{{product_name}}"', '!define INSTALLDIRNAME "Diehao"') };
+  const noDesktopConfig = { ...sources, '.github/workflows/r76-build-960762f.yml': sources['.github/workflows/r76-build-960762f.yml'].replaceAll(' --config src-tauri/tauri.desktop.conf.json', '') };
+  const noDesktopConfigResult = validatePackagingContract(noDesktopConfig);
+  assert.equal(noDesktopConfigResult.ok, false);
+  assert.ok(noDesktopConfigResult.errors.some((line) => line.includes('workflow.desktop-overlay-config-used')));
+
+  const noFreshSingBox = { ...sources, 'scripts/fetch-sing-box.mjs': sources['scripts/fetch-sing-box.mjs'].replace('verifiedThisInvocation.add(target)', 'void target') };
+  const noFreshSingBoxResult = validatePackagingContract(noFreshSingBox);
+  assert.equal(noFreshSingBoxResult.ok, false);
+  assert.ok(noFreshSingBoxResult.errors.some((line) => line.includes('singbox.fresh-verification-usable-for-universal')));
+
+  const nsis = { ...sources, 'src-tauri/nsis/installer.nsi': sources['src-tauri/nsis/installer.nsi'].replace('!define INSTALLDIRNAME "Prism"', '!define INSTALLDIRNAME "Diehao"') };
   const nsisResult = validatePackagingContract(nsis);
   assert.equal(nsisResult.ok, false);
   assert.ok(nsisResult.errors.some((line) => line.includes('windows.install-dir-renamed')));

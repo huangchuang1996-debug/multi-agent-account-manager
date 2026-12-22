@@ -56,6 +56,19 @@ test('clean manifest passes with no errors', async () => {
   assert.deepEqual(r.errors, []);
 });
 
+
+
+test('missing executable version source fails closed instead of becoming a warning', () => {
+  const root = fixture({
+    'package.json': SOURCE_FILES['package.json'],
+    'src-tauri/Cargo.toml': SOURCE_FILES['src-tauri/Cargo.toml'],
+  });
+  const { versions } = sourceVersionsFor(root);
+  const r = validateManifest(goodManifest(), { root, sourceVersions: { versions } });
+  assert.ok(r.errors.some((e) => e.includes('source.version.sources-present')));
+  assert.ok(r.errors.some((e) => e.includes('tauri.conf.json')));
+});
+
 test('legacy productName in a release manifest fails the 折光 identity gate', async () => {
   const root = fixture(SOURCE_FILES);
   const { versions } = await sourceVersionsFor(root);
@@ -212,4 +225,21 @@ test('release precheck CLI consumes --executor-authority and exits nonzero on de
   const fail = spawnSync(process.execPath, [cli, '--root', root, '--manifest', manifestPath, '--executor-authority', authorityPath], { encoding: 'utf8' });
   assert.equal(fail.status, 1, fail.stdout + fail.stderr);
   assert.ok(fail.stdout.includes('executor.authority'));
+});
+
+
+test('release precheck CLI fails closed when live desktop overlay split is missing from the manifest', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const root = fixture({
+    ...SOURCE_FILES,
+    'src-tauri/tauri.desktop.conf.json': JSON.stringify({ version: '4.0.0', bundle: {} }),
+  });
+  const manifestPath = join(root, 'manifest.json');
+  writeFileSync(manifestPath, JSON.stringify(goodManifest()));
+  const cli = fileURLToPath(new URL('../scripts/prism-release-precheck.mjs', import.meta.url));
+  const result = spawnSync(process.execPath, [cli, '--root', root, '--manifest', manifestPath], { encoding: 'utf8' });
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /delivery\.version\.split/);
+  assert.match(result.stdout, /4\.0\.0/);
 });

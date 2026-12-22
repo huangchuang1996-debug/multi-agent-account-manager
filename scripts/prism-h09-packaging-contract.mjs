@@ -33,6 +33,7 @@ export const REQUIRED_PATHS = Object.freeze([
   'src-tauri/src/platform.rs',
   'src/i18n.ts',
   'scripts/build-ios-ipa.sh',
+  'scripts/fetch-sing-box.mjs',
   'scripts/sync-android-resources.mjs',
   '.github/workflows/r76-build-960762f.yml',
 ]);
@@ -96,10 +97,10 @@ export function validatePackagingContract(sources) {
   const versions = [packageJson?.version, tauri?.version, cargoVersion(cargo)];
   check('version.three-sources-agree', versions.every(Boolean) && versions.every((v) => v === versions[0]),
     `package=${versions[0] ?? 'missing'} tauri=${versions[1] ?? 'missing'} cargo=${versions[2] ?? 'missing'}`);
-  check('version.desktop-overlay-no-conflict', desktop && !Object.hasOwn(desktop, 'version'),
-    Object.hasOwn(desktop ?? {}, 'version')
-      ? `tauri.desktop.conf.json overrides version=${desktop?.version}; remove the override so the executable sources stay authoritative`
-      : 'desktop overlay has no version override');
+  check('version.desktop-overlay-preserved', desktop?.version === '4.0.0',
+    `tauri.desktop.conf.json version=${desktop?.version ?? 'missing'}; the intentional desktop delivery overlay must stay 4.0.0 so NSIS/updater do not regress to base ${versions[0] ?? 'missing'}`);
+  check('version.desktop-overlay-above-base', desktop?.version === '4.0.0' && versions.every(Boolean) && versions[0] === '0.9.0',
+    `base/mobile source version=${versions[0] ?? 'missing'} with desktop delivery overlay=${desktop?.version ?? 'missing'}; keep the documented split explicit rather than silently deleting it`);
   check('version.package-lock-agrees', packageLock?.version === packageJson?.version && packageLock?.packages?.['']?.version === packageJson?.version,
     `lock version=${packageLock?.version ?? 'missing'} root=${packageLock?.packages?.['']?.version ?? 'missing'} package=${packageJson?.version ?? 'missing'}`);
   check('typefix.node-types-lock', packageLock?.packages?.['']?.devDependencies?.['@types/node'] === '22.20.8' && packageLock?.packages?.['node_modules/@types/node']?.version === '22.20.8',
@@ -150,8 +151,10 @@ export function validatePackagingContract(sources) {
   check('macos.relay-app-renamed', platform.includes('join("折光.app")'), 'Cue relay app path must use the new display name');
   check('macos.relay-bundle-name-renamed', platform.includes('&["-replace", "CFBundleName", "-string", "折光"]'), 'relay CFBundleName must be 折光');
   check('macos.relay-display-name-renamed', platform.includes('&["-replace", "CFBundleDisplayName", "-string", "折光"]'), 'relay CFBundleDisplayName must be 折光');
-  check('macos.relay-legacy-cleaned', platform.includes('"叠号.app"') && platform.includes('RELAY_MARKER: &str = "v5"'),
-    'legacy relay app must be unregistered/removed and marker advanced');
+  check('macos.relay-legacy-cleaned', platform.includes('relay_dir.join("叠号.app")') && platform.includes('RELAY_MARKER: &str = "v5"'),
+    'legacy relay app inside cue-relay must be unregistered/removed and marker advanced');
+  check('macos.relay-legacy-not-wrong-root-path', !platform.includes('["DiehaoRelay.app", "CueLoginRelay.app", "叠号.app"]'),
+    'legacy 叠号.app lived under cue-relay, not at the app-data root; the migration must not check only the wrong root path');
   check('macos.relay-identifier-compatible', platform.includes('com.ldjx.accountmanager.cue-relay'),
     'relay helper identifier must remain in the legacy bundle-id namespace');
 
@@ -166,12 +169,22 @@ export function validatePackagingContract(sources) {
     'hardcoded legacy PRODUCT_NAME replacement must be absent');
   check('ios.technical-target-stable', ios.includes('AccountManager'),
     'ASCII Xcode PRODUCT_NAME compatibility target must remain stable');
+  check('ios.cargo-build-locked', ios.includes('cargo build --locked --manifest-path src-tauri/Cargo.toml'),
+    'iOS device compile must use the checked-in Cargo.lock instead of mutating dependency resolution');
   check('ios.signing-disabled-explicitly', countOccurrences(ios, 'CODE_SIGNING_ALLOWED=NO') === 1 && countOccurrences(ios, 'CODE_SIGNING_REQUIRED=NO') === 1,
     `counts allowed=${countOccurrences(ios, 'CODE_SIGNING_ALLOWED=NO')} required=${countOccurrences(ios, 'CODE_SIGNING_REQUIRED=NO')}`);
   check('ios.code-signature-stripped', ios.includes('rm -rf "$PAYLOAD_DIR/$APP_BASENAME/_CodeSignature"'),
     'unsigned compile artifact must strip _CodeSignature exactly as audited');
   check('ios.unsigned-not-installable-noted', /unsigned|未签名|不可安装|不能计为可安装/i.test(ios),
     'script must label output as unsigned compile evidence, not installable acceptance');
+
+  const singBox = requireText('scripts/fetch-sing-box.mjs');
+  check('singbox.archive-hash-required', singBox.includes('refusing to fetch') && singBox.includes('Unverified sidecar binaries are never packaged'),
+    'sing-box fetcher must fail closed when an archive SHA-256 is unavailable');
+  check('singbox.fresh-verification-usable-for-universal', singBox.includes('verifiedThisInvocation.add(target)') && singBox.includes('verifiedThisInvocation.has("x86_64-apple-darwin")'),
+    'a freshly archive-verified x86_64 slice must be usable for the universal sidecar in the same invocation');
+  check('singbox.partial-universal-fails-closed', singBox.includes('universal macOS slices were requested but not both hash-verified'),
+    'partial or unverified universal sidecar assembly must fail closed');
 
   const android = requireText('scripts/sync-android-resources.mjs');
   check('android.zh-label-dynamic', android.includes('productName.trim()') && !android.includes('productName ||'),
@@ -184,8 +197,8 @@ export function validatePackagingContract(sources) {
   const nsis = requireText('src-tauri/nsis/installer.nsi');
   check('windows.product-name-templated', nsis.includes('!define PRODUCTNAME "{{product_name}}"'),
     'NSIS product name must continue to come from Tauri config');
-  check('windows.install-dir-renamed', nsis.includes('!define INSTALLDIRNAME "{{product_name}}"') && !nsis.includes('!define INSTALLDIRNAME "Diehao"'),
-    'fresh install directory must follow the new product name rather than hardcoded Diehao');
+  check('windows.install-dir-renamed', nsis.includes('!define INSTALLDIRNAME "Prism"') && !nsis.includes('!define INSTALLDIRNAME "Diehao"'),
+    'fresh install directory must use the ASCII-safe Prism brand rather than hardcoded legacy Diehao');
   check('windows.legacy-name-defined', nsis.includes('!define LEGACYPRODUCTNAME "叠号"'),
     'legacy product name constant must be defined');
   check('windows.legacy-uninstall-key', nsis.includes('!define LEGACYUNINSTKEY "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${LEGACYPRODUCTNAME}"'),
@@ -219,6 +232,13 @@ export function validatePackagingContract(sources) {
     'workflow must not deploy');
   check('workflow.immutable-checkout-verified', countOccurrences(workflow, 'EXPECTED_COMMIT: ${{ needs.preflight.outputs.commit }}') === 4 && countOccurrences(workflow, 'EXPECTED_TREE: ${{ needs.preflight.outputs.tree }}') === 4,
     `env count commit=${countOccurrences(workflow, 'EXPECTED_COMMIT: ${{ needs.preflight.outputs.commit }}')} tree=${countOccurrences(workflow, 'EXPECTED_TREE: ${{ needs.preflight.outputs.tree }}')}`);
+  const desktopBuildLines = [...workflow.matchAll(/npm run tauri -- build[^\n]*/g)].map((match) => match[0]);
+  check('workflow.desktop-overlay-config-used', desktopBuildLines.length === 2 && desktopBuildLines.every((line) => line.includes('--config src-tauri/tauri.desktop.conf.json') && line.includes('--ci -- --locked')),
+    `desktop tauri build lines=${desktopBuildLines.length}; both must use the desktop overlay and locked cargo flags`);
+  check('workflow.sing-box-sidecars-hash-gated', workflow.includes('node scripts/fetch-sing-box.mjs --targets aarch64-apple-darwin,x86_64-apple-darwin') && workflow.includes('node scripts/fetch-sing-box.mjs --targets x86_64-pc-windows-msvc') && workflow.includes('vars.SING_BOX_SHA256_X86_64_PC_WINDOWS_MSVC'),
+    'desktop builds must fetch sing-box sidecars through the hash-pinned offline-audited fetcher before packaging');
+  check('workflow.artifact-delivery-version-gated', workflow.includes('evidence/macos-delivery-version.txt') && workflow.includes('evidence/windows-delivery-version.txt') && countOccurrences(workflow, 'delivery_version_mismatch') === 2,
+    'macOS/Windows artifact filenames must be checked against the desktop overlay delivery version after packaging');
   check('workflow.unsigned-not-installable-evidence', workflow.includes('unsigned_or_unnotarized_cannot_count_as_installable') && workflow.includes('unsigned_cannot_count_as_installable') && workflow.includes('unsigned_ipa_cannot_count_as_installable_requires_authorized_external_signing'),
     'unsigned artifacts must be explicitly excluded from installable acceptance');
 

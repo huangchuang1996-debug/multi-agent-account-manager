@@ -225,11 +225,20 @@ jobs:
           set -euo pipefail
           npm ci --no-audit --no-fund 2>&1 | tee evidence/npm-ci-macos.log
 
+      - name: Fetch hash-pinned sing-box macOS sidecars
+        shell: bash
+        env:
+          SING_BOX_SHA256_AARCH64_APPLE_DARWIN: ${{ vars.SING_BOX_SHA256_AARCH64_APPLE_DARWIN }}
+          SING_BOX_SHA256_X86_64_APPLE_DARWIN: ${{ vars.SING_BOX_SHA256_X86_64_APPLE_DARWIN }}
+        run: |
+          set -euo pipefail
+          node scripts/fetch-sing-box.mjs --targets aarch64-apple-darwin,x86_64-apple-darwin 2>&1 | tee evidence/sing-box-fetch-macos.log
+
       - name: Build unsigned local-validation macOS DMG
         shell: bash
         run: |
           set -euo pipefail
-          npm run tauri -- build --target universal-apple-darwin --bundles dmg 2>&1 | tee evidence/tauri-macos-dmg-build.log
+          npm run tauri -- build --target universal-apple-darwin --bundles dmg --config src-tauri/tauri.desktop.conf.json --ci -- --locked 2>&1 | tee evidence/tauri-macos-dmg-build.log
 
       - name: Collect and hash macOS DMG
         shell: bash
@@ -238,6 +247,16 @@ jobs:
           count=$(find src-tauri/target -type f -path '*/release/bundle/dmg/*.dmg' | wc -l | tr -d ' ')
           test "$count" -gt 0
           find src-tauri/target -type f -path '*/release/bundle/dmg/*.dmg' | sort | tee evidence/macos-dmg-source-files.txt
+          expected_version=$(node -e 'const fs=require("fs"); const v=String(JSON.parse(fs.readFileSync("src-tauri/tauri.desktop.conf.json","utf8")).version||"").trim(); if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(v)) throw new Error(`invalid desktop delivery version: ${v}`); console.log(v)')
+          version_mismatch=0
+          while IFS= read -r f; do
+            case "$(basename "$f")" in
+              *"_${expected_version}_"*) ;;
+              *) echo "delivery_version_mismatch file=$f expected=$expected_version" | tee -a evidence/macos-delivery-version.txt; version_mismatch=1 ;;
+            esac
+          done < evidence/macos-dmg-source-files.txt
+          test "$version_mismatch" -eq 0
+          echo "delivery_version=$expected_version artifact_filename_check=pass" | tee evidence/macos-delivery-version.txt
           while IFS= read -r f; do cp "$f" artifacts/macos/; done < evidence/macos-dmg-source-files.txt
           for f in artifacts/macos/*.dmg; do shasum -a 256 "$f"; done | tee evidence/macos-dmg-sha256.txt
 
@@ -343,11 +362,19 @@ jobs:
           set -euo pipefail
           npm ci --no-audit --no-fund 2>&1 | tee evidence/npm-ci-windows.log
 
+      - name: Fetch hash-pinned sing-box Windows sidecar
+        shell: bash
+        env:
+          SING_BOX_SHA256_X86_64_PC_WINDOWS_MSVC: ${{ vars.SING_BOX_SHA256_X86_64_PC_WINDOWS_MSVC }}
+        run: |
+          set -euo pipefail
+          node scripts/fetch-sing-box.mjs --targets x86_64-pc-windows-msvc 2>&1 | tee evidence/sing-box-fetch-windows.log
+
       - name: Build unsigned local-validation Windows NSIS installer
         shell: bash
         run: |
           set -euo pipefail
-          npm run tauri -- build --bundles nsis 2>&1 | tee evidence/tauri-windows-nsis-build.log
+          npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.desktop.conf.json --ci -- --locked 2>&1 | tee evidence/tauri-windows-nsis-build.log
 
       - name: Collect and hash Windows NSIS installer
         shell: bash
@@ -356,6 +383,16 @@ jobs:
           count=$(find src-tauri/target -type f -path '*/release/bundle/nsis/*.exe' | wc -l | tr -d ' ')
           test "$count" -gt 0
           find src-tauri/target -type f -path '*/release/bundle/nsis/*.exe' | sort | tee evidence/windows-nsis-source-files.txt
+          expected_version=$(node -e 'const fs=require("fs"); const v=String(JSON.parse(fs.readFileSync("src-tauri/tauri.desktop.conf.json","utf8")).version||"").trim(); if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(v)) throw new Error(`invalid desktop delivery version: ${v}`); console.log(v)')
+          version_mismatch=0
+          while IFS= read -r f; do
+            case "$(basename "$f")" in
+              *"_${expected_version}_"*) ;;
+              *) echo "delivery_version_mismatch file=$f expected=$expected_version" | tee -a evidence/windows-delivery-version.txt; version_mismatch=1 ;;
+            esac
+          done < evidence/windows-nsis-source-files.txt
+          test "$version_mismatch" -eq 0
+          echo "delivery_version=$expected_version artifact_filename_check=pass" | tee evidence/windows-delivery-version.txt
           while IFS= read -r f; do cp "$f" artifacts/windows/; done < evidence/windows-nsis-source-files.txt
           for f in artifacts/windows/*.exe; do sha256sum "$f"; done | tee evidence/windows-nsis-sha256.txt
 

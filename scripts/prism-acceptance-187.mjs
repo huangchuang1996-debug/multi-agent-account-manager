@@ -231,7 +231,8 @@ export function validateAcceptanceEvidenceDocument(doc, map) {
     for (const field of ['machine', 'operator', 'time', 'steps', 'taskId', 'expected', 'actual', 'verdict', 'failureReason', 'fixCommit', 'retest', 'independentReviewer']) {
       if (!nonempty(row?.[field])) errors.push(`${label}: required evidence field ${field} missing or empty, use 无 when not applicable`);
     }
-    if (nonempty(row?.time) && Number.isNaN(Date.parse(row.time))) errors.push(`${label}: time must be parseable ISO-8601 text`);
+    if (nonempty(row?.time) && row.time.trim() !== '无' && Number.isNaN(Date.parse(row.time))) errors.push(`${label}: time must be parseable ISO-8601 text or 无 for 未测 rows`);
+    if (row?.status !== '未测' && row?.time?.trim() === '无') errors.push(`${label}: time cannot be 无 once status is ${row.status}`);
     if (!Array.isArray(row?.evidenceRefs) || row.evidenceRefs.filter(nonempty).length === 0) errors.push(`${label}: evidenceRefs required`);
     const evidenceClass = row?.evidenceClass;
     if (!EVIDENCE_CLASSES.includes(evidenceClass)) {

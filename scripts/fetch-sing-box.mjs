@@ -160,7 +160,7 @@ async function fetchBinaryForTarget(target, binDir) {
     console.log(
       `[sing-box] already present and hash-verified (v${SING_BOX_VERSION}, archive sha256=${expectedHash}): ${destPath}`
     );
-    return;
+    return true;
   }
 
   const url = `https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/${spec.archive}`;
@@ -242,6 +242,7 @@ async function fetchBinaryForTarget(target, binDir) {
     console.log(
       `[sing-box] ready (v${SING_BOX_VERSION}, archive sha256=${expectedHash}, binary sha256=${binaryHash}): ${destPath}`
     );
+    return true;
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -255,8 +256,9 @@ async function main() {
   }
   const binDir = resolve(process.cwd(), "src-tauri", "binaries");
   mkdirSync(binDir, { recursive: true });
+  const verifiedThisInvocation = new Set();
   for (const target of targets) {
-    await fetchBinaryForTarget(target, binDir);
+    if (await fetchBinaryForTarget(target, binDir)) verifiedThisInvocation.add(target);
   }
   if (process.platform === "darwin") {
     const arm64Bin = join(binDir, "sing-box-aarch64-apple-darwin");
@@ -266,22 +268,28 @@ async function main() {
     const universalBin = join(binDir, "sing-box-universal-apple-darwin");
     const bothPresent =
       existsSync(arm64Bin) && existsSync(x64Bin) && existsSync(arm64Stamp) && existsSync(x64Stamp);
-    const arm64Ready = bothPresent && verifiedExistingBinary(
+    // A slice is safe when either this invocation just archive-verified and
+    // extracted it, or it was already reusable because its binary hash pin
+    // matched. Do not require a binary pin for a freshly archive-verified
+    // slice; otherwise universal builds can never use the documented
+    // archive-hash-only configuration. The stamp alone is still never a
+    // trust root for reuse across invocations.
+    const arm64Ready = bothPresent && (verifiedThisInvocation.has("aarch64-apple-darwin") || verifiedExistingBinary(
       arm64Bin,
       arm64Stamp,
       expectedArchiveSha256("aarch64-apple-darwin"),
       "aarch64-apple-darwin"
-    );
-    const x64Ready = bothPresent && verifiedExistingBinary(
+    ));
+    const x64Ready = bothPresent && (verifiedThisInvocation.has("x86_64-apple-darwin") || verifiedExistingBinary(
       x64Bin,
       x64Stamp,
       expectedArchiveSha256("x86_64-apple-darwin"),
       "x86_64-apple-darwin"
-    );
+    ));
     if (!(arm64Ready && x64Ready) && existsSync(universalBin)) {
       // Never package a stale universal binary built from unverified slices.
       rmSync(universalBin, { force: true });
-      console.log(`[sing-box] removed stale universal binary (slices not both pin-verified): ${universalBin}`);
+      console.log(`[sing-box] removed stale universal binary (slices not both hash-verified): ${universalBin}`);
     }
     if (arm64Ready && x64Ready) {
       const universalTmp = `${universalBin}.tmp-${process.pid}`;
@@ -291,6 +299,8 @@ async function main() {
       chmodSync(universalTmp, 0o755);
       renameSync(universalTmp, universalBin);
       console.log(`[sing-box] ready (v${SING_BOX_VERSION}): ${universalBin}`);
+    } else if (targets.includes("aarch64-apple-darwin") && targets.includes("x86_64-apple-darwin")) {
+      throw new Error("[sing-box] universal macOS slices were requested but not both hash-verified; refusing to leave a partial universal sidecar");
     }
   }
 }

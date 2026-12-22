@@ -103,6 +103,55 @@ export function readSourceVersions(root) {
   return { versions, errors };
 }
 
+export const DESKTOP_CONFIG_OVERLAY = 'src-tauri/tauri.desktop.conf.json';
+
+// Desktop builds merge tauri.desktop.conf.json. When that overlay carries a
+// version, it is the version seen by NSIS, macOS package metadata and the
+// desktop updater; the base package/tauri/Cargo version remains the shared
+// source/mobile line. Keep the split explicit and fail closed instead of
+// silently shipping an updater manifest for the wrong version.
+export function deliveryVersionOf(manifest) {
+  return manifest?.delivery?.effectiveVersion ?? manifest?.version ?? manifest?.app?.version ?? null;
+}
+
+export function readDeliveryVersion(root, sourceVersions = null) {
+  const base = sourceVersions ?? readSourceVersions(root).versions;
+  const baseVersion = base['tauri.conf.json'] ?? null;
+  let overlayVersion = null;
+  let overlayProductName = null;
+  let overlayIdentifier = null;
+  let overlayError = null;
+  const abs = join(root, DESKTOP_CONFIG_OVERLAY);
+  const overlayExists = existsSync(abs);
+  if (overlayExists) {
+    try {
+      const overlay = JSON.parse(readFileSync(abs, 'utf8'));
+      if (typeof overlay.version === 'string' && overlay.version.trim()) overlayVersion = overlay.version.trim();
+      if (typeof overlay.productName === 'string') overlayProductName = overlay.productName;
+      if (typeof overlay.identifier === 'string') overlayIdentifier = overlay.identifier;
+    } catch (error) {
+      overlayError = error.message;
+    }
+  }
+  return {
+    configOverlay: overlayExists ? DESKTOP_CONFIG_OVERLAY : null,
+    baseVersion,
+    overlayVersion,
+    overlayProductName,
+    overlayIdentifier,
+    overlayError,
+    effectiveVersion: overlayVersion ?? baseVersion,
+    split: Boolean(overlayVersion && baseVersion && overlayVersion !== baseVersion),
+  };
+}
+
+// Tauri NSIS/DMG artifact names embed the effective delivery version as
+// `<product>_<version>_<target>...`; use it only as a consistency check.
+export function versionFromArtifactName(filename) {
+  const match = String(filename ?? '').match(/_v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)_/);
+  return match ? match[1] : null;
+}
+
 export function readTauriIdentity(root) {
   try {
     const conf = readJson(root, 'src-tauri/tauri.conf.json');
@@ -290,6 +339,7 @@ export function buildManifest(opts) {
     dataDirStrategy = 'keep',
     generatedAt = null,
     executorAuthority = undefined,
+    delivery = null,
   } = opts;
 
   const releaseTag = tag ?? `v${cleanVersion(version)}`;
@@ -340,6 +390,7 @@ export function buildManifest(opts) {
       dirty,
     },
     buildInputs,
+    delivery,
     checksums: Object.fromEntries(artifacts.map((a) => [a.filename, a.sha256])),
     tag: releaseTag,
     pubDate,
@@ -356,6 +407,7 @@ export function buildManifest(opts) {
       filename: a.filename,
       platform: a.platform ?? null,
       kind: a.kind ?? null,
+      versionFromName: versionFromArtifactName(a.filename),
       sha256: a.sha256,
       size: a.size,
       path: a.path,
@@ -393,6 +445,9 @@ export function validateManifest(manifest, { root = null, sourceVersions = null 
 
   // 2. Source-version agreement (when sources were re-read).
   if (sourceVersions) {
+    const missingSources = VERSION_SOURCES.map((src) => src.id).filter((id) => typeof sourceVersions.versions?.[id] !== 'string' || sourceVersions.versions[id].length === 0);
+    check('source.version.sources-present', missingSources.length === 0,
+      missingSources.length === 0 ? 'all executable version sources present' : `missing/unreadable executable version sources: ${missingSources.join(', ')}`);
     const vals = Object.values(sourceVersions.versions ?? {});
     const present = vals.filter((v) => typeof v === 'string' && v.length > 0);
     const agree = present.length > 0 && present.every((v) => v === present[0]);
@@ -448,13 +503,37 @@ export function validateManifest(manifest, { root = null, sourceVersions = null 
     }
   }
 
+  // 4b. Desktop delivery versioning. A version embedded in an installer
+  // filename must match the overlay-effective delivery version. If base and
+  // desktop versions intentionally differ, fail closed: one latest.json cannot
+  // honestly represent both until the release schema becomes platform-aware.
+  const effectiveDeliveryVersion = deliveryVersionOf(manifest);
+  for (const artifact of artifacts) {
+    const named = artifact?.versionFromName ?? versionFromArtifactName(artifact?.filename ?? '');
+    if (named && effectiveDeliveryVersion) {
+      check(`artifact.version.${artifact.filename}`, named === cleanVersion(effectiveDeliveryVersion),
+        named === cleanVersion(effectiveDeliveryVersion)
+          ? `installer filename version ${named} == delivery version`
+          : `installer filename version ${named} != delivery version ${effectiveDeliveryVersion}`);
+    }
+  }
+  if (manifest?.delivery?.overlayError) {
+    check('delivery.overlay.readable', false,
+      `desktop overlay unreadable: ${manifest.delivery.overlayError}`);
+  }
+  if (manifest?.delivery?.split) {
+    check('delivery.version.split', false,
+      `desktop overlay ${manifest.delivery.configOverlay} version ${manifest.delivery.overlayVersion} != base ${manifest.delivery.baseVersion}; installers/updater use ${manifest.delivery.effectiveVersion}, so this manifest cannot be treated as a single-version desktop release`);
+  }
+
   // 5. Old-version compatibility + rollback ordering.
   const prev = manifest?.rollback?.previousVersion ?? manifest?.previousVersion ?? null;
-  if (prev && version) {
-    check('rollback.ordering', !isNewerVersion(version, prev),
-      !isNewerVersion(version, prev)
-        ? `version ${version} >= previous ${prev}`
-        : `new version ${version} is older than previous ${prev}`);
+  const orderingVersion = effectiveDeliveryVersion;
+  if (prev && orderingVersion) {
+    check('rollback.ordering', !isNewerVersion(orderingVersion, prev),
+      !isNewerVersion(orderingVersion, prev)
+        ? `version ${orderingVersion} >= previous ${prev}`
+        : `new version ${orderingVersion} is older than previous ${prev}`);
   } else {
     warnings.push('rollback: no previousVersion recorded; ordering unverified');
     checks.push({ id: 'rollback.ordering', ok: true, detail: 'skipped (no previousVersion)', level: 'warning' });

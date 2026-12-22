@@ -17,7 +17,9 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import {
+  deliveryVersionOf,
   isNewerVersion,
+  readDeliveryVersion,
   readSourceVersions,
   readTauriIdentity,
   validateManifest,
@@ -110,8 +112,8 @@ if (identity.identifier && mId && identity.identifier !== mId) {
 if (opts.previousManifest) {
   try {
     const prev = JSON.parse(readFileSync(opts.previousManifest, 'utf8'));
-    const prevVersion = prev.version ?? prev.app?.version ?? null;
-    const curVersion = manifest?.version ?? manifest?.app?.version ?? null;
+    const prevVersion = deliveryVersionOf(prev);
+    const curVersion = deliveryVersionOf(manifest);
     if (prevVersion && curVersion && isNewerVersion(curVersion, prevVersion)) {
       liveErrors.push(`rollback: manifest version ${curVersion} not newer than previous manifest ${prevVersion}`);
     } else if (prevVersion && curVersion) {
@@ -122,7 +124,22 @@ if (opts.previousManifest) {
   }
 }
 
-for (const s of sourceErrors) liveWarnings.push(`source: ${s}`);
+for (const s of sourceErrors) liveErrors.push(`source: ${s}`);
+
+// Desktop builds merge tauri.desktop.conf.json. If the live tree has an
+// intentional base/overlay split, the manifest must record that exact split;
+// otherwise it is silently evidence for the wrong NSIS/updater version.
+const liveDelivery = readDeliveryVersion(opts.root, sourceVersions);
+if (liveDelivery.overlayError) {
+  liveErrors.push(`delivery.overlay.readable: ${liveDelivery.configOverlay} is unreadable JSON: ${liveDelivery.overlayError}`);
+}
+if (liveDelivery.split && !manifest?.delivery?.split) {
+  liveErrors.push(`delivery.version.split: ${liveDelivery.configOverlay} version ${liveDelivery.overlayVersion} != base ${liveDelivery.baseVersion}; desktop installers/updater use ${liveDelivery.effectiveVersion}`);
+}
+const manifestEffective = manifest?.delivery?.effectiveVersion ?? null;
+if (manifestEffective && liveDelivery.effectiveVersion && manifestEffective !== liveDelivery.effectiveVersion) {
+  liveErrors.push(`delivery.version.stale: manifest delivery version ${manifestEffective} != current source tree ${liveDelivery.effectiveVersion}`);
+}
 
 const errors = [...result.errors, ...liveErrors];
 const warnings = [...result.warnings, ...liveWarnings];
