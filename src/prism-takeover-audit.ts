@@ -135,7 +135,6 @@ export function normalizeTakeoverAuditExecutor(value: unknown): string {
   };
   return aliases[compact] ?? "";
 }
-const executorOrSelf = (value: unknown) => normalizeTakeoverAuditExecutor(value) || cleanId(value);
 
 const SIMULATED_RE = /simulat|mock|fict|test[-_]?fixture|rehearsal|draft[-_]?only|虚构|模拟/i;
 // 模拟/演练标记全约定: simulated / primary_simulated / primarySimulated /
