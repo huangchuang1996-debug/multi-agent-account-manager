@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // H49-D 主线只读回读验证命令：核飞书原件/待回传/正式记录，绝不写入、绝不 flush、绝不入队。
-// 用法：node scripts/h49-knowledge-host-verify.mjs --config <abs.json> --locator <json|@file> [--readback <kind>:<idemKey>] [--expect <json>]
+// 用法：node scripts/h49-knowledge-host-verify.mjs --config <abs.json> [--locator <json|@file>] [--readback <kind>:<idemKey>] [--expect <json>] [--citations <json|@file>]
 // config 字段：profile/cliAs/baseToken/hiveTableId/seatMemoryTableId/bin?/identityVerifier?/pendingFile?/keyFile?|keyEnv?
+// citations 字段：seat/grant/grants?/accountAlias?/scope/refs[{knowledgeId,version,sourceUrl?,sourceVersion?}]；grant 只接受主线授权服务输出。
 // 密钥只从 keyFile/keyEnv 解析，不接受命令行明文；本命令不产生任何 +record-upsert/+field-* 写调用。
 
 import fs from "node:fs/promises";
@@ -65,6 +66,15 @@ if(expectRaw){try{expect=expectRaw.startsWith("@")?await readJsonFile(expectRaw.
 const readbackArg=argValue(args,"--readback");
 let readback=null;
 if(readbackArg){const i=readbackArg.indexOf(":");if(i<=0)fail("--readback 格式必须是 kind:idemKey",{field:"readback"});readback={kind:readbackArg.slice(0,i),key:readbackArg.slice(i+1)};}
+const citationsRaw=argValue(args,"--citations");
+let citations=null;
+if(citationsRaw){
+  try{citations=citationsRaw.startsWith("@")?await readJsonFile(citationsRaw.slice(1)):JSON.parse(citationsRaw);}catch{fail("--citations 不是合法 JSON",{field:"citations"});}
+  if(!String(citations?.seat??"").trim())fail("citations 缺 seat",{field:"citations.seat"});
+  if(!citations?.grant||typeof citations.grant!=="object")fail("citations 缺主线授权 grant",{field:"citations.grant"});
+  if(!Array.isArray(citations?.refs)||!citations.refs.length)fail("citations 缺 refs",{field:"citations.refs"});
+  if(!citations?.scope||typeof citations.scope!=="object")fail("citations 缺 scope",{field:"citations.scope"});
+}
 
 const bin=String(config.bin??"lark-cli");
 const exec=async(bin,args)=>{
@@ -93,6 +103,10 @@ if(locator){
 if(readback){
   try{checks.readbackRecord=await host.store().read(readback.kind,readback.key);}
   catch(e){checks.readbackError=String(e?.message??e).slice(0,160);}
+}
+if(citations){
+  try{checks.knowledgeCitations=await host.verifyAuthorizedKnowledgeCitations(citations);}
+  catch(e){checks.knowledgeCitationsError=String(e?.message??e).slice(0,160);}
 }
 checks.note="只读验证：未调用 flush/ingest/enqueue，无 +record-upsert 或其他写命令";
 out({ok:true,...checks});

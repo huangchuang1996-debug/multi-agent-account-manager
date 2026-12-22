@@ -17,13 +17,14 @@ export type ActorRef={
 export type SourceRef={type:string;id:string;url?:string;version?:string;label?:string;businessTime?:number};
 export type ExecutionEventRelations={knowledgeIds?:string[];nextTaskId?:string;resultRef?:string};
 export type PermissionSpec={projects?:string[];stores?:string[];channels?:string[];seats?:string[];ownerSeat?:string;shared?:boolean};
+export type MetricFieldConflict={field:string;existing:number|null;incoming:number|null;capturedAt:number;reason:string};
 export type WriteResult=
   |{status:"written";idemKey:string;revision:number;readback:StoredRecord}
   |{status:"deduped";idemKey:string;revision?:number}
   |{status:"skipped";reason:string;idemKey?:string}
   |{status:"rejected";reason:string}
   |{status:"conflict";reason:string}
-  |{status:"needs-check";reason:string;localFallback:false}
+  |{status:"needs-check";reason:string;localFallback:false;idemKey?:string;revision?:number;fieldConflicts?:MetricFieldConflict[]}
   |{status:"quarantined";reason:string;idemKey?:string};
 export type StoredRecord<T=unknown>={kind:string;idemKey:string;revision:number;data:T;updatedAt:number;feishuTableId?:string;feishuRecordId?:string};
 export interface KnowledgeStore{
@@ -64,7 +65,15 @@ export type KnowledgeSearchInput={
 export type KnowledgeHit={
   knowledgeId:string;version:number;title:string;excerpt:string;score:number;keywordScore:number;semanticScore?:number;
   sourceUrl?:string;sourceVersion?:string;businessTime?:number;sourceRefs?:SourceRef[];applicability:unknown;reviewState:ReviewState;validUntil?:number;usedByTaskIds?:string[];
-  dataClass?:"business"|"test";
+  dataClass?:"business"|"test";matchedBy?:"exact-id"|"keyword"|"semantic"|"hybrid";
+};
+export type KnowledgeCitationRef={knowledgeId:string;version:number;sourceUrl?:string;sourceVersion?:string};
+export type KnowledgeCitationMismatch={knowledgeId:string;expectedVersion?:number;currentVersion?:number;reason:string};
+export type KnowledgeCitationVerificationInput={
+  principal:ActorRef;refs:KnowledgeCitationRef[];scope:KnowledgeSearchInput["scope"];now?:number;
+};
+export type KnowledgeCitationVerificationResult={
+  status:"ok"|"rejected";reason?:string;citations:KnowledgeHit[];mismatches:KnowledgeCitationMismatch[];
 };
 export type KnowledgeSearchResult={
   status:"ok"|"rejected";reason?:string;mode:"hybrid"|"keyword-degraded";
@@ -322,6 +331,20 @@ async function writeConfirmed(store:KnowledgeStore,kind:string,idemKey:string,da
     return {status:"needs-check",reason:msg.slice(0,160),localFallback:false};
   }
 }
+
+function normalizeLookupText(text:string){
+  return text.normalize("NFKC").trim().toLowerCase();
+}
+function regexEscaped(text:string){
+  return text.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+}
+function mentionsKnowledgeId(query:string,knowledgeId:string){
+  const q=normalizeLookupText(query);
+  const id=normalizeLookupText(knowledgeId);
+  if(!q||!id)return false;
+  if(q===id)return true;
+  return new RegExp(`(^|[^A-Za-z0-9_-])${regexEscaped(id)}(?![A-Za-z0-9_-])`,"u").test(q);
+}
 export function createKnowledgeService(deps:{store:KnowledgeStore;embedder?:Embedder;now?:()=>number;memoryUsage?:()=>number}){
   const nowFn=deps.now??Date.now;
   const index=new Map<string,KnowledgeData>();
@@ -407,6 +430,15 @@ export function createKnowledgeService(deps:{store:KnowledgeStore;embedder?:Embe
   function invalidate(knowledgeId:string){
     index.delete(knowledgeId);
   }
+  function hitFromKnowledge(data:KnowledgeData,version:KnowledgeVersion,over:Partial<KnowledgeHit>={}):KnowledgeHit{
+    const src=version.sourceRefs?.[0];
+    return {
+      knowledgeId:data.knowledgeId,version:version.version,title:data.title,excerpt:clampText(version.body,360),score:0,keywordScore:0,
+      sourceUrl:src?.url,sourceVersion:src?.version,businessTime:src?.businessTime,sourceRefs:version.sourceRefs,
+      applicability:version.applicability,reviewState:version.review.state,validUntil:version.applicability.validUntil,usedByTaskIds:usageIds(data),
+      dataClass:data.dataClass??"business",...over,
+    };
+  }
   async function appendSeatMemory(input:AppendSeatMemoryInput):Promise<WriteResult>{
     const now=nowFn();
     const badActor=assertActor(input.actor,now);
@@ -447,22 +479,47 @@ export function createKnowledgeService(deps:{store:KnowledgeStore;embedder?:Embe
       if(dirty)return {status:"rejected",reason:dirty};
       const key=locatorKey(input.locator);
       const prior=await deps.store.read("business",key).catch(()=>null);
-      const priorData=prior?.data as {metrics?:Record<string,number|null>;evidence?:BusinessFactInput["evidence"]}|null;
+      const priorData=prior?.data as {metrics?:Record<string,number|null>;evidence?:BusinessFactInput["evidence"];metricEvidence?:Record<string,BusinessFactInput["evidence"]>}|null;
       const merged:Record<string,number|null>={...(priorData?.metrics??{})};
+      const metricEvidence:Record<string,BusinessFactInput["evidence"]>={...(priorData?.metricEvidence??{})};
+      if(priorData?.evidence)for(const field of Object.keys(merged))if(!metricEvidence[field])metricEvidence[field]=priorData.evidence;
       let anyChange=false;
-      const stale=(priorData?.evidence?.capturedAt??0)>input.evidence.capturedAt;
+      const conflicts:MetricFieldConflict[]=[];
       for(const [field,value] of Object.entries(input.metrics??{})){
         const cur=merged[field]??null;
+        const priorEvidence=metricEvidence[field]??priorData?.evidence;
+        const priorCapturedAt=priorEvidence?.capturedAt??0;
         let next=value;
         if(value===null)next=cur;
-        else if(stale&&cur!==null)next=cur;
-        else if(value===0&&cur!==null&&cur!==0&&!input.evidence.zeroEvidence)next=cur;
+        else if(cur!==null){
+          if(priorCapturedAt>input.evidence.capturedAt)next=cur;
+          else if(value===0&&cur!==0&&!input.evidence.zeroEvidence)next=cur;
+          else if(priorCapturedAt===input.evidence.capturedAt&&cur!==value){
+            conflicts.push({field,existing:cur,incoming:value,capturedAt:input.evidence.capturedAt,reason:"同业务键同采集时间出现不同非空值"});
+            next=cur;
+          }
+        }
         merged[field]=next;
-        if(next!==cur)anyChange=true;
+        if(next!==cur){
+          anyChange=true;
+          metricEvidence[field]=input.evidence;
+        }
       }
-      if(prior&&!anyChange)return {status:"skipped",reason:"空值、无变化或迟到旧证据不覆盖",idemKey:key};
-      const data={task:input.task,locator:input.locator,metrics:merged,evidence:input.evidence,actorSeat:input.actor.seat,updatedAt:now,writer:"prism-knowledge"};
-      return writeConfirmed(deps.store,"business",key,data,prior?.revision??0);
+      if(prior&&!anyChange){
+        if(conflicts.length)return {status:"needs-check",reason:`经营指标并发冲突待核: ${conflicts.map(x=>x.field).join("、")}`,localFallback:false,idemKey:key,fieldConflicts:conflicts};
+        return {status:"skipped",reason:"空值、无变化或迟到旧证据不覆盖",idemKey:key};
+      }
+      let latestEvidence=priorData?.evidence??input.evidence;
+      for(const evidence of Object.values(metricEvidence))if((evidence?.capturedAt??0)>=(latestEvidence?.capturedAt??0))latestEvidence=evidence;
+      const data={task:input.task,locator:input.locator,metrics:merged,evidence:latestEvidence,metricEvidence,actorSeat:input.actor.seat,updatedAt:now,writer:"prism-knowledge"};
+      const wr=await writeConfirmed(deps.store,"business",key,data,prior?.revision??0);
+      if(conflicts.length){
+        const detail=`经营指标并发冲突待核: ${conflicts.map(x=>x.field).join("、")}；冲突字段保留原值，无冲突字段只补缺`;
+        if(wr.status==="written")return {status:"needs-check",reason:detail,localFallback:false,idemKey:key,revision:wr.revision,fieldConflicts:conflicts};
+        if(wr.status==="needs-check")return {...wr,reason:`${wr.reason}；${detail}`,fieldConflicts:conflicts};
+        return {status:"needs-check",reason:`${detail}；未能确认补缺写入`,localFallback:false,idemKey:key,fieldConflicts:conflicts};
+      }
+      return wr;
     },
 
     async ingestExecutionEvent(input:ExecutionEventInput):Promise<WriteResult>{
@@ -589,20 +646,24 @@ export function createKnowledgeService(deps:{store:KnowledgeStore;embedder?:Embe
       if(badActor)return {status:"rejected",reason:badActor,mode:deps.embedder?"hybrid":"keyword-degraded",semantic:{...semanticBase,available:false,degradedReason:badActor},hits:[],latencyMs:0,index:{}};
       await ensureIndex();
       const layers=input.scope.layers?.length?new Set(input.scope.layers):null;
-      const candidates:{data:KnowledgeData;version:KnowledgeVersion;chunk:string;keywordScore:number;keywordCoverage:number}[]=[];
+      const exactIds=new Set<string>();
+      for(const data of index.values())if(mentionsKnowledgeId(input.query,data.knowledgeId))exactIds.add(data.knowledgeId);
+      const candidates:{data:KnowledgeData;version:KnowledgeVersion;chunk:string;keywordScore:number;keywordCoverage:number;exactId:boolean}[]=[];
       const qTokens=tokens(input.query);
+      const queryNorm=normalizeLookupText(input.query);
       for(const data of index.values()){
         if(layers&&!layers.has(data.layer))continue;
         if(!canAccess(data,input.principal,input.scope,now))continue;
         const version=currentVersion(data);
         if(!version)continue;
+        const exactId=exactIds.has(data.knowledgeId);
         for(const chunk of chunksOf(data.title,version.body)){
           const docTokens=tokens(chunk);
           const kw=cosineSparse(qTokens,docTokens);
-          const exact=data.title.normalize("NFKC").toLowerCase().includes(input.query.normalize("NFKC").toLowerCase())?0.35:0;
-          const keywordScore=kw+exact;
-          const keywordCoverage=coverageSparse(qTokens,docTokens);
-          if(keywordScore>0||input.query.trim())candidates.push({data,version,chunk,keywordScore,keywordCoverage});
+          const exact=data.title.normalize("NFKC").toLowerCase().includes(queryNorm)?0.35:0;
+          const keywordScore=kw+exact+(exactId?1.2:0);
+          const keywordCoverage=exactId?1:coverageSparse(qTokens,docTokens);
+          if(keywordScore>0||input.query.trim())candidates.push({data,version,chunk,keywordScore,keywordCoverage,exactId});
         }
       }
       let semanticScores:number[]=[];
@@ -629,16 +690,14 @@ export function createKnowledgeService(deps:{store:KnowledgeStore;embedder?:Embe
       const best=new Map<string,KnowledgeHit>();
       candidates.forEach((c,i)=>{
         const sem=deps.embedder&&mode==="hybrid"?semanticScores[i]??0:undefined;
-        const score=c.keywordScore*0.6+(sem??0)*0.4;
+        const score=c.keywordScore*0.6+(sem??0)*0.4+(c.exactId?0.6:0);
         const semanticStrong=(sem??0)>=0.35;
         const keywordStrong=c.keywordCoverage>=0.2&&c.keywordScore>=0.05;
-        if(!keywordStrong&&!semanticStrong)return;
-        const src=c.version.sourceRefs?.[0];
-        const hit:KnowledgeHit={
-          knowledgeId:c.data.knowledgeId,version:c.version.version,title:c.data.title,excerpt:clampText(c.chunk,360),score,
-          keywordScore:c.keywordScore,semanticScore:sem,sourceUrl:src?.url,sourceVersion:src?.version,businessTime:src?.businessTime,
-          applicability:c.version.applicability,reviewState:c.version.review.state,validUntil:c.version.applicability.validUntil,usedByTaskIds:usageIds(c.data),
-        };
+        if(!c.exactId&&!keywordStrong&&!semanticStrong)return;
+        const hit=hitFromKnowledge(c.data,c.version,{
+          excerpt:clampText(c.chunk,360),score,keywordScore:c.keywordScore,semanticScore:sem,
+          matchedBy:c.exactId?"exact-id":sem!==undefined&&c.keywordScore>0?"hybrid":sem!==undefined?"semantic":"keyword",
+        });
         const old=best.get(hit.knowledgeId);
         if(!old||hit.score>old.score)best.set(hit.knowledgeId,hit);
       });
@@ -663,6 +722,75 @@ export function createKnowledgeService(deps:{store:KnowledgeStore;embedder?:Embe
         }
       }
       return {status:"ok",mode,semantic,hits,latencyMs:Date.now()-started,index:{rebuiltAt,revision:indexRevision,progress:1}};
+    },
+
+    async verifyKnowledgeCitations(input:KnowledgeCitationVerificationInput):Promise<KnowledgeCitationVerificationResult>{
+      const now=input.now??nowFn();
+      const badActor=assertActor(input.principal,now);
+      if(badActor)return {status:"rejected",reason:badActor,citations:[],mismatches:[]};
+      if(!Array.isArray(input.refs)||input.refs.length===0)return {status:"rejected",reason:"知识引用为空",citations:[],mismatches:[]};
+      const citations:KnowledgeHit[]=[];
+      const mismatches:KnowledgeCitationMismatch[]=[];
+      let deletedSources:Set<string>;
+      try{deletedSources=await loadDeletedSources();}catch{
+        return {status:"rejected",reason:"引用依据来源台账读回失败，不能确认原件",citations:[],mismatches:input.refs.map(ref=>({knowledgeId:String(ref?.knowledgeId??"missing"),expectedVersion:Number.isInteger(Number(ref?.version))?Number(ref?.version):undefined,reason:"来源台账读回失败"}))};
+      }
+      const seen=new Set<string>();
+      for(const ref of input.refs){
+        const knowledgeId=String(ref?.knowledgeId??"").trim();
+        const expectedVersion=Number(ref?.version);
+        if(!knowledgeId||!Number.isInteger(expectedVersion)||expectedVersion<=0){
+          mismatches.push({knowledgeId:knowledgeId||"missing",expectedVersion:Number.isInteger(expectedVersion)?expectedVersion:undefined,reason:"知识引用编号或版本缺失"});
+          continue;
+        }
+        const dup=`${knowledgeId}|${expectedVersion}`;
+        if(seen.has(dup))continue;
+        seen.add(dup);
+        let row;
+        try{row=await deps.store.read("knowledge",knowledgeId);}catch{
+          mismatches.push({knowledgeId,expectedVersion,reason:"原件读回失败"});
+          continue;
+        }
+        if(!row){
+          mismatches.push({knowledgeId,expectedVersion,reason:"原件缺失"});
+          continue;
+        }
+        const data=row.data as KnowledgeData;
+        const version=currentVersion(data);
+        if(data.status!=="active"||!version){
+          mismatches.push({knowledgeId,expectedVersion,reason:"原件已失效、删除或撤下"});
+          continue;
+        }
+        if(data.currentVersion!==expectedVersion||version.version!==expectedVersion){
+          mismatches.push({knowledgeId,expectedVersion,currentVersion:data.currentVersion,reason:"引用版本已过期"});
+          continue;
+        }
+        if(!canAccess(data,input.principal,input.scope,now)){
+          mismatches.push({knowledgeId,expectedVersion,currentVersion:data.currentVersion,reason:"当前授权不覆盖该知识原件"});
+          continue;
+        }
+        if(version.review.state!=="verified"){
+          mismatches.push({knowledgeId,expectedVersion,currentVersion:data.currentVersion,reason:"原件未复核通过"});
+          continue;
+        }
+        if(ref.sourceUrl&&(version.sourceRefs?.[0]?.url??"")!==ref.sourceUrl){
+          mismatches.push({knowledgeId,expectedVersion,currentVersion:data.currentVersion,reason:"引用来源链接与原件不一致"});
+          continue;
+        }
+        if(ref.sourceVersion&&(version.sourceRefs?.[0]?.version??"")!==ref.sourceVersion){
+          mismatches.push({knowledgeId,expectedVersion,currentVersion:data.currentVersion,reason:"引用来源版本与原件不一致"});
+          continue;
+        }
+        if((version.sourceRefs??[]).some(r=>deletedSources.has(sourceKey(r.type,r.id)))){
+          mismatches.push({knowledgeId,expectedVersion,currentVersion:data.currentVersion,reason:"引用依据来源已删除或撤下"});
+          continue;
+        }
+        citations.push(hitFromKnowledge(data,version,{score:1,keywordScore:1,matchedBy:"exact-id"}));
+      }
+      if(mismatches.length){
+        return {status:"rejected",reason:`知识引用原件核验未通过: ${[...new Set(mismatches.map(m=>m.knowledgeId))].join("、")}`,citations,mismatches};
+      }
+      return {status:"ok",citations,mismatches:[]};
     },
 
     async buildModelContext(input:KnowledgeSearchInput&{usageTask?:TaskRef}):Promise<ModelContextResult>{
