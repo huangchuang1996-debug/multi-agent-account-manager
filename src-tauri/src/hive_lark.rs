@@ -21,8 +21,279 @@ fn token_ok(s: &str) -> bool {
   !s.is_empty() && s.len() <= 128 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+const MOBILE_TASK_COMMAND_TYPE: &str = "实验室-移动任务指令";
+const MOBILE_TASK_ACK_TYPE: &str = "实验室-移动任务回执";
+const MOBILE_TASK_COMMAND_SCHEMA: &str = "prism-mobile-task-command-v1";
+const MOBILE_TASK_ACK_SCHEMA: &str = "prism-mobile-task-ack-v1";
+const MOBILE_TASK_COMMAND_ROW_PREFIX: &str = "mtc1_";
+const MOBILE_TASK_ACK_ROW_PREFIX: &str = "mta1_";
+
+fn canonical_json_string(value: &serde_json::Value) -> String {
+  match value {
+    serde_json::Value::Object(map) => {
+      let mut keys: Vec<&String> = map.keys().collect();
+      keys.sort();
+      let inner = keys
+        .into_iter()
+        .map(|key| format!("{}:{}", serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string()), canonical_json_string(map.get(key).unwrap_or(&serde_json::Value::Null))))
+        .collect::<Vec<String>>()
+        .join(",");
+      format!("{{{inner}}}")
+    }
+    serde_json::Value::Array(items) => {
+      format!("[{}]", items.iter().map(canonical_json_string).collect::<Vec<String>>().join(","))
+    }
+    _ => serde_json::to_string(value).unwrap_or_else(|_| "null".into()),
+  }
+}
+
+fn json_has_null(value: &serde_json::Value) -> bool {
+  match value {
+    serde_json::Value::Null => true,
+    serde_json::Value::Array(items) => items.iter().any(json_has_null),
+    serde_json::Value::Object(map) => map.values().any(json_has_null),
+    _ => false,
+  }
+}
+
+fn json_object_keys_ok(map: &serde_json::Map<String, serde_json::Value>, allowed: &[&str]) -> bool {
+  map.keys().all(|key| allowed.iter().any(|item| *item == key.as_str()))
+}
+
+fn json_id_field(map: &serde_json::Map<String, serde_json::Value>, key: &str) -> Result<String, String> {
+  let value = map.get(key).and_then(|x| x.as_str()).ok_or_else(|| format!("{key}缺字符串"))?;
+  if !id_token_ok(value) {
+    return Err(format!("{key}字符集不合法"));
+  }
+  Ok(value.to_string())
+}
+
+fn json_optional_id_field(map: &serde_json::Map<String, serde_json::Value>, key: &str) -> Result<Option<String>, String> {
+  let Some(raw) = map.get(key) else { return Ok(None) };
+  let Some(value) = raw.as_str() else { return Err(format!("{key}须为字符串")) };
+  if !id_token_ok(value) {
+    return Err(format!("{key}字符集不合法"));
+  }
+  Ok(Some(value.to_string()))
+}
+
+fn json_u64_field(map: &serde_json::Map<String, serde_json::Value>, key: &str) -> Result<u64, String> {
+  let value = map.get(key).and_then(|x| x.as_u64()).ok_or_else(|| format!("{key}须为正整数毫秒"))?;
+  if value == 0 || value > 9_007_199_254_740_991 {
+    return Err(format!("{key}超出跨端JSON安全整数范围"));
+  }
+  Ok(value)
+}
+
+fn validate_mobile_task_route(route: &serde_json::Value) -> Result<(), String> {
+  let map = route.as_object().ok_or_else(|| "审批路由须为对象".to_string())?;
+  if map.contains_key("inputText") || map.contains_key("password") || map.contains_key("secret") {
+    return Err("审批路由不得携带口令输入或秘密".into());
+  }
+  let kind = map.get("kind").and_then(|x| x.as_str()).ok_or_else(|| "审批路由缺kind".to_string())?;
+  match kind {
+    "direct" => {
+      if !json_object_keys_ok(map, &["kind", "providerId", "uuid", "msgId"]) {
+        return Err("direct审批路由含未允许字段".into());
+      }
+      json_id_field(map, "providerId")?;
+      json_id_field(map, "uuid")?;
+      json_id_field(map, "msgId")?;
+    }
+    "group" => {
+      if !json_object_keys_ok(map, &["kind", "groupId", "msgId"]) {
+        return Err("group审批路由含未允许字段".into());
+      }
+      json_id_field(map, "groupId")?;
+      json_id_field(map, "msgId")?;
+    }
+    "desktop" => {
+      if !json_object_keys_ok(map, &["kind", "approvalId"]) {
+        return Err("desktop审批路由含未允许字段".into());
+      }
+      if map.contains_key("approvalId") {
+        json_optional_id_field(map, "approvalId")?;
+      }
+    }
+    _ => return Err("审批路由kind不合法".into()),
+  }
+  Ok(())
+}
+
+fn validate_mobile_task_command_value(command: &serde_json::Value) -> Result<(), String> {
+  if json_has_null(command) {
+    return Err("移动任务指令不得携带null字段".into());
+  }
+  let map = command.as_object().ok_or_else(|| "移动任务指令须为对象".to_string())?;
+  if !json_object_keys_ok(map, &[
+    "schema", "commandId", "taskId", "action", "source", "ownerKey", "actorDeviceId", "targetDeviceId",
+    "issuedAtMs", "expiresAtMs", "approvalId", "actionKey", "grantId", "decision", "route", "note",
+  ]) {
+    return Err("移动任务指令含未允许字段".into());
+  }
+  if map.get("schema").and_then(|x| x.as_str()) != Some(MOBILE_TASK_COMMAND_SCHEMA) {
+    return Err("移动任务指令schema不符".into());
+  }
+  json_id_field(map, "commandId")?;
+  json_id_field(map, "taskId")?;
+  json_id_field(map, "actorDeviceId")?;
+  json_id_field(map, "targetDeviceId")?;
+  let action = map.get("action").and_then(|x| x.as_str()).ok_or_else(|| "移动任务指令缺action".to_string())?;
+  if !matches!(action, "pause" | "resume" | "revoke" | "approve" | "reject") {
+    return Err("移动任务指令action不合法".into());
+  }
+  let source = map.get("source").and_then(|x| x.as_str()).ok_or_else(|| "移动任务指令缺source".to_string())?;
+  if !matches!(source, "mobile_native" | "feishu_mobile") {
+    return Err("移动任务指令source不合法".into());
+  }
+  let issued = json_u64_field(map, "issuedAtMs")?;
+  let expires = json_u64_field(map, "expiresAtMs")?;
+  if expires <= issued {
+    return Err("移动任务指令expiresAtMs必须晚于issuedAtMs".into());
+  }
+  json_optional_id_field(map, "ownerKey")?;
+  json_optional_id_field(map, "approvalId")?;
+  json_optional_id_field(map, "actionKey")?;
+  json_optional_id_field(map, "grantId")?;
+  if source == "feishu_mobile" && !map.contains_key("ownerKey") {
+    return Err("飞书移动指令缺稳定owner归属，禁止自动执行".into());
+  }
+  if let Some(decision) = map.get("decision") {
+    let decision = decision.as_str().ok_or_else(|| "decision须为字符串".to_string())?;
+    if !bounded_text_ok(decision, 256) {
+      return Err("decision为空、超长或含控制字符".into());
+    }
+  }
+  if let Some(note) = map.get("note") {
+    let note = note.as_str().ok_or_else(|| "note须为字符串".to_string())?;
+    if !bounded_text_ok(note, 240) {
+      return Err("note为空、超长或含控制字符".into());
+    }
+  }
+  if let Some(route) = map.get("route") {
+    validate_mobile_task_route(route)?;
+  }
+  match action {
+    "approve" | "reject" => {
+      if !map.contains_key("approvalId") || !map.contains_key("decision") || !map.contains_key("route") {
+        return Err("审批指令缺approvalId、decision或安全路由".into());
+      }
+      let decision = map.get("decision").and_then(|x| x.as_str()).unwrap_or("");
+      if source == "feishu_mobile" && decision.trim().eq_ignore_ascii_case("submit") {
+        return Err("飞书不能替代iOS/Android原生交互式口令输入，submit审批必须在原生端完成".into());
+      }
+    }
+    "revoke" => {
+      if !map.contains_key("grantId") {
+        return Err("撤销指令必须绑定显式授权号，不得按工单猜测最新授权".into());
+      }
+      if map.contains_key("approvalId") || map.contains_key("decision") || map.contains_key("route") {
+        return Err("撤销指令不得携带审批决策路由".into());
+      }
+    }
+    _ => {
+      if map.contains_key("approvalId") || map.contains_key("decision") || map.contains_key("route") {
+        return Err("暂停/恢复指令不得携带审批决策路由".into());
+      }
+    }
+  }
+  Ok(())
+}
+
+fn validate_mobile_task_ack_value(ack: &serde_json::Value) -> Result<(), String> {
+  if json_has_null(ack) {
+    return Err("移动任务回执不得携带null字段".into());
+  }
+  let map = ack.as_object().ok_or_else(|| "移动任务回执须为对象".to_string())?;
+  if !json_object_keys_ok(map, &[
+    "schema", "commandId", "commandFingerprint", "taskId", "action", "targetDeviceId", "outcome", "reason", "atMs", "readbackHash",
+  ]) {
+    return Err("移动任务回执含未允许字段".into());
+  }
+  if map.get("schema").and_then(|x| x.as_str()) != Some(MOBILE_TASK_ACK_SCHEMA) {
+    return Err("移动任务回执schema不符".into());
+  }
+  json_id_field(map, "commandId")?;
+  json_id_field(map, "taskId")?;
+  json_id_field(map, "targetDeviceId")?;
+  let fingerprint = map.get("commandFingerprint").and_then(|x| x.as_str()).ok_or_else(|| "回执缺commandFingerprint".to_string())?;
+  if !fingerprint_ok(fingerprint) {
+    return Err("commandFingerprint须为小写sha256十六进制".into());
+  }
+  let action = map.get("action").and_then(|x| x.as_str()).ok_or_else(|| "回执缺action".to_string())?;
+  if !matches!(action, "pause" | "resume" | "revoke" | "approve" | "reject") {
+    return Err("回执action不合法".into());
+  }
+  let outcome = map.get("outcome").and_then(|x| x.as_str()).ok_or_else(|| "回执缺outcome".to_string())?;
+  if !matches!(outcome, "applied" | "already_processed" | "rejected" | "expired" | "stale_holder" | "conflict") {
+    return Err("回执outcome不合法".into());
+  }
+  let reason = map.get("reason").and_then(|x| x.as_str()).ok_or_else(|| "回执缺reason".to_string())?;
+  if !bounded_text_ok(reason, 240) {
+    return Err("回执reason为空、超长或含控制字符".into());
+  }
+  json_u64_field(map, "atMs")?;
+  if let Some(readback_hash) = map.get("readbackHash") {
+    let readback_hash = readback_hash.as_str().ok_or_else(|| "readbackHash须为字符串".to_string())?;
+    if !fingerprint_ok(readback_hash) {
+      return Err("readbackHash须为小写sha256十六进制".into());
+    }
+  }
+  Ok(())
+}
+
+fn validate_mobile_task_write_fields(value: &serde_json::Value, row_type: &str) -> Result<(), String> {
+  let content = value
+    .get("内容JSON")
+    .and_then(|x| x.as_str())
+    .ok_or_else(|| "移动任务行缺内容JSON字符串".to_string())?;
+  let payload: serde_json::Value = serde_json::from_str(content)
+    .map_err(|e| format!("移动任务行内容JSON不合法: {e}"))?;
+  if canonical_json_string(&payload) != content {
+    return Err("移动任务行内容JSON未按规范键序序列化".into());
+  }
+  let (prefix, status, at_ms) = if row_type == MOBILE_TASK_COMMAND_TYPE {
+    validate_mobile_task_command_value(&payload)?;
+    let map = payload.as_object().ok_or_else(|| "移动任务指令须为对象".to_string())?;
+    (
+      MOBILE_TASK_COMMAND_ROW_PREFIX,
+      map.get("action").and_then(|x| x.as_str()).unwrap_or(""),
+      map.get("issuedAtMs").and_then(|x| x.as_u64()).unwrap_or(0),
+    )
+  } else if row_type == MOBILE_TASK_ACK_TYPE {
+    validate_mobile_task_ack_value(&payload)?;
+    let map = payload.as_object().ok_or_else(|| "移动任务回执须为对象".to_string())?;
+    (
+      MOBILE_TASK_ACK_ROW_PREFIX,
+      map.get("outcome").and_then(|x| x.as_str()).unwrap_or(""),
+      map.get("atMs").and_then(|x| x.as_u64()).unwrap_or(0),
+    )
+  } else {
+    return Err("移动任务行类型不合法".into());
+  };
+  let actual_key = value
+    .get("话题编号")
+    .and_then(|x| x.as_str())
+    .ok_or_else(|| "移动任务行缺话题编号字符串".to_string())?;
+  let expected_key = format!("{}{}", prefix, &sha256_hex(content)[..32]);
+  if actual_key != expected_key {
+    return Err("移动任务行话题编号与内容哈希不符".into());
+  }
+  if value.get("状态").and_then(|x| x.as_str()) != Some(status) {
+    return Err("移动任务行状态与内容不符".into());
+  }
+  if value.get("创建时间").and_then(|x| x.as_str()) != Some(at_ms.to_string().as_str()) {
+    return Err("移动任务行创建时间与内容时间不符".into());
+  }
+  Ok(())
+}
+
 fn validate_task_event_write_fields(value: &serde_json::Value) -> Result<(), String> {
-  if value.get("类型").and_then(|x| x.as_str()) != Some(HIVE_TASK_EVENT_TYPE) {
+  let row_type = value.get("类型").and_then(|x| x.as_str()).unwrap_or("");
+  if row_type == MOBILE_TASK_COMMAND_TYPE || row_type == MOBILE_TASK_ACK_TYPE {
+    return validate_mobile_task_write_fields(value, row_type);
+  }
+  if row_type != HIVE_TASK_EVENT_TYPE {
     return Ok(());
   }
   let content = value
@@ -1561,6 +1832,105 @@ mod tests {
       "同号异内容两种远端变体都必须暴露内容指纹，前端才不会误判已同步"
     );
     assert_eq!(meta["projection"][0]["lifecycle"].as_str(), Some("conflict"));
+  }
+
+  fn mobile_task_row(row_type: &str, status: &str, at_ms: u64, content: &str, prefix: &str) -> serde_json::Value {
+    serde_json::json!({
+      "话题编号": format!("{}{}", prefix, &super::sha256_hex(content)[..32]),
+      "类型": row_type,
+      "状态": status,
+      "创建时间": at_ms.to_string(),
+      "内容JSON": content,
+    })
+  }
+
+  const MOBILE_COMMAND_JSON: &str = r#"{"action":"pause","actorDeviceId":"feishu-mobile","commandId":"cmd-1","expiresAtMs":2000,"issuedAtMs":1000,"ownerKey":"local:mac","schema":"prism-mobile-task-command-v1","source":"feishu_mobile","targetDeviceId":"mac","taskId":"wo1"}"#;
+  const MOBILE_ACK_JSON: &str = r#"{"action":"pause","atMs":1100,"commandFingerprint":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","commandId":"cmd-1","outcome":"applied","readbackHash":"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789","reason":"执行并经独立读回核验","schema":"prism-mobile-task-ack-v1","targetDeviceId":"mac","taskId":"wo1"}"#;
+
+  #[test]
+  fn mobile_task_write_validation_accepts_canonical_command_and_ack_rows() {
+    let command_row = mobile_task_row(
+      super::MOBILE_TASK_COMMAND_TYPE,
+      "pause",
+      1000,
+      MOBILE_COMMAND_JSON,
+      super::MOBILE_TASK_COMMAND_ROW_PREFIX,
+    );
+    validate_task_event_write_fields(&command_row).unwrap();
+    let ack_row = mobile_task_row(
+      super::MOBILE_TASK_ACK_TYPE,
+      "applied",
+      1100,
+      MOBILE_ACK_JSON,
+      super::MOBILE_TASK_ACK_ROW_PREFIX,
+    );
+    validate_task_event_write_fields(&ack_row).unwrap();
+  }
+
+  #[test]
+  fn mobile_task_write_validation_rejects_tampered_key_status_time_and_json() {
+    let row = mobile_task_row(
+      super::MOBILE_TASK_COMMAND_TYPE,
+      "pause",
+      1000,
+      MOBILE_COMMAND_JSON,
+      super::MOBILE_TASK_COMMAND_ROW_PREFIX,
+    );
+    let mut bad_key = row.clone();
+    bad_key["话题编号"] = serde_json::json!("mtc1_wrong");
+    assert!(validate_task_event_write_fields(&bad_key).is_err());
+    let mut bad_status = row.clone();
+    bad_status["状态"] = serde_json::json!("resume");
+    assert!(validate_task_event_write_fields(&bad_status).is_err());
+    let mut bad_time = row.clone();
+    bad_time["创建时间"] = serde_json::json!("1001");
+    assert!(validate_task_event_write_fields(&bad_time).is_err());
+    let mut bad_content = row.clone();
+    bad_content["内容JSON"] = serde_json::json!("{}");
+    assert!(validate_task_event_write_fields(&bad_content).is_err());
+  }
+
+  #[test]
+  fn mobile_task_write_validation_rejects_sensitive_route_and_invalid_ack() {
+    let sensitive = r#"{"action":"approve","actorDeviceId":"feishu-mobile","commandId":"cmd-secret","decision":"allow_once","expiresAtMs":2000,"issuedAtMs":1000,"ownerKey":"local:mac","route":{"groupId":"g1","inputText":"口令","kind":"group","msgId":"m1"},"schema":"prism-mobile-task-command-v1","source":"feishu_mobile","targetDeviceId":"mac","taskId":"wo1"}"#;
+    let row = mobile_task_row(
+      super::MOBILE_TASK_COMMAND_TYPE,
+      "approve",
+      1000,
+      sensitive,
+      super::MOBILE_TASK_COMMAND_ROW_PREFIX,
+    );
+    assert!(validate_task_event_write_fields(&row).is_err());
+
+    let unbound = MOBILE_COMMAND_JSON.replace("\"ownerKey\":\"local:mac\",", "");
+    let unbound_row = mobile_task_row(
+      super::MOBILE_TASK_COMMAND_TYPE,
+      "pause",
+      1000,
+      &unbound,
+      super::MOBILE_TASK_COMMAND_ROW_PREFIX,
+    );
+    assert!(validate_task_event_write_fields(&unbound_row).is_err());
+
+    let guessed_revoke = MOBILE_COMMAND_JSON.replace("\"action\":\"pause\"", "\"action\":\"revoke\"");
+    let guessed_revoke_row = mobile_task_row(
+      super::MOBILE_TASK_COMMAND_TYPE,
+      "revoke",
+      1000,
+      &guessed_revoke,
+      super::MOBILE_TASK_COMMAND_ROW_PREFIX,
+    );
+    assert!(validate_task_event_write_fields(&guessed_revoke_row).is_err());
+
+    let bad_ack = MOBILE_ACK_JSON.replace("already", "x").replace("applied", "done");
+    let ack_row = mobile_task_row(
+      super::MOBILE_TASK_ACK_TYPE,
+      "done",
+      1100,
+      &bad_ack,
+      super::MOBILE_TASK_ACK_ROW_PREFIX,
+    );
+    assert!(validate_task_event_write_fields(&ack_row).is_err());
   }
 
   #[tokio::test]
