@@ -1,0 +1,4 @@
+  mgr.require_team_command("update_group_knowledge").await?;
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以保存群聊知识配置".to_string());
+    self.require_team_project_access("编辑群知识", &group_id, true).await?;
