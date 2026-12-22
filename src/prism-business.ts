@@ -11,6 +11,14 @@ import { mergeVerifiedPeople } from "./prism-cloud-ingest";
 import { businessFormalLiveStatus, receiveBusinessFormalBatch, renderBusinessFormalStatus } from "./prism-business-formal";
 import { parseRecords, recordDelta, type OpsRecord } from "./prism-business-records";
 import { analyzeSocial, parseSocial, socialDelta, socialHeader, enrichedSocialHeader, type Social } from "./prism-business-social";
+import { renderMobileCompetitorPanel } from "./prism-competitor-panel";
+import {
+  admitCompetitorSamples,
+  competitorTopicHandoff,
+  parseCompetitorBundle,
+  reviewCompetitorSamples,
+  type CompetitorImport,
+} from "./prism-mobile-competitor";
 import { FORMAL_BATCH_REQUEST, FORMAL_BATCH_REPLY, extraStores, existingOperations, formalBatchRequestTarget, formalIntakeStatusLine, operationStatus, type FeedCache, manualSource, parseDailyReceipt, stores, storeOnly, syncOperations, syncDailyReceipts } from "./prism-business-feed";
 
 import type { ManagerSnapshot } from "./types";
@@ -222,6 +230,7 @@ let session="";
 let filter={store:"",channel:"",from:"",to:"",limit:25};
 let preview:Metric[]=[];
 let socialPreview:Social[]=[];
+let mobileCompetitorPreview:CompetitorImport|null=null;
 let socialLimit=12;
 let socialFilter="";
 let visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};
@@ -229,7 +238,7 @@ let visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};
 const drafts=new Map<string,Map<string,string>>();
 function resetScope(key:string) {
   if (key===session) return;
-  session=key; backupPending=false; historyScope={store:"",platform:""}; opsCache={}; recordPreview=[]; recordStore=""; feedStatus=""; feedCache={}; drafts.clear(); preview=[]; socialPreview=[]; socialLimit=12; socialFilter=""; filter={store:"",channel:"",from:"",to:"",limit:25}; visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};
+  session=key; backupPending=false; historyScope={store:"",platform:""}; opsCache={}; recordPreview=[]; recordStore=""; feedStatus=""; feedCache={}; drafts.clear(); preview=[]; socialPreview=[]; mobileCompetitorPreview=null; socialLimit=12; socialFilter=""; filter={store:"",channel:"",from:"",to:"",limit:25}; visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};
 }
 // The matrix uses the last selected business day, never a running total across platforms.
 // A missing row is unknown even if that same account reported on an earlier day.
@@ -370,6 +379,7 @@ function socialPanel(d:Ledger,write:boolean,admin:boolean) {
       <button type="button" class="pr-btn ghost" data-social-clear>放弃预览</button>`:""}</details>`:"";
   return card("小红书与抖音 · 竞品拆解",`<p>已收录 ${rows.length} 篇作品 · 当前范围 ${visible.length} 篇 · 爆款候选 ${count} 篇</p>
     ${importer}
+    ${renderMobileCompetitorPanel(d,write,mobileCompetitorPreview)}
     ${d.assets.some(a=>a.body.startsWith("选题草稿 · "))?`<details open><summary>最近保存的选题草稿</summary>${d.assets.filter(a=>a.body.startsWith("选题草稿 · ")).slice(-3).reverse().map(a=>`<details><summary>${esc(assetTitle(a))}</summary><pre>${esc(a.body)}</pre></details>`).join("")}
       <button type="button" class="pr-btn ghost" data-desktop-tab="prism-marketing" data-biz-target="plan">前往营销策划，锁定草稿版本</button></details>`:""}
     <details><summary>判断依据</summary><p>同平台、类型、主题、采集日及发布时长分组。每篇只取最新一次，点赞、收藏、评论之和与至少三篇其他完整样本的中位数比较，达到两倍列为候选。缺数、基线为零或对照不足不评级。未校正粉丝体量和投放，标题与互动拆解仅供试验。</p></details>
@@ -519,6 +529,10 @@ export function bindBusiness(ctx:PrismUiCtx) {
         socialPreview=[];
         root.querySelector<HTMLFormElement>('form[data-biz-form="confirmSocial"]')?.remove();
       }
+      if(name==="mobileCompetitor"&&mobileCompetitorPreview){
+        mobileCompetitorPreview=null;
+        root.querySelector<HTMLFormElement>('form[data-biz-form="confirmMobileCompetitor"]')?.remove();
+      }
       if ((name==="preview" || name==="daily") && preview.length) {
         preview=[];
         root.querySelector<HTMLFormElement>('form[data-biz-form="commit"]')?.remove();
@@ -657,6 +671,30 @@ export function bindBusiness(ctx:PrismUiCtx) {
           if(!socialPreview.length||!get("confirmed"))throw Error("请重新核对授权和预览");
           const records=data.social??[];
           data.social=records.concat(socialDelta(records,socialPreview));
+        }else if(kind==="mobileCompetitor"){
+          if(!teamGate(s).canAdmin)throw Error("仅管理员可接收 05 真机竞品样本");
+          if(!file||file.size>500000)throw Error("请选择 500 KB 以内的 05 样本包 JSON");
+          const parsed=parseCompetitorBundle(await file.text(),Date.now());
+          if(parsed.status!=="accepted")throw Error(parsed.reason);
+          if(file!==el.querySelector<HTMLInputElement>('input[type="file"]')?.files?.[0])throw Error("文件已变化，请重新核对");
+          current();
+          mobileCompetitorPreview=parsed.import;
+          ctx.notice("样本包通过设备链、公开页、帧版本和同店范围校验，请逐条核对预览");
+          ctx.rerender();return;
+        }else if(kind==="confirmMobileCompetitor"){
+          if(!teamGate(s).canAdmin)throw Error("仅管理员可导入 05 真机竞品样本");
+          if(!mobileCompetitorPreview||!get("confirmed"))throw Error("请重新核对样本包和预览");
+          const admitted=admitCompetitorSamples(data.competitorSamples??[],mobileCompetitorPreview.samples);
+          if(admitted.quarantined.length)throw Error(admitted.quarantined[0].reason);
+          data.competitorSamples=admitted.rows;
+        }else if(kind==="reviewCompetitor"){
+          if(!teamGate(s).canAdmin)throw Error("仅管理员可收储 03 同店复核");
+          let rawReview:unknown;
+          try{rawReview=JSON.parse(get("review"));}catch{throw Error("03 复核不是有效 JSON");}
+          const outcome=reviewCompetitorSamples(data.competitorSamples??[],rawReview,Date.now());
+          if(outcome.status==="rejected")throw Error(outcome.reason);
+          if((data.competitorReviews??[]).some(r=>r.id===outcome.review.id))throw Error("复核编号已存在，请核对原回执，不重复覆盖");
+          data.competitorReviews=(data.competitorReviews??[]).concat(outcome.review);
         }else if (kind==="daily") {
           if(!teamGate(s).canAdmin)throw Error("仅管理员可补录日报");
           preview=newMetrics(data.metrics,parseDailyReceipt(get("daily"),undefined,Date.now(),data.extraStores));
@@ -731,6 +769,7 @@ export function bindBusiness(ctx:PrismUiCtx) {
         }
         if(kind==="confirmRecords"){recordPreview=[];recordStore="";}
         if(kind==="confirmSocial"){socialPreview=[];socialLimit=12;socialFilter="";}
+        if(kind==="confirmMobileCompetitor"){mobileCompetitorPreview=null;}
         if (kind==="commit") {preview=[];drafts.delete("preview"); filter={store:"",channel:"",from:"",to:"",limit:25}; visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};}
         drafts.delete(name);ctx.notice(backupPending?backupWarning:kind==="topic"?"草稿已保存到内容资产，可在营销策划选择该版本":"已保存并回读本机记录");ctx.rerender();
       } catch(e) {error(e);}
@@ -757,6 +796,17 @@ export function bindBusiness(ctx:PrismUiCtx) {
       const evidence=btn.dataset.evidence||"";
       if(!evidence||!safeExcerpt({title:topic,body:evidence,origin:"运营可视化"}))throw Error("请先核对证据中的敏感内容或操作指令");
       window.dispatchEvent(new CustomEvent("prism:think",{detail:{topic,evidence}}));
+    }catch(e){error(e);}
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-competitor-think]").forEach(btn=>btn.onclick=()=>{
+    try{
+      const s=current(),d=readLedger(s);
+      if(!teamGate(s).canAdmin||!teamGate(s).canWrite||d.revision!==Number(root.dataset.bizRev))throw Error("请刷新后核对竞品样本");
+      const row=competitorTopicHandoff(d.competitorSamples??[],d.competitorReviews??[]).rows
+        .find(item=>item.sampleIndex===Number(btn.dataset.competitorThink));
+      if(!row)throw Error("样本尚未通过 03 同店复核，不能交 01/04 选题");
+      if(!safeExcerpt({title:row.title,body:row.evidence,origin:"05真机竞品"}))throw Error("请先核对摘录中的敏感内容或操作指令");
+      window.dispatchEvent(new CustomEvent("prism:think",{detail:{topic:row.title,evidence:row.evidence+" ｜ 交接对象：01/04"}}));
     }catch(e){error(e);}
   });
   root.querySelectorAll<HTMLButtonElement>("[data-social-think]").forEach(btn=>btn.onclick=()=>{
