@@ -3678,6 +3678,51 @@ async fn update_group_knowledge(
   Ok(snap)
 }
 
+/// H08-R2：保存项目岗位人设配置。权限链与群知识一致（队指令+仅管理页+项目写访问），
+/// 另外要求调用方给出编辑基准 expected_body 做服务端冲突比对；
+/// 不提升任何笔记/标记/用户文本，不改变任何权限与排班。
+#[tauri::command]
+async fn update_group_persona_config(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  member: AccountKey,
+  persona_id: String,
+  body: String,
+  expected_body: String,
+) -> Result<ManagerSnapshot, String> {
+  mgr.require_team_command("update_group_persona_config").await?;
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以配置项目岗位人设".to_string());
+  }
+  let snap = mgr
+    .update_group_persona_config(group_id.clone(), member, persona_id, body, expected_body)
+    .await?;
+  mgr.enqueue_group_upsert_by_id(&app, &group_id).await;
+  Ok(snap)
+}
+
+/// H08-R2：撤销项目岗位人设配置（显式删除）。
+#[tauri::command]
+async fn revoke_group_persona_config(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  member: AccountKey,
+) -> Result<ManagerSnapshot, String> {
+  mgr.require_team_command("revoke_group_persona_config").await?;
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以撤销项目岗位人设".to_string());
+  }
+  let snap = mgr
+    .revoke_group_persona_config(group_id.clone(), member)
+    .await?;
+  mgr.enqueue_group_upsert_by_id(&app, &group_id).await;
+  Ok(snap)
+}
+
 #[tauri::command]
 async fn append_group_shared_context(
   app: AppHandle,
@@ -5122,6 +5167,8 @@ pub fn run() {
       clear_group_messages,
       start_group_new_topic,
       update_group_knowledge,
+      update_group_persona_config,
+      revoke_group_persona_config,
       append_group_shared_context,
       upsert_external_agent,
       delete_external_agent,

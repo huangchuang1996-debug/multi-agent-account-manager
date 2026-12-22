@@ -21,7 +21,7 @@ use crate::storage::{
   AiNoteActionKind, AiNoteActionRecord, AiNoteActionStatus, AppSettings, ApprovalCallContext,
   AuthState, CloudSyncProvider, ConflictItem, CueDirectChatRecord, CustomProviderRecord,
   DirectApprovalRequest, DirectChatTopic, ExternalAgentKind, ExternalAgentRecord, GroupAttachment,
-  GroupChatRecord, GroupMediaAttachment, GroupMemberRole, GroupRelayTemplate,
+  GroupChatRecord, GroupMediaAttachment, GroupMemberRole, GroupPersonaConfig, GroupRelayTemplate,
   GroupRelayTemplateStep, GroupReplyStatus, GroupReplyTask, GroupSharedSkill, GroupTaskCard,
   GroupTaskCardStatus, GroupTaskKind, GroupWorkflowMode, MAX_GROUP_RELAY_HOPS, MessageWrites,
   NoteRecord, PromptTemplate, ProxyPool, QuotaDetail, SubscriptionNode, TaskDeliverable,

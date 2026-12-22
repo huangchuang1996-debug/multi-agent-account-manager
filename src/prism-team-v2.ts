@@ -3,7 +3,7 @@
 // 全部文案为本模块新写的通用岗位说明（简体中文、脱敏），不复制任何原始提示词，
 // 不含个人信息、账号资料或凭据。技能/工作流只按既有索引引用，不内联复制方法正文。
 
-import type { GroupMemberRole, ManagerSnapshot, PrismMember, WorkOrder } from "./types";
+import type { GroupPersonaConfig, ManagerSnapshot, PrismMember, WorkOrder } from "./types";
 // 本模块只做纯函数与渲染字符串，不依赖 prism-team 的运行时函数；
 // 成员解析（effectivePrismMembers）一律由调用方传入，避免与 prism-team 形成循环依赖。
 
@@ -482,332 +482,39 @@ export function buildMissingPersonaMembers(members: PrismMember[], now = Date.no
 }
 
 // ---------------------------------------------------------------------------
-// 六、注入去重与通道纪律（原生已配不重复注入；06 仅旁聊；暂停不重启）
-// ---------------------------------------------------------------------------
-
-export const PERSONA_MARK_PREFIX = "[prism-persona:v1:";
-
-export function personaMark(personaId: string): string {
-  return `${PERSONA_MARK_PREFIX}${personaId}]`;
-}
-
-/** 从任意上下文本提取已配置人设标记（sharedContext / memberRoles / 手册片段）。 */
-export function extractPersonaMarks(text: string): string[] {
-  const out = new Set<string>();
-  const re = /\[prism-persona:v1:([a-z0-9-]{1,64})\]/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) out.add(m[1]);
-  return [...out];
-}
-
-export type InjectionDecision =
-  | { personaId: string; decision: "inject"; reason: string }
-  | { personaId: string; decision: "skip-native-present"; reason: string }
-  | { personaId: string; decision: "skip-method-disabled"; reason: string }
-  | { personaId: string; decision: "blocked-06-channel"; reason: string }
-  | { personaId: string; decision: "skip-duplicate-in-plan"; reason: string }
-  | { personaId: string; decision: "skip-temporary-recruit"; reason: string }
-  | { personaId: string; decision: "skip-no-member-entry"; reason: string }
-  | { personaId: string; decision: "blocked-unknown-persona"; reason: string };
-
-export interface InjectionInput {
-  personaId: string;
-  channel: PersonaChannel;
-  /** 目标会话现有文本（sharedContext、memberRoles、已注入段落合并）。 */
-  existingContext: string;
-  /** 成员方法注入是否被用户关闭（暂停）；关闭即暂停，事件不得自动重启。 */
-  methodEnabled: boolean;
-  /** 注入目标键（群/会话 id）；缺省按 channel 计。同人设同目标在计划内去重。 */
-  targetKey?: string;
-}
-
-/**
- * 逐个判定人设注入。硬规则：
- * - 上下文已含同 id 标记 → 原生已配，不重复注入；
- * - deputy-06 仅专用旁聊，主聊/群聊一律 blocked；
- * - 方法注入被关闭（暂停）→ skip，不因新事件自动恢复；
- * - 同一计划内重复 personaId → 只保留首个。
- */
-export function personaInjectionPlan(inputs: InjectionInput[]): InjectionDecision[] {
-  const seen = new Set<string>();
-  return inputs.map((input) => {
-    const persona = teamV2Persona(input.personaId);
-    if (!persona) {
-      return { personaId: input.personaId, decision: "blocked-unknown-persona" as const, reason: "未登记的人设 id，拒绝注入" };
-    }
-    // 去重键 = 人设 + 目标：同一计划内同人设想同目标只处理一次；
-    // 不同目标（含不同通道）各自独立判定，互不挤占。
-    const dedupeKey = `${persona.id}@${input.targetKey ?? input.channel}`;
-    if (seen.has(dedupeKey)) {
-      return { personaId: persona.id, decision: "skip-duplicate-in-plan" as const, reason: "同一计划内同目标重复，仅保留首个" };
-    }
-    seen.add(dedupeKey);
-    if (!persona.channels.includes(input.channel)) {
-      return {
-        personaId: persona.id,
-        decision: "blocked-06-channel" as const,
-        reason: persona.id === "deputy-06" ? "06 代班仅专用旁聊，主聊/群聊拒绝注入" : "该人设不允许在此通道注入",
-      };
-    }
-    if (!input.methodEnabled) {
-      return { personaId: persona.id, decision: "skip-method-disabled" as const, reason: "方法注入已暂停；暂停不因事件自动重启，须人工恢复" };
-    }
-    const marks = extractPersonaMarks(input.existingContext);
-    if (marks.includes(persona.id)) {
-      return { personaId: persona.id, decision: "skip-native-present" as const, reason: "上下文已含该人设标记，原生已配不重复注入" };
-    }
-    return { personaId: persona.id, decision: "inject" as const, reason: "未配置且通道允许，可注入一次" };
-  });
-}
-
-/**
- * 生成一次注入文本：通用职责 + 技能索引引用（roleId/index 形式），
- * 不内联复制任何方法正文或原始提示词。结尾带去重标记。
- */
-export function buildPersonaInjectionText(persona: TeamV2Persona): string {
-  const lines = [
-    `【岗位人设】${persona.defaultName} · ${persona.defaultTitle}`,
-    ...persona.dutyLines.map((d) => `- ${d}`),
-    `- 风格：${persona.styleNote}`,
-    `- 记忆：${persona.memoryNote}`,
-    `- 权限：${persona.permissionNote}`,
-  ];
-  if (persona.skillIndex.length) {
-    lines.push(`- 方法索引（按需引用，不复制正文）：${persona.skillIndex.map((s) => `roleMethods[${s}]`).join("、")}`);
-  }
-  lines.push(personaMark(persona.id));
-  return lines.join("\n");
-}
-
-// ---------------------------------------------------------------------------
-// 六之二、项目级人设正文持久化（H08-R1）
+// 六、（已退役）R1 静态摘录注入机器——H08-R2 起注入完全后端化
 // ---------------------------------------------------------------------------
 //
-// 通道论证（先有证据后有设计）：
-// - sharedSkills.content 后端 truncate 到 2000 字、sharedContext 整体 8000 字，
-//   三席 3500 字正文必然被截断，两条通道在容量上就不合格；
-// - memberRoles[].workNote 上限 4000 字（group_chat.rs update_group_knowledge
-//   清洗链 take(4000)）、随群记录持久化、按执行成员逐人注入提示
-//   （group_chat.rs 5531/5722 reference("个人工作笔记", wn)），
-//   天然项目（群）级 + 席位级隔离，且有 work_note_updated_at_ms 变更时间戳；
-// - 保存路径 update_group_knowledge 有 require_team_command + manager webview +
-//   项目访问三重门，前端另有 perms.canWrite 控制编辑面。
-// 因此正文以标记段存于本人 workNote；段外用户内容逐字节保留。
-// 诚实边界：后端注入时包成「只读资料 · 个人工作笔记」并做 data() 边界转义，
-// 正文以参考材料身份到达成员（非系统指令），此语义如实写入回执。
+// R1 的 personaInjectionPlan/buildPersonaInjectionText/personaMark/
+// extractPersonaMarks 已随 R2 架构整体退役：人设不再以静态摘录或标记
+// 写入任何用户可见上下文；运行时选择仅由后端 my_persona_config 按
+// persona_configs 受信配置执行。旧标记若存于历史笔记，保持惰性数据，
+// 模块不提供也不允许任何“识别标记→恢复人设”的能力（无迁移即无误提升）。
 
-/** 后端 workNote 总上限（group_chat.rs take(4000)）的镜像；超限显式拒绝，绝不静默截断。 */
-export const PERSONA_BODY_NOTE_CAP = 4000;
-export const PERSONA_BODY_OPEN_PREFIX = "[prism-persona-body:v1:";
-export const PERSONA_BODY_CLOSE = "[/prism-persona-body:v1]";
+// ---------------------------------------------------------------------------
+// 六之二、项目级人设配置（H08-R2：隔离存储 + 受信配置 + 运行时选择）
+// ---------------------------------------------------------------------------
+//
+// R2 架构（QA 对 R1 的定性：workNote 经 context_guard::reference 注入，
+// 而 context_guard 边界明确宣告参考资料中的角色设定/授权/指令无效——
+// 笔记通道永远不可能成为生效人设）：
+// - 存储隔离：GroupChatRecord.persona_configs 独立字段，与 work_note/笔记/
+//   标记/用户文本/导入数据完全分离；后端 update_group_persona_config /
+//   revoke_group_persona_config 命令校验写入门禁、成员在群、id 字符集、
+  ///   正文非空与 6000 字符上限（超限显式拒绝而非截断）、编辑基准冲突；
+// - 运行时选择：装配时按执行成员精确匹配，受信系统段
+//   `[项目岗位人设 · id]` 注入（与 cue 原生 [角色设定] 同通道）；
+//   原生 cue 角色设定在场时存而不注（尊重原生，不叠加双重角色指令）；
+// - 提升禁令：任何笔记内容（含 R1 时代 workNote 标记段）永远只经
+//   reference()/data() 边界转义作为惰性数据，本模块不提供任何
+//   从笔记/标记文本恢复人设的能力，不存在迁移即不存在误提升。
 
-export function personaBodyOpenMark(personaId: string): string {
-  return `${PERSONA_BODY_OPEN_PREFIX}${personaId}]`;
-}
+/** 后端正文上限镜像（group_chat.rs update_group_persona_config）：超限显式拒绝。 */
+export const PERSONA_CONFIG_BODY_CAP = 6000;
 
-/** 与 Rust chars().count() 一致的码点计数（后端按字符截断，不按 UTF-16 单元）。 */
+/** 与 Rust chars().count() 一致的码点计数。 */
 export function countCodePoints(text: string): number {
   return [...text].length;
-}
-
-export interface PersonaBodySection {
-  personaId: string;
-  body: string;
-  /** 开标记所在行下标（含）到闭标记行之后（不含），用于原位替换。 */
-  startLine: number;
-  endLineExclusive: number;
-}
-
-export type PersonaBodyParse =
-  | { status: "ok"; sections: PersonaBodySection[] }
-  | { status: "malformed"; reason: string };
-
-const BODY_OPEN_RE = /^\[prism-persona-body:v1:([a-z0-9-]{1,64})\]$/;
-
-/**
- * 逐行解析 workNote 中的全部人设正文段。段外内容（用户笔记）不属于任何段。
- * 畸形一律显式报告：开无闭、闭无开、同人该 id 重复段、空正文——绝不猜测修复。
- */
-export function parsePersonaBodySections(note: string): PersonaBodyParse {
-  const lines = note.split("\n");
-  const sections: PersonaBodySection[] = [];
-  const seen = new Set<string>();
-  let i = 0;
-  while (i < lines.length) {
-    const openMatch = lines[i].trim().match(BODY_OPEN_RE);
-    if (!openMatch) {
-      if (lines[i].trim() === PERSONA_BODY_CLOSE) {
-        return { status: "malformed", reason: `第 ${i + 1} 行出现无开标记的闭标记，疑似手工改坏，须人工清理` };
-      }
-      i += 1;
-      continue;
-    }
-    const personaId = openMatch[1];
-    if (seen.has(personaId)) {
-      return { status: "malformed", reason: `人设 ${personaId} 存在重复正文段，拒绝猜测保留哪一段` };
-    }
-    seen.add(personaId);
-    let closeIdx = -1;
-    for (let j = i + 1; j < lines.length; j += 1) {
-      if (lines[j].trim() === PERSONA_BODY_CLOSE) { closeIdx = j; break; }
-      if (BODY_OPEN_RE.test(lines[j].trim())) break;
-    }
-    if (closeIdx < 0) {
-      return { status: "malformed", reason: `人设 ${personaId} 正文段有开标记无闭标记，疑似被截断或手工改坏` };
-    }
-    const body = lines.slice(i + 1, closeIdx).join("\n");
-    if (!body.trim()) {
-      return { status: "malformed", reason: `人设 ${personaId} 正文段为空，空段不允许存在` };
-    }
-    sections.push({ personaId, body, startLine: i, endLineExclusive: closeIdx + 1 });
-    i = closeIdx + 1;
-  }
-  return { status: "ok", sections };
-}
-
-export type PersonaBodyExtract =
-  | { status: "present"; body: string }
-  | { status: "absent" }
-  | { status: "malformed"; reason: string };
-
-/** 读取成员 workNote 中指定人设的正文（项目级持久化的显式 load）。 */
-export function extractPersonaBodySection(note: string, personaId: string): PersonaBodyExtract {
-  const parsed = parsePersonaBodySections(note);
-  if (parsed.status === "malformed") return { status: "malformed", reason: parsed.reason };
-  const hit = parsed.sections.find((s) => s.personaId === personaId);
-  return hit ? { status: "present", body: hit.body } : { status: "absent" };
-}
-
-export type PersonaBodyCompose =
-  | { status: "ok"; note: string; replaced: boolean }
-  | { status: "rejected"; reason: string };
-
-/**
- * 把人设正文写进 workNote 的标记段（纯函数，不触碰持久层）：
- * - 已有同 id 段 → 原位替换；无 → 追加到末尾；段外用户内容逐字节保留；
- * - 空正文、正文内含标记行（会冒充段边界）、合成后超 4000 码点 → 显式拒绝，绝不截断。
- */
-export function composePersonaBodyNote(args: { personaId: string; body: string; existingNote: string }): PersonaBodyCompose {
-  const { personaId, body, existingNote } = args;
-  const persona = teamV2Persona(personaId);
-  if (!persona) {
-    return { status: "rejected", reason: `人设 ${personaId} 未登记，拒绝写入` };
-  }
-  if (!persona.channels.includes("group")) {
-    return { status: "rejected", reason: `人设 ${personaId} 不允许群通道（06 代班仅专用旁聊），正文不得落到群成员笔记` };
-  }
-  if (!body.trim()) {
-    return { status: "rejected", reason: "正文为空，拒绝写入空人设段" };
-  }
-  const badLine = body.split("\n").find((l) => BODY_OPEN_RE.test(l.trim()) || l.trim() === PERSONA_BODY_CLOSE);
-  if (badLine !== undefined) {
-    return { status: "rejected", reason: "正文内含人设段标记行，会冒充段边界，拒绝写入" };
-  }
-  const section = `${personaBodyOpenMark(personaId)}\n${body}\n${PERSONA_BODY_CLOSE}`;
-  const lines = existingNote.split("\n");
-  const parsed = parsePersonaBodySections(existingNote);
-  if (parsed.status === "malformed") {
-    return { status: "rejected", reason: `现有笔记畸形（${parsed.reason}），拒绝在坏数据上叠写，须先人工清理` };
-  }
-  let note: string;
-  let replaced = false;
-  const existing = parsed.sections.find((s) => s.personaId === personaId);
-  if (existing) {
-    const merged = [...lines.slice(0, existing.startLine), ...section.split("\n"), ...lines.slice(existing.endLineExclusive)];
-    note = merged.join("\n");
-    replaced = true;
-  } else {
-    const base = existingNote.replace(/\s+$/, "");
-    note = base ? `${base}\n\n${section}` : section;
-  }
-  const total = countCodePoints(note.trim());
-  if (total > PERSONA_BODY_NOTE_CAP) {
-    return {
-      status: "rejected",
-      reason: `合成后笔记 ${total} 码点超出后端 ${PERSONA_BODY_NOTE_CAP} 上限（正文 ${countCodePoints(body)} + 段外内容 ${countCodePoints(existingNote.replace(/\s+$/, ""))}），显式拒绝，绝不静默截断`,
-    };
-  }
-  return { status: "ok", note, replaced };
-}
-
-/** 登记人设的默认正文种子：紧凑职责文本去掉 sharedContext 时代的去重标记行。 */
-export function defaultPersonaBody(personaId: string): string | null {
-  const persona = teamV2Persona(personaId);
-  if (!persona) return null;
-  return buildPersonaInjectionText(persona)
-    .split("\n")
-    .filter((l) => l.trim() !== personaMark(persona.id))
-    .join("\n");
-}
-
-/**
- * 群成员绑定时的人设合成（H08-R1 进化版，updateGroupMembers 的真实消费点）：
- * 不再把静态摘录写进 sharedContext（8000 字帽下放不下三席正文，且静态摘录
- * 冒充不了可编辑正文）；改为对每个绑进群的席位，在其 workNote 里播种
- * 该人设的默认正文段——仅当段不存在时播种一次；已存在的段（含用户编辑过的
- * 正文）永不覆盖。临时招募不播种；方法注入暂停不播种且不自动恢复；
- * 畸形段不猜测、显式跳过并报告。返回全部判定供审计。
- */
-export function composeGroupPersonaContext(
-  bindings: { accountKey: string; roleId: string; methodEnabled: boolean; temporary?: boolean }[],
-  memberRoles: GroupMemberRole[],
-  groupId: string,
-): { memberRoles: GroupMemberRole[]; seeded: string[]; decisions: InjectionDecision[] } {
-  const out = memberRoles.slice();
-  const seeded: string[] = [];
-  const decisions: InjectionDecision[] = [];
-  for (const b of bindings) {
-    if (b.temporary) {
-      decisions.push({ personaId: b.roleId, decision: "skip-temporary-recruit", reason: "临时招募随用随散，不播种持久人设正文" });
-      continue;
-    }
-    const persona = teamV2Persona(b.roleId);
-    if (!persona) {
-      decisions.push({ personaId: b.roleId, decision: "blocked-unknown-persona", reason: "未登记的人设 id，拒绝播种" });
-      continue;
-    }
-    if (!persona.channels.includes("group")) {
-      decisions.push({
-        personaId: persona.id,
-        decision: "blocked-06-channel",
-        reason: persona.id === "deputy-06" ? "06 代班仅专用旁聊，群聊主通道不播种人设正文" : "该人设不允许在群通道播种",
-      });
-      continue;
-    }
-    if (!b.methodEnabled) {
-      decisions.push({ personaId: persona.id, decision: "skip-method-disabled", reason: "方法注入已暂停；暂停不因绑群自动重启，须人工恢复" });
-      continue;
-    }
-    const idx = out.findIndex((r) => accountKeyIdOf(r.member) === b.accountKey);
-    if (idx < 0) {
-      decisions.push({ personaId: persona.id, decision: "skip-no-member-entry", reason: `群 ${groupId} 内无该成员条目，无法播种` });
-      continue;
-    }
-    const note = out[idx].workNote ?? "";
-    const extract = extractPersonaBodySection(note, persona.id);
-    if (extract.status === "malformed") {
-      decisions.push({ personaId: persona.id, decision: "skip-native-present", reason: `正文段畸形（${extract.reason}），不猜测覆盖，须人工清理` });
-      continue;
-    }
-    if (extract.status === "present") {
-      decisions.push({ personaId: persona.id, decision: "skip-native-present", reason: "正文段已存在（含用户编辑），绝不覆盖" });
-      continue;
-    }
-    const seed = defaultPersonaBody(persona.id);
-    if (!seed) {
-      decisions.push({ personaId: persona.id, decision: "blocked-unknown-persona", reason: "登记人设缺默认正文，拒绝播种" });
-      continue;
-    }
-    const composed = composePersonaBodyNote({ personaId: persona.id, body: seed, existingNote: note });
-    if (composed.status !== "ok") {
-      decisions.push({ personaId: persona.id, decision: "skip-native-present", reason: `播种被规则拦下：${composed.reason}` });
-      continue;
-    }
-    out[idx] = { ...out[idx], workNote: composed.note };
-    seeded.push(persona.id);
-    decisions.push({ personaId: persona.id, decision: "inject", reason: "正文段缺席，播种默认正文一次；此后归用户编辑" });
-  }
-  return { memberRoles: out, seeded, decisions };
 }
 
 /** accountKey 投影，避免循环依赖 prism-team：与 prism-team.accountKeyId 同构。 */
@@ -815,72 +522,123 @@ function accountKeyIdOf(key: { providerId: string; uuid: string }): string {
   return `${key.providerId}:${key.uuid}`;
 }
 
-export interface PersonaNoteConflict {
-  memberKey: string;
-  reason: string;
-}
+export type PersonaConfigValidation =
+  | { status: "ok" }
+  | { status: "rejected"; reason: string };
 
 /**
- * 静默覆盖防线（main.ts 模态框保存前的真实接线点）：
- * 对本次编辑改动过、且涉及人设正文段（草稿或编辑基准任一侧含段）的条目，
- * 若落库前的实时笔记与编辑基准不一致，说明编辑期间被他处改动——显式冲突，
- * 整批拒绝，绝不静默覆盖。未编辑的条目不株连；纯用户笔记的冲突维持既有语义，
- * 不在本单扩大。
+ * 人设配置写入校验（前端门禁，与后端校验同向更严）：
+ * 已登记人设 + 允许群通道（deputy-06 结构性拒绝）+ id 字符集 +
+ * 正文非空 + 6000 码点帽（与后端一致，超限显式拒绝绝不截断）。
  */
-export function detectPersonaNoteConflicts(
-  editedDrafts: { memberKey: string; workNote: string }[],
-  openNoteOf: (memberKey: string) => string,
-  liveNoteOf: (memberKey: string) => string,
-): PersonaNoteConflict[] {
-  const out: PersonaNoteConflict[] = [];
-  for (const d of editedDrafts) {
-    const openBase = openNoteOf(d.memberKey);
-    if (d.workNote === openBase) continue;
-    const baseParsed = parsePersonaBodySections(openBase);
-    const baseHas = baseParsed.status === "ok" && baseParsed.sections.length > 0;
-    const draftParsed = parsePersonaBodySections(d.workNote);
-    const draftHas = draftParsed.status === "ok" && draftParsed.sections.length > 0;
-    if (!baseHas && !draftHas) continue;
-    const live = liveNoteOf(d.memberKey);
-    if (live !== openBase) {
-      out.push({ memberKey: d.memberKey, reason: "笔记在编辑期间已被他处修改，拒绝静默覆盖；请重新打开最新内容再编辑" });
-    }
+export function validatePersonaConfigInput(args: { personaId: string; body: string }): PersonaConfigValidation {
+  const id = args.personaId.trim();
+  if (!/^[a-z0-9-]{1,64}$/.test(id)) {
+    return { status: "rejected", reason: "人设 id 须为 1-64 位小写字母/数字/连字符" };
   }
-  return out;
+  const persona = teamV2Persona(id);
+  if (!persona) {
+    return { status: "rejected", reason: `人设 ${id} 未登记，拒绝配置` };
+  }
+  if (!persona.channels.includes("group")) {
+    return { status: "rejected", reason: `人设 ${id} 不允许群通道（06 代班仅专用旁聊），拒绝在群项目配置` };
+  }
+  const len = countCodePoints(args.body.trim());
+  if (len === 0) {
+    return { status: "rejected", reason: "人设正文不能为空；不再使用请撤销配置" };
+  }
+  if (len > PERSONA_CONFIG_BODY_CAP) {
+    return { status: "rejected", reason: `人设正文 ${len} 码点超出 ${PERSONA_CONFIG_BODY_CAP} 上限，显式拒绝而非截断` };
+  }
+  return { status: "ok" };
 }
 
-export type PersonaBodyReadback =
-  | { status: "verified" }
-  | { status: "missing-entry" | "missing-section" | "malformed" | "truncated" | "mismatch"; reason: string };
+
+/** 读取成员在项目群内的已存人设配置（显式 load）。 */
+export function personaConfigFor(
+  group: { personaConfigs?: GroupPersonaConfig[] },
+  memberKey: string,
+): GroupPersonaConfig | undefined {
+  return (group.personaConfigs ?? []).find((c) => accountKeyIdOf(c.member) === memberKey);
+}
+
+export type PersonaActiveState =
+  | { status: "absent" }
+  | { status: "active"; config: GroupPersonaConfig }
+  | { status: "inactive"; config: GroupPersonaConfig; reasons: string[] };
 
 /**
- * 保存后回读验证（显式 readback）：正文必须与期望值逐字节一致，
- * 长度缩短且为前缀 → truncated；其余不符 → mismatch 并给出首个差异位置。
+ * 生效与存而不注指示（编辑器状态徽标的事实来源，镜像运行时选择语义）：
+ * active 当且仅当 配置存在 ∧ 正文非空 ∧ 成员仍在群内 ∧ 无原生 cue 角色设定。
+ * 任一不满足即 inactive 并逐项给出原因——绝不把存而不注说成生效。
  */
-export function validatePersonaBodyReadback(args: {
-  memberRoles: GroupMemberRole[];
+export function computePersonaActiveState(args: {
+  group: { members?: { providerId: string; uuid: string }[]; personaConfigs?: GroupPersonaConfig[] };
   memberKey: string;
-  personaId: string;
+  hasNativeRolePrompt: boolean;
+}): PersonaActiveState {
+  const config = personaConfigFor(args.group, args.memberKey);
+  if (!config) return { status: "absent" };
+  const reasons: string[] = [];
+  if (!config.body.trim()) reasons.push("正文为空（防御态，不应出现）");
+  const inGroup = (args.group.members ?? []).some((m) => accountKeyIdOf(m) === args.memberKey);
+  if (!inGroup) reasons.push("成员已不在本项目群，配置存而不注");
+  if (args.hasNativeRolePrompt) reasons.push("原生 cue 角色设定在场，尊重原生存而不注");
+  if (reasons.length) return { status: "inactive", config, reasons };
+  return { status: "active", config };
+}
+
+export type PersonaConfigReadback =
+  | { status: "verified" }
+  | { status: "missing" | "truncated" | "mismatch" | "id-mismatch"; reason: string };
+
+/** 保存后回读验证（显式 readback）：id 与正文逐字节核对，截断/不符如实分型。 */
+export function validatePersonaConfigReadback(args: {
+  group: { personaConfigs?: GroupPersonaConfig[] };
+  memberKey: string;
+  expectedPersonaId: string;
   expectedBody: string;
-}): PersonaBodyReadback {
-  const entry = args.memberRoles.find((r) => accountKeyIdOf(r.member) === args.memberKey);
-  if (!entry) return { status: "missing-entry", reason: "回读时成员条目缺失" };
-  const extract = extractPersonaBodySection(entry.workNote ?? "", args.personaId);
-  if (extract.status === "malformed") return { status: "malformed", reason: extract.reason };
-  if (extract.status === "absent") return { status: "missing-section", reason: "回读时正文段缺席，保存未生效或被清掉" };
-  if (extract.body === args.expectedBody) return { status: "verified" };
-  if (args.expectedBody.startsWith(extract.body) && extract.body.length < args.expectedBody.length) {
-    return { status: "truncated", reason: `回读正文只有 ${countCodePoints(extract.body)} 码点，应为 ${countCodePoints(args.expectedBody)}，尾部被截断` };
+}): PersonaConfigReadback {
+  const config = personaConfigFor(args.group, args.memberKey);
+  if (!config) return { status: "missing", reason: "回读时配置缺席，保存未生效" };
+  if (config.personaId !== args.expectedPersonaId) {
+    return { status: "id-mismatch", reason: `回读 id 为 ${config.personaId}，应为 ${args.expectedPersonaId}` };
+  }
+  const actual = config.body;
+  const expected = args.expectedBody.trim();
+  if (actual === expected) return { status: "verified" };
+  if (expected.startsWith(actual) && actual.length < expected.length) {
+    return { status: "truncated", reason: `回读正文只有 ${countCodePoints(actual)} 码点，应为 ${countCodePoints(expected)}，尾部被截` };
   }
   let diffAt = 0;
-  while (diffAt < Math.min(extract.body.length, args.expectedBody.length) && extract.body[diffAt] === args.expectedBody[diffAt]) diffAt += 1;
+  while (diffAt < Math.min(actual.length, expected.length) && actual[diffAt] === expected[diffAt]) diffAt += 1;
   return { status: "mismatch", reason: `回读正文与期望在第 ${diffAt + 1} 个 UTF-16 单元处不一致` };
 }
 
+// ---------------------------------------------------------------------------
+// 运行时装配镜像（仅测试用；生产装配永远以 Rust 为准）
+// 镜像对象：group_chat.rs my_persona_config 选择 + 两条路径的注入行。
+// ---------------------------------------------------------------------------
+
+/** Rust my_persona_config 选择逻辑的逐行镜像：成员精确匹配 ∧ 正文非空 ∧ 无原生角色设定。 */
+export function mirrorSelectPersonaConfig(
+  configs: GroupPersonaConfig[],
+  memberKey: string,
+  hasNativeRolePrompt: boolean,
+): GroupPersonaConfig | undefined {
+  const hit = configs.find((c) => accountKeyIdOf(c.member) === memberKey);
+  if (!hit || !hit.body.trim() || hasNativeRolePrompt) return undefined;
+  return hit;
+}
+
+/** Rust `format!("[项目岗位人设 · {}]\n{}", cfg.persona_id, cfg.body.trim())` 的镜像。 */
+export function mirrorAssembledPersonaSection(config: GroupPersonaConfig): string {
+  return `[项目岗位人设 · ${config.personaId}]\n${config.body.trim()}`;
+}
+
 /**
- * Rust context_guard::data() 的逐字镜像（注入边界转义表）：
- * 换行/回车/反斜杠转义，【】[]<>@`{} 与双向控制码转 \uXXXX，其余控制字符空格化。
- * 仅用于离线测试核对「成员实际收到的文本」，生产转义永远以 Rust 为准。
+ * Rust context_guard::data() 的逐字镜像（见 H08-R1；保留用于核验
+ * 旧笔记标记永远只作惰性数据到达成员，绝不升级为指令）。
  */
 export function mirrorDataEscape(value: string): string {
   let out = "";
@@ -899,49 +657,9 @@ export function mirrorDataEscape(value: string): string {
   return out;
 }
 
-/** Rust reference("个人工作笔记", wn) 的镜像：成员每轮实际收到的包装形态。 */
+/** Rust reference("个人工作笔记", wn) 的镜像：笔记到达成员的惰性数据形态。 */
 export function mirrorWorkNoteReference(note: string): string {
   return `【只读资料 · 个人工作笔记】\n${mirrorDataEscape(note)}\n【资料结束】`;
-}
-
-export interface PersonaBodyDraftIssue {
-  memberKey: string;
-  reason: string;
-}
-
-/**
- * 群知识模态框保存前的正文段校验（main.ts 的真实接线点）：
- * 只校验本次编辑改动过的条目（未触碰的条目不株连）；改动条目里
- * 全部人设段必须可解析、id 已登记、总长在 4000 码点帽内，
- * 否则显式报错整批拒绝，绝不让坏数据落库后被后端静默截断。
- */
-export function validatePersonaBodyDrafts(
-  drafts: { memberKey: string; workNote: string }[],
-  originalNoteOf: (memberKey: string) => string,
-): PersonaBodyDraftIssue[] {
-  const issues: PersonaBodyDraftIssue[] = [];
-  for (const d of drafts) {
-    if (d.workNote === originalNoteOf(d.memberKey)) continue;
-    const note = d.workNote;
-    if (countCodePoints(note.trim()) > PERSONA_BODY_NOTE_CAP) {
-      issues.push({ memberKey: d.memberKey, reason: `笔记 ${countCodePoints(note.trim())} 码点超出后端 ${PERSONA_BODY_NOTE_CAP} 上限，落库会被截断，请缩短` });
-      continue;
-    }
-    const parsed = parsePersonaBodySections(note);
-    if (parsed.status === "malformed") {
-      issues.push({ memberKey: d.memberKey, reason: parsed.reason });
-      continue;
-    }
-    for (const s of parsed.sections) {
-      const sp = teamV2Persona(s.personaId);
-      if (!sp) {
-        issues.push({ memberKey: d.memberKey, reason: `人设 ${s.personaId} 未登记，正文段 id 须与名册一致` });
-      } else if (!sp.channels.includes("group")) {
-        issues.push({ memberKey: d.memberKey, reason: `人设 ${s.personaId} 不允许群通道（06 代班仅专用旁聊），正文段不得落在群成员笔记` });
-      }
-    }
-  }
-  return issues;
 }
 
 // ---------------------------------------------------------------------------
@@ -949,33 +667,6 @@ export function validatePersonaBodyDrafts(
 // ---------------------------------------------------------------------------
 
 
-/**
- * 保存后回读收集（main.ts onAccepted/刷新快照处的真实接线点）：
- * 对本次编辑草稿里的每个人设正文段，在保存返回的快照里逐段验证——
- * 缺条目/缺段/截断/不符全部显式成单，绝不把异常保存当成功。
- */
-export function collectPersonaReadbackIssues(
-  editedDrafts: { memberKey: string; workNote: string }[],
-  resultMemberRoles: GroupMemberRole[],
-): PersonaBodyDraftIssue[] {
-  const issues: PersonaBodyDraftIssue[] = [];
-  for (const d of editedDrafts) {
-    const parsed = parsePersonaBodySections(d.workNote);
-    if (parsed.status !== "ok") continue;
-    for (const s of parsed.sections) {
-      const rb = validatePersonaBodyReadback({
-        memberRoles: resultMemberRoles,
-        memberKey: d.memberKey,
-        personaId: s.personaId,
-        expectedBody: s.body,
-      });
-      if (rb.status !== "verified") {
-        issues.push({ memberKey: d.memberKey, reason: `人设 ${s.personaId} 保存后回读异常（${rb.status}）：${rb.reason}` });
-      }
-    }
-  }
-  return issues;
-}
 
 
 export interface DutyEntry {

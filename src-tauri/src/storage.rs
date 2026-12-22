@@ -1056,6 +1056,22 @@ fn is_zero_u64(v: &u64) -> bool {
   *v == 0
 }
 
+/// H08-R2：项目（群）级岗位人设配置——隔离存储、受信配置通道。
+/// 与成员 work_note（用户笔记，注入时按只读资料边界转义）彻底分离：
+/// 本结构的 body 是所有者显式授权的配置文本，装配时以受信系统段注入；
+/// 任何笔记、标记、用户文本、导入数据都不会被提升到这里。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupPersonaConfig {
+  pub member: AccountKey,
+  #[serde(default)]
+  pub persona_id: String,
+  #[serde(default)]
+  pub body: String,
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub updated_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupTaskCardStatus {
@@ -2302,6 +2318,8 @@ pub struct GroupChatRecord {
   pub shared_skills: Vec<GroupSharedSkill>,
   #[serde(default)]
   pub member_roles: Vec<GroupMemberRole>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub persona_configs: Vec<GroupPersonaConfig>,
   #[serde(default)]
   pub workflow_mode: GroupWorkflowMode,
   #[serde(default = "default_relay_hops")]
