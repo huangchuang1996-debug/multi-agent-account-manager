@@ -5,6 +5,7 @@ import { businessDay, dayMs, postId, previousDay, sameChannel } from "./prism-bu
 export { businessDay, channelKey, header, isSensitive, label, latest, metricKey, newMetrics, parseMetrics, postId, previousDay, sameChannel } from "./prism-business-collector";
 import type { Social } from "./prism-business-social";
 import type { CompetitorReview, CompetitorSample } from "./prism-mobile-competitor";
+import type { RankSample } from "./prism-business-history";
 import type { CloudEnvironment, CloudLease } from "./prism-cloud-guard";
 import type { VerifiedPeopleRow } from "./prism-cloud-runner";
 import type { ManagerSnapshot } from "./types";
@@ -28,7 +29,7 @@ export interface Campaign extends Channel {
   findings:{at:number; conclusion:string; action:string; evidence:string; next:number}[];
 }
 export interface FormalBatch {key:string;revision:number;at:number;day:string;source:string;records:unknown[];missing:unknown[];fingerprint?:string;message?:string}
-export interface Ledger { records?:OpsRecord[]; extraChannels?:{store:string;platforms:string[]}[]; extraStores?:string[]; social?:Social[]; competitorSamples?:CompetitorSample[]; competitorReviews?:CompetitorReview[]; cloudEnvironments?:CloudEnvironment[]; cloudVerified?:VerifiedPeopleRow[]; cloudLeases?:CloudLease[]; formalReports?:{day:string;report:unknown}[]; formalInbox?:unknown[]; formalBatches?:FormalBatch[]; revision:number; metrics:Metric[]; assets:Asset[]; plans:Campaign[] }
+export interface Ledger { records?:OpsRecord[]; extraChannels?:{store:string;platforms:string[]}[]; extraStores?:string[]; social?:Social[]; competitorSamples?:CompetitorSample[]; competitorReviews?:CompetitorReview[]; rankSamples?:RankSample[]; cloudEnvironments?:CloudEnvironment[]; cloudVerified?:VerifiedPeopleRow[]; cloudLeases?:CloudLease[]; formalReports?:{day:string;report:unknown}[]; formalInbox?:unknown[]; formalBatches?:FormalBatch[]; revision:number; metrics:Metric[]; assets:Asset[]; plans:Campaign[] }
 export const blankLedger = ():Ledger => ({revision:0,metrics:[],assets:[],plans:[]});
 export function ledgerKey(s:ManagerSnapshot) {
   const gate = teamGate(s);

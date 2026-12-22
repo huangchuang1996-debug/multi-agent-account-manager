@@ -54,6 +54,12 @@ const ledger=fields({
     demand:optional(fields({category:id,summary:id,proof:id}))}))),
   competitorSamples:optional(list(competitorSampleRecord)),
   competitorReviews:optional(list(competitorReviewRecord)),
+  rankSamples:optional(list(fields({
+    city:id,district:id,platform:id,category:id,board:id,nativeId:text,shop:id,brand:id,cardKind:id,scene:id,benchKind:id,
+    day:id,captured:id,reviewed:flag,detailChecked:flag,definition:id,
+    rank:count,heat:count,stars:v=>v===null||(typeof v==="number"&&Number.isFinite(v)&&v>=0&&v<=5),
+    reviews:count,saves:count,checkins:count,packageName:text,price:count,ad:id,proof:id,
+  }))),
   records:optional(list(v=>record(v)&&id(v.kind)&&Object.hasOwn(operations,v.kind)&&operations[v.kind](v))),
   cloudEnvironments:optional(list(cloudEnvironment)),
   cloudVerified:optional(list(fields({store:id,platform:id,day:id,captured:id,source:id,
