@@ -512,6 +512,16 @@ type ModalMode =
       adaptersSnap?: SiteAdaptersSnapshot | null;
       adaptersJsonDraft: string;
       adaptersLoaded?: boolean;
+      personaEdits?: Record<
+        string,
+        {
+          baselineBody: string;
+          baselinePersonaId: string;
+          draftBody: string;
+          draftPersonaId: string;
+          conflicted?: boolean;
+        }
+      >;
       error?: string;
       saving?: boolean;
     }
@@ -9497,6 +9507,30 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           // active-vs-stored 状态逐因如实标注，存而不注绝不说成生效。
           const personaMemberKey = `${m.providerId}:${m.uuid}`;
           const personaStored = personaConfigFor(latestGroup, personaMemberKey);
+          // H10 集成修复：人设编辑条目随渲染维护——干净条目静默镜像服务端最新，
+          // 脏条目（含未保存草稿）跨重渲染保留，基线始终是用户开始编辑时所见。
+          const personaEdit = (() => {
+            const store = { body: personaStored?.body ?? "", personaId: personaStored?.personaId ?? "" };
+            if (kModal.personaEdits === undefined) kModal.personaEdits = {};
+            const ex = kModal.personaEdits[personaMemberKey];
+            const mirror = (): NonNullable<typeof kModal.personaEdits>[string] => {
+              const next: NonNullable<typeof kModal.personaEdits>[string] = {
+                baselineBody: store.body,
+                baselinePersonaId: store.personaId,
+                draftBody: store.body,
+                draftPersonaId: store.personaId,
+              };
+              kModal.personaEdits![personaMemberKey] = next;
+              return next;
+            };
+            if (!ex) return mirror();
+            const dirty = ex.draftBody !== ex.baselineBody || ex.draftPersonaId !== ex.baselinePersonaId;
+            if (dirty || ex.conflicted) return ex;
+            if (ex.baselineBody !== store.body || ex.baselinePersonaId !== store.personaId) return mirror();
+            return ex;
+          })();
+          const personaEditDirty =
+            personaEdit.draftBody !== personaEdit.baselineBody || personaEdit.draftPersonaId !== personaEdit.baselinePersonaId;
           const personaNativeRp =
             !meta.isExternal && meta.acc?.providerId === "cue"
               ? Boolean(
@@ -9525,7 +9559,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             .concat(
               TEAM_V2_PERSONAS.filter((p) => p.channels.includes("group")).map(
                 (p) =>
-                  `<option value="${escapeHtml(p.id)}" ${personaStored?.personaId === p.id ? "selected" : ""}>${escapeHtml(p.defaultName)} · ${escapeHtml(p.defaultTitle)}</option>`
+                  `<option value="${escapeHtml(p.id)}" ${personaEdit.draftPersonaId === p.id ? "selected" : ""}>${escapeHtml(p.defaultName)} · ${escapeHtml(p.defaultTitle)}</option>`
               )
             )
             .join("");
@@ -9542,11 +9576,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     data-persona-editor-uuid="${escapeHtml(m.uuid)}"
                     placeholder="${tHtml("所有者授权的岗位人设正文（仅本项目本成员生效；空=未配置）")}"
                     ${saving ? "disabled" : ""}
-                  >${escapeHtml(personaStored?.body ?? "")}</textarea>
+                  >${escapeHtml(personaEdit.draftBody)}</textarea>
                   <div class="pr-v2-persona-ops">
                     <button class="mini-btn" data-persona-save-provider="${escapeHtml(m.providerId)}" data-persona-save-uuid="${escapeHtml(m.uuid)}" type="button" ${saving ? "disabled" : ""}>${tHtml("保存人设")}</button>
                     ${personaStored ? `<button class="mini-btn danger-text" data-persona-revoke-provider="${escapeHtml(m.providerId)}" data-persona-revoke-uuid="${escapeHtml(m.uuid)}" type="button" ${saving ? "disabled" : ""}>${tHtml("撤销人设")}</button>` : ""}
-                    <span class="pr-v2-persona-dirty" data-persona-dirty-provider="${escapeHtml(m.providerId)}" data-persona-dirty-uuid="${escapeHtml(m.uuid)}"></span>
+                    ${personaEditDirty || personaEdit.conflicted ? `<button class="mini-btn" data-persona-reload-provider="${escapeHtml(m.providerId)}" data-persona-reload-uuid="${escapeHtml(m.uuid)}" type="button" ${saving ? "disabled" : ""}>${tHtml("重载最新")}</button>` : ""}
+                    <span class="pr-v2-persona-dirty" data-persona-dirty-provider="${escapeHtml(m.providerId)}" data-persona-dirty-uuid="${escapeHtml(m.uuid)}">${personaEdit.conflicted ? tHtml("与服务端冲突：草稿已保留，核对后可重载最新") : personaEditDirty ? tHtml("未保存修改") : ""}</span>
                   </div>
                 </div>
               </details>`;
@@ -24408,13 +24443,54 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const uuid = ta.dataset.personaEditorUuid;
       if (!pid || !uuid) return;
       const key = `${pid}:${uuid}`;
-      const grp = snapshot?.groupChats.find((g) => g.id === (modal as { group: { id: string } }).group.id);
+      const km = modal;
+      const grp = snapshot?.groupChats.find((g) => g.id === km.group.id);
       const stored = grp ? personaConfigFor(grp, key) : undefined;
-      const dirty = ta.value !== (stored?.body ?? "");
+      if (km.personaEdits === undefined) km.personaEdits = {};
+      const ex = km.personaEdits[key];
+      if (!ex) {
+        km.personaEdits[key] = {
+          baselineBody: stored?.body ?? "",
+          baselinePersonaId: stored?.personaId ?? "",
+          draftBody: ta.value,
+          draftPersonaId: stored?.personaId ?? "",
+        };
+      } else {
+        ex.draftBody = ta.value;
+        ex.conflicted = undefined;
+      }
+      const entry = km.personaEdits[key];
+      const dirty = entry.draftBody !== entry.baselineBody || entry.draftPersonaId !== entry.baselinePersonaId;
       const mark = document.querySelector<HTMLSpanElement>(
         `[data-persona-dirty-provider="${CSS.escape(pid)}"][data-persona-dirty-uuid="${CSS.escape(uuid)}"]`
       );
       if (mark) mark.textContent = dirty ? "未保存修改" : "";
+    });
+  });
+
+  document.querySelectorAll<HTMLSelectElement>("[data-persona-id-provider]").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      if (modal.kind !== "group-knowledge") return;
+      const pid = sel.dataset.personaIdProvider;
+      const uuid = sel.dataset.personaIdUuid;
+      if (!pid || !uuid) return;
+      const key = `${pid}:${uuid}`;
+      const km = modal;
+      const grp = snapshot?.groupChats.find((g) => g.id === km.group.id);
+      const stored = grp ? personaConfigFor(grp, key) : undefined;
+      if (km.personaEdits === undefined) km.personaEdits = {};
+      const ex = km.personaEdits[key];
+      if (!ex) {
+        km.personaEdits[key] = {
+          baselineBody: stored?.body ?? "",
+          baselinePersonaId: stored?.personaId ?? "",
+          draftBody: stored?.body ?? "",
+          draftPersonaId: sel.value,
+        };
+      } else {
+        ex.draftPersonaId = sel.value;
+        ex.conflicted = undefined;
+      }
     });
   });
 
@@ -24445,13 +24521,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             snapshot = s;
           },
         };
+        const editEntry = currentModal.personaEdits?.[`${pid}:${uuid}`];
         await saveGroupPersonaConfig(personaCtx, {
           groupId: currentModal.group.id,
           member: { providerId: pid as ProviderId, uuid },
           personaId: draftPersonaId,
           body: draftBody,
+          expectedBody: editEntry?.baselineBody,
         });
+        if (currentModal.personaEdits) delete currentModal.personaEdits[`${pid}:${uuid}`];
       } catch (err) {
+        const editEntry = currentModal.personaEdits?.[`${pid}:${uuid}`];
+        if (editEntry) editEntry.conflicted = true;
         currentModal.error = String(err);
       } finally {
         currentModal.saving = false;
@@ -24478,13 +24559,34 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             snapshot = s;
           },
         };
-        await revokeGroupPersonaConfig(personaCtx, { groupId: currentModal.group.id, member: { providerId: pid as ProviderId, uuid } });
+        const editEntry = currentModal.personaEdits?.[`${pid}:${uuid}`];
+        const liveGrp = snapshot?.groupChats.find((g) => g.id === currentModal.group.id);
+        const seenBody = editEntry?.baselineBody ?? (liveGrp ? personaConfigFor(liveGrp, `${pid}:${uuid}`)?.body ?? "" : "");
+        await revokeGroupPersonaConfig(personaCtx, {
+          groupId: currentModal.group.id,
+          member: { providerId: pid as ProviderId, uuid },
+          expectedBody: seenBody,
+        });
+        if (currentModal.personaEdits) delete currentModal.personaEdits[`${pid}:${uuid}`];
       } catch (err) {
+        const editEntry = currentModal.personaEdits?.[`${pid}:${uuid}`];
+        if (editEntry) editEntry.conflicted = true;
         currentModal.error = String(err);
       } finally {
         currentModal.saving = false;
         render();
       }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-persona-reload-provider]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "group-knowledge" || modal.saving) return;
+      const pid = btn.dataset.personaReloadProvider;
+      const uuid = btn.dataset.personaReloadUuid;
+      if (!pid || !uuid) return;
+      if (modal.personaEdits) delete modal.personaEdits[`${pid}:${uuid}`];
+      render();
     });
   });
 
