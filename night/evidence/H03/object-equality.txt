@@ -1,0 +1,8 @@
+production tree object equality:
+100644 blob 51b5983264274e629ecf3acb6eadaf295e9b0710	scripts/h49-collect-host.mjs
+100644 blob 19e026c7b37d344dadbe33380b73ddb68a12fff0	src/prism-h49-collect-scheduler.ts
+100644 blob d059ff387250f656313a3728b84b83b69c28e3e7	src/prism-ops-collect-queues.ts
+expected blobs:
+d059ff387250f656313a3728b84b83b69c28e3e7 src/prism-ops-collect-queues.ts
+19e026c7b37d344dadbe33380b73ddb68a12fff0 src/prism-h49-collect-scheduler.ts
+51b5983264274e629ecf3acb6eadaf295e9b0710 scripts/h49-collect-host.mjs

@@ -9,8 +9,8 @@ import {pathToFileURL} from "node:url";
 const MODULE = path.resolve("scripts/h49-collect-host.mjs");
 const NOW = Date.parse("2026-12-20T02:00:00Z");
 const DAY = "2026-12-19";
-const OK_MEM = {availableMb: 2200, commitHeadroomMb: 5000, capturedAtMs: NOW};
-const LOW_MEM = {availableMb: 800, commitHeadroomMb: 1000, capturedAtMs: NOW};
+const OK_MEM = {availableMb: 2200, commitHeadroomMb: 5000, diskFreeMb: 64 * 1024, capturedAtMs: NOW};
+const LOW_MEM = {availableMb: 800, commitHeadroomMb: 1000, diskFreeMb: 64 * 1024, capturedAtMs: NOW};
 
 async function loadHost() {
   try {
@@ -1299,6 +1299,36 @@ test("F03 宿主补采隔离：内存达标但磁盘余量低于 40GiB 时不执
     collectorExecutor: async () => { runs++; return {rc: 0, receipt: formalBatch([ROUTE_A])}; },
   });
   assert.equal(runs, 0, "磁盘余量不足不得把内存达标误当补采资源达标");
+  assert.equal(report.status, "pending", JSON.stringify(report));
+  assert.deepEqual(report.pending, [`collect|${ROUTE_A.orderId}`]);
+});
+
+test("H03 宿主缺磁盘探针：内存达标也不得默认放行历史补采", async (t) => {
+  const host = await loadHost();
+  const f = await makeFixture(t);
+  f.config.controller.recoverMaxTicks = 3;
+  const job = {
+    orderId: ROUTE_A.orderId, store: ROUTE_A.store, storeId: ROUTE_A.store,
+    platform: ROUTE_A.platform, channel: ROUTE_A.platform,
+    accountAlias: ROUTE_A.accountAlias, businessDay: DAY,
+    reportType: "ops-daily", metricVersion: "mv-test-1",
+  };
+  await writeJson(path.join(f.stateDir, "slots.json"), {schema: "h49-collect-slots-v1", items: {
+    [`collect|${ROUTE_A.orderId}`]: {
+      businessKey: `collect|${ROUTE_A.orderId}`, storeId: ROUTE_A.store, channel: ROUTE_A.platform,
+      module: "daily", businessDay: DAY, lastStatus: "BROWSER_MEMORY_HELD", notExecuted: true,
+      at: NOW - 60_000, job,
+    },
+  }});
+  let runs = 0;
+  const report = await host.recoverH49CollectSlots(f.config, {
+    ...fakeClock(),
+    memoryProbe: () => ({availableMb: 2200, commitHeadroomMb: 5000, capturedAtMs: NOW}),
+    invoke: invokeFixture([ROUTE_A]),
+    knowledgeHost: makeKnowledgeFixture(),
+    collectorExecutor: async () => { runs++; return {rc: 0, receipt: formalBatch([ROUTE_A])}; },
+  });
+  assert.equal(runs, 0, "缺 diskFreeMb/systemDriveFreeMb 不得按 40GiB 默认放行");
   assert.equal(report.status, "pending", JSON.stringify(report));
   assert.deepEqual(report.pending, [`collect|${ROUTE_A.orderId}`]);
 });

@@ -1,0 +1,17 @@
+✔ H03 反例：缺磁盘探针不得按 40GiB 默认值放行历史补采 (2.386292ms)
+✔ H03 连续三轮磁盘低于 40GiB：blocked 历史补采跨 tick 保持阻断，恢复后只执行一次 (0.872542ms)
+✔ H03 缺探针后恢复：undefined/NaN 都 fail-closed，新鲜有效读数才恢复 (0.241084ms)
+✔ H03 探针抛错 fail-closed：不得 fallback 到内存或默认余量 (0.13475ms)
+✔ H03 legacy availableGib 接线：低余量阻断，恢复后放行 (0.204416ms)
+✔ H03 队列单元：连续低余量每轮都如实报告 blocked，增量不饿死且先于历史恢复，断点不丢 (0.284208ms)
+✔ H03 队列单元：缺探针/非有限读数 fail-closed，只隔离历史补采 (0.134917ms)
+✔ H03 队列归类：NEEDS_RECHECK 归一化形态不得误入十分钟增量 (0.055458ms)
+✔ H03 真链接线：宿主磁盘探针、串行锁、断点队列和恢复入口保持接线 (0.473084ms)
+ℹ tests 9
+ℹ suites 0
+ℹ pass 9
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 8.411417
