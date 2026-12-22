@@ -77,7 +77,9 @@ function buildPositive(root) {
       {platform: "feishu", commit: COMMIT, realDevice: true, lane: "real", deviceAlias: "feishu-lab", originalRef: feishu.originalRef, originalPath: feishu.path, sha256: feishu.sha256, substitutesNativeIos: false},
     ],
     events: [
-      ev("online-sync-10s", {eventId: "evt-online-1", device: "windows", receiptId: "rcpt-online-1", serverReceivedAtMs: NOW - 4000, visibleAtMs: NOW - 1500}),
+      ev("online-sync-10s", {eventId: "evt-online-mac", device: "macos", receiptId: "rcpt-online-mac", correlationId: "corr-online-1", serverReceivedAtMs: NOW - 4000, visibleAtMs: NOW - 1800}),
+      ev("online-sync-10s", {eventId: "evt-online-win", device: "windows", receiptId: "rcpt-online-win", correlationId: "corr-online-1", serverReceivedAtMs: NOW - 4000, visibleAtMs: NOW - 1500}),
+      ev("online-sync-10s", {eventId: "evt-online-ios", device: "iosNative", receiptId: "rcpt-online-ios", correlationId: "corr-online-1", serverReceivedAtMs: NOW - 4000, visibleAtMs: NOW - 1200}),
       ev("offline-recover", {eventId: "evt-off-1", device: "windows", receiptId: "rcpt-off-1", recovered: true, duplicateWrite: false, writers: ["windows"]}),
       ev("claim-single-holder", {eventId: "evt-claim-mac", device: "macos", receiptId: "rcpt-claim-1", claimed: true, holderDevice: "macos", writers: ["macos"]}),
       ev("claim-single-holder", {eventId: "evt-claim-win", device: "windows", receiptId: "rcpt-claim-2", claimed: false, holderDevice: "macos", writers: ["macos"]}),
@@ -85,8 +87,8 @@ function buildPositive(root) {
       ev("attachment-readback", {eventId: "evt-att-1", device: "macos", receiptId: "rcpt-att-1", attachmentSha256: attachHash, readbackSha256: attachHash, readbackOpened: true}),
       ev("phone-pause", {eventId: "evt-pause-ios", device: "iosNative", receiptId: "rcpt-pause-1", paused: true}),
       ev("phone-pause", {eventId: "evt-pause-mac", device: "macos", receiptId: "rcpt-pause-2", paused: true}),
-      ev("mac-offline-windows-continue", {eventId: "evt-mac-off", device: "macos", receiptId: "rcpt-t6-1", offline: true, holder: false}),
-      ev("mac-offline-windows-continue", {eventId: "evt-win-go", device: "windows", receiptId: "rcpt-t6-2", continued: true, holder: true}),
+      ev("mac-offline-windows-continue", {eventId: "evt-mac-off", device: "macos", receiptId: "rcpt-t6-1", handoffId: "handoff-t6-1", correlationId: "handoff-t6-1", offline: true, holder: false}),
+      ev("mac-offline-windows-continue", {eventId: "evt-win-go", device: "windows", receiptId: "rcpt-t6-2", handoffId: "handoff-t6-1", correlationId: "handoff-t6-1", continued: true, holder: true}),
     ],
   };
 }
@@ -105,7 +107,7 @@ const cli = (args, input) => spawnSync(process.execPath, [SCRIPT, ...args], {
   encoding: "utf8",
 });
 
-test("正例：三端原件齐全时离线证据完整，但仍明确未做实机核验", () => {
+test("正例：三端同任务同代次同回执关联且离线续行同一交接，仍明确未做实机核验", () => {
   withRoot((root, input) => {
     const result = audit.auditCrossDevice(input, {originalsRoot: root, now: NOW});
     assert.equal(result.ok, true, JSON.stringify(result.items.filter((i) => i.status !== "pass"), null, 2) + JSON.stringify(result.missingOriginals) + JSON.stringify(result.gaps) + JSON.stringify(result.rejected));
@@ -116,6 +118,14 @@ test("正例：三端原件齐全时离线证据完整，但仍明确未做实�
     assert.equal(result.missingOriginals.length, 0);
     const hashes = input.packages.map((p) => p.sha256);
     assert.equal(new Set(hashes).size, 3);
+    const online = input.events.filter((e) => e.scenario === "online-sync-10s");
+    assert.deepEqual(online.map((e) => e.device).sort(), ["iosNative", "macos", "windows"]);
+    assert.equal(new Set(online.map((e) => e.taskId)).size, 1);
+    assert.equal(new Set(online.map((e) => e.generation)).size, 1);
+    assert.equal(new Set(online.map((e) => e.correlationId)).size, 1);
+    const handoff = input.events.filter((e) => e.scenario === "mac-offline-windows-continue");
+    assert.equal(new Set(handoff.map((e) => e.handoffId)).size, 1);
+    assert.equal(new Set(handoff.map((e) => `${e.taskId}|${e.generation}`)).size, 1);
   });
 });
 
@@ -224,7 +234,7 @@ test("反例：时钟不可靠或超过 10 秒不得计通过", () => {
     assert.ok(result.items.find((i) => i.id === "T5-online-10s").reasons.includes("clock-unreliable"));
   });
   withRoot((root, input) => {
-    const ev = input.events.find((e) => e.scenario === "online-sync-10s");
+    const ev = input.events.find((e) => e.scenario === "online-sync-10s" && e.device === "windows");
     ev.visibleAtMs = ev.serverReceivedAtMs + 10_001;
     const result = audit.auditCrossDevice(input, {originalsRoot: root, now: NOW});
     assert.equal(result.ok, false);
@@ -270,6 +280,59 @@ test("反例：旧端复活、附件哈希不一致、Mac 离线后双持有均�
     assert.equal(result.ok, false);
     const t6 = result.items.find((i) => i.id === "T6-mac-offline-win");
     assert.ok(t6.reasons.includes("same-task-dual-write") || t6.reasons.includes("offline-mac-still-holder"));
+  });
+});
+
+test("反例：Windows 单端在线同步不得通过", () => {
+  withRoot((root, input) => {
+    input.events = input.events.filter((e) => e.scenario !== "online-sync-10s" || e.device === "windows");
+    const result = audit.auditCrossDevice(input, {originalsRoot: root, now: NOW});
+    assert.equal(result.ok, false);
+    const online = result.items.find((i) => i.id === "T5-online-10s");
+    assert.notEqual(online.status, "pass");
+    assert.ok(online.reasons.includes("single-device-online-sync"));
+    assert.ok(online.reasons.includes("incomplete-three-end-online-sync"));
+    assert.ok(online.reasons.includes("missing-online-end:macos"));
+    assert.ok(online.reasons.includes("missing-online-end:iosNative"));
+  });
+});
+
+test("反例：三端在线同步任务或回执不一致不得拼成通过", () => {
+  withRoot((root, input) => {
+    input.events = input.events.map((e) => {
+      if (e.eventId === "evt-online-win") return {...e, taskId: "task-other", correlationId: "corr-other"};
+      return e;
+    });
+    const result = audit.auditCrossDevice(input, {originalsRoot: root, now: NOW});
+    assert.equal(result.ok, false);
+    const online = result.items.find((i) => i.id === "T5-online-10s");
+    assert.equal(online.status, "fail");
+    assert.ok(online.reasons.includes("uncorrelated-online-sync"));
+  });
+  withRoot((root, input) => {
+    input.events = input.events.map((e) => e.eventId === "evt-online-ios" ? {...e, generation: 9} : e);
+    const result = audit.auditCrossDevice(input, {originalsRoot: root, now: NOW});
+    assert.equal(result.ok, false);
+    assert.ok(result.items.find((i) => i.id === "T5-online-10s").reasons.includes("uncorrelated-online-sync"));
+  });
+});
+
+test("反例：Mac 离线与 Windows 续行不得跨任务或跨交接拼合", () => {
+  withRoot((root, input) => {
+    input.events = input.events.map((e) => e.eventId === "evt-win-go"
+      ? {...e, taskId: "task-other", handoffId: "handoff-other", correlationId: "handoff-other"}
+      : e);
+    const result = audit.auditCrossDevice(input, {originalsRoot: root, now: NOW});
+    assert.equal(result.ok, false);
+    const t6 = result.items.find((i) => i.id === "T6-mac-offline-win");
+    assert.equal(t6.status, "fail");
+    assert.ok(t6.reasons.includes("unrelated-handoff-events"));
+  });
+  withRoot((root, input) => {
+    input.events = input.events.map((e) => e.eventId === "evt-win-go" ? {...e, generation: 8, handoffId: "handoff-t6-1"} : e);
+    const result = audit.auditCrossDevice(input, {originalsRoot: root, now: NOW});
+    assert.equal(result.ok, false);
+    assert.ok(result.items.find((i) => i.id === "T6-mac-offline-win").reasons.includes("unrelated-handoff-events"));
   });
 });
 

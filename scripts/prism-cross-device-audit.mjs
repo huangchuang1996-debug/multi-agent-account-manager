@@ -34,6 +34,7 @@ export const SYNC_SCENARIOS = Object.freeze([
   "phone-pause",
   "mac-offline-windows-continue",
 ]);
+export const REQUIRED_SYNC_ENDS = Object.freeze(["macos", "windows", "iosNative"]);
 
 export const ITEM_CATALOG = Object.freeze([
   {id: "Mac-1", group: "package", platform: "macos", title: "Mac 安装包同提交、独立哈希、签名原件"},
@@ -322,9 +323,31 @@ function eventFingerprint(ev) {
   return JSON.stringify({
     eventId: clean(ev.eventId), scenario: clean(ev.scenario), taskId: clean(ev.taskId),
     generation: ev.generation, revoked: ev.revoked === true, device: clean(ev.device),
-    receiptId: clean(ev.receiptId), atMs: ev.atMs, holderDevice: clean(ev.holderDevice),
+    receiptId: clean(ev.receiptId), correlationId: clean(ev.correlationId), handoffId: clean(ev.handoffId),
+    atMs: ev.atMs, holderDevice: clean(ev.holderDevice),
     writers: Array.isArray(ev.writers) ? [...ev.writers].map(clean).sort() : [],
   });
+}
+
+function correlationToken(ev) {
+  return clean(ev.correlationId) || clean(ev.receiptId);
+}
+
+function handoffToken(ev) {
+  return clean(ev.handoffId) || clean(ev.correlationId) || clean(ev.receiptId);
+}
+
+function correlationKey(ev) {
+  return `${clean(ev.taskId)}|${ev.generation}|${correlationToken(ev)}`;
+}
+
+function handoffKey(ev) {
+  return `${clean(ev.taskId)}|${ev.generation}|${handoffToken(ev)}`;
+}
+
+function onlineDelayMs(ev) {
+  if (!Number.isFinite(ev.serverReceivedAtMs) || !Number.isFinite(ev.visibleAtMs)) return null;
+  return ev.visibleAtMs - ev.serverReceivedAtMs;
 }
 
 function qualifyEvent(ev, ctx, reasons) {
@@ -400,13 +423,48 @@ function auditSync(input, ctx) {
     }
 
     if (spec.scenario === "online-sync-10s") {
+      const endsPresent = new Set(qualified.map((ev) => clean(ev.device)));
+      for (const end of REQUIRED_SYNC_ENDS) {
+        if (!endsPresent.has(end)) reasons.push(`missing-online-end:${end}`);
+      }
+      if (endsPresent.has("feishu") && !endsPresent.has("iosNative")) reasons.push("feishu-cannot-replace-ios");
+      if ([...endsPresent].filter((d) => REQUIRED_SYNC_ENDS.includes(d)).length === 1) {
+        reasons.push("single-device-online-sync");
+      }
       for (const ev of qualified) {
-        if (!Number.isFinite(ev.serverReceivedAtMs) || !Number.isFinite(ev.visibleAtMs)) reasons.push("missing-sync-timing");
-        else {
-          const delay = ev.visibleAtMs - ev.serverReceivedAtMs;
-          if (delay < 0) reasons.push("negative-sync-delay");
-          else if (delay > ONLINE_SYNC_LIMIT_MS) reasons.push("online-sync-over-10s");
+        const delay = onlineDelayMs(ev);
+        if (delay === null) reasons.push("missing-sync-timing");
+        else if (delay < 0) reasons.push("negative-sync-delay");
+        else if (delay > ONLINE_SYNC_LIMIT_MS) reasons.push("online-sync-over-10s");
+        if (!correlationToken(ev)) reasons.push("missing-event-correlation");
+      }
+      const groups = new Map();
+      for (const ev of qualified) {
+        const key = correlationKey(ev);
+        const list = groups.get(key) ?? [];
+        list.push(ev);
+        groups.set(key, list);
+      }
+      let coherent = false;
+      for (const group of groups.values()) {
+        const byEnd = new Map();
+        for (const ev of group) {
+          const device = clean(ev.device);
+          if (REQUIRED_SYNC_ENDS.includes(device) && !byEnd.has(device)) byEnd.set(device, ev);
         }
+        if (!REQUIRED_SYNC_ENDS.every((end) => byEnd.has(end))) continue;
+        const trio = REQUIRED_SYNC_ENDS.map((end) => byEnd.get(end));
+        const delays = trio.map(onlineDelayMs);
+        if (delays.some((d) => d === null || d < 0 || d > ONLINE_SYNC_LIMIT_MS)) continue;
+        const received = trio.map((ev) => ev.serverReceivedAtMs);
+        const visible = trio.map((ev) => ev.visibleAtMs);
+        if (Math.max(...visible) - Math.min(...received) > ONLINE_SYNC_LIMIT_MS) continue;
+        coherent = true;
+        break;
+      }
+      if (!coherent) {
+        if (REQUIRED_SYNC_ENDS.every((end) => endsPresent.has(end))) reasons.push("uncorrelated-online-sync");
+        else reasons.push("incomplete-three-end-online-sync");
       }
     }
 
@@ -468,14 +526,35 @@ function auditSync(input, ctx) {
     }
 
     if (spec.scenario === "mac-offline-windows-continue") {
-      const macOffline = qualified.some((ev) => clean(ev.device) === "macos" && ev.offline === true);
-      const winContinue = qualified.some((ev) => clean(ev.device) === "windows" && ev.continued === true && ev.holder === true);
-      if (!macOffline) reasons.push("mac-offline-not-observed");
-      if (!winContinue) reasons.push("windows-continue-not-observed");
-      const holders = new Set(qualified.filter((ev) => ev.holder === true).map((ev) => clean(ev.device)));
-      if (holders.size > 1) reasons.push("same-task-dual-write");
-      if (qualified.some((ev) => clean(ev.device) === "macos" && ev.offline === true && ev.holder === true)) {
-        reasons.push("offline-mac-still-holder");
+      const macOffline = qualified.filter((ev) => clean(ev.device) === "macos" && ev.offline === true);
+      const winContinue = qualified.filter((ev) => clean(ev.device) === "windows" && ev.continued === true && ev.holder === true);
+      if (!macOffline.length) reasons.push("mac-offline-not-observed");
+      if (!winContinue.length) reasons.push("windows-continue-not-observed");
+      for (const ev of [...macOffline, ...winContinue]) {
+        if (!handoffToken(ev)) reasons.push("missing-handoff-correlation");
+      }
+      let matched = null;
+      for (const mac of macOffline) {
+        for (const win of winContinue) {
+          if (handoffKey(mac) && handoffKey(mac) === handoffKey(win)) {
+            matched = {mac, win, key: handoffKey(mac)};
+            break;
+          }
+        }
+        if (matched) break;
+      }
+      if (macOffline.length && winContinue.length && !matched) reasons.push("unrelated-handoff-events");
+      if (matched) {
+        const sameHandoff = qualified.filter((ev) => handoffKey(ev) === matched.key);
+        const holders = new Set(sameHandoff.filter((ev) => ev.holder === true).map((ev) => clean(ev.device)));
+        if (holders.size > 1) reasons.push("same-task-dual-write");
+        if (matched.mac.holder === true) reasons.push("offline-mac-still-holder");
+        if (clean(matched.win.device) !== "windows" || matched.win.holder !== true) reasons.push("windows-continue-not-observed");
+        const ios = sameHandoff.find((ev) => clean(ev.device) === "iosNative");
+        if (ios && ios.holder === true && matched.win.holder === true) reasons.push("same-task-dual-write");
+      } else {
+        const holders = new Set(qualified.filter((ev) => ev.holder === true).map((ev) => clean(ev.device)));
+        if (holders.size > 1) reasons.push("same-task-dual-write");
       }
     }
 
