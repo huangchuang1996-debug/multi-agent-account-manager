@@ -32,6 +32,7 @@ import {
   queueHiveTaskEventsAndSync,
   workOrderLifecycleEventFromOrder,
 } from "./prism-hive-task-events";
+import { renderMuseInterconnectCompact } from "./prism-muse-interconnect";
 
 export function prismEsc(s: string): string {
   return s
@@ -1694,6 +1695,7 @@ export function renderWorkOrderBoard(state: ManagerSnapshot): string {
       <div class="mcp-section-title">全局工单进度（群发/单发自动建单，同内容在途自动去重）</div>
       <div class="wx-task-filter-row">${chips}</div>
       <div class="wx-task-filter-row">${posChips}</div>
+      ${renderMuseInterconnectCompact(state)}
       <div class="skills-list">${rows || `<div class="group-picker-empty">暂无工单，发一条群消息或单聊消息后自动出现</div>`}</div>
     </div>`;
 }

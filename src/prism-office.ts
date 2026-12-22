@@ -11,6 +11,7 @@ import { renderDecisions, waiting } from "./prism-decisions";
 import { claimBrief, claimGroups, claimRoute, isClaimTask, matchingDecision, unresolved } from "./prism-claims";
 import { claimAvailability, claimCandidates } from "./prism-cycle";
 import { checkClaims, claimTarget, dispatchClaims } from "./prism-claim-batch";
+import { renderMuseInterconnectPanel, bindMuseInterconnectEvents } from "./prism-muse-interconnect";
 
 type Desk = {
   key:string; items:Agenda[]; current:Agenda; mode:string; follow:string;
@@ -187,7 +188,7 @@ export function connectionsPage(state?:ManagerSnapshot){
     <button class="pr-btn ghost" data-prism-brain="mcp">MCP</button>
     <button class="pr-btn ghost" data-prism-brain="gateway">网关</button>
     <button class="pr-btn ghost" data-prism-brain="tools">工具注册表</button></header>
-    <div id="po-model"></div>${sidePanel(state)}<div id="po-devices"></div>${recoveryPanel()}</div>`;
+    <div id="po-model"></div>${state?renderMuseInterconnectPanel(state):""}${sidePanel(state)}<div id="po-devices"></div>${recoveryPanel()}</div>`;
 }
 
 export function bindOffice(ctx:PrismUiCtx,owner:(s:ManagerSnapshot)=>string){
@@ -199,6 +200,7 @@ export function bindOffice(ctx:PrismUiCtx,owner:(s:ManagerSnapshot)=>string){
   const center=document.querySelector<HTMLElement>("#po-model"), devices=document.querySelector<HTMLElement>("#po-devices");
   if(center)void import("./prism-model-center").then(m=>{if(center.isConnected)m.renderModelCenter(center);});
   if(devices)void import("./prism-devices").then(m=>{if(devices.isConnected)m.renderDevices(devices,s,()=>ctx.openBrain("tools"));});
+  bindMuseInterconnectEvents(ctx);
   const page=document.querySelector<HTMLElement>(".po-composer")?.parentElement;
   if(!page)return;
   const d=open(s,owner(s)), a=d.current;
