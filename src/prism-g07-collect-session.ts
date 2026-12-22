@@ -419,7 +419,7 @@ export function restoreG07RetryLedger(raw: { tasks?: G07RetryTask[] } | G07Retry
 }
 
 export function tickG07PhoneRetries(tasks: G07RetryTask[], obsByKey: Record<string, G07RetryObservation>, executorId: string) {
-  const receipts = [];
+  const receipts: { key: string; action: string; reason: string; nextDueAt?: number | null }[] = [];
   const next = [];
   for (const task of tasks) {
     const key = retryKey(task);

@@ -4,7 +4,7 @@ import { opsStatusSyncConfigured, recordOpsStatusProjection, syncStoredOpsStatus
 import { teamGate } from "./prism-team";
 import { consumeOpsReportStatus } from "./prism-ops-report-d02";
 import type { OpsAnomalyGrid } from "./prism-ops-anomaly-grid";
-import { summarizeG07Retries, tickStoredG07RetriesIfObserved } from "./prism-g07-collect-session";
+import { summarizeG07Retries } from "./prism-g07-collect-session";
 import {
   g07RetryStorageKey,
   installG07RetrySnapshot,

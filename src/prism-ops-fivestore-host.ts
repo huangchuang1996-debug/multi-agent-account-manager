@@ -9,7 +9,6 @@ import {
   type H48ApprovalContract,
   type H48ApprovalRequest,
   type H48ApprovalVerdict,
-  type H48DispatchRequest,
   type H48LoopPayload,
   type H48SeatTransport,
 } from "./prism-h48-loop";
@@ -89,10 +88,6 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
 
 function seatAliasPattern(seat: string) {
   return new RegExp(`^${seat.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*·`);
-}
-
-function canonicalOpsDevice(value: unknown) {
-  return canonicalOpsMachineId(value);
 }
 
 function endpointDeviceMatches(endpoint: OpsSeatEndpoint, profile: OpsFiveStoreProfile) {

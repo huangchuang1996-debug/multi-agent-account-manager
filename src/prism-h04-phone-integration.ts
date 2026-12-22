@@ -393,7 +393,7 @@ export function writeG07RetryStore(storage: StorageLike, key: string, tasks: G07
   storage.setItem(key, JSON.stringify(payload));
 }
 
-export function readG07RetryStore(storage: StorageLike, key: string): { status: "empty" } | { status: "invalid"; reason: string } | { status: "accepted"; tasks: G07RetryTask[]; observations: Record<string, G07RetryObservation> } {
+export function readG07RetryStore(storage: StorageLike, key: string): { status: "empty" } | { status: "invalid"; reason: string } | { status: "rejected"; reason: string } | { status: "accepted"; tasks: G07RetryTask[]; observations: Record<string, G07RetryObservation> } {
   let rawText: string | null;
   try {
     rawText = storage.getItem(key);
