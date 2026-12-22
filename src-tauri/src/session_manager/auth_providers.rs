@@ -1901,6 +1901,8 @@ impl SessionManager {
         group.members.retain(|m| m != &removed_role_key);
         group.member_roles.retain(|mr| mr.member != removed_role_key);
         group.thread_bindings.retain(|tb| tb.member != removed_role_key);
+        // H08-R4：角色成员终止即撤销其配置，与成员/分工/绑定同生命周期。
+        group.persona_configs.retain(|c| c.member != removed_role_key);
         if group.commander.as_ref() == Some(&removed_role_key) {
           group.commander = group.members.first().cloned();
         }
