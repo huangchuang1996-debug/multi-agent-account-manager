@@ -7,9 +7,16 @@ import {
   distinguishPanelAndLock,
   evaluateG07CollectGate,
   planG07DisplayIdle,
+  planG07DisplayIdleRollback,
+  planG07DisplayOffAfterIdle,
   planG07MirrorStart,
   planG07MissingConnectionRetry,
+  planG07RestoreControl,
+  planG07SessionStart,
+  planG07SessionStop,
   planG07WrapUp,
+  restoreG07RetryLedger,
+  serializeG07RetryLedger,
   tickG07PhoneRetries,
   G07_RETRY_MS,
 } from "../src/prism-g07-collect-session.ts";
@@ -143,6 +150,13 @@ test("missing connection retry: 29:59 wait, 30:00 run, no early run, one retry o
   assert.equal(due.action, "run_retry");
   assert.equal(due.task.retryCount, 1);
 
+  const stillOffline = planG07MissingConnectionRetry(miss.task, {
+    now: NOW + G07_RETRY_MS, connected: false, locked: false, authorized: true, taskValid: true, executorId: "084",
+  });
+  assert.equal(stillOffline.action, "pending_access");
+  assert.equal(stillOffline.task.status, "pending_access");
+  assert.equal(stillOffline.task.nextDueAt, miss.task.nextDueAt);
+
   const again = planG07MissingConnectionRetry({ ...due.task, status: "waiting_retry", retryCount: 1 }, {
     now: NOW + G07_RETRY_MS + 1, connected: false, locked: false, authorized: true, taskValid: true, executorId: "084",
   });
@@ -202,10 +216,80 @@ test("real call sites are wired and F04 conflict is explicit", () => {
   const session = readFileSync(join(here, "../src/prism-g07-collect-session.ts"), "utf8");
   assert.match(devices, /planG07MirrorStart/);
   assert.match(schedule, /summarizeG07Retries/);
+  assert.match(schedule, /tickStoredG07RetriesIfObserved/);
   assert.match(session, /F04 claimHuaweiMate50RS/);
   assert.match(session, /--turn-screen-off/);
   const ps1 = readFileSync(join(here, "../scripts/prism-g07-display-idle.ps1"), "utf8");
   assert.match(ps1, /VIDEOIDLE/);
+  assert.match(ps1, /effectiveMatch/);
   assert.equal(ps1.includes("SetThreadExecutionState"), false);
   assert.equal(ps1.includes("mouse_event"), false);
+});
+
+test("owner unlock missing, second start, stop twice, restore control", () => {
+  assert.ok(evaluateG07CollectGate(readyObs({ unlockedByOwner: false })).reasons.includes("owner_unlock_missing"));
+  const first = planG07SessionStart(null, readyObs());
+  assert.equal(first.allow, true);
+  const second = planG07SessionStart(first.session, readyObs());
+  assert.equal(second.allow, false);
+  assert.equal(second.reason, "session_already_started");
+  const stop1 = planG07SessionStop(first.session);
+  const stop2 = planG07SessionStop(stop1.session);
+  assert.equal(stop1.transmit, false);
+  assert.equal(stop2.idempotent, true);
+  assert.equal(planG07RestoreControl(stop1.session, readyObs()).allow, false);
+  const live = planG07SessionStart(null, readyObs());
+  assert.equal(planG07RestoreControl(live.session, readyObs()).allow, true);
+  assert.equal(planG07RestoreControl(live.session, readyObs({ userReclaimed: true })).allow, false);
+});
+
+test("wrap-up covers completed failed cancelled; collect-end retry skips finished work", () => {
+  for (const outcome of ["completed", "failed", "cancelled"]) {
+    const plan = planG07WrapUp({
+      outcome, stillOnAuthorizedPage: true, sameHost: true, locked: false,
+      exclusive: true, connected: true, panelOff: true,
+    });
+    assert.equal(plan.home, true);
+    assert.equal(plan.stopTransmitFirst, true);
+    assert.equal(plan.transmitDesktop, false);
+  }
+  assert.equal(planG07MissingConnectionRetry(baseTask({ status: "completed" }), {
+    now: NOW, connected: true, locked: false, authorized: true, taskValid: true, executorId: "084",
+  }).action, "skip");
+  assert.equal(planG07MissingConnectionRetry(baseTask({ status: "paused" }), {
+    now: NOW, connected: true, locked: false, authorized: true, taskValid: true, executorId: "084",
+  }).action, "skip");
+  assert.equal(planG07MissingConnectionRetry(baseTask({ status: "superseded" }), {
+    now: NOW, connected: true, locked: false, authorized: true, taskValid: true, executorId: "084",
+  }).action, "skip");
+});
+
+test("restart restores persisted nextDueAt; dual trigger at 30:00 runs once", () => {
+  const miss = planG07MissingConnectionRetry(baseTask(), {
+    now: NOW, connected: false, locked: false, authorized: true, taskValid: true, executorId: "084",
+  });
+  const restored = restoreG07RetryLedger(serializeG07RetryLedger([miss.task]));
+  assert.equal(restored[0].nextDueAt, NOW + G07_RETRY_MS);
+  assert.equal(restored[0].businessDay, "2026-12-22");
+  const key = [miss.task.businessDay, miss.task.storeId, miss.task.platform, miss.task.taskId, miss.task.deviceId, miss.task.timeZone].join("|");
+  const dueObs = { now: NOW + G07_RETRY_MS, connected: true, locked: false, authorized: true, taskValid: true, executorId: "084" };
+  const first = tickG07PhoneRetries(restored, { [key]: dueObs }, "084");
+  assert.equal(first.receipts[0].action, "run_retry");
+  const secondHost = tickG07PhoneRetries(first.tasks, { [key]: { ...dueObs, executorId: "Lenovo" } }, "Lenovo");
+  assert.equal(secondHost.receipts[0].action, "skip");
+  const secondSame = tickG07PhoneRetries(first.tasks, { [key]: dueObs }, "084");
+  assert.equal(secondSame.receipts[0].action, "skip");
+});
+
+test("display idle 599 stays on, 600 may off on AC and DC; rollback restores backup only", () => {
+  assert.equal(planG07DisplayOffAfterIdle({ idleSec: 599, acTimeoutSec: 600, dcTimeoutSec: 600 }).displayOff, false);
+  assert.equal(planG07DisplayOffAfterIdle({ idleSec: 600, acTimeoutSec: 600, dcTimeoutSec: 600 }).displayOff, true);
+  assert.equal(planG07DisplayOffAfterIdle({ idleSec: 600, acTimeoutSec: 600, dcTimeoutSec: 600, onBattery: true }).displayOff, true);
+  assert.equal(planG07DisplayOffAfterIdle({ idleSec: 600, acTimeoutSec: 600, dcTimeoutSec: 600, liveTaskAlive: true }).displayOff, false);
+  const rolled = planG07DisplayIdleRollback({ scheme: "scheme-1", acTimeoutSec: 300, dcTimeoutSec: 120 });
+  assert.equal(rolled.apply, true);
+  assert.equal(rolled.acTimeoutSec, 300);
+  assert.equal(rolled.dcTimeoutSec, 120);
+  assert.equal(rolled.changeSleep, false);
+  assert.equal(planG07DisplayIdleRollback(null).apply, false);
 });

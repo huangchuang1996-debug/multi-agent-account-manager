@@ -34,7 +34,11 @@ export type G07StopReason =
   | "phone_on_two_hosts"
   | "fake_panel_off"
   | "g01_preflight_blocked"
-  | "f04_claim_missing";
+  | "f04_claim_missing"
+  | "owner_unlock_missing"
+  | "session_already_started"
+  | "session_stopped"
+  | "control_not_restored";
 
 export type G07Observation = {
   now: number;
@@ -115,6 +119,7 @@ export function evaluateG07CollectGate(obs: G07Observation): G07Gate {
   if (obs.g01Ready === false) reasons.push("g01_preflight_blocked");
   if (obs.f04Claimed === false) reasons.push("f04_claim_missing");
   if (!obs.identityKnown || !obs.holder) reasons.push("identity_unknown");
+  if (obs.unlockedByOwner !== true) reasons.push("owner_unlock_missing");
   if (obs.userReclaimed) reasons.push("user_reclaimed");
   if (obs.takeoverConflict) reasons.push("takeover_conflict");
   if (!obs.connected) reasons.push("disconnected");
@@ -172,6 +177,74 @@ export function planG07MirrorStart(model: string, obs: G07Observation | null) {
   }
   const gate = evaluateG07CollectGate(obs);
   return { gated: true, allow: gate.allowCollect, reason: gate.reasons.join(",") || "ok", reasons: gate.reasons, gate };
+}
+
+export type G07SessionState = {
+  sessionId: string;
+  taskId: string;
+  started: boolean;
+  stopped: boolean;
+  controllerHost: string;
+  startCount: number;
+  stopCount: number;
+};
+
+export function planG07SessionStart(current: G07SessionState | null, obs: G07Observation) {
+  const gate = evaluateG07CollectGate(obs);
+  if (current?.started && !current.stopped) {
+    return {
+      allow: false,
+      transmit: false,
+      reason: "session_already_started" as const,
+      session: { ...current, startCount: current.startCount + 1 },
+      gate,
+    };
+  }
+  if (!gate.allowCollect) {
+    return { allow: false, transmit: false, reason: gate.reasons[0] ?? "screen_unknown", session: current, gate };
+  }
+  return {
+    allow: true,
+    transmit: true,
+    reason: "ok",
+    session: {
+      sessionId: current?.sessionId ?? `g07-${obs.taskId}`,
+      taskId: obs.taskId,
+      started: true,
+      stopped: false,
+      controllerHost: obs.controllerHost,
+      startCount: (current?.startCount ?? 0) + 1,
+      stopCount: current?.stopCount ?? 0,
+    },
+    gate,
+  };
+}
+
+export function planG07SessionStop(current: G07SessionState | null) {
+  if (!current) {
+    return { stopped: true, transmit: false, idempotent: true, reason: "无本任务会话可终止", session: null };
+  }
+  return {
+    stopped: true,
+    transmit: false,
+    idempotent: current.stopped,
+    reason: current.stopped ? "会话已终止，重复终止只收本任务资源" : "终止本任务投映并停止传画面",
+    session: { ...current, started: false, stopped: true, stopCount: current.stopCount + 1 },
+  };
+}
+
+export function planG07RestoreControl(current: G07SessionState | null, obs: G07Observation) {
+  const gate = evaluateG07CollectGate(obs);
+  if (!current || current.stopped || !current.started) {
+    return { allow: false, transmit: false, reason: "session_stopped" as const, gate };
+  }
+  if (obs.userReclaimed || obs.holder !== "05" || obs.controllerHost !== G07_HOSTS.controller) {
+    return { allow: false, transmit: false, reason: "control_not_restored" as const, gate };
+  }
+  if (!gate.allowCollect) {
+    return { allow: false, transmit: false, reason: gate.reasons[0] ?? "control_not_restored", gate };
+  }
+  return { allow: true, transmit: true, reason: "ok", gate };
 }
 
 export type G07WrapRequest = {
@@ -265,7 +338,7 @@ export function planG07MissingConnectionRetry(task: G07RetryTask, obs: G07RetryO
   if (!obs.authorized) return { key, action: "blocked_unauthorized" as const, reason: "未授权不当作未连接", task };
 
   if (!obs.connected) {
-    if (task.retryCount >= 1 || task.status === "pending_access") {
+    if (task.retryCount >= 1 || task.status === "pending_access" || task.status === "running") {
       return {
         key,
         action: "pending_access" as const,
@@ -273,8 +346,16 @@ export function planG07MissingConnectionRetry(task: G07RetryTask, obs: G07RetryO
         task: { ...task, status: "pending_access" as const },
       };
     }
-    if (task.status === "waiting_retry" && task.nextDueAt && obs.now < task.nextDueAt) {
-      return { key, action: "wait" as const, reason: "未到 30 分钟，提前恢复也不提前执行", task };
+    if (task.status === "waiting_retry") {
+      if (task.nextDueAt && obs.now < task.nextDueAt) {
+        return { key, action: "wait" as const, reason: "未到 30 分钟，提前恢复也不提前执行", task };
+      }
+      return {
+        key,
+        action: "pending_access" as const,
+        reason: "补采时刻仍无连接，标待接入并合并报告，不无限重试",
+        task: { ...task, status: "pending_access" as const, lastDetectAt: obs.now },
+      };
     }
     const nextDueAt = obs.now + G07_RETRY_MS;
     return {
@@ -301,6 +382,9 @@ export function planG07MissingConnectionRetry(task: G07RetryTask, obs: G07RetryO
     if (!task.nextDueAt || obs.now < task.nextDueAt) {
       return { key, action: "wait" as const, reason: "设备已恢复但仍未到补采时刻", task };
     }
+    if (obs.executorId !== G07_HOSTS.controller) {
+      return { key, action: "skip" as const, reason: "仅 084 可执行补采，Lenovo 只看不跑", task };
+    }
     if (task.executorId && task.executorId !== obs.executorId) {
       return { key, action: "skip" as const, reason: "另一执行端已领取补采，禁止双重补采", task };
     }
@@ -312,7 +396,22 @@ export function planG07MissingConnectionRetry(task: G07RetryTask, obs: G07RetryO
     };
   }
 
+  if (task.status === "running") {
+    return { key, action: "skip" as const, reason: "采集已在执行，禁止二次启动", task };
+  }
+  if (obs.executorId !== G07_HOSTS.controller) {
+    return { key, action: "skip" as const, reason: "仅 084 可执行采集，Lenovo 只看不跑", task };
+  }
   return { key, action: "run" as const, reason: "首次计划执行", task: { ...task, status: "running" as const, executorId: obs.executorId } };
+}
+
+export function serializeG07RetryLedger(tasks: G07RetryTask[]) {
+  return { version: 1, tasks: tasks.map((task) => ({ ...task })) };
+}
+
+export function restoreG07RetryLedger(raw: { tasks?: G07RetryTask[] } | G07RetryTask[] | null | undefined) {
+  const tasks = Array.isArray(raw) ? raw : raw?.tasks ?? [];
+  return tasks.map((task) => ({ ...task }));
 }
 
 export function tickG07PhoneRetries(tasks: G07RetryTask[], obsByKey: Record<string, G07RetryObservation>, executorId: string) {
@@ -365,8 +464,45 @@ export function planG07DisplayIdle(input: {
   };
 }
 
+export function planG07DisplayOffAfterIdle(input: {
+  idleSec: number;
+  acTimeoutSec: number | null;
+  dcTimeoutSec: number | null;
+  onBattery?: boolean;
+  liveTaskAlive?: boolean;
+  manualOverride?: boolean;
+}) {
+  if (input.liveTaskAlive || input.manualOverride) {
+    return { displayOff: false, reason: "直播或手动操作优先，显示器保持点亮", targetSec: G07_DISPLAY_IDLE_SEC };
+  }
+  const timeout = input.onBattery ? input.dcTimeoutSec : input.acTimeoutSec;
+  if (timeout !== G07_DISPLAY_IDLE_SEC) {
+    return { displayOff: false, reason: "显示超时尚未设为 600 秒，不能记为已按本单息屏", targetSec: G07_DISPLAY_IDLE_SEC };
+  }
+  if (input.idleSec < G07_DISPLAY_IDLE_SEC) {
+    return { displayOff: false, reason: "空闲不足 600 秒，显示器不得提前熄灭", targetSec: G07_DISPLAY_IDLE_SEC };
+  }
+  return { displayOff: true, reason: "空闲已满 600 秒，仅允许显示器息屏，系统不睡眠", targetSec: G07_DISPLAY_IDLE_SEC };
+}
+
+export function planG07DisplayIdleRollback(backup: { scheme?: string; acTimeoutSec: number | null; dcTimeoutSec: number | null } | null) {
+  if (!backup || backup.acTimeoutSec == null || backup.dcTimeoutSec == null) {
+    return { apply: false, reason: "无活动方案备份，拒绝回滚" };
+  }
+  return {
+    apply: true,
+    scheme: backup.scheme ?? null,
+    acTimeoutSec: backup.acTimeoutSec,
+    dcTimeoutSec: backup.dcTimeoutSec,
+    changeSleep: false,
+    changeHibernate: false,
+    reason: "按备份恢复接电/电池显示超时，不改睡眠休眠",
+  };
+}
+
 let g07Observation: G07Observation | null = null;
 let g07RetryTasks: G07RetryTask[] = [];
+let g07RetryObservations: Record<string, G07RetryObservation> | null = null;
 
 export function setG07Observation(obs: G07Observation | null) {
   g07Observation = obs;
@@ -378,6 +514,27 @@ export function currentG07Observation() {
 
 export function setG07RetryTasks(tasks: G07RetryTask[]) {
   g07RetryTasks = tasks.slice();
+}
+
+export function currentG07RetryTasks() {
+  return g07RetryTasks.slice();
+}
+
+export function setG07RetryObservations(obsByKey: Record<string, G07RetryObservation> | null) {
+  g07RetryObservations = obsByKey ? { ...obsByKey } : null;
+}
+
+export function tickStoredG07Retries(obsByKey: Record<string, G07RetryObservation>, executorId: string) {
+  const result = tickG07PhoneRetries(g07RetryTasks, obsByKey, executorId);
+  g07RetryTasks = result.tasks;
+  return result;
+}
+
+export function tickStoredG07RetriesIfObserved(executorId: string) {
+  if (!g07RetryObservations) {
+    return { tasks: g07RetryTasks.slice(), receipts: [], busyWait: false, fullBatchRerun: false, skipped: true as const };
+  }
+  return { ...tickStoredG07Retries(g07RetryObservations, executorId), skipped: false as const };
 }
 
 export function summarizeG07Retries() {
@@ -392,6 +549,6 @@ export const G07_F04_CALL_SITES = [
   "F04 reclaimHuaweiCompetitorDevice / performCompetitorFrameAction",
   "G01 scripts/prism-phone-preflight.ps1 f04Handover",
   "G07 src/prism-devices.ts mirror Mate50 -> planG07MirrorStart",
-  "G07 src/prism-ops-schedule.ts bindOpsSchedule -> summarizeG07Retries",
-  "G07 scripts/prism-g07-schedule.mjs tickG07PhoneRetries",
+  "G07 src/prism-ops-schedule.ts bindOpsSchedule -> tickStoredG07RetriesIfObserved + summarizeG07Retries",
+  "G07 scripts/prism-g07-schedule.mjs tickG07PhoneRetries + persist ledger",
 ] as const;

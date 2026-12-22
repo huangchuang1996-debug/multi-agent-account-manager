@@ -3,7 +3,7 @@ import { ledgerKey } from "./prism-business-data";
 import { opsStatusSyncConfigured, recordOpsStatusProjection, syncStoredOpsStatus } from "./prism-ops-status-sync";
 import { teamGate } from "./prism-team";
 import { consumeOpsReportStatus } from "./prism-ops-report-d02";
-import { summarizeG07Retries } from "./prism-g07-collect-session";
+import { summarizeG07Retries, tickStoredG07RetriesIfObserved } from "./prism-g07-collect-session";
 
 type OpsStatus={
   enabled:boolean;
@@ -196,6 +196,7 @@ export function bindOpsSchedule(ctx:PrismUiCtx) {
   node.className="biz-daily";
   node.innerHTML='<span role="status">核对 02 六店巡检…</span><button type="button" class="pr-btn ghost" disabled>查看巡检状态</button><small>仅固定模板只读任务。每 10 分钟排队六店检查；当前云端串行时显式显示等待，不把已发送当已实收。21:30 评价只拟稿。生产启用按钮本阶段保持关闭。</small><small data-g07-retry></small>';
   const g07Retry=node.querySelector<HTMLElement>("[data-g07-retry]");
+  tickStoredG07RetriesIfObserved("084");
   if(g07Retry)g07Retry.textContent=summarizeG07Retries();
   const button=node.querySelector("button")!;
   const split=document.createElement("button");

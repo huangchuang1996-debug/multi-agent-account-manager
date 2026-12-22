@@ -106,6 +106,12 @@ if ($Apply) {
   $report.acTimeoutSec = Get-DisplayTimeout $scheme 'AC'
   $report.dcTimeoutSec = Get-DisplayTimeout $scheme 'DC'
   $report.backupPath = $BackupPath
+  $report.effectiveMatch = ($report.acTimeoutSec -eq $TargetSec -and $report.dcTimeoutSec -eq $TargetSec)
+  if (-not $report.effectiveMatch) {
+    $report.reason = '写入后生效值不是 600 秒，可能被组策略或应用阻止，只报告不强制'
+    ConvertTo-JsonOut $report
+    exit 2
+  }
   ConvertTo-JsonOut $report
   exit 0
 }
