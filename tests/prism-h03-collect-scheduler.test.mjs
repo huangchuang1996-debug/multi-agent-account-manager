@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {fileURLToPath} from "node:url";
 
 let mod;
 if (process.env.PRISM_H03_MODULE_DATA_URL) {
@@ -177,8 +179,8 @@ test("H03 队列归类：NEEDS_RECHECK 归一化形态不得误入十分钟增�
 });
 
 test("H03 真链接线：宿主磁盘探针、串行锁、断点队列和恢复入口保持接线", () => {
-  const schedulerSource = process.env.PRISM_H03_SCHEDULER_SOURCE ?? "";
-  const hostSource = process.env.PRISM_H03_HOST_SOURCE ?? "";
+  const schedulerSource = process.env.PRISM_H03_SCHEDULER_SOURCE ?? readFileSync(fileURLToPath(new URL("../src/prism-h49-collect-scheduler.ts", import.meta.url)), "utf8");
+  const hostSource = process.env.PRISM_H03_HOST_SOURCE ?? readFileSync(fileURLToPath(new URL("../scripts/h49-collect-host.mjs", import.meta.url)), "utf8");
   assert.match(schedulerSource, /diskAvailableGib\(\)/);
   assert.match(schedulerSource, /queues\.tick\(now, \{ availableGib \}\)/);
   assert.match(schedulerSource, /timeout_recapture/);
