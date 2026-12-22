@@ -4,9 +4,9 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {spawnSync} from "node:child_process";
-import {pathToFileURL} from "node:url";
+import {fileURLToPath, pathToFileURL} from "node:url";
 
-const MODULE = path.resolve("scripts/h49-collect-host.mjs");
+const MODULE = fileURLToPath(new URL("../scripts/h49-collect-host.mjs", import.meta.url));
 const NOW = Date.parse("2026-12-20T02:00:00Z");
 const DAY = "2026-12-19";
 const OK_MEM = {availableMb: 2200, commitHeadroomMb: 5000, capturedAtMs: NOW};

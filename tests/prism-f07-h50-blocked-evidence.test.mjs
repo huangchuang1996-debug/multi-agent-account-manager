@@ -4,8 +4,9 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {spawnSync} from "node:child_process";
+import {fileURLToPath} from "node:url";
 
-const CLI=path.resolve("scripts/h50-w02-offline-table-audit.mjs");
+const CLI=fileURLToPath(new URL("../scripts/h50-w02-offline-table-audit.mjs",import.meta.url));
 const DAY="2026-12-20";
 const NOW="2026-12-20T16:00:00+08:00";
 const EXPORTED_AT="2026-12-20T15:00:00+08:00";
