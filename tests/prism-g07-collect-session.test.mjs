@@ -214,9 +214,11 @@ test("real call sites are wired and F04 conflict is explicit", () => {
   const devices = readFileSync(join(here, "../src/prism-devices.ts"), "utf8");
   const schedule = readFileSync(join(here, "../src/prism-ops-schedule.ts"), "utf8");
   const session = readFileSync(join(here, "../src/prism-g07-collect-session.ts"), "utf8");
+  const h04Bridge = readFileSync(join(here, "../src/prism-h04-phone-integration.ts"), "utf8");
   assert.match(devices, /planG07MirrorStart/);
   assert.match(schedule, /summarizeG07Retries/);
-  assert.match(schedule, /tickStoredG07RetriesIfObserved/);
+  assert.match(schedule, /tickPersistedG07Retries/);
+  assert.match(h04Bridge, /tickStoredG07RetriesIfObserved/);
   assert.match(session, /F04 claimHuaweiMate50RS/);
   assert.match(session, /--turn-screen-off/);
   const ps1 = readFileSync(join(here, "../scripts/prism-g07-display-idle.ps1"), "utf8");
