@@ -435,6 +435,7 @@ impl SessionManager {
     &self,
     app: &AppHandle,
     raw_provider: &str,
+    dot_web_uuid: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let homepage = {
@@ -445,6 +446,38 @@ impl SessionManager {
         .info
         .homepage_url
     };
+
+    // Keep the web session separate from the protocol login. No injected scripts,
+    // cookie import, desktop tools or manager capabilities in this remote window.
+    #[cfg(target_os = "macos")]
+    if let Some(uuid) = dot_web_uuid {
+      if !provider_id.is_dot() { return Err("网页窗口仅适用于 Dot".into()); }
+      let profile = {
+        let locked = self.inner.lock().await;
+        Self::account_profile_id(&locked.store, &AccountKey { provider_id, uuid })?
+      };
+      let label = format!("dot-site-{}", profile.simple());
+      if let Some(window) = app.get_webview_window(&label) {
+        window.unminimize().map_err(|e| e.to_string())?;
+        window.show().map_err(|e| e.to_string())?;
+        window.set_focus().map_err(|e| e.to_string())?;
+      } else {
+        let url = Url::parse(&homepage).map_err(|_| "Dot 官网地址无效".to_string())?;
+        tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::External(url))
+          .title("折光 · Dot 官方网页")
+          .inner_size(1100., 800.).min_inner_size(480., 480.)
+          .data_store_identifier(*profile.as_bytes())
+          .on_navigation(|url| url.scheme() == "https" && url.port_or_known_default() == Some(443)
+            && url.host_str().is_some_and(|h| h == "chatgpt.com" || h.ends_with(".chatgpt.com")
+              || h == "openai.com" || h.ends_with(".openai.com")
+              || matches!(h, "appleid.apple.com" | "account.apple.com" | "login.live.com" | "login.microsoftonline.com")))
+          .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+          .build().map_err(|e| format!("无法打开 Dot 网页，请使用系统浏览器。{e}"))?;
+      }
+      return Ok(self.get_snapshot().await);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = dot_web_uuid;
 
     #[cfg(desktop)]
     {

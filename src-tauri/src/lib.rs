@@ -1953,12 +1953,13 @@ async fn set_app_language(
 
 #[tauri::command]
 async fn open_official_site(
+  dot_web_uuid: Option<String>,
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   provider_id: String,
 ) -> Result<ManagerSnapshot, String> {
   mgr.require_team_command("open_official_site").await?;
-  mgr.open_official_site(&app, &provider_id).await
+  mgr.open_official_site(&app, &provider_id, dot_web_uuid).await
 }
 
 #[tauri::command]

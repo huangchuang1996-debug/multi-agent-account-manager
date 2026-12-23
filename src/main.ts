@@ -13472,6 +13472,9 @@ function renderNativeDirectStageCard(
   const isCue = acc.providerId === "cue";
   const isXiaodou = acc.providerId === "xiaodou";
   const isDot = acc.providerId === "dot";
+  const dotWebActions = isDot ? `
+    ${state.platform === "macos" ? `<button type="button" class="btn" id="dot-site-window" title="独立网页登录，不会重置原生授权">官方网页</button>` : ""}
+    <button type="button" class="btn" id="dot-site-browser" title="在系统浏览器中打开 Dot 官网，适合 Google 登录">浏览器打开</button>` : "";
   const isPureNative = isCue || isXiaodou || isDot;
   const canSwitchWebView = !isPureNative || (isXiaodou && !isMobilePlatform(state.platform));
   const supportsNativeSheet =
@@ -13560,11 +13563,13 @@ function renderNativeDirectStageCard(
       .join("");
     const isDesktopBar = !isMobilePlatform(state.platform) && !isModal;
     const desktopDesktopExtraActions = `
+      ${dotWebActions}
       <button id="cue-refresh-status-btn" class="btn" type="button" title="${cueStageBusy ? t("校验中...") : t("刷新额度与连接状态")}" ${cueStageBusy ? "disabled" : ""}>${ICON_REFRESH}</button>
     `;
     const extraActions = isDesktopBar
       ? desktopDesktopExtraActions
       : `
+      ${dotWebActions}
       <button id="cue-refresh-status-btn" class="wx-hdr-btn icon-only" type="button" title="${cueStageBusy ? t("校验中...") : t("刷新额度与连接状态")}" ${cueStageBusy ? "disabled" : ""}>${ICON_REFRESH}</button>
       ${
         isCue
@@ -13745,6 +13750,7 @@ function renderNativeDirectStageCard(
         </div>
         ${cueStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
         <div class="cue-stage-actions">
+          ${dotWebActions}
           ${
             isWaiting
               ? `<button id="dot-browser-login-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重新打开浏览器")}</button>
@@ -22541,6 +22547,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         clearXiaodouAuthDrafts();
       });
     });
+
+    for (const id of ["dot-site-window", "dot-site-browser"]) {
+      document.getElementById(id)?.addEventListener("click", () => {
+        void callCommand("open_official_site", {
+          providerId: "dot", dotWebUuid: id === "dot-site-window" ? activeCueUuid : null,
+        });
+      });
+    }
 
     document.querySelector("#dot-browser-login-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
