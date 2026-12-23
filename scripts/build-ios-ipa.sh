@@ -37,6 +37,24 @@ cd "$ROOT_DIR"
 
 npm run build
 
+# 0451:dist→gen/apple/assets 同步——tauri ios init 仅首次拷贝,后续 vite 新资产
+# 不跟进会静默打包旧前端(0347 资产滞留实证)。每轮显式同步,陈旧文件清除,
+# 缺 dist 或同步后资产名不一致即中止,不得静默继续
+if [ ! -f "dist/index.html" ]; then
+  echo "[ios] dist/index.html 缺失——vite 产物不可用,中止" >&2
+  exit 1
+fi
+if [ -d "src-tauri/gen/apple/assets" ]; then
+  rsync -a --delete --exclude '.DS_Store' "dist/" "src-tauri/gen/apple/assets/"
+  echo "[ios] dist → gen/apple/assets 同步完成(陈旧清除)"
+  # 同步实证:dist 主资产名必须出现在同步后目录
+  MAIN_ASSET="$(ls dist/assets/index-*.js 2>/dev/null | head -1 | xargs basename 2>/dev/null || true)"
+  if [ -n "$MAIN_ASSET" ] && [ ! -f "src-tauri/gen/apple/assets/assets/$MAIN_ASSET" ]; then
+    echo "[ios] 同步后主资产 $MAIN_ASSET 缺失——中止" >&2
+    exit 1
+  fi
+fi
+
 if [ ! -f "src-tauri/gen/apple/project.yml" ]; then
   npm run tauri -- ios init --ci --skip-targets-install
 fi
