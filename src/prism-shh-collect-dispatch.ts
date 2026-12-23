@@ -29,6 +29,9 @@ export type ShhCollectDispatchInput = {
   /** 0451:subtask 级在途查询——同一 subtask 任何入口在途即冲突(不区分入口),
    * 宿主 shhPendingEntrypointForSubtask 真实通道,必传。 */
   inFlightEntrypointForSubtask: (workOrderId: string, subtaskId: string) => string | null;
+  /** 0553 项2:采集台账(补采闭环真值源)——宿主按 trace 台账派生的已收敛采集事实,
+   * coverage_recover 评估必需;缺失时 collected 为空,缺项诚实 missing 不得伪造齐全 */
+  coverageCollected?: { ref: string; at: number; dimension?: string }[];
 };
 
 export type ShhCollectDispatchOutcome =
@@ -125,10 +128,14 @@ export async function shhCollectDispatchCore(input: ShhCollectDispatchInput): Pr
       executor,
       now: input.now,
       coverageDimension: intent.coverageDimension,
+      coverageCollected: input.coverageCollected ?? [],
     } as never,
   });
-  // 5. 结果转 trace——含拒绝,成功与失败同链
-  const traceBase = { subtaskId: task.subtaskId ?? input.workOrderId, entrypoint: intent.entrypoint, workOrderId: input.workOrderId, at: input.now };
+  // 5. 结果转 trace——含拒绝,成功与失败同链;补采维度随入账(采集事实闭环)
+  const traceBase = {
+    subtaskId: task.subtaskId ?? input.workOrderId, entrypoint: intent.entrypoint, workOrderId: input.workOrderId, at: input.now,
+    ...(typeof intent.coverageDimension === "string" && intent.coverageDimension.trim() ? { coverageDimension: intent.coverageDimension.trim() } : {}),
+  };
   if (result.outcome === "rejected") {
     return { ok: false, reason: result.detail, trace: { ...traceBase, outcome: "rejected", reason: result.detail } };
   }

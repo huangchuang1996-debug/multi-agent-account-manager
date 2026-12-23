@@ -52,6 +52,30 @@ export function validateShhActionIntent(raw: unknown): { ok: true; value: ShhAct
  * artifactHash 为原件字节 SHA-256——效果指纹唯一诚实来源。
  * 纪律:回执未达/畸形/校验阻断一律 ok:false 明确原因,缺接口明示,绝不伪造。
  */
+/** 0553 项2:每类业务必需指标字段——计数类脱敏,允许合法零。
+ * 回执必需字段全缺/无关指标顶数一律「未验证」——核销不得凭评价数冒充。 */
+const SHH_REQUIRED_METRICS: Record<string, string[]> = {
+  exposure_verify: ["people", "newSaves"],
+  conversion: ["conversionCount", "clickCount"],
+  product: ["productCount", "onShelfCount"],
+  payment_verify: ["verifiedCount", "pendingCount"],
+  review: ["reviewCount", "newReviews"],
+  live: ["viewerCount", "liveMinutes"],
+  video: ["videoCount", "playCount"],
+  competitor: ["observationCount"],
+  ad_placement: [],
+  coverage_recover: [], // 按 coverageDimension 动态解析——空表即走维度映射
+};
+
+/** 补采维度→业务域映射——coverage_recover 按目标维度套用同域必需字段 */
+const COVERAGE_DIMENSION_METRICS: Record<string, string[]> = {
+  "商品": ["productCount", "onShelfCount"],
+  "短视频": ["videoCount", "playCount"],
+  "直播": ["viewerCount", "liveMinutes"],
+  "评价": ["reviewCount", "newReviews"],
+  "竞品": ["observationCount"],
+};
+
 export function createShhOpsReadbackExecutor(input: {
   getSnapshot: () => ManagerSnapshot | null;
   challengeId: string;
@@ -61,6 +85,10 @@ export function createShhOpsReadbackExecutor(input: {
    * (intent 的 kind 不唯一反推资源:多入口共享 entry_image_exposure)。
    * 回执 resource 缺失或不符即判维度错配——曝光回执不得替核销交差。 */
   expectedResource?: string;
+  /** 0553 项2:本动作入口与补采维度——必需指标字段按业务域核验,
+   * 无关指标(核销配评价数等)不得冒充证据;未传按资源反查退化为泛化核验并明示 */
+  entrypoint?: string;
+  coverageDimension?: string;
   /** A00-R4-1224-0347 项5:原件字节独立回读通道——deliver 自述 artifactHash 不得
    * 直接充当核验;经同步层读回原件字节重算 sha256 比对一致才算独立回读。
    * 生产由宿主接线注入同步附件存储实现;未注入即缺接口——fresh_capture 核验必败,
@@ -138,6 +166,24 @@ export function createShhOpsReadbackExecutor(input: {
     const metricValues = metrics ? Object.values(metrics).filter((v) => typeof v === "number" && Number.isFinite(v)) : [];
     if (!metrics || !metricValues.length) {
       return { ok: false, detail: "回执空指标——无任何有效采集数值不构成经营证据,按失败入账不冒充核验通过" };
+    }
+    // 0553 项2:按业务必需字段核验——每类业务独立证据要求,无关指标不得顶数。
+    // 允许合法零(已核销 0 是有效证据);必需字段全缺/全 null 即「未验证」诚实入账。
+    const ep = clean(input.entrypoint);
+    const required = ep === "coverage_recover"
+      ? (COVERAGE_DIMENSION_METRICS[clean(input.coverageDimension)] ?? [])
+      : (SHH_REQUIRED_METRICS[ep] ?? []);
+    if (ep && required.length) {
+      const hits = required.filter((key) => typeof metrics[key] === "number" && Number.isFinite(metrics[key] as number));
+      if (!hits.length) {
+        const reportedKeys = Object.keys(metrics).filter((key) => typeof metrics[key] === "number" && Number.isFinite(metrics[key] as number));
+        return {
+          ok: false,
+          detail: `回执指标与本动作(${ep})业务必需字段无关——需 ${required.join("/")} 至少其一(合法零有效),实报仅 [${reportedKeys.join(",")}] 属无关指标;证据未验证,不得冒充核验通过`,
+        };
+      }
+    } else if (ep && !required.length && ep !== "coverage_recover" && !(ep in SHH_REQUIRED_METRICS)) {
+      return { ok: false, detail: `本动作(${ep})无注册必需字段口径——证据要求未定义即未验证,不得放宽判过` };
     }
     // 0347 项5:独立回读——deliver 自述哈希必须经原件字节重算复核。
     // 字节通道缺失时如实标记未核验(fresh_capture 将由 loop 判失败),绝不用自述冒充核验。
@@ -222,6 +268,9 @@ export type ShhDispatchTrace = {
   approvalId?: string;
   workOrderId?: string;
   at: number;
+  /** 0553 项2:补采目标维度——coverage_recover 动作的采集事实归属维度,
+   * 补采闭环评估的唯一诚实来源(同维度补齐后再次评估须能结束) */
+  coverageDimension?: string;
   /** 在途续跑凭据:dispatched 时携带——宿主每轮补扫重投,回执到位后核验收敛 */
   pendingResume?: {
     loopRecord: import("./prism-shh-action-loop").ShhLoopRecord;
@@ -255,13 +304,26 @@ export async function consumeShhActionIntents(input: {
   version: string;
   scope: H48ApprovalRequest["scope"];
   now: number;
+  /** 0553 项2:采集事实——补采闭环评估依据。由宿主从 trace 台账派生注入;
+   *  上游 intent 不可能知道什么已采集,不得由 intent 自称已采。 */
+  coverageCollected?: { ref: string; at: number; dimension?: string }[];
 }): Promise<ShhDispatchTrace[]> {
   const traces: ShhDispatchTrace[] = [];
   for (const subtask of input.subtasks) {
     if (!subtask.shhAction) continue;
     const subtaskId = clean(subtask.subtaskId);
     const entrypoint = clean((subtask.shhAction as Record<string, unknown>).entrypoint);
-    const base = { subtaskId, entrypoint: entrypoint || "unknown", at: input.now };
+    // 0553:采集维度入账即物化——explicit 优先,缺省取注册表 coverageDimension 映射;
+    // 派生采集事实时零依赖读 row 即可,不得在读取侧再查表(读取侧漂移即断链)
+    const intentDim = clean((subtask.shhAction as Record<string, unknown>).coverageDimension);
+    const registryDim = entrypoint && entrypoint in SHH_ENTRYPOINT_REGISTRY
+      ? SHH_ENTRYPOINT_REGISTRY[entrypoint as ShhEntrypoint]?.coverageDimension
+      : undefined;
+    const materializedDim = intentDim || clean(registryDim);
+    const base = {
+      subtaskId, entrypoint: entrypoint || "unknown", at: input.now,
+      ...(materializedDim ? { coverageDimension: materializedDim } : {}),
+    };
 
     const validated = validateShhActionIntent(subtask.shhAction);
     if (!validated.ok) {
@@ -304,6 +366,8 @@ export async function consumeShhActionIntents(input: {
       challengeId,
       spec,
       expectedResource: SHH_ENTRYPOINT_REGISTRY[entrypoint as ShhEntrypoint]?.resource,
+      entrypoint,
+      coverageDimension: clean((intent as { coverageDimension?: string }).coverageDimension) || undefined,
       now: () => input.now,
       readArtifactBytes: createSnapshotArtifactReader({ getSnapshot: () => activeSnapshot, invoke: input.invoke }),
     });
@@ -327,7 +391,8 @@ export async function consumeShhActionIntents(input: {
         precondition: { status: "verified", facts: { source: "host-work-order-binding", workOrderId } },
         executor,
         now: input.now,
-        coverageCollected: Array.isArray(intent.coverageCollected) ? intent.coverageCollected : undefined,
+        // 0553:采集事实只认宿主派生——intent 自称已采不构成事实(上游无从知道,自称即伪造面)
+        coverageCollected: input.coverageCollected,
         coverageDimension: clean(intent.coverageDimension) || undefined,
       } as Parameters<typeof triggerShhDispatchFromRegisteredUpstream>[0]["request"],
     });
@@ -436,6 +501,8 @@ export async function resumePendingShhDispatch(input: {
     challengeId: input.pending.challengeId,
     spec: input.pending.spec,
     expectedResource: SHH_ENTRYPOINT_REGISTRY[input.pending.entrypoint as ShhEntrypoint]?.resource,
+    entrypoint: input.pending.entrypoint,
+    coverageDimension: clean((input.pending.intent as { coverageDimension?: string }).coverageDimension) || undefined,
     now: () => input.now,
     // 0347 项5:生产字节回读——同步媒体 cacheFile 官方通道,缺媒体/缺字节如实 null
     readArtifactBytes: createSnapshotArtifactReader({ getSnapshot: () => input.snapshot, invoke: input.invoke }),

@@ -25,7 +25,19 @@ const DAY_RE = /^20\d\d-\d\d-\d\d$/;
 const HASH_RE = /^[a-f0-9]{64}$/i;
 const FINANCE_KEY_RE = /金额|结算|资金|余额|财务|收入|成本|利润|付款|银行|流水|保证金|提现/i;
 const SENSITIVE_RE = /(?:^|\D)1[3-9]\d{9}(?!\d)|sk-[\w-]{10,}|bearer\s+|密码|密钥|验证码|cookie|token|api[_ -]?key|PRIVATE KEY|身份证/i;
-const OPS_FIVESTORE_METRIC_KEYS = new Set(["people", "newSaves", "newReviews"]);
+// 0553 项2:脱敏指标按业务域扩展——一律计数(零金额/零名称/零财务原件),
+// 核销 verified/pending、评价 reviewCount、商品 product/onShelf、直播 viewer/分钟、
+// 短视频 video/play、竞品 observation、转化 conversion/click;敏感财务原件不进群。
+const OPS_FIVESTORE_METRIC_KEYS = new Set([
+  "people", "newSaves", "newReviews",
+  "verifiedCount", "pendingCount",
+  "reviewCount",
+  "productCount", "onShelfCount",
+  "viewerCount", "liveMinutes",
+  "videoCount", "playCount",
+  "observationCount",
+  "conversionCount", "clickCount",
+]);
 const FORBIDDEN_PROOF_KEYS = new Set([
   "path", "localpath", "filepath", "command", "cmd", "shell", "secret", "cookie", "token", "password", "apikey", "api_key",
 ]);

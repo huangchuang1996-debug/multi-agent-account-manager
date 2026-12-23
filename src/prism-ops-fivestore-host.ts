@@ -24,6 +24,7 @@ import {
 import { createOpsFiveStoreBusinessSink } from "./prism-ops-fivestore-business";
 import { SHH_ENTRYPOINT_REGISTRY, type ShhEntrypoint } from "./prism-shh-ops-dispatch";
 import { consumeShhActionIntents, resumePendingShhDispatch, type ShhDispatchTrace } from "./prism-shh-ops-host-consume";
+import { deriveShhCoverageCollected, readShhTraceLedgerFromStorage } from "./prism-shh-trace-ledger";
 import type {
   AccountKey,
   ApprovalGrant,
@@ -1042,6 +1043,7 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
             version: clean(envelope.loop.version) || "v1",
             scope: envelope.loop.scope as H48ApprovalRequest["scope"],
             now: now(),
+            coverageCollected: deriveShhCoverageCollected(readShhTraceLedgerFromStorage(options.ownerKey ?? "")),
           });
           result.shhDispatches = [...(result.shhDispatches ?? []), ...traces];
           // 在途登记:dispatched 轨迹的续跑凭据入宿主实例记忆——后续每轮补扫重投

@@ -37,7 +37,7 @@ import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
 import { createOpsFiveStoreH48Host, OPS_H47_ENVELOPE_MARKER } from "./prism-ops-fivestore-host";
 import { registerShhOpsDispatchUpstream, unregisterShhOpsDispatchUpstream, shhOpsHostUpstreamHandler } from "./prism-shh-ops-registry";
-import { appendShhTraces, emptyShhTraceLedger, validShhTraceLedger } from "./prism-shh-trace-ledger";
+import { appendShhTraces, deriveShhCoverageCollected, emptyShhTraceLedger, validShhTraceLedger } from "./prism-shh-trace-ledger";
 import { shhCollectDispatchCore } from "./prism-shh-collect-dispatch";
 import { SHH_ENTRYPOINT_REGISTRY, type ShhEntrypoint } from "./prism-shh-ops-dispatch";
 
@@ -2380,6 +2380,11 @@ function shhTraceLedgerRead(ownerKey:string){
 }
 function shhTraceLedgerWrite(ownerKey:string,ledger:ReturnType<typeof emptyShhTraceLedger>):void{
   try{localStorage.setItem(shhTraceLedgerKey(ownerKey),JSON.stringify(ledger));}catch{/* 存储满等失败不崩宿主 */}
+}
+// 0553 项2:采集事实派生——复用 trace-ledger 模块共享逻辑(consume 生产路径同源),
+// 本地台账读取走 main 存储适配(UI 测试可注内存替身)。
+function shhCoverageCollectedDerive(ownerKey:string):{ref:string;at:number;dimension?:string}[]{
+  return deriveShhCoverageCollected(shhTraceLedgerRead(ownerKey));
 }
 let opsFiveStoreHost: ReturnType<typeof createOpsFiveStoreH48Host> | null = null;
 let opsFiveStoreHostOwnerKey = "";
@@ -8163,6 +8168,7 @@ async function shhCollectSubmit(state:ManagerSnapshot,workOrderId:string):Promis
       now:Date.now(),
       hasInFlight:(woId,ep)=>host.hasShhPendingInFlight(woId,ep),
       inFlightEntrypointForSubtask:(woId,stId)=>host.shhPendingEntrypointForSubtask(woId,stId),
+      coverageCollected:shhCoverageCollectedDerive(prismOwnerKey(state)),
     });
     // 结果入账 trace——含拒绝,工单看板行内可溯
     if(outcome.trace&&opsFiveStoreHostOwnerKey){

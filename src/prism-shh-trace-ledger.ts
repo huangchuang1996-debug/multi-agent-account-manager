@@ -19,6 +19,8 @@ export type ShhTraceRow = {
   reason?: string;
   approvalId?: string;
   workOrderId?: string;
+  /** 0553 项2:补采目标维度——采集事实归属,补采闭环评估依据 */
+  coverageDimension?: string;
   at: number;
 };
 
@@ -56,6 +58,7 @@ export function validShhTraceLedger(raw: unknown): ShhTraceLedger | null {
       reason: typeof r.reason === "string" ? r.reason : undefined,
       approvalId: typeof r.approvalId === "string" ? r.approvalId : undefined,
       workOrderId: typeof r.workOrderId === "string" ? r.workOrderId : undefined,
+      coverageDimension: typeof r.coverageDimension === "string" && r.coverageDimension.trim() ? r.coverageDimension.trim() : undefined,
       at: r.at,
     });
   }
@@ -78,6 +81,7 @@ export function appendShhTraces(ledger: ShhTraceLedger, traces: ShhDispatchTrace
       reason: trace.reason,
       approvalId: trace.approvalId,
       workOrderId: trace.workOrderId,
+      coverageDimension: typeof trace.coverageDimension === "string" && trace.coverageDimension.trim() ? trace.coverageDimension.trim() : undefined,
       at: trace.at,
     });
   }
@@ -103,3 +107,38 @@ export const SHH_TRACE_OUTCOME_LABEL: Record<string, string> = {
   rejected: "拒绝",
   recollect_required: "须补采",
 };
+
+// ============ 0553 项2:采集事实派生——补采闭环的事实源 ============
+// trace 台账已收敛(reviewed/executed)记录按维度归属:直接维度入口取注册表
+// coverageDimension 映射;coverage_recover 取 trace 自携目标维度。
+// 在途/失败/拒绝不构成采集事实;同维度补齐后再次评估赖此收敛。
+
+export function shhTraceLedgerStorageKey(ownerKey: string): string {
+  return `prism:shh-traces:${ownerKey || "default"}`;
+}
+
+type KeyValueStorageLike = { getItem(key: string): string | null };
+
+export function readShhTraceLedgerFromStorage(ownerKey: string, storage?: KeyValueStorageLike): ShhTraceLedger | null {
+  const store = storage ?? (globalThis as { localStorage?: KeyValueStorageLike }).localStorage;
+  if (!store) return null;
+  try {
+    const raw = store.getItem(shhTraceLedgerStorageKey(ownerKey));
+    if (!raw) return null;
+    return validShhTraceLedger(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+export function deriveShhCoverageCollected(ledger: ShhTraceLedger | null): { ref: string; at: number; dimension?: string }[] {
+  if (!ledger) return [];
+  const out: { ref: string; at: number; dimension?: string }[] = [];
+  for (const row of ledger.rows) {
+    if (row.outcome !== "executed" && row.outcome !== "reviewed") continue;
+    // 维度入账时已物化(consume 注册表映射+explicit 优先)——读取零查表零漂移
+    if (!row.coverageDimension) continue;
+    out.push({ ref: row.key, at: row.at, dimension: row.coverageDimension });
+  }
+  return out;
+}
