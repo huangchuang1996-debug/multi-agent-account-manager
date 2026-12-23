@@ -277,9 +277,12 @@ test("restart restores persisted nextDueAt; dual trigger at 30:00 runs once", ()
   const dueObs = { now: NOW + G07_RETRY_MS, connected: true, locked: false, displayOn: false, authorized: true, taskValid: true, executorId: "084" };
   const first = tickG07PhoneRetries(restored, { [key]: dueObs }, "084", NOW + G07_RETRY_MS);
   assert.equal(first.receipts[0].action, "run_retry");
-  const secondHost = tickG07PhoneRetries(first.tasks, { [key]: { ...dueObs, executorId: "Lenovo" } }, "Lenovo", NOW + G07_RETRY_MS);
+  // P0 契约对齐：run_retry 领取后由执行器消费并持久化 executedAt——
+  // 纯规划层测试显式补登消费证据，未验态的 verify_running 恢复路径由 P0 用例专测
+  const consumed = first.tasks.map((t) => ({ ...t, executedAt: NOW + G07_RETRY_MS }));
+  const secondHost = tickG07PhoneRetries(consumed, { [key]: { ...dueObs, executorId: "Lenovo" } }, "Lenovo", NOW + G07_RETRY_MS);
   assert.equal(secondHost.receipts[0].action, "skip");
-  const secondSame = tickG07PhoneRetries(first.tasks, { [key]: dueObs }, "084", NOW + G07_RETRY_MS);
+  const secondSame = tickG07PhoneRetries(consumed, { [key]: dueObs }, "084", NOW + G07_RETRY_MS);
   assert.equal(secondSame.receipts[0].action, "skip");
 });
 

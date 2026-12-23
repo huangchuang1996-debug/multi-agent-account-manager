@@ -452,7 +452,15 @@ export function planG07MissingConnectionRetry(task: G07RetryTask, obs: G07RetryO
   }
 
   if (task.status === "running") {
-    return { key, action: "skip" as const, reason: "采集已在执行，禁止二次启动", task };
+    if (task.executedAt) {
+      return { key, action: "skip" as const, reason: "采集已在执行，禁止二次启动", task };
+    }
+    // 未知执行态（P0 评审修复）：running 但无 executedAt——执行确认从未持久化，
+    // 系崩溃或竞态遗留。走到这里说明全部派发安全门已按新鲜重观测通过（先核），
+    // 发出验核派发：消费端按同一执行器补验一次并持久化 executedAt——
+    // mirror 通道自身幂等（已运行投映回读确认不重复拉起）且失败显式终结。
+    // 任务状态不变更：executedAt 持久化之前，任何重启都能看到同一未知态。
+    return { key, action: "verify_running" as const, reason: "执行确认缺失，经新鲜重观测核验后补验一次", task };
   }
   return { key, action: "run" as const, reason: "首次计划执行", task: { ...task, status: "running" as const, executorId: obs.executorId } };
 }

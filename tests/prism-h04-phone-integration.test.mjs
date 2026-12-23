@@ -22,6 +22,8 @@ const {
   markG07RetryTaskStatus,
   tickPersistedG07Retries,
   upsertG07RetryObservation,
+  readG07RetryStore,
+  upsertG07RetryTask,
 } = await bundled("src/prism-h04-phone-integration.ts");
 const {
   claimHuaweiMate50RS,
@@ -271,6 +273,9 @@ test("H04 持久补采：重启恢复、29:59 等待、30:00 仅 084 跑一次�
   const controller = tickPersistedG07Retries(storage, key, "084", NOW + 30 * 60 * 1000);
   assert.equal(controller.receipts[0].action, "run_retry");
   assert.equal(controller.tasks[0].status, "running");
+  // P0 契约对齐：补登执行器消费证据（executedAt）——未验态恢复由 P0 用例专测
+  const claimed = readG07RetryStore(storage, key);
+  upsertG07RetryTask(storage, key, { ...claimed.tasks[0], executedAt: NOW + 30 * 60 * 1000 }, NOW + 30 * 60 * 1000);
   const duplicate = tickPersistedG07Retries(storage, key, "084", NOW + 30 * 60 * 1000 + 1);
   assert.equal(duplicate.receipts[0].action, "skip");
   const completed = markG07RetryTaskStatus(storage, key, rkey, "completed", dueObs.now + 1);

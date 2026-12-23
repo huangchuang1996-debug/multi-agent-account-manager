@@ -283,7 +283,8 @@ test("R1 restored connection: exactly one real dispatch with receipt, no replay"
   try {
     const schedule = await freshSchedule("r1-restore");
     const obs = observerHarness();
-    schedule.startG07RetryHost(h.ctx, { observe: obs.make("restore") });
+    const exec = executorHarness();
+    schedule.startG07RetryHost(h.ctx, { observe: obs.make("restore"), execute: exec.execute });
     const host = h.intervals[0];
     assert.equal(seedR1Ledger(h.storage).status, "accepted");
 
@@ -381,7 +382,7 @@ test("R1 actual host restart: fresh module on same ledger never duplicates dispa
   try {
     const first = await freshSchedule("r1-boot1");
     const obs = observerHarness();
-    first.startG07RetryHost(h.ctx, { observe: obs.make("restore") });
+    first.startG07RetryHost(h.ctx, { observe: obs.make("restore"), execute: executorHarness().execute });
     assert.equal(seedR1Ledger(h.storage).status, "accepted");
     h.setNow(1805000);
     await h.intervals[0].fn();
@@ -394,7 +395,7 @@ test("R1 actual host restart: fresh module on same ledger never duplicates dispa
     const intervalCountBefore = h.intervals.length;
     const second = await freshSchedule("r1-boot2");
     const obs2 = observerHarness();
-    second.startG07RetryHost(h.ctx, { observe: obs2.make("restore") });
+    second.startG07RetryHost(h.ctx, { observe: obs2.make("restore"), execute: executorHarness().execute });
     assert.ok(h.intervals.length > intervalCountBefore, "restart registers a fresh host interval");
     const restartedHost = h.intervals[h.intervals.length - 1];
     await restartedHost.fn();
@@ -416,7 +417,7 @@ test("R1 actual host restart: fresh module on same ledger never duplicates dispa
       assert.equal(s2.tasks[0].status, "waiting_retry", "blocked before restart: nothing executed");
 
       const boot2 = await freshSchedule("r1-rc2");
-      boot2.startG07RetryHost(h2.ctx, { observe: observerHarness().make("restore") });
+      boot2.startG07RetryHost(h2.ctx, { observe: observerHarness().make("restore"), execute: executorHarness().execute });
       h2.setNow(1805000 + 60_000);
       await h2.intervals[h2.intervals.length - 1].fn();
       s2 = JSON.parse(h2.storage._map.get(r1StoreKey));
@@ -441,7 +442,7 @@ test("R1 cross-process shared ledger: 084 executes once, Lenovo never observes n
       teamModeEnabled: false, localDeviceId: "Lenovo-notebook",
       settings: { webdav: { syncDeviceId: "Lenovo-notebook" } }, groupChats: [], accounts: [],
     };
-    p084.startG07RetryHost(h.ctx, { observe: obs084.make("restore") });
+    p084.startG07RetryHost(h.ctx, { observe: obs084.make("restore"), execute: executorHarness().execute });
     pLenovo.startG07RetryHost({ getState: () => lenovoState }, { observe: obsLenovo.make("restore") });
     assert.equal(seedR1Ledger(h.storage).status, "accepted");
 
@@ -729,3 +730,206 @@ test("R2 static wiring: production observer reads real lock/screen via g07-obser
 async function host_tick(h, index) {
   return h.intervals[index].fn();
 }
+
+// ============ P0（第三轮评审）：单一领取消费路径 ============
+// 评审复现：面板/导入的裸 tick（src/prism-ops-schedule.ts:402 旧路径）先领取
+// running 却无执行器消费——executedAt 缺失、执行器 0 次、任务假死 running。
+// 修复契约：无论谁先 tick，系统收敛到恰好一次执行并持久化 executedAt；
+// 重启遗留 running+无 executedAt 的未知执行态必须先核（新鲜重观测）再消费一次；
+// 人工收回优先于一切恢复消费；失效观测明示阻塞；失败显式终结。
+
+// P0 专用：同刻新鲜观测种子（评审场景 now=1865000 观测同刻齐备）
+function seedP0FreshLedger(storage, extraTask = {}) {
+  return seedR1Ledger(storage, extraTask, {
+    now: 1865000, connected: true, locked: false, displayOn: false,
+    authorized: true, taskValid: true, executorId: "084-mac",
+  });
+}
+
+test("P0 repro: bare panel-tick claims first, host must still converge to exactly one execution", async () => {
+  const h = clockHarness();
+  try {
+    const schedule = await freshSchedule("p0-race");
+    const obs = r2ObserverHarness();
+    const exec = executorHarness();
+    schedule.startG07RetryHost(h.ctx, { observe: obs.make({ connected: true, locked: false, displayOn: false }), execute: exec.execute });
+    assert.equal(seedP0FreshLedger(h.storage).status, "accepted");
+
+    h.setNow(1865000);
+    // 模拟 :402 面板/导入路径的裸 tick（无消费）——任何调用方裸 tick 都不许把系统带入假死
+    const bare = phoneBridge.tickPersistedG07Retries(h.storage, r1StoreKey, "084", 1865000);
+    const bareReceipts = bare?.receipts ?? [];
+    const claimed = bareReceipts.some((r) => r.action === "run_retry" || r.action === "run");
+    assert.ok(claimed, "bare tick claims the dispatch (the race precondition)");
+
+    // 宿主随后两轮：必须收敛——恰好一次执行、executedAt 持久化
+    await host_tick(h, 0);
+    await host_tick(h, 0);
+    const stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(exec.calls.length, 1, "exactly one execution regardless of who ticked first");
+    assert.ok(stored.tasks[0].executedAt > 0, "executedAt evidence persisted");
+    assert.equal(stored.tasks[0].status, "running", "confirmed execution stays legitimately running");
+  } finally {
+    h.restore();
+  }
+});
+
+test("P0 control: host-only path executes exactly once (regression control)", async () => {
+  const h = clockHarness();
+  try {
+    const schedule = await freshSchedule("p0-control");
+    const obs = r2ObserverHarness();
+    const exec = executorHarness();
+    schedule.startG07RetryHost(h.ctx, { observe: obs.make({ connected: true, locked: false, displayOn: false }), execute: exec.execute });
+    assert.equal(seedP0FreshLedger(h.storage).status, "accepted");
+    h.setNow(1865000);
+    await host_tick(h, 0);
+    await host_tick(h, 0);
+    const stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(exec.calls.length, 1, "host-only: exactly one execution");
+    assert.ok(stored.tasks[0].executedAt > 0);
+  } finally {
+    h.restore();
+  }
+});
+
+test("P0 restart-unknown: stranded running without executedAt is re-verified then consumed once", async () => {
+  const h = clockHarness();
+  try {
+    const schedule = await freshSchedule("p0-stranded");
+    const obs = r2ObserverHarness();
+    const exec = executorHarness();
+    schedule.startG07RetryHost(h.ctx, { observe: obs.make({ connected: true, locked: false, displayOn: false }), execute: exec.execute });
+    // 直接种入滞留态：running、retryCount 已耗、无 executedAt——崩溃/竞态遗留的未知执行态
+    assert.equal(seedP0FreshLedger(h.storage, { status: "running", retryCount: 1, executorId: "084" }).status, "accepted");
+
+    h.setNow(1865000);
+    await host_tick(h, 0);
+    const stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(obs.calls.length, 1, "restart-unknown must be re-observed first (先核), not blindly consumed");
+    assert.equal(exec.calls.length, 1, "unconfirmed execution recovered exactly once");
+    assert.ok(stored.tasks[0].executedAt > 0, "recovery execution evidence persisted");
+
+    // 后续 tick 不再重复执行
+    await host_tick(h, 0);
+    assert.equal(exec.calls.length, 1, "no repeated execution after recovery");
+    assert.equal(obs.calls.length, 1, "confirmed tasks are not re-observed");
+  } finally {
+    h.restore();
+  }
+});
+
+test("P0 restart-unknown with unavailable observation: explicitly blocked, never consumed blind", async () => {
+  const h = clockHarness();
+  try {
+    const schedule = await freshSchedule("p0-stranded-blocked");
+    const obs = r2ObserverHarness();
+    const exec = executorHarness();
+    schedule.startG07RetryHost(h.ctx, { observe: obs.make("unavailable"), execute: exec.execute });
+    assert.equal(seedP0FreshLedger(h.storage, { status: "running", retryCount: 1, executorId: "084" }).status, "accepted");
+
+    h.setNow(1865000 + 400000); // 远超新鲜度窗——种子观测失效
+    const result = await host_tick(h, 0);
+    const stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(exec.calls.length, 0, "unverified state must never be consumed on stale/absent evidence");
+    assert.equal(stored.tasks[0].status, "running", "unverified task stays visible, not silently terminal");
+    const receipts = result?.receipts ?? [];
+    const mine = receipts.find((r) => r.key === r1TaskKey) ?? receipts[0];
+    assert.match(String(mine?.action), /blocked/,
+      "unverified execution state with stale observation must surface explicit blockage");
+  } finally {
+    h.restore();
+  }
+});
+
+test("P0 reclaim beats recovery: reclaimed stranded task is revoked, never consumed", async () => {
+  const h = clockHarness();
+  try {
+    const schedule = await freshSchedule("p0-reclaim");
+    const obs = r2ObserverHarness();
+    const exec = executorHarness();
+    // 观察者带回 userReclaimed——生产语义：收回证据随观测继承
+    schedule.startG07RetryHost(h.ctx, {
+      observe: async () => ({ now: Date.now(), connected: true, locked: false, displayOn: false, authorized: true, taskValid: true, executorId: "084-mac", userReclaimed: true }),
+      execute: exec.execute,
+    });
+    assert.equal(seedP0FreshLedger(h.storage, { status: "running", retryCount: 1, executorId: "084" }).status, "accepted");
+
+    h.setNow(1865000);
+    await host_tick(h, 0);
+    const stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(exec.calls.length, 0, "reclaimed task must never be consumed, even in recovery");
+    assert.equal(stored.tasks[0].status, "revoked", "manual reclaim revokes the stranded task");
+  } finally {
+    h.restore();
+  }
+});
+
+test("P0 recovery failure finalizes honestly: terminalOutcome failed, no fake running", async () => {
+  const h = clockHarness();
+  try {
+    const schedule = await freshSchedule("p0-recover-fail");
+    const obs = r2ObserverHarness();
+    const exec = executorHarness("fail");
+    schedule.startG07RetryHost(h.ctx, { observe: obs.make({ connected: true, locked: false, displayOn: false }), execute: exec.execute });
+    assert.equal(seedP0FreshLedger(h.storage, { status: "running", retryCount: 1, executorId: "084" }).status, "accepted");
+
+    h.setNow(1865000);
+    await host_tick(h, 0);
+    const stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(exec.calls.length, 1, "recovery execution attempted once");
+    assert.equal(stored.tasks[0].terminalOutcome, "failed", "failed recovery finalizes explicitly");
+    assert.notEqual(stored.tasks[0].status, "running", "no fake running after failed recovery");
+  } finally {
+    h.restore();
+  }
+});
+
+test("P0 wrap-up wiring: stop-projection first, home readback verified, desktop leak rejected", async () => {
+  const order = [];
+  const base = {
+    request: {
+      outcome: "completed", stillOnAuthorizedPage: true, sameHost: true,
+      locked: false, exclusive: true, connected: true, panelOff: true,
+    },
+    stopProjection: async () => { order.push("stop"); },
+    homeAndReadback: async () => { order.push("home"); return { launcher: true, foregroundPackage: "com.huawei.android.launcher", panelOff: true }; },
+    release: async () => { order.push("release"); },
+    closeOwnWindows: async () => { order.push("close"); },
+  };
+  const ok = await phoneBridge.executeG07WrapUp(base);
+  assert.equal(ok.ok, true, "clean wrap-up passes");
+  assert.equal(order[0], "stop", "projection transmission stops before anything else");
+  assert.ok(order.indexOf("stop") < order.indexOf("home"), "home only after transmission stopped");
+  assert.equal(ok.home, true, "home executed and verified");
+
+  // 回读未到桌面：收尾不得报成功
+  const badLauncher = await phoneBridge.executeG07WrapUp({
+    ...base,
+    homeAndReadback: async () => ({ launcher: false, foregroundPackage: "com.tencent.mm", panelOff: true }),
+  });
+  assert.equal(badLauncher.ok, false, "launcher readback failure must fail the wrap-up");
+  assert.match(badLauncher.reason, /桌面|launcher|com\.tencent\.mm/i, "failure reason surfaces the real foreground");
+
+  // 桌面画面外传：绝不允许
+  const leak = await phoneBridge.executeG07WrapUp({
+    ...base,
+    homeAndReadback: async () => ({ launcher: true, panelOff: true, desktopTransmitted: true }),
+  });
+  assert.equal(leak.ok, false, "desktop transmission leak must fail the wrap-up");
+
+  // 面板未保持熄灭：收尾不得报成功
+  const panelOn = await phoneBridge.executeG07WrapUp({
+    ...base,
+    homeAndReadback: async () => ({ launcher: true, panelOff: false }),
+  });
+  assert.equal(panelOn.ok, false, "panel not staying off must fail the wrap-up");
+
+  // 撤画面失败：禁止继续 Home
+  const stopFail = await phoneBridge.executeG07WrapUp({
+    ...base,
+    stopProjection: async () => { throw new Error("scrcpy stop refused"); },
+  });
+  assert.equal(stopFail.ok, false);
+  assert.match(stopFail.reason, /禁止继续 Home/, "failed stop blocks home — ordering discipline");
+});

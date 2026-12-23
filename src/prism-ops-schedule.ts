@@ -9,6 +9,7 @@ import {
   g07RetryStorageKey,
   installG07RetrySnapshot,
   readG07RetryStore,
+  loadG07RetryStoreIntoSession,
   resolveG07ExecutorHost,
   tickPersistedG07Retries,
   upsertG07RetryObservation,
@@ -212,7 +213,7 @@ let g07RetryHostTickInFlight=false;
 // 观察者只回报可实证的事实（connected/locked/displayOn），授权与任务有效性
 // 一律继承台账前次授权观测——接缝永远不得伪造授权证明。
 // 返回 null 或抛错表示观测不可用，tick 将经新鲜度门明示阻塞。
-export type G07RetryObservationFacts={connected:boolean;locked?:boolean|null;displayOn?:boolean|null};
+export type G07RetryObservationFacts={connected:boolean;locked?:boolean|null;displayOn?:boolean|null;userReclaimed?:boolean};
 export type G07RetryHostObserver=(task:G07RetryTask)=>Promise<G07RetryObservationFacts|null>;
 let g07RetryHostObserver:G07RetryHostObserver|null=null;
 
@@ -225,24 +226,36 @@ export type G07RetryExecutionReceipt={ok:boolean;detail?:string};
 export type G07RetryHostExecutor=(task:G07RetryTask)=>Promise<G07RetryExecutionReceipt>;
 let g07RetryHostExecutor:G07RetryHostExecutor|null=null;
 
+// 在飞消费登记（P0）：执行器 await 期间键在册——重叠 tick 的 verify_running
+// 不得二次进入执行器；进程重启后登记归零，验核路径按持久态恢复。
+const g07RetryConsumptionInFlight=new Set<string>();
+
 async function consumeG07RetryDispatches(storage:StorageLike,storeKey:string,result:{receipts?:{key:string;action:string}[];skipped?:boolean}){
   if(result.skipped||!Array.isArray(result.receipts))return;
-  const dispatches=result.receipts.filter(row=>row.action==="run"||row.action==="run_retry");
+  const dispatches=result.receipts.filter(row=>row.action==="run"||row.action==="run_retry"||row.action==="verify_running");
   if(!dispatches.length)return;
   if(!g07RetryHostExecutor)return;
   for(const receipt of dispatches){
     const loaded=readG07RetryStore(storage,storeKey);
     if(loaded.status!=="accepted")return;
     const task=loaded.tasks.find(row=>retryKey(row)===receipt.key);
-    // 仅消费本轮新领取的派发；规划器只对 running 迁移发出 run/run_retry，
-    // 已终结/被另一执行端领取的任务绝不重复执行。
-    if(!task||task.status!=="running")continue;
+    // 仅消费本轮新领取/新验核的派发；已终结/被另一执行端领取的任务绝不重复执行。
+    // executedAt 持久证据在册即已确认执行——任何路径不得重复调用执行器（P0）。
+    if(!task||task.status!=="running"||task.executedAt)continue;
+    if(g07RetryConsumptionInFlight.has(receipt.key))continue;
+    // 人工收回优先（P0）：消费前同步重核——收回证据在册则放弃消费，
+    // 状态交由下一轮 tick 的规划器撤销，绝不逆向执行。
+    const obsNow=loaded.observations?.[receipt.key];
+    if(obsNow?.userReclaimed)continue;
     let outcome:G07RetryExecutionReceipt|null=null;
     let errorDetail:string|null=null;
+    g07RetryConsumptionInFlight.add(receipt.key);
     try{
       outcome=await g07RetryHostExecutor(task);
     }catch(error){
       errorDetail=error instanceof Error?error.message:String(error);
+    }finally{
+      g07RetryConsumptionInFlight.delete(receipt.key);
     }
     const at=Date.now();
     if(outcome&&typeof outcome==="object"&&outcome.ok===true){
@@ -277,7 +290,10 @@ async function tickG07RetryHost(){
       const loaded=readG07RetryStore(storage,storeKey);
       if(loaded.status==="accepted"){
         for(const task of loaded.tasks){
-          if(task.status!=="waiting_retry"||!task.nextDueAt||now<task.nextDueAt)continue;
+          // 重观测对象：到期等待任务 + 未知执行态（running 无 executedAt，P0 重启先核）
+          const dueWaiting=task.status==="waiting_retry"&&!!task.nextDueAt&&now>=task.nextDueAt;
+          const unverifiedRunning=task.status==="running"&&!task.executedAt;
+          if(!dueWaiting&&!unverifiedRunning)continue;
           const taskKey=retryKey(task);
           const previous=loaded.observations[taskKey];
           if(!previous)continue;
@@ -292,7 +308,8 @@ async function tickG07RetryHost(){
                 authorized:previous.authorized,
                 taskValid:previous.taskValid,
                 executorId:previous.executorId,
-                ...(previous.userReclaimed?{userReclaimed:true}:{}),
+                // 收回证据双通道：实时观测上报或前次证据继承——一旦收回保持终态（P0）
+                ...(facts.userReclaimed===true||previous.userReclaimed===true?{userReclaimed:true}:{}),
               },now);
             }
           }catch{
@@ -394,18 +411,34 @@ export function bindOpsSchedule(ctx:PrismUiCtx) {
   const retryKey=g07RetryStorageKey(key);
   const executorId=resolveG07ExecutorHost(state);
   const storage=typeof localStorage==="undefined"?null:localStorage;
+  // P0 单一领取消费路径：面板不再裸 tick——凡 tick 必走宿主同一消费管线
+  // （重观测→tick→执行器消费一次）。面板只做触发与只读回显，杜绝先领取
+  // running 却无消费、任务假死的竞态（评审复现缺陷）。
+  const renderG07Retry=()=>{
+    if(!storage)return;
+    loadG07RetryStoreIntoSession(storage,retryKey);
+    const executorNote=executorId==="unknown"?"；本机执行身份未知，只显示不执行":executorId==="Lenovo"?"；Lenovo 只看，不执行补采":"";
+    if(g07Retry)g07Retry.textContent=summarizeG07Retries()+executorNote;
+  };
   const refreshG07Retry=()=>{
     if(!storage){
       if(g07Retry)g07Retry.textContent="G07 补采台账不可用：本机存储不可读";
       return null;
     }
-    const result=tickPersistedG07Retries(storage,retryKey,executorId);
-    const executorNote=executorId==="unknown"?"；本机执行身份未知，只显示不执行":executorId==="Lenovo"?"；Lenovo 只看，不执行补采":"";
-    if(g07Retry)g07Retry.textContent=summarizeG07Retries()+executorNote;
-    return result;
+    const pending=tickG07RetryHostGuarded();
+    renderG07Retry();
+    if(pending&&typeof pending.then==="function"){
+      return pending.then((result)=>{
+        // 会话缓存已被宿主 tick 更新——重新回显最新持久态
+        loadG07RetryStoreIntoSession(storage,retryKey);
+        renderG07Retry();
+        return result;
+      });
+    }
+    return null;
   };
-  refreshG07Retry();
   startG07RetryHost(ctx);
+  refreshG07Retry();
   const importButton=node.querySelector<HTMLButtonElement>("[data-g07-import]");
   const importStatus=node.querySelector<HTMLElement>("[data-g07-import-status]");
   if(importButton)importButton.onclick=()=>{
@@ -422,9 +455,11 @@ export function bindOpsSchedule(ctx:PrismUiCtx) {
     try{
       const installed=installG07RetrySnapshot(storage,retryKey,JSON.parse(rawText),Date.now());
       if(installed.status==="rejected")throw Error(installed.reason);
-      const ticked=refreshG07Retry();
-      const actions=(ticked?.receipts??[]).map(row=>`${row.action}${row.nextDueAt?`@${row.nextDueAt}`:""}`).join("、")||"无到期动作";
-      if(importStatus)importStatus.textContent=`已纳入 ${installed.tasks.length} 项补采任务；本轮 ${actions}`;
+      if(importStatus)importStatus.textContent=`已纳入 ${installed.tasks.length} 项补采任务；正按宿主单一路径核验…`;
+      Promise.resolve(refreshG07Retry()).then((ticked)=>{
+        const actions=(ticked?.receipts??[]).map(row=>`${row.action}${row.nextDueAt?`@${row.nextDueAt}`:""}`).join("、")||"无到期动作";
+        if(importStatus)importStatus.textContent=`已纳入 ${installed.tasks.length} 项补采任务；本轮 ${actions}`;
+      });
     }catch(error){
       if(importStatus)importStatus.textContent=`补采台账拒绝：${error instanceof Error?error.message:String(error)}`;
     }
