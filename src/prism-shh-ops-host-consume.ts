@@ -427,6 +427,7 @@ export async function consumeShhActionIntents(input: {
       trace.pendingResume = buildShhPendingResume({
         dispatch, intent, spec, challengeId, entrypoint, workOrderId,
         namespace, ruleVersion, decisionId: input.decisionId, subtaskId, now: input.now,
+        coverageDimension: materializedDim || undefined,
       });
     }
     traces.push(trace);
@@ -449,8 +450,11 @@ export function buildShhPendingResume(args: {
   decisionId: string;
   subtaskId: string;
   now: number;
+  /** 0653 项1:物化采集维度——续跑 trace 维度贯穿的唯一来源;
+   *  缺则在途恢复后采集事实断链,coverage 补采永不收敛 */
+  coverageDimension?: string;
 }): NonNullable<ShhDispatchTrace["pendingResume"]> {
-  const { dispatch, intent, spec, challengeId, entrypoint, workOrderId, namespace, ruleVersion, decisionId, subtaskId, now } = args;
+  const { dispatch, intent, spec, challengeId, entrypoint, workOrderId, namespace, ruleVersion, decisionId, subtaskId, now, coverageDimension } = args;
   const storeKey = `ops-fivestore-exec:${encodeURIComponent(`${namespace}:${ruleVersion}:${decisionId}:${subtaskId}`)}:1`;
   return {
     loopRecord: dispatch.loop.loop,
@@ -468,6 +472,8 @@ export function buildShhPendingResume(args: {
       analysisRef: clean(intent.analysisRef),
       createdAt: now,
       storeNumber: clean(intent.storeNumber) || undefined,
+      // 0653:维度随凭据持久化——重启恢复后续跑 trace 仍贯穿,采集事实可派生
+      ...(coverageDimension ? { coverageDimension } : {}),
     },
     approval: {
       approvalId: dispatch.approvalId,

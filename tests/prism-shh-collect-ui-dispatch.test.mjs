@@ -590,6 +590,9 @@ test("0451持久化重开:冲突闸跨重启有效——重建宿主后在途仍
     assert.equal(resumed.length, 1, "重建宿主必须续跑恢复的在途");
     assert.equal(resumed[0].outcome, "executed", `恢复续跑必须收敛:${resumed[0].reason ?? ""}`);
     assert.equal(resumed[0].entrypoint, "exposure_verify", "收敛必须归原曝光动作");
+    // 0653 项1 重启复验:跨重启恢复续跑的 trace 必须维度贯穿——凭据持久化含物化维度,
+    // 采集事实跨重启可派生不失真(exposure_verify 注册表映射物化入凭据)
+    assert.ok(resumed[0].coverageDimension, `重启恢复续跑 trace 维度必须贯穿——缺失即跨重启断链,实际 trace:${JSON.stringify({entrypoint:resumed[0].entrypoint,outcome:resumed[0].outcome})}`);
     p.registry.unregisterShhOpsDispatchUpstream("owner-restart");
   } finally {
     globalThis.localStorage = prevLS;
@@ -657,8 +660,14 @@ test("0553补采闭环:同维度补齐后再次评估能结束——recollect_re
   const resumed = (ing.shhDispatches ?? []).filter((t) => /续跑/.test(t.reason ?? ""));
   assert.equal(resumed.length, 1);
   assert.equal(resumed[0].outcome, "executed", `评价采集收敛:${resumed[0].reason ?? ""}`);
-  // 采集事实派生——review 收敛按注册表 coverageDimension=评价 入账(main.ts 同逻辑)
-  collected.rows.push({ ref: "trace-review-1", at: clock.now, dimension: "评价" });
+  // 0653 项1:采集事实必须来自产品实际返回数据及读写函数——挂接/审批/在途/恢复/回执
+  // 全链轨迹经台账 append→序列化还原→派生,手填补字段即测试作弊(派单精确指引)
+  const original = p.ledger.emptyShhTraceLedger("owner-covloop", BASE);
+  const saved = p.ledger.appendShhTraces(original, [first.trace, reviewRun.trace, ...ing.shhDispatches], clock.now);
+  const restored = p.ledger.validShhTraceLedger(JSON.parse(JSON.stringify(saved.ledger)));
+  assert.ok(restored, "台账序列化还原必须成功——持久化形状自检");
+  collected.rows = p.ledger.deriveShhCoverageCollected(restored);
+  assert.ok(collected.rows.some((c) => c.dimension === "评价"), `真实续跑收敛必须派生出评价维度——resumed trace 维度贯穿实证,实际派生:${JSON.stringify(collected.rows)}`);
   // 第三幕:再次 coverage_recover 评估——同维度已补齐,必须能结束(不再 recollect_required)
   const second = await p.mod.shhCollectDispatchCore({
     snapshot: state, workOrderId: "wo-ops-1", entrypoint: "coverage_recover", coverageDimension: "评价",

@@ -27,6 +27,9 @@ export type ShhActionIntent = {
   analysisRef: string;
   createdAt: number;
   storeNumber?: string;
+  /** 0653 项1:物化采集维度——在途凭据/续跑 trace 贯穿载体,
+   * 采集事实派生唯一来源;非补采类入口可为空(维度由注册表映射物化后写入) */
+  coverageDimension?: string;
   /** A00-R4-1224-0347 项5:核验语义分流——
    * preknown_material(缺省):事先已知素材比对(既存图/文件),payloadFingerprint 即素材
    *   字节哈希,回读效果指纹必须相等(原固定素材语义不变);

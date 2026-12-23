@@ -166,6 +166,8 @@ export async function shhCollectDispatchCore(input: ShhCollectDispatchInput): Pr
       decisionId: order.decisionId ?? "",
       subtaskId: task.subtaskId ?? input.workOrderId,
       now: input.now,
+      // 0653:维度贯穿与 consume 同源——explicit 优先,缺省注册表映射
+      coverageDimension: input.coverageDimension ?? SHH_ENTRYPOINT_REGISTRY[intent.entrypoint as ShhEntrypoint]?.coverageDimension,
     });
   }
   if (!actionOk) {

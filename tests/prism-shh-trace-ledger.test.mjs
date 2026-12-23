@@ -78,3 +78,41 @@ test("工单关联查询:按 workOrderId 精确过滤,他单不串", () => {
   assert.equal(shhTracesForWorkOrder(ledger, "").length, 0, "空工单号不串绑");
   assert.equal(shhTracesForWorkOrder(null, "wo-1").length, 0, "无台账零行不崩");
 });
+// ============ 0653 项1 复验矩阵:失败/缺项/在途不入已采,维度贯穿守恒 ============
+import { deriveShhCoverageCollected } from "../src/prism-shh-trace-ledger.ts";
+
+test("0653复验:失败与拒绝 outcome 不得入已采——失败入账不等于采集事实",()=>{
+  let ledger=emptyShhTraceLedger("owner1",NOW);
+  ledger=appendShhTraces(ledger,[
+    trace({outcome:"executed",reason:"核验通过",coverageDimension:"评价"}),
+    trace({subtaskId:"ST-2",outcome:"rejected",reason:"执行失败:原件错误",coverageDimension:"商品",at:NOW+1}),
+    trace({subtaskId:"ST-3",outcome:"failed",reason:"核验失败",coverageDimension:"直播",at:NOW+2}),
+    trace({subtaskId:"ST-4",outcome:"recollect_required",reason:"缺项",coverageDimension:"短视频",at:NOW+3}),
+    trace({subtaskId:"ST-5",outcome:"dispatched",reason:"在途",coverageDimension:"竞品",at:NOW+4}),
+  ],NOW).ledger;
+  const collected=deriveShhCoverageCollected(ledger);
+  assert.equal(collected.length,1,"仅 executed 构成采集事实");
+  assert.equal(collected[0].dimension,"评价");
+  assert.ok(!collected.some(c=>c.dimension==="商品"),"rejected 不入已采");
+  assert.ok(!collected.some(c=>c.dimension==="直播"),"failed 不入已采");
+  assert.ok(!collected.some(c=>c.dimension==="短视频"),"recollect_required 缺项不入已采");
+  assert.ok(!collected.some(c=>c.dimension==="竞品"),"dispatched 在途未收敛不入已采");
+});
+
+test("0653复验:维度缺失行不入已采——旧持久化残留断链如实缺失不冒充",()=>{
+  let ledger=emptyShhTraceLedger("owner1",NOW);
+  ledger=appendShhTraces(ledger,[trace({outcome:"executed"})],NOW).ledger;  // 无 coverageDimension
+  const collected=deriveShhCoverageCollected(ledger);
+  assert.equal(collected.length,0,"维度缺失不得入已采——如实断链不报已采");
+});
+
+test("0653复验:序列化还原后派生守恒——持久化 roundtrip 不失真",()=>{
+  let ledger=emptyShhTraceLedger("owner1",NOW);
+  ledger=appendShhTraces(ledger,[trace({outcome:"executed",coverageDimension:"评价"})],NOW).ledger;
+  const restored=validShhTraceLedger(JSON.parse(JSON.stringify(ledger)));
+  assert.ok(restored,"还原来账合法");
+  const collected=deriveShhCoverageCollected(restored);
+  assert.equal(collected.length,1);
+  assert.equal(collected[0].dimension,"评价","重启后派生守恒——跨重启采集事实不丢");
+});
+

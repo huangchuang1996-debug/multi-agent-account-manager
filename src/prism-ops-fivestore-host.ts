@@ -1085,6 +1085,9 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
             reason: `在途续跑收敛:${resumed.reason}`,
             workOrderId: pending.workOrderId,
             at: now(),
+            // 0653 项1:维度贯穿——在途凭据物化维度随续跑 trace 入账,
+            // 采集事实派生赖此收敛;凭据缺维度(旧持久化残留)即断链如实缺失
+            ...(pending.intent.coverageDimension ? { coverageDimension: pending.intent.coverageDimension } : {}),
           }];
         } catch (error) {
           // 续跑异常不得静默丢失在途——保留登记下轮再试,轨迹明示

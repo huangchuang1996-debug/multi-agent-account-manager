@@ -534,17 +534,38 @@ test("0553 consume路径补采闭环:trace落账同维度→再次评估能结�
   const r1=await h1.host.ingestSnapshot(state1);
   const t1=(r1.shhDispatches??[])[0];
   assert.equal(t1?.outcome,"recollect_required",`台账空必须诚实缺项:${t1?.outcome}:${t1?.reason??""}`);
-  // 第二幕:评价维度采集收敛 trace 落账——appendShhTraces 生产同一函数,
-  // 维度入账物化(consume base 注册表映射:review→评价)
+  // 第二幕(0653 项1 真实化):评价维度真实三幕——review 工单 approve consume 派发在途
+  // →deliver 回执→宿主续跑核验收敛→真实 trace(含续跑行)落账。不得手工 seed
+  // 成功记录(派单点名:seed 遗漏真实续跑维度贯穿验证)。
+  const artifactBytes=realArtifactBytes("covloop-review");
+  const stateR=makeSnapshot();
+  stateR.approvalGrants=[grant({resources:["current-store-local-original","entry-image-current-local-original","review-list-local-original"]})];
+  addUserEnvelope(stateR,"m-approve",approvalEnvelope(await freshIntent("review","shh-rev-covloop")),BASE);
+  const hr=makeHost(stateR,{scanReply,clearStorage:false});
+  registerHostUpstream();
+  const rR1=await hr.host.ingestSnapshot(stateR);
+  const tR1=(rR1.shhDispatches??[])[0];
+  assert.equal(tR1?.outcome,"dispatched",`review 须在途:${tR1?.outcome}:${tR1?.reason??""}`);
+  const specR=workOrderSpecFromLoop(hr.host);
+  assert.ok(specR,"review 工单 spec 真实签发");
+  const envelopeR=makeDeliverEnvelope({spec:specR,artifactBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS",resource:seatResource(stateR,specR),metricsOver:seatMetrics(stateR,specR)});
+  addDeliverMessage(stateR,envelopeR,BASE+5000,artifactBytes);
+  hr.clock.now=BASE+10000;
+  const rR2=await hr.host.ingestSnapshot(stateR);
+  const resumedR=(rR2.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??""));
+  assert.equal(resumedR.length,1,"续跑必须发生");
+  assert.equal(resumedR[0].outcome,"executed",`review 续跑收敛:${resumedR[0].reason??""}`);
+  assert.ok(resumedR[0].coverageDimension,"0653 核心实证:续跑 trace 必须携带物化维度——缺失即采集事实断链");
+  assert.equal(resumedR[0].coverageDimension,"评价","review 注册表映射物化");
+  // 真实 trace 落账—— consume 首轮+续跑收敛全部入账(生产 main.ts 同纪律)
   const empty=p.ledger.emptyShhTraceLedger("default",BASE);
-  const seeded=p.ledger.appendShhTraces(empty,[{
-    subtaskId:"ST-REVIEW",entrypoint:"review",outcome:"executed",reason:"核验通过",
-    workOrderId:"wo-review",at:BASE-500,coverageDimension:"评价",
-  }],BASE-500).ledger;
+  const seeded=p.ledger.appendShhTraces(empty,[tR1,...resumedR],hr.clock.now).ledger;
   memory.set(ledgerKey,JSON.stringify(seeded));
-  // 派生实证——consume 注入同源函数,评价维度在册
+  // 派生实证——consume 注入同源函数,评价维度在册;序列化还原不失真
+  const restoredLedger=p.ledger.validShhTraceLedger(JSON.parse(JSON.stringify(seeded)));
   const derived=p.ledger.deriveShhCoverageCollected(p.ledger.readShhTraceLedgerFromStorage("",{getItem:k=>memory.get(k)??null}));
-  assert.ok(derived.some(c=>c.dimension==="评价"),"派生必须含评价维度");
+  assert.ok(restoredLedger,"台账还原成功");
+  assert.ok(derived.some(c=>c.dimension==="评价"),`真实续跑派生必须含评价维度——实际:${JSON.stringify(derived)}`);
   // 第三幕:再次 coverage_recover consume——同维度已补齐,不得再 recollect_required
   const state2=makeSnapshot();
   state2.approvalGrants=[grant({resources:["current-store-local-original","entry-image-current-local-original","coverage-recollect-local-original","review-list-local-original"]})];
