@@ -29,10 +29,13 @@ cp -R dist/prism src-tauri/gen/apple/assets/ 2>/dev/null || true
 
 echo "[3/4] xcodebuild direct drive (tauri ios build blocked by upstream bug #16563)"
 export RUSTFLAGS="-C strip=none"
+# 无签名参数:xcodebuild 默认要求 development team——本机无描述文件且边界禁动证书,
+# CODE_SIGNING_ALLOWED=NO 是 Apple 官方支持的无签名构建路径(模拟器/结构验证用途)
 xcodebuild -scheme "$SCHEME" \
   -workspace "$PROJ/project.xcworkspace" \
   -sdk iphoneos -configuration release \
-  -allowProvisioningUpdates build 2>&1 | tail -6
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+  build 2>&1 | tail -6
 
 echo "[4/4] harvest .app and pack unsigned ipa structure"
 DERIVED=$(ls -dt ~/Library/Developer/Xcode/DerivedData/multi-agent-account-manager-*/Build/Products/release-iphoneos/*.app 2>/dev/null | head -1)

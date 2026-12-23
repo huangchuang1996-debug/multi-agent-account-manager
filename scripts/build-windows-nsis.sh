@@ -36,12 +36,12 @@ fi
 
 echo "[3/3] verify or finish makensis manually if pipe stalled"
 NSIS_WORK="src-tauri/target/x86_64-pc-windows-msvc/release/nsis/x64"
-NSIS_OUT=$(ls src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe 2>/dev/null | head -1)
+NSIS_OUT=$(ls src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe 2>/dev/null | head -1 || true)
 if [ -z "$NSIS_OUT" ] && [ -f "$NSIS_WORK/installer.nsi" ]; then
   echo "tauri pipeline incomplete — direct makensis finish"
-  (cd "$NSIS_WORK" && "$MAKENSIS" -V2 installer.nsi 2>&1 | tail -6)
+  (cd "$NSIS_WORK" && "$MAKENSIS" -V2 installer.nsi 2>&1 | tail -8 || true)
 fi
-FINAL=$(ls src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe 2>/dev/null | head -1)
+FINAL=$(ls src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe 2>/dev/null | head -1 || true)
 if [ -z "$FINAL" ]; then echo "error: no nsis exe produced — build incomplete" >&2; exit 6; fi
 # 终验:产物必须是本轮构建(mtime 在脚本启动后)
 echo "[done] $FINAL"
