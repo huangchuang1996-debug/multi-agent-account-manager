@@ -1,5 +1,5 @@
 import { newOrder, mailCommand, type MailOrder } from "./prism-mail-order";
-import { startG07RetryHost, createG07RetryDeviceObserver } from "./prism-ops-schedule";
+import { startG07RetryHost, createG07RetryDeviceObserver, createG07RetryDeviceExecutor } from "./prism-ops-schedule";
 import { sideState } from "./prism-side";
 import { pairedContacts, nextVisible } from "./prism-contacts";
 import { loadLibrary } from "./prism-library";
@@ -27813,7 +27813,10 @@ async function bootstrap(): Promise<void> {
     // 生产观察者经既有 scan 通道实证连接，观测不可用由新鲜度门明示阻塞。
     startG07RetryHost(
       { getState: () => snapshot } as Parameters<typeof startG07RetryHost>[0],
-      { observe: createG07RetryDeviceObserver((cmd, args) => invoke(cmd, args)) },
+      {
+        observe: createG07RetryDeviceObserver((cmd, args) => invoke(cmd, args)),
+        execute: createG07RetryDeviceExecutor((cmd, args) => invoke(cmd, args)),
+      },
     );
   } catch (error) {
     const root = document.getElementById("app");

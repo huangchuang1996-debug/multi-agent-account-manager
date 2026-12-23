@@ -244,7 +244,7 @@ test("H04 持久补采：重启恢复、29:59 等待、30:00 仅 084 跑一次�
   const key = "ledger-key";
   const task = retryTask();
   const rkey = retryKey(task);
-  const firstObs = { now: NOW, connected: false, locked: false, authorized: true, taskValid: true, executorId: "084" };
+  const firstObs = { now: NOW, connected: false, locked: false, displayOn: false, authorized: true, taskValid: true, executorId: "084" };
   const installed = installG07RetrySnapshot(storage, key, {
     schema: H04_RETRY_SCHEMA,
     tasks: [task],

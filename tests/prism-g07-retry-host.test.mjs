@@ -229,8 +229,15 @@ function observerHarness() {
         calls.push({ task: task.taskId, at: Date.now() });
         if (behavior === "unavailable") return null;
         const connected = behavior === "restore";
-        // 生产观察者语义：继承既有授权/有效性，仅刷新连接与时间
-        return { now: Date.now(), connected, locked: null, authorized: true, taskValid: true, executorId: "084-mac" };
+        // 生产观察者语义：继承既有授权/有效性，刷新连接/锁屏/屏幕实证。
+        // G07-R2：连接恢复的正例必须携带真实观测齐备证据（解锁+黑屏），
+        // 未知锁态阻塞的反向契约由 R2 系列用例专门覆盖。
+        return {
+          now: Date.now(), connected,
+          locked: connected ? false : null,
+          displayOn: connected ? false : null,
+          authorized: true, taskValid: true, executorId: "084-mac",
+        };
       };
     },
   };
@@ -471,3 +478,254 @@ test("R1 static wiring: cold startup path starts the host outside the ops panel"
   const panel = readFileSync("src/prism-ops-schedule.ts", "utf8");
   assert.match(panel, /observe/, "host accepts a re-observation seam");
 });
+
+// ---------- G07-R2 评审回归：未知锁态阻塞/执行器消费/回执/失败恢复 ----------
+
+// R2 语义：
+// - 生产 scan 只给 locked:null——未知锁态必须等待真实观测，禁止派发
+// - 解锁(locked===false实证)+黑屏(displayOn===false实证)等条件齐备才调执行器一次
+// - 执行器结果必须验回执；失败显式终结不无限重试；重启不重派；人工收回不执行
+// - 测试用假执行器接缝，不得实控设备
+
+function r2ObserverHarness() {
+  const calls = [];
+  return {
+    calls,
+    make(facts) {
+      return async (task) => {
+        calls.push({ task: task.taskId, at: Date.now() });
+        if (facts === null) return null;
+        const resolved = typeof facts === "function" ? facts() : facts;
+        if (resolved === null) return null;
+        return {
+          now: Date.now(),
+          connected: resolved.connected !== false,
+          locked: resolved.locked ?? null,
+          ...(resolved.displayOn !== undefined ? { displayOn: resolved.displayOn } : {}),
+          authorized: true,
+          taskValid: true,
+          executorId: "084-mac",
+        };
+      };
+    },
+  };
+}
+
+function executorHarness(behavior = "ok") {
+  const calls = [];
+  return {
+    calls,
+    execute: async (task) => {
+      calls.push({ task: task.taskId, device: task.deviceId, at: Date.now() });
+      if (behavior === "fail") throw new Error("mirror refused: panel not confirmed off");
+      if (behavior === "garbage") return "not-a-valid-receipt";
+      return { ok: true, detail: "projection started, panel off verified" };
+    },
+  };
+}
+
+test("R2 repro: connected with unknown lock (locked:null) must not dispatch nor execute", async () => {
+  const h = clockHarness();
+  try {
+    const schedule = await freshSchedule("r2-repro");
+    const obs = r2ObserverHarness();
+    const exec = executorHarness();
+    // 生产 scan 语义实证：connected=true 但 locked 永远 null
+    schedule.startG07RetryHost(h.ctx, { observe: obs.make({ connected: true, locked: null }), execute: exec.execute });
+    const host = h.intervals[0];
+    assert.equal(seedR1Ledger(h.storage).status, "accepted");
+
+    // 评审复现场景：到期 1805000，tickNow/obs 1865000
+    h.setNow(1865000);
+    const result = await host.fn();
+    const stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.notEqual(stored.tasks[0].status, "running",
+      "unknown lock state must never reach running — the reproduced defect");
+    assert.equal(stored.tasks[0].status, "waiting_retry",
+      "unknown lock waits for real observation: not terminal, not dispatched");
+    assert.equal(exec.calls.length, 0, "executor must not be invoked on unknown lock evidence");
+    const receipts = result?.receipts ?? [];
+    const mine = receipts.find((r) => r.key === r1TaskKey) ?? receipts[0];
+    assert.match(String(mine?.action), /blocked/,
+      "receipt must explicitly surface the blockage, not silent wait");
+  } finally {
+    h.restore();
+  }
+});
+
+test("R2 unknown lock waits, then exactly one executor call when unlocked + black screen proven", async () => {
+  const h = clockHarness();
+  try {
+    const schedule = await freshSchedule("r2-once");
+    const obs = r2ObserverHarness();
+    const exec = executorHarness();
+    const gate = { facts: { connected: true, locked: null } };
+    schedule.startG07RetryHost(h.ctx, { observe: obs.make(() => gate.facts), execute: exec.execute });
+    assert.equal(seedR1Ledger(h.storage).status, "accepted");
+
+    h.setNow(1805000);
+    await host_tick(h, 0);
+    let stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(stored.tasks[0].status, "waiting_retry", "unknown lock: still waiting");
+    assert.equal(exec.calls.length, 0, "no execution yet");
+
+    // 真实观测补齐：解锁 + 黑屏齐备
+    gate.facts = { connected: true, locked: false, displayOn: false };
+    h.setNow(1805000 + 60_000);
+    await host_tick(h, 0);
+    stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(stored.tasks[0].status, "running", "conditions complete -> the one dispatch");
+    assert.equal(exec.calls.length, 1, "executor invoked exactly once");
+    assert.equal(exec.calls[0].device, "huawei-g07", "executor receives the right device");
+    // 验回执：执行证据必须持久化在台账中
+    assert.ok(stored.tasks[0].executedAt > 0, "execution receipt evidence persisted on the task");
+
+    // 后续 tick：不得重复调用执行器
+    await host_tick(h, 0);
+    await host_tick(h, 0);
+    assert.equal(exec.calls.length, 1, "no repeated execution across later ticks");
+  } finally {
+    h.restore();
+  }
+});
+
+test("R2 screen on or screen unknown waits; panel off completes the conditions", async () => {
+  const h = clockHarness();
+  try {
+    const schedule = await freshSchedule("r2-screen");
+    const obs = r2ObserverHarness();
+    const exec = executorHarness();
+    const gate = { facts: { connected: true, locked: false, displayOn: true } };
+    schedule.startG07RetryHost(h.ctx, { observe: obs.make(() => gate.facts), execute: exec.execute });
+    assert.equal(seedR1Ledger(h.storage).status, "accepted");
+
+    h.setNow(1805000);
+    await host_tick(h, 0);
+    let stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(stored.tasks[0].status, "waiting_retry", "screen on: conditions incomplete, wait");
+    assert.equal(exec.calls.length, 0);
+
+    gate.facts = { connected: true, locked: false };
+    h.setNow(1805000 + 60_000);
+    await host_tick(h, 0);
+    stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(stored.tasks[0].status, "waiting_retry", "screen state unknown: still wait");
+    assert.equal(exec.calls.length, 0);
+
+    gate.facts = { connected: true, locked: false, displayOn: false };
+    h.setNow(1805000 + 120_000);
+    await host_tick(h, 0);
+    stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(stored.tasks[0].status, "running", "black screen proven: dispatch once");
+    assert.equal(exec.calls.length, 1);
+  } finally {
+    h.restore();
+  }
+});
+
+test("R2 executor failure: explicit terminal failure, no silent stuck-running, no infinite retry", async () => {
+  const h = clockHarness();
+  try {
+    const schedule = await freshSchedule("r2-fail");
+    const obs = r2ObserverHarness();
+    const exec = executorHarness("fail");
+    schedule.startG07RetryHost(h.ctx, { observe: obs.make({ connected: true, locked: false, displayOn: false }), execute: exec.execute });
+    assert.equal(seedR1Ledger(h.storage).status, "accepted");
+
+    h.setNow(1805000);
+    const result = await host_tick(h, 0);
+    let stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(exec.calls.length, 1, "the one execution was attempted");
+    assert.notEqual(stored.tasks[0].status, "running",
+      "failed execution must not stay fake-running");
+    assert.equal(stored.tasks[0].terminalOutcome, "failed",
+      "failure recovery: terminal outcome recorded honestly");
+
+    // 不无限重试：后续 tick 不再调用执行器
+    await host_tick(h, 0);
+    await host_tick(h, 0);
+    assert.equal(exec.calls.length, 1, "failed once: never retried indefinitely");
+  } finally {
+    h.restore();
+  }
+});
+
+test("R2 restart dedup: fresh module on same ledger never re-invokes executor", async () => {
+  const h = clockHarness();
+  try {
+    const first = await freshSchedule("r2-boot1");
+    const obs = r2ObserverHarness();
+    const exec = executorHarness();
+    first.startG07RetryHost(h.ctx, { observe: obs.make({ connected: true, locked: false, displayOn: false }), execute: exec.execute });
+    assert.equal(seedR1Ledger(h.storage).status, "accepted");
+    h.setNow(1805000);
+    await h.intervals[0].fn();
+    assert.equal(exec.calls.length, 1, "first boot dispatched once");
+
+    // 真实重启：全新模块实例+同一持久台账
+    const second = await freshSchedule("r2-boot2");
+    const obs2 = r2ObserverHarness();
+    const exec2 = executorHarness();
+    second.startG07RetryHost(h.ctx, { observe: obs2.make({ connected: true, locked: false, displayOn: false }), execute: exec2.execute });
+    const restarted = h.intervals[h.intervals.length - 1];
+    await restarted.fn();
+    await restarted.fn();
+    assert.equal(exec2.calls.length, 0, "restarted host never re-executes a claimed dispatch");
+    const stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(stored.tasks[0].status, "running", "claim preserved across restart");
+  } finally {
+    h.restore();
+  }
+});
+
+test("R2 manual reclaim: revoked before dispatch, executor never invoked", async () => {
+  const h = clockHarness();
+  try {
+    const schedule = await freshSchedule("r2-reclaim");
+    const obs = r2ObserverHarness();
+    const exec = executorHarness();
+    schedule.startG07RetryHost(h.ctx, { observe: obs.make({ connected: true, locked: false, displayOn: false }), execute: exec.execute });
+    // 人工收回证据随导入观测进场
+    assert.equal(seedR1Ledger(h.storage, {}, { userReclaimed: true }).status, "accepted");
+    h.setNow(1805000);
+    await host_tick(h, 0);
+    const stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(stored.tasks[0].status, "revoked", "manual reclaim revokes the retry");
+    assert.equal(exec.calls.length, 0, "executor never invoked on reclaimed task");
+  } finally {
+    h.restore();
+  }
+});
+
+test("R2 executor receipt verified: malformed result is failure, never fake success", async () => {
+  const h = clockHarness();
+  try {
+    const schedule = await freshSchedule("r2-garbage");
+    const obs = r2ObserverHarness();
+    const exec = executorHarness("garbage");
+    schedule.startG07RetryHost(h.ctx, { observe: obs.make({ connected: true, locked: false, displayOn: false }), execute: exec.execute });
+    assert.equal(seedR1Ledger(h.storage).status, "accepted");
+    h.setNow(1805000);
+    await host_tick(h, 0);
+    const stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.notEqual(stored.tasks[0].status, "running", "unverifiable receipt must not count as success");
+    assert.equal(stored.tasks[0].terminalOutcome, "failed", "malformed receipt -> honest failure");
+  } finally {
+    h.restore();
+  }
+});
+
+test("R2 static wiring: production observer reads real lock/screen via g07-observe, executor seam wired", async () => {
+  const { readFileSync } = await import("node:fs");
+  const panel = readFileSync("src/prism-ops-schedule.ts", "utf8");
+  assert.match(panel, /g07-observe/, "production observer must use the deep observation channel for real lock state");
+  assert.match(panel, /displayOn/, "screen state must flow through observation facts");
+  assert.match(panel, /execute/, "host must accept an executor seam");
+  const main = readFileSync("src/main.ts", "utf8");
+  assert.match(main, /createG07RetryDeviceExecutor/, "production executor must be wired at bootstrap");
+});
+
+// 辅助：宿主 tick 并回传结果（host.fn 语义）
+async function host_tick(h, index) {
+  return h.intervals[index].fn();
+}

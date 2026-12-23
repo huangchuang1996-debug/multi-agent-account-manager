@@ -320,6 +320,10 @@ function validRetryTask(raw: unknown): G07RetryTask | null {
   if (raw.lastDetectAt !== undefined && lastDetectAt == null) return null;
   const executorId = raw.executorId === undefined ? undefined : text(raw.executorId);
   if (raw.executorId !== undefined && !executorId) return null;
+  const executedAt = raw.executedAt === undefined ? undefined : safeMs(raw.executedAt);
+  if (raw.executedAt !== undefined && executedAt == null) return null;
+  const executionNote = raw.executionNote === undefined ? undefined : text(raw.executionNote);
+  if (raw.executionNote !== undefined && !executionNote) return null;
   return {
     businessDay: text(raw.businessDay),
     storeId: text(raw.storeId),
@@ -333,6 +337,8 @@ function validRetryTask(raw: unknown): G07RetryTask | null {
     ...(nextDueAt !== undefined && nextDueAt !== null ? { nextDueAt } : {}),
     ...(lastDetectAt !== undefined && lastDetectAt !== null ? { lastDetectAt } : {}),
     ...(executorId ? { executorId } : {}),
+    ...(executedAt !== undefined && executedAt !== null ? { executedAt } : {}),
+    ...(executionNote ? { executionNote } : {}),
     ...(raw.terminalOutcome === "completed" || raw.terminalOutcome === "partial" || raw.terminalOutcome === "failed" || raw.terminalOutcome === "cancelled"
       ? { terminalOutcome: raw.terminalOutcome as G07RetryTask["terminalOutcome"] }
       : {}),
@@ -346,10 +352,12 @@ function validRetryObservation(raw: unknown): G07RetryObservation | null {
   if (raw.locked !== null && typeof raw.locked !== "boolean") return null;
   const executorId = text(raw.executorId);
   if (!executorId) return null;
+  if (raw.displayOn !== undefined && raw.displayOn !== null && typeof raw.displayOn !== "boolean") return null;
   return {
     now,
     connected: raw.connected,
     locked: raw.locked as boolean | null,
+    ...(raw.displayOn !== undefined ? { displayOn: raw.displayOn as boolean | null } : {}),
     authorized: raw.authorized,
     taskValid: raw.taskValid,
     executorId,

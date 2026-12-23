@@ -12,6 +12,8 @@ import {
   resolveG07ExecutorHost,
   tickPersistedG07Retries,
   upsertG07RetryObservation,
+  upsertG07RetryTask,
+  type StorageLike,
 } from "./prism-h04-phone-integration";
 
 type OpsStatus={
@@ -207,12 +209,54 @@ let g07RetryHostCtx:PrismUiCtx|null=null;
 let g07RetryHostTickInFlight=false;
 
 // 重观测接缝：到期补采前宿主通过本接缝取回设备的**连接事实**。
-// 观察者只回报可实证的事实（connected/locked），授权与任务有效性
+// 观察者只回报可实证的事实（connected/locked/displayOn），授权与任务有效性
 // 一律继承台账前次授权观测——接缝永远不得伪造授权证明。
 // 返回 null 或抛错表示观测不可用，tick 将经新鲜度门明示阻塞。
-export type G07RetryObservationFacts={connected:boolean;locked?:boolean|null};
+export type G07RetryObservationFacts={connected:boolean;locked?:boolean|null;displayOn?:boolean|null};
 export type G07RetryHostObserver=(task:G07RetryTask)=>Promise<G07RetryObservationFacts|null>;
 let g07RetryHostObserver:G07RetryHostObserver|null=null;
+
+// 执行器接缝（G07-R2 评审修复）：规划器给出的 run/run_retry 必须由真实执行器
+// 消费一次——只写台账不执行是评审复现的第二层缺陷。执行结果必须验回执：
+// 仅 {ok:true} 形状计成功并持久化 executedAt 证据；失败或畸形回执显式终结
+// terminalOutcome=failed，不冒充运行、不无限重试。生产执行器经既有 mirror
+// 通道启动官方黑屏投映；测试注入假执行器，不得实控设备。
+export type G07RetryExecutionReceipt={ok:boolean;detail?:string};
+export type G07RetryHostExecutor=(task:G07RetryTask)=>Promise<G07RetryExecutionReceipt>;
+let g07RetryHostExecutor:G07RetryHostExecutor|null=null;
+
+async function consumeG07RetryDispatches(storage:StorageLike,storeKey:string,result:{receipts?:{key:string;action:string}[];skipped?:boolean}){
+  if(result.skipped||!Array.isArray(result.receipts))return;
+  const dispatches=result.receipts.filter(row=>row.action==="run"||row.action==="run_retry");
+  if(!dispatches.length)return;
+  if(!g07RetryHostExecutor)return;
+  for(const receipt of dispatches){
+    const loaded=readG07RetryStore(storage,storeKey);
+    if(loaded.status!=="accepted")return;
+    const task=loaded.tasks.find(row=>retryKey(row)===receipt.key);
+    // 仅消费本轮新领取的派发；规划器只对 running 迁移发出 run/run_retry，
+    // 已终结/被另一执行端领取的任务绝不重复执行。
+    if(!task||task.status!=="running")continue;
+    let outcome:G07RetryExecutionReceipt|null=null;
+    let errorDetail:string|null=null;
+    try{
+      outcome=await g07RetryHostExecutor(task);
+    }catch(error){
+      errorDetail=error instanceof Error?error.message:String(error);
+    }
+    const at=Date.now();
+    if(outcome&&typeof outcome==="object"&&outcome.ok===true){
+      upsertG07RetryTask(storage,storeKey,{...task,executedAt:at,executionNote:outcome.detail??"执行器已确认启动"},at);
+    }else{
+      const detail=errorDetail
+        ?`执行器调用失败：${errorDetail}`
+        :"执行回执无法验证（非 {ok:true} 形状），按失败处理不冒充成功";
+      // 失败恢复：显式终结，不留在假 running、不无限重试——仅补这一次已消耗，
+      // 失败事实并入报告交由人工处置。
+      upsertG07RetryTask(storage,storeKey,{...task,status:"completed",terminalOutcome:"failed",executionNote:detail},at);
+    }
+  }
+}
 
 async function tickG07RetryHost(){
   const ctx=g07RetryHostCtx;
@@ -244,6 +288,7 @@ async function tickG07RetryHost(){
                 now,
                 connected:facts.connected,
                 locked:facts.locked??null,
+                displayOn:facts.displayOn??null,
                 authorized:previous.authorized,
                 taskValid:previous.taskValid,
                 executorId:previous.executorId,
@@ -256,7 +301,14 @@ async function tickG07RetryHost(){
         }
       }
     }
-    return tickPersistedG07Retries(storage,storeKey,executorId,now);
+    const result=tickPersistedG07Retries(storage,storeKey,executorId,now);
+    // 执行器消费（G07-R2）：仅 084 控制端、仅本轮新领取的派发、每派发一次。
+    // 先由规划器原子落 running 再执行——崩溃宁可滞留可见的 running，
+    // 绝不颠倒顺序造成重启后重复执行（at-most-once，重启去重由领取态保证）。
+    if(executorId===G07_HOSTS.controller&&g07RetryHostExecutor&&result&&!result.skipped){
+      await consumeG07RetryDispatches(storage,storeKey,result);
+    }
+    return result;
   }catch{
     // host 不得因单轮异常崩溃应用；持久台账未损，下一轮继续
     return undefined;
@@ -269,17 +321,20 @@ function tickG07RetryHostGuarded(){
   return tickG07RetryHost().finally(()=>{ g07RetryHostTickInFlight=false; });
 }
 
-export function startG07RetryHost(ctx:PrismUiCtx,opts?:{observe?:G07RetryHostObserver}){
+export function startG07RetryHost(ctx:PrismUiCtx,opts?:{observe?:G07RetryHostObserver;execute?:G07RetryHostExecutor}){
   g07RetryHostCtx=ctx;
   if(opts?.observe)g07RetryHostObserver=opts.observe;
+  if(opts?.execute)g07RetryHostExecutor=opts.execute;
   if(g07RetryHostTimer!==null)return;
   if(typeof window==="undefined"||typeof window.setInterval!=="function")return;
   g07RetryHostTimer=window.setInterval(tickG07RetryHostGuarded,G07_RETRY_HOST_MS);
 }
 
-// 生产观察者：经既有 prism_devices scan 通道实证 USB 连接。
-// scan 失败=观测不可用（返回 null）；设备缺席=诚实的不连接；
-// 仅 ready 计为可采集连接，authorize/offline 均不冒充就绪。
+// 生产观察者（G07-R2 升级）：scan 实证连接在场后，经既有 g07-observe 只读深观测
+// 取回真实锁屏/物理屏幕证据——生产 scan 只给 locked:null，把未知锁态当可派发
+// 是评审复现的缺陷根因。scan 失败=观测不可用（返回 null）；设备缺席=诚实的不连接；
+// 仅 ready 计为可采集连接；g07-observe 失败时保留 scan 已实证的连接事实、
+// 锁屏/屏幕保持显式未知——由规划器的未知门禁明示阻塞，绝不冒充。
 export function createG07RetryDeviceObserver(invoke:<T>(cmd:string,args?:Record<string,unknown>)=>Promise<T>):G07RetryHostObserver{
   return async(task)=>{
     let status:{phones?:{id:string;state:string}[]}|null=null;
@@ -290,8 +345,41 @@ export function createG07RetryDeviceObserver(invoke:<T>(cmd:string,args?:Record<
     }
     const phones=Array.isArray(status?.phones)?status!.phones!:[];
     const phone=phones.find(row=>row.id===task.deviceId);
-    if(!phone)return {connected:false,locked:null};
-    return {connected:phone.state==="ready",locked:null};
+    if(!phone)return {connected:false,locked:null,displayOn:null};
+    if(phone.state!=="ready")return {connected:false,locked:null,displayOn:null};
+    let deep:{phoneObservation?:{connected?:boolean;locked?:boolean|null;displayOn?:boolean|null}}|null=null;
+    try{
+      deep=await invoke<{phoneObservation?:{connected?:boolean;locked?:boolean|null;displayOn?:boolean|null}}>("prism_devices",{action:"g07-observe",id:task.deviceId});
+    }catch{
+      // 深观测失败：scan 已实证连接，锁屏/屏幕保持未知，由门禁明示阻塞
+      return {connected:true,locked:null,displayOn:null};
+    }
+    const obs=deep?.phoneObservation;
+    if(!obs)return {connected:true,locked:null,displayOn:null};
+    return {
+      connected:typeof obs.connected==="boolean"?obs.connected:true,
+      locked:typeof obs.locked==="boolean"?obs.locked:null,
+      displayOn:typeof obs.displayOn==="boolean"?obs.displayOn:null,
+    };
+  };
+}
+
+// 生产执行器：经既有 mirror 通道启动官方黑屏采集投映（05 持有语义）。
+// 验回执：后端启动后已回读物理面板灭、未确认即自行撤画面——但本层仍核验
+// 响应必须携带投映运行证据，空泛成功或缺证据一律按失败回报，不冒充。
+export function createG07RetryDeviceExecutor(invoke:<T>(cmd:string,args?:Record<string,unknown>)=>Promise<T>):G07RetryHostExecutor{
+  return async(task)=>{
+    let status:{notice?:string;g07Projection?:{controlRunning?:boolean;running?:boolean}}|null=null;
+    try{
+      status=await invoke<{notice?:string;g07Projection?:{controlRunning?:boolean;running?:boolean}}>("prism_devices",{action:"mirror",id:task.deviceId,holder:"05"});
+    }catch(error){
+      return {ok:false,detail:`执行器拒绝或调用失败：${error instanceof Error?error.message:String(error)}`};
+    }
+    const projection=status?.g07Projection;
+    if(!projection||projection.controlRunning!==true){
+      return {ok:false,detail:"执行回执缺少本任务投映运行证据，按失败处理不冒充成功"};
+    }
+    return {ok:true,detail:status?.notice??"投映已启动并经后端回读面板灭"};
   };
 }
 

@@ -318,12 +318,19 @@ export type G07RetryTask = {
   lastDetectAt?: number;
   executorId?: string;
   terminalOutcome?: "completed" | "partial" | "failed" | "cancelled";
+  // 执行证据：派发被执行器真实消费的时间与备注。
+  // 缺失表示仅写了台账未曾执行——验回执依赖本字段（G07-R2 评审修复）。
+  executedAt?: number;
+  executionNote?: string;
 };
 
 export type G07RetryObservation = {
   now: number;
   connected: boolean;
   locked: boolean | null;
+  // 物理屏幕状态：true=亮屏，false=黑屏（面板灭），null/缺省=未知。
+  // 未知不得冒充黑屏——补采派发前必须有真实观测实证（G07-R2 评审修复）。
+  displayOn?: boolean | null;
   authorized: boolean;
   userReclaimed?: boolean;
   taskValid: boolean;
@@ -398,10 +405,41 @@ export function planG07MissingConnectionRetry(task: G07RetryTask, obs: G07RetryO
     };
   }
 
+  // 已连接区域先分执行身份：Lenovo/unknown 只看——他们的 tick 不评估派发条件，
+  // 一律 skip 而非阻塞（阻塞是控制端决策语义，不是旁观端的）。
+  if (obs.executorId !== G07_HOSTS.controller) {
+    return { key, action: "skip" as const, reason: "仅 084 可执行补采，Lenovo 只看不跑", task };
+  }
+
+  // 派发前安全门（G07-R2 评审修复）：
+  // 锁屏与物理屏幕状态必须是**实证**，未知一律明示阻塞等待真实观测——
+  // 生产 scan 只给 locked:null，凡把未知当可派发即在锁屏设备上贸然启动采集。
+  if (obs.locked == null) {
+    return {
+      key,
+      action: "blocked_lock_unknown" as const,
+      reason: "锁屏状态未知，等待真实观测补齐锁屏证据；不把未知当解锁贸然派发",
+      task,
+    };
+  }
+  if (obs.displayOn == null) {
+    return {
+      key,
+      action: "blocked_screen_unknown" as const,
+      reason: "物理屏幕状态未知，等待真实观测补齐黑屏证据；不把未知当黑屏贸然派发",
+      task,
+    };
+  }
+  if (obs.displayOn === true) {
+    return {
+      key,
+      action: "blocked_screen_on" as const,
+      reason: "物理屏幕仍亮，黑屏条件未齐备；等待面板灭后按实证派发，不抢操作",
+      task,
+    };
+  }
+
   if (task.status === "waiting_retry") {
-    if (obs.executorId !== G07_HOSTS.controller) {
-      return { key, action: "skip" as const, reason: "仅 084 可执行补采，Lenovo 只看不跑", task };
-    }
     if (task.executorId && task.executorId !== obs.executorId) {
       return { key, action: "skip" as const, reason: "另一执行端已领取补采，禁止双重补采", task };
     }
@@ -415,9 +453,6 @@ export function planG07MissingConnectionRetry(task: G07RetryTask, obs: G07RetryO
 
   if (task.status === "running") {
     return { key, action: "skip" as const, reason: "采集已在执行，禁止二次启动", task };
-  }
-  if (obs.executorId !== G07_HOSTS.controller) {
-    return { key, action: "skip" as const, reason: "仅 084 可执行采集，Lenovo 只看不跑", task };
   }
   return { key, action: "run" as const, reason: "首次计划执行", task: { ...task, status: "running" as const, executorId: obs.executorId } };
 }
