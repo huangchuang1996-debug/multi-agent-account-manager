@@ -3532,6 +3532,16 @@ impl SessionManager {
       self
         .self_hosted_rt
         .sync_with_config(Arc::clone(self), app.clone(), webdav_cfg);
+      // 启动即触发一次云端自动拉取：实时通道只推增量事件，初始整包
+      // 不拉会导致多端启动后状态滞后直到手动同步。内部含 auto_sync_enabled/
+      // 口令长度/auto_pull_on_startup/冲突守卫，不满足时静默返回。
+      {
+        let mgr_pull = Arc::clone(self);
+        let app_pull = app.clone();
+        tauri::async_runtime::spawn(async move {
+          mgr_pull.run_cloud_auto_pull(&app_pull, true).await;
+        });
+      }
       self.emit_current_snapshot(app).await;
     }
 
