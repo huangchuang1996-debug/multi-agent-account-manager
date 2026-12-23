@@ -11,8 +11,8 @@
 import type { ManagerSnapshot } from "./types";
 import type { H48ApprovalRequest, H48LoopPayload } from "./prism-h48-loop";
 import {
-  issueOpsFiveStoreExecutionSpec,
   validateOpsFiveStoreEventProof,
+  validateOpsFiveStoreExecutionSpec,
   type OpsFiveStoreProfile,
 } from "./prism-ops-fivestore";
 import {
@@ -129,6 +129,8 @@ export type ShhDispatchTrace = {
   pendingResume?: {
     loopRecord: import("./prism-shh-action-loop").ShhLoopRecord;
     challengeId: string;
+    /** opsExecutionStore 持久副本键——宿主重建后按实际单据来源验证在途凭据(0238) */
+    storeKey: string;
     spec: import("./prism-ops-fivestore").OpsFiveStoreExecutionSpec;
     intent: import("./prism-shh-action-loop").ShhActionIntent;
     approval: import("./prism-shh-action-loop").ShhApproval;
@@ -149,7 +151,9 @@ export async function consumeShhActionIntents(input: {
   snapshot: ManagerSnapshot;
   approvalContract: Parameters<typeof triggerShhDispatchFromRegisteredUpstream>[0]["approvalContract"];
   invoke: HostInvoke;
-  opsChallenge: (input: { decisionId: string; subtaskId: string; attempt: number; atMs: number }) => string;
+  /** 真实工单挑战来源:loop snapshot 中已签发下发的 opsExecution——A00-R4-1224-0238 修复。
+   *  苏杭汇动作不得使用平行编号:回执必须绑定确实下发给经营席的工单挑战。 */
+  getLoopSnapshot: () => { decisions?: { decisionId?: string; subtasks?: { subtaskId?: string; opsExecution?: unknown }[] }[] } | null;
   decisionId: string;
   version: string;
   scope: H48ApprovalRequest["scope"];
@@ -178,33 +182,30 @@ export async function consumeShhActionIntents(input: {
       traces.push({ ...base, outcome: "rejected", reason: "subtask 缺经营范围档案,无法签发一次性挑战" });
       continue;
     }
-    // 宿主签发一次性挑战——与 loop 同一签发原语,绑定工单/profile/只读工具
-    const challengeId = input.opsChallenge({
-      decisionId: input.decisionId,
-      subtaskId: `shh-${subtaskId}`,
-      attempt: 1,
-      atMs: input.now,
-    });
-    const issued = issueOpsFiveStoreExecutionSpec({
-      profile,
-      taskId: `shh-${subtaskId}`,
-      seat: clean(subtask.seat),
-      now: input.now,
-      challengeId,
-      validUntilMs: typeof input.scope?.validUntilMs === "number" ? input.scope.validUntilMs : undefined,
-      readOnlyTools: [clean(subtask.tool)].filter(Boolean),
-      ruleVersion: clean(subtask.ruleVersion) || input.version,
-    });
-    if (!issued.ok) {
-      traces.push({ ...base, outcome: "rejected", reason: `一次性挑战签发失败:${issued.reason}` });
+    // A00-R4-1224-0238:复用真实下发工单的 opsExecution——approve consume 时
+    // evaluateAndDispatch 已为工单 subtask 签发一次性挑战(持久化副本幂等恢复)。
+    // 苏杭汇动作核验的正是该工单采集回执;平行签发将产生无人接收的编号,严禁。
+    const loopSnapshot = input.getLoopSnapshot();
+    const workOrderTask = loopSnapshot?.decisions
+      ?.find((decision) => decision.decisionId === input.decisionId)
+      ?.subtasks?.find((task) => task.subtaskId === subtaskId);
+    const validatedSpec = validateOpsFiveStoreExecutionSpec(workOrderTask?.opsExecution);
+    if (!validatedSpec.ok) {
+      traces.push({
+        ...base,
+        outcome: "rejected",
+        reason: `工单挑战不可用:${workOrderTask?.opsExecution ? (validatedSpec.reason ?? "畸形") : "尚未签发或不在台账"}——苏杭汇动作不得使用平行编号,已阻塞`,
+      });
       continue;
     }
+    const spec = validatedSpec.value;
+    const challengeId = spec.challengeId;
     // 真实经营只读回执适配——快照即最外层平台 I/O 载体,隔离测试替换快照即全链隔离
     const activeSnapshot = input.snapshot;
     const executor = createShhOpsReadbackExecutor({
       getSnapshot: () => activeSnapshot,
       challengeId,
-      spec: issued.value,
+      spec,
       now: () => input.now,
     });
     const result = await triggerShhDispatchFromRegisteredUpstream({
@@ -217,7 +218,7 @@ export async function consumeShhActionIntents(input: {
         payloadFingerprint: clean(intent.payloadFingerprint),
         analysisRef: clean(intent.analysisRef),
         storeNumber: clean(intent.storeNumber) || undefined,
-        opsExecution: issued.value,
+        opsExecution: spec,
         subtaskId,
         seat: clean(subtask.seat),
         tool: clean(subtask.tool),
@@ -256,10 +257,15 @@ export async function consumeShhActionIntents(input: {
     };
     // 在途登记:续跑所需的全部凭据随轨迹携带——宿主实例持久记忆,下轮补扫重投
     if (dispatch.outcome === "dispatched") {
+      // storeKey 与 loop prepareOpsExecution 同规则派生——恢复验证对照持久副本的唯一键
+      const namespace = clean((subtask as unknown as Record<string, unknown>).groupId) || clean((input.scope as unknown as Record<string, unknown> | undefined)?.groupId) || "ungrouped";
+      const ruleVersion = clean((subtask as unknown as Record<string, unknown>).ruleVersion) || clean((input.scope as unknown as Record<string, unknown> | undefined)?.ruleVersion) || input.version;
+      const storeKey = `ops-fivestore-exec:${encodeURIComponent(`${namespace}:${ruleVersion}:${input.decisionId}:${subtaskId}`)}:1`;
       trace.pendingResume = {
         loopRecord: dispatch.loop.loop,
         challengeId,
-        spec: issued.value,
+        storeKey,
+        spec,
         // 与 dispatch 内部同规则重建——续跑时 runShhActionLoop 直接复用
         intent: {
           actionId: clean(intent.actionId),

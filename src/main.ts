@@ -2379,7 +2379,8 @@ function queueOpsFiveStoreHostIngest(state: ManagerSnapshot): void {
     try {
       opsFiveStoreHost = createOpsFiveStoreH48Host({
         invoke,
-        getSnapshot: () => snapshot
+        getSnapshot: () => snapshot,
+        ownerKey,
       });
       opsFiveStoreHostOwnerKey = ownerKey;
       // A00-R4:调度宿主注册苏杭汇派发入口——上游触发唯一合规通道;

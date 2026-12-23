@@ -12,7 +12,7 @@ import {
   type H48LoopPayload,
   type H48SeatTransport,
 } from "./prism-h48-loop";
-import { normalizeOpsFiveStoreProfile, opsFiveStoreLogicalKey, opsFiveStoreSharedLoginGroup, validateOpsFiveStoreWorkOrder, type OpsFiveStoreExecutionSpec, type OpsFiveStoreExecutionSpecStore, type OpsFiveStoreProfile } from "./prism-ops-fivestore";
+import { normalizeOpsFiveStoreProfile, opsFiveStoreLogicalKey, opsFiveStoreSharedLoginGroup, validateOpsFiveStoreExecutionSpec, validateOpsFiveStoreWorkOrder, type OpsFiveStoreExecutionSpec, type OpsFiveStoreExecutionSpecStore, type OpsFiveStoreProfile } from "./prism-ops-fivestore";
 import {
   canonicalOpsMachineId,
   opsMachineEndpointForSide,
@@ -65,6 +65,8 @@ export interface OpsFiveStoreHostOptions {
   now?: () => number;
   opsChallenge?: ChallengeFactory;
   opsExecutionStore?: OpsFiveStoreExecutionSpecStore;
+  /** 宿主属主键——在途持久化 scope 授权隔离(A00-R4-1224-0238) */
+  ownerKey?: string;
 }
 
 export interface OpsFiveStoreHostIngestResult {
@@ -992,7 +994,7 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
             snapshot: activeSnapshot,
             approvalContract: approval,
             invoke: options.invoke,
-            opsChallenge: options.opsChallenge ?? (() => ""),
+            getLoopSnapshot: () => loop.snapshot(),
             decisionId: clean(envelope.loop.decisionId),
             version: clean(envelope.loop.version) || "v1",
             scope: envelope.loop.scope as H48ApprovalRequest["scope"],
@@ -1005,6 +1007,7 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
               shhPending.set(`${trace.workOrderId ?? ""}:${trace.subtaskId}`, trace.pendingResume);
             }
           }
+          persistShhPending();
         } catch (error) {
           result.shhDispatches = [...(result.shhDispatches ?? []), {
             subtaskId: "",
@@ -1025,9 +1028,11 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
           const resumed = await resumePendingShhDispatch({ pending, snapshot: currentSnapshot() ?? snapshot, now: now() });
           if (resumed.outcome === "dispatched") {
             shhPending.set(key, { ...pending, loopRecord: resumed.loopRecord });
+            persistShhPending();
             continue;
           }
           shhPending.delete(key);
+          persistShhPending();
           result.shhDispatches = [...(result.shhDispatches ?? []), {
             subtaskId: pending.intent.actionId,
             entrypoint: pending.entrypoint,
@@ -1056,7 +1061,52 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
   }
 
   let lastFingerprint = "";
+  // A00-R4-1224-0238:在途单持久化——宿主重建后可追踪,不重派不误判。
+  // scope 按宿主 ownerKey(授权隔离);恢复时逐单按实际单据来源验证:
+  // spec 必须与 opsExecutionStore 持久副本同源同挑战,否则丢弃不续跑。
   const shhPending = new Map<string, NonNullable<ShhDispatchTrace["pendingResume"]>>();
+  // scope 授权隔离:宿主 ownerKey 由 main 传入;缺省落单机键不串席
+  const shhPendingStoreKey = `prism:shh-pending:v1:${clean(options.ownerKey) || "local"}`;
+  const pendingStorage = localKeyValueStorage();
+  const opsSpecStore = options.opsExecutionStore ?? localOpsExecutionSpecStore();
+  if (pendingStorage && opsSpecStore) {
+    try {
+      const raw = pendingStorage.getItem(shhPendingStoreKey);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { entries?: { key: string; pending: NonNullable<ShhDispatchTrace["pendingResume"]> }[] };
+        for (const entry of parsed.entries ?? []) {
+          const pending = entry?.pending;
+          const spec = pending?.spec;
+          const storeKey = (pending as unknown as Record<string, unknown>)?.storeKey;
+          if (!spec || typeof storeKey !== "string" || !storeKey) continue;
+          // 按实际单据来源验证:opsExecutionStore 持久副本必须存在、可信且同挑战同工单——
+          // 平行编号/篡改凭据/他单回执一律不得复活在途
+          let persisted: unknown;
+          try {
+            persisted = opsSpecStore.read(storeKey);
+          } catch {
+            continue;
+          }
+          const validated = validateOpsFiveStoreExecutionSpec(persisted);
+          if (!validated.ok) continue;
+          if (validated.value.challengeId !== spec.challengeId || validated.value.taskId !== spec.taskId) continue;
+          shhPending.set(entry.key, pending);
+        }
+      }
+    } catch {
+      // 畸形持久数据不阻塞宿主启动——视同无在途,回执核验链仍按真实证据运转
+    }
+  }
+  function persistShhPending(): void {
+    if (!pendingStorage) return;
+    try {
+      const entries = [...shhPending.entries()].map(([key, pending]) => ({ key, pending }));
+      // KeyValueStorage 无 removeItem——空集合写空账覆盖,不残留死在途
+      pendingStorage.setItem(shhPendingStoreKey, JSON.stringify({ schema: "prism-shh-pending-v1", entries }));
+    } catch {
+      // 持久化失败不阻断 consume——内存态本轮仍正确
+    }
+  }
   let chain: Promise<void> = Promise.resolve();
   function ingestSnapshot(inputSnapshot?: ManagerSnapshot): Promise<OpsFiveStoreHostIngestResult> {
     const run = chain.then(() => ingestSnapshotInternal(inputSnapshot));

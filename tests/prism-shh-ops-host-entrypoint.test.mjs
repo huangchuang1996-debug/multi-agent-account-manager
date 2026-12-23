@@ -142,24 +142,38 @@ function addUserEnvelope(state,id,envelope,atMs){
 // 这不是捏造字段:生产 05 席端回报即为同形状;隔离边界仅在最外层快照。
 import {createHash} from "node:crypto";
 function realArtifactBytes(seed){return Buffer.from(`虚构采集原件字节-${seed}`,"utf8");}
-function makeDeliverEnvelope({challengeId,artifactBytes,capturedAtMs,seat="02",deviceId="Lenovo",storeId="S1",storeName="苏杭汇",entityName="昆山首创奥特莱斯店",platform="抖音来客",businessDay=DAY,sourceVersion="laike-2026-12-22-r1",subtaskId="shh-ST-OPS"}){
+// A00-R4-1224-0238:deliver 回执由真实对外工单内容驱动——proof 全字段照搬
+// loop snapshot 中工单 subtask 的 opsExecution spec(生产 05 席端正是按下发工单回报),
+// 不得从 pendingResume 等内部态摘值伪造。artifactBytes/capturedAtMs/subtaskId 为隔离变量。
+function makeDeliverEnvelope({spec,artifactBytes,capturedAtMs,subtaskId}){
   const hash=createHash("sha256").update(artifactBytes).digest("hex");
   return {
-    schema:"h47-envelope-v1",messageId:"m-deliver-1",chatType:"group",chatId:GROUP,threadId:null,seats:[seat],contextKey:CONTEXT,createTime:capturedAtMs,nonSensitive:true,
+    schema:"h47-envelope-v1",messageId:"m-deliver-1",chatType:"group",chatId:GROUP,threadId:null,seats:[spec.seat],contextKey:CONTEXT,createTime:capturedAtMs,nonSensitive:true,
     text:"02席交付:虚构经营采集",
     loop:{
-      action:"deliver",decisionId:DECISION,version:"v1",subtaskId,
+      action:"deliver",decisionId:DECISION,version:"v1",subtaskId:subtaskId??spec.taskId,
       artifactRef:`ops-original:${hash}`,
       ops:{
-        schema:"ops-fivestore-proof-v2",taskId:subtaskId,seat,deviceId,deviceAlias:"Lenovo五店机",
-        storeId,storeName,entityName,platform,businessDay,challengeId,sourceVersion,
-        machineTransitionId:"h02-host-handoff",
+        schema:"ops-fivestore-proof-v2",taskId:spec.taskId,seat:spec.seat,deviceId:spec.profile.deviceId,deviceAlias:spec.profile.deviceAlias,
+        storeId:spec.profile.storeId,storeName:spec.profile.storeName,entityName:spec.profile.entityName,platform:spec.profile.platform,
+        businessDay:spec.profile.businessDay,challengeId:spec.challengeId,sourceVersion:spec.profile.sourceVersion,
+        machineTransitionId:spec.profile.machineTransition.transitionId,
         accessMethod:"direct-local-original",artifactKind:"local-original",
         artifactHash:hash,artifactCapturedAtMs:capturedAtMs,artifactBytes:artifactBytes.length,
         metrics:{people:3,newSaves:1,newReviews:2},
       },
     },
   };
+}
+// 真实对外工单内容读取:host.loop.snapshot() 即生产台账对外视图
+function workOrderSpecFromLoop(host,subtaskId="ST-OPS"){
+  const snap=host.loop.snapshot();
+  for(const decision of snap.decisions??[]){
+    for(const task of decision.subtasks??[]){
+      if(task.subtaskId===subtaskId&&task.opsExecution)return task.opsExecution;
+    }
+  }
+  return null;
 }
 function addDeliverMessage(state,envelope,atMs){
   state.groupChats[0].messages.push({id:envelope.messageId??"m-deliver-1",role:"assistant",sender:SEAT02,senderName:"02席",content:MARKER+JSON.stringify(envelope),createdAtMs:atMs,status:"done",targets:[],error:null});
@@ -171,10 +185,12 @@ function makeHost(state,{scanReply,clearStorage=true,orderStoreName}={}){
   const invoke=makeInvoke(state,calls,scanReply,orderStoreName);
   const clock={now:BASE};
   let challengeSeq=0;
-  const host=p.host.createOpsFiveStoreH48Host({
+  const hostOptions={
     invoke,getSnapshot:()=>state,now:()=>clock.now,
-    opsChallenge(){challengeSeq+=1;return `ops-ch-host-shh-${challengeSeq}`;},
-  });
+  };
+  // defaultChallenge=true 时模拟生产 main.ts:2379 实际配置——不注入 opsChallenge 工厂(0238 回归固化)
+  if(!scanReply?.useDefaultChallenge)hostOptions.opsChallenge=()=>{challengeSeq+=1;return `ops-ch-host-shh-${challengeSeq}`;};
+  const host=p.host.createOpsFiveStoreH48Host(hostOptions);
   return {host,calls,clock,invoke};
 }
 
@@ -203,10 +219,12 @@ test("真实调度输入正例:approve→在途→真实deliver回执到达→�
   assert.ok(traces1[0].approvalId,"在途轨迹仍含真实审批许可号");
   assert.ok(traces1[0].pendingResume,"在途必须携带续跑凭据");
 
-  // 幕二:05席端执行后 deliver 回执到达原群——挑战号取宿主真实签发(不猜序号),proof 全字段对齐 spec
+  // 幕二:05席端执行后 deliver 回执到达原群——proof 由真实对外工单 spec 驱动
+  // (loop snapshot 即下发台账的生产视图),不得从内部续跑凭据摘值
   const capturedAtMs=BASE+5000;
-  const realChallenge=traces1[0].pendingResume.challengeId;
-  const envelope=makeDeliverEnvelope({challengeId:realChallenge,artifactBytes,capturedAtMs});
+  const spec=workOrderSpecFromLoop(host);
+  assert.ok(spec,"工单台账必须含真实签发的 opsExecution——生产下发凭证");
+  const envelope=makeDeliverEnvelope({spec,artifactBytes,capturedAtMs,subtaskId:"ST-OPS"});
   addDeliverMessage(state,envelope,capturedAtMs);
 
   // 幕三:时钟推进再扫——续跑重投,回执核验通过,reviewed 收敛出列
@@ -249,10 +267,10 @@ test("指纹不一致判失败:deliver 原件哈希与申报载荷不符,续跑�
   addUserEnvelope(state,"m-approve",approvalEnvelope(shhIntent({payloadFingerprint:"fp-申报载荷"})),BASE);
   const {host,clock}=makeHost(state);
   registerHostUpstream();
-  const pre=await host.ingestSnapshot(state);
-  const dynChallenge=(pre.shhDispatches??[])[0]?.pendingResume?.challengeId;
-  assert.ok(dynChallenge,"在途凭据必须含真实挑战号");
-  const envelope=makeDeliverEnvelope({challengeId:dynChallenge,artifactBytes,capturedAtMs:BASE+5000});
+  await host.ingestSnapshot(state);
+  const spec=workOrderSpecFromLoop(host);
+  assert.ok(spec,"工单台账必须含真实签发 spec");
+  const envelope=makeDeliverEnvelope({spec,artifactBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS"});
   addDeliverMessage(state,envelope,BASE+5000);
   clock.now=BASE+10000;
   const round=await host.ingestSnapshot(state);
@@ -294,8 +312,9 @@ test("授权一次重复不执行:同一信封重复 ingest deduped——在途�
   assert.equal(second.deduped>=1||second.accepted===0,true,"重复信封必须 deduped");
   assert.equal((second.shhDispatches??[]).filter(t=>t.outcome==="dispatched").length,0,"deduped 轮不得二次派发");
   // 回执到达后续跑收敛恰好一次;再扫零续跑——动作环幂等不二次执行
-  const realChallenge=dispatched1[0].pendingResume.challengeId;
-  addDeliverMessage(state,makeDeliverEnvelope({challengeId:realChallenge,artifactBytes,capturedAtMs:BASE+5000}),BASE+5000);
+  const spec=workOrderSpecFromLoop(host);
+  assert.ok(spec,"工单台账必须含真实签发 spec");
+  addDeliverMessage(state,makeDeliverEnvelope({spec,artifactBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS"}),BASE+5000);
   clock.now=BASE+10000;
   const third=await host.ingestSnapshot(state);
   assert.equal((third.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??"")).length,1,"续跑收敛恰好一次");
@@ -383,8 +402,10 @@ test("核销维度全链:payment_verify 三幕——审批在途、真实核销�
   assert.equal(traces[0].entrypoint,"payment_verify");
   assert.equal(traces[0].outcome,"dispatched",`核销首态诚实在途:${traces[0].reason??""}`);
   assert.ok(traces[0].approvalId,"核销必须经真实审批合同");
-  // 续跑收敛:真实 deliver(嵌套 metrics 协议形状)到达后核验通过
-  addDeliverMessage(state,makeDeliverEnvelope({challengeId:traces[0].pendingResume.challengeId,artifactBytes,capturedAtMs:BASE+5000}),BASE+5000);
+  // 续跑收敛:真实 deliver(嵌套 metrics 协议形状,spec 取工单台账)到达后核验通过
+  const spec=workOrderSpecFromLoop(host);
+  assert.ok(spec,"核销工单必须含真实签发 spec");
+  addDeliverMessage(state,makeDeliverEnvelope({spec,artifactBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS"}),BASE+5000);
   clock.now=BASE+10000;
   const third=await host.ingestSnapshot(state);
   const resumed=(third.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??""));
@@ -439,4 +460,105 @@ test("PARTYKING 跨店拒绝:S5 授权不得用于 S6 派发",async()=>{
     assert.fail(`跨店授权不得执行:S5授权S6执行=${JSON.stringify(traces[0])}`);
   }
   // 拒绝或阻塞均可接受,唯独不得 executed
+});
+
+test("宿主重建在途恢复:同一持久存储新实例续跑收敛——不重派不误判(0238)",async()=>{
+  const artifactBytes=realArtifactBytes("重建恢复核验");
+  const artifactHash=createHash("sha256").update(artifactBytes).digest("hex");
+  const state=makeSnapshot();
+  addUserEnvelope(state,"m-approve",approvalEnvelope(shhIntent({payloadFingerprint:artifactHash})),BASE);
+  memory.clear();
+  // 宿主实例1:approve consume→在途登记并持久化
+  const first=p.host.createOpsFiveStoreH48Host({invoke:makeInvoke(state,[]),getSnapshot:()=>state,now:()=>BASE});
+  registerHostUpstream();
+  const r1=await first.ingestSnapshot(state);
+  assert.equal((r1.shhDispatches??[])[0]?.outcome,"dispatched","首宿主必须在途");
+  // 持久化实证:opsExecution 持久副本+在途凭据都在 storage
+  const pendingKeys=[...memory.keys()].filter(k=>k.startsWith("prism:shh-pending"));
+  assert.equal(pendingKeys.length,1,"在途必须持久化");
+  // 宿主实例2:模拟重启重建——内存清零但 storage 持久。同存储新实例
+  const clock2={now:BASE+10000};
+  const second=p.host.createOpsFiveStoreH48Host({invoke:makeInvoke(state,[]),getSnapshot:()=>state,now:()=>clock2.now});
+  // 恢复实证:deliver 回执到达后,重建宿主续跑收敛——在途不丢
+  const spec=workOrderSpecFromLoop(first);
+  assert.ok(spec,"工单 spec 在台账");
+  addDeliverMessage(state,makeDeliverEnvelope({spec,artifactBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS"}),BASE+5000);
+  const r2=await second.ingestSnapshot(state);
+  const resumed=(r2.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??""));
+  assert.equal(resumed.length,1,"重建宿主必须恢复在途并续跑收敛");
+  assert.equal(resumed[0].outcome,"executed",`恢复续跑必须核验通过:${resumed[0].reason??""}`);
+  // 不重派:重建宿主对 deduped 工单不得二次派发登记
+  assert.equal((r2.shhDispatches??[]).filter(t=>t.outcome==="dispatched").length,0,"重建后不得重派");
+});
+
+test("篡改凭据不复活:持久副本挑战被换时重建宿主不恢复在途(0238反例)",async()=>{
+  const artifactBytes=realArtifactBytes("篡改反例");
+  const artifactHash=createHash("sha256").update(artifactBytes).digest("hex");
+  const state=makeSnapshot();
+  addUserEnvelope(state,"m-approve",approvalEnvelope(shhIntent({payloadFingerprint:artifactHash})),BASE);
+  memory.clear();
+  const first=p.host.createOpsFiveStoreH48Host({invoke:makeInvoke(state,[]),getSnapshot:()=>state,now:()=>BASE});
+  registerHostUpstream();
+  await first.ingestSnapshot(state);
+  // 篡改:把持久 spec 副本的挑战号换掉——在途凭据与单据来源不再同源
+  for(const key of [...memory.keys()]){
+    if(!key.startsWith("prism:f02:ops-execution"))continue;
+    const stored=JSON.parse(memory.get(key));
+    stored.challengeId="ops-challenge-forged";
+    memory.set(key,JSON.stringify(stored));
+  }
+  const second=p.host.createOpsFiveStoreH48Host({invoke:makeInvoke(state,[]),getSnapshot:()=>state,now:()=>BASE+10000});
+  const spec=workOrderSpecFromLoop(first);
+  addDeliverMessage(state,makeDeliverEnvelope({spec,artifactBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS"}),BASE+5000);
+  const r2=await second.ingestSnapshot(state);
+  assert.equal((r2.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??"")).length,0,"篡改凭据不得复活在途——零续跑");
+  assert.equal((r2.shhDispatches??[]).some(t=>t.outcome==="executed"),false,"篡改后绝不误判成功");
+});
+
+test("默认宿主配置正例:不注入 opsChallenge 工厂(生产 main.ts 形态)全链收敛(0238固化)",async()=>{
+  const artifactBytes=realArtifactBytes("默认配置核验");
+  const artifactHash=createHash("sha256").update(artifactBytes).digest("hex");
+  const state=makeSnapshot();
+  addUserEnvelope(state,"m-approve",approvalEnvelope(shhIntent({payloadFingerprint:artifactHash})),BASE);
+  // 生产配置:无 opsChallenge 注入——挑战由 loop defaultOpsChallengeId 签发
+  const {host,clock}=makeHost(state,{scanReply:{useDefaultChallenge:true}});
+  registerHostUpstream();
+  const first=await host.ingestSnapshot(state);
+  const traces=first.shhDispatches??[];
+  assert.equal(traces.length,1,"默认配置必须派发入账——不得再现'挑战缺失或畸形'");
+  assert.equal(traces[0].outcome,"dispatched",`默认配置在途诚实:${traces[0].reason??""}`);
+  assert.doesNotMatch(traces[0].reason??"",/挑战.*缺失|畸形/,"默认配置不得再现签发失败");
+  // 全链收敛:deliver 按真实工单 spec 驱动续跑通过
+  const spec=workOrderSpecFromLoop(host);
+  assert.ok(spec?.challengeId?.startsWith("ops-challenge-"),"默认配置挑战必须来自 loop 真实签发来源");
+  addDeliverMessage(state,makeDeliverEnvelope({spec,artifactBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS"}),BASE+5000);
+  clock.now=BASE+10000;
+  const third=await host.ingestSnapshot(state);
+  assert.equal((third.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??"")&&t.outcome==="executed").length,1,"默认配置全链必须收敛");
+});
+
+test("默认宿主配置反例:工单 spec 未签发时苏杭汇动作诚实阻塞——不得平行编号(0238固化)",async()=>{
+  // 反例构造:loop snapshot 中工单无 opsExecution(签发失败/未到时)——
+  // consume 必须拒绝平行签发,入账明示阻塞
+  const state=makeSnapshot();
+  const intent=shhIntent();
+  addUserEnvelope(state,"m-approve",approvalEnvelope(intent),BASE);
+  const {host}=makeHost(state,{scanReply:{useDefaultChallenge:true}});
+  registerHostUpstream();
+  // 干预:吞掉 loop snapshot 的 opsExecution——模拟工单挑战未签发窗口
+  const originalSnapshot=host.loop.snapshot.bind(host.loop);
+  host.loop.snapshot=()=>{
+    const snap=originalSnapshot();
+    for(const d of snap.decisions??[])for(const t of d.subtasks??[])delete t.opsExecution;
+    return snap;
+  };
+  const result=await host.ingestSnapshot(state);
+  const traces=result.shhDispatches??[];
+  if(traces.length){
+    assert.notEqual(traces[0].outcome,"executed","工单挑战缺失绝不执行");
+    assert.notEqual(traces[0].outcome,"dispatched","工单挑战缺失不得派发在途——无真实挑战可绑");
+    assert.match(traces[0].reason??"",/工单挑战不可用|平行编号/,"必须明示阻塞原因");
+  }
+  // 零执行是底线:无真实挑战绑定的动作宁可整批阻塞
+  assert.equal(traces.some(t=>t.outcome==="executed"),false);
 });
