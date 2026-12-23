@@ -144,3 +144,32 @@ R4 全部修复（项1 构建可复现 `1dde64f9`/项2 苏杭汇真链 `5e36c6a0
 | iOS | `src-tauri/target/aarch64-apple-ios/release/bundle/ios/折光_0.9.0_ios-unsigned.ipa` 26,934,975B | `11b5f276fd174cfe15a166f7d3fa2ba87475a17dd30f15fc5e56430148c2cddf` | xcodebuild **BUILD SUCCEEDED**(CODE_SIGNING_ALLOWED=NO+OTHER_LDFLAGS=-lresolv);.app index.html 与 dist **逐字节一致**、资产 index-CckfOUIH.js 三端同码;CFBundleShortVersionString 0.9.0;无签名不可装机;ld 警告 ios27.3 库链 16.0 部署目标(运行时兼容性未实测) |
 
 退修修复进包实证:苏杭汇真实回执适配/在途续跑/trace 台账展示、邮件强证据终态、dist-teamv2 出库——终码 e1e38d87 全部在内。安装/启动/实机验收原编号保留未测。
+
+---
+
+## A00-R4-1224-0238 生产配置退修补记(2026-12-24 凌晨)
+
+### 项1 苏杭汇平行编号废除
+- 复现:派单只读命令实测 3pass/9fail——main.ts 生产未传 opsChallenge,host 缺省空串签发必败
+- 根因双层:缺省空串+consume 自签 `shh-` 前缀平行编号(下发经营席工单挑战是 loop 为 task.key 签发的另一个,回执永不可能对应)
+- 修复:consume 复用 evaluateAndDispatch 真实签发的工单 opsExecution;测试由真实对外工单 spec 驱动(loop snapshot 生产台账视图)
+- 在途持久化:ownerKey scope 隔离 localStorage;宿主重建按 opsExecutionStore 持久副本同源验证恢复——实证恢复续跑收敛+篡改副本挑战号零续跑零误判
+- 默认配置 14/14、原样 16/16、关联套件全绿
+
+### 项2 邮件强证据化
+- 「吗」疑问中文词边界 `\b` 恒假漏判已修;reply 需明确回信证据不再兜底;失败词入否定;中间态补「等一下/排版中」
+- 多单消息图归属歧义整批隔离;无关文本打断归属链
+- main.ts pendingMedia/pending 持久化 `key+':review'` 重开可见,mailModal 待核渲染
+- esbuild 实测派单精确输入 11/11,固化 19/19,邮件全套 45/45
+
+### 项3 无凭据隔离构建
+- 签名脚本移除 keychain 查询/身份择优——固定 ad-hoc;Apple Development 证据件 sha256 `e8b1d1f8…` 已备份保留(/tmp/r4238-evidence-prior-signed/),不作废记录仅供对照,不再作为信任凭证
+
+### 三端终建(构建基点 4ccaaec0,src 至 HEAD 零改动同码锁定)
+| 平台 | 产物 | sha256 | 核验 |
+|---|---|---|---|
+| macOS dmg-signed | 折光_4.0.0_aarch64.dmg 39.1MB | `216ef354873843ad249dfc6149c18d451b827f7755d665d670040edaa669c5ff` | codesign --verify --deep --strict PASS(adhoc);资产名嵌入命中;dist 含 0238 全部修复串;sing-box 32MB 入包;spctl rejected 如实(无凭据信任不可达) |
+| Windows nsis | 折光_4.0.0_x64-setup.exe 26.0MB | `f5e39202efb91c737eddf1a5f1933a79e0b56cd7b1607b0edafaab4ad8458b8f` | makensis 手动落尾零 error;installer.nsi:782 钉版实嵌;cargo exe 69.7MB 本轮 03:01 |
+| iOS ipa | 折光_0.9.0_ios-unsigned.ipa 26.9MB | `755ffcc421d54db67214acdc68d11feaf631a2c1bffc8c68b524216ac8a5111e` | xcodebuild **BUILD SUCCEEDED**(-lresolv 重注入+脚本幂等固化——gen/apple regen 丢失问题根除);index.html 与 dist 逐字节一致;资产字节级一致且含 0238 修复串;CODE_SIGNING_ALLOWED=NO 官方无签名路径 |
+
+deviation 延续:tauri spawn makensis.exe ENOENT 上游未定性(脚本化手动落尾接管);proc-macro LINKEDIT 上游缺陷未根治(本轮编译未复发——strip=none 全链);iOS ld 警告两轮 UIUtilities/SwiftUICore framework 缺失警告(系统 SDK 层,xcodebuild 仍 SUCCEEDED,不影响产物结构)。未测项全部保留:安装/启动/退出/真台账/实机验收原编号不动。

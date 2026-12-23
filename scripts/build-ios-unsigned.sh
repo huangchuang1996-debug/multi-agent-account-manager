@@ -27,6 +27,20 @@ cp -R dist/assets src-tauri/gen/apple/assets/ 2>/dev/null || true
 cp -R dist/logos src-tauri/gen/apple/assets/ 2>/dev/null || true
 cp -R dist/prism src-tauri/gen/apple/assets/ 2>/dev/null || true
 
+# -lresolv 幂等注入:sing-box Go runtime 需要 _res_9_* 符号;gen/apple regen 会丢——每次构建前补
+PBXPROJ="src-tauri/gen/apple/multi-agent-account-manager.xcodeproj/project.pbxproj"
+if [ -f "$PBXPROJ" ] && ! grep -q 'OTHER_LDFLAGS' "$PBXPROJ"; then
+  echo "[2.5/4] inject -lresolv into pbxproj (idempotent — regen loses it)"
+  python3 - "$PBXPROJ" <<'PYINJECT'
+import sys
+p=sys.argv[1]
+src=open(p).read()
+src=src.replace('SDKROOT = iphoneos;','OTHER_LDFLAGS = "-lresolv";\n\t\t\t\tSDKROOT = iphoneos;')
+open(p,'w').write(src)
+print('injected')
+PYINJECT
+fi
+
 echo "[3/4] xcodebuild direct drive (tauri ios build blocked by upstream bug #16563)"
 export RUSTFLAGS="-C strip=none"
 # 无签名参数:xcodebuild 默认要求 development team——本机无描述文件且边界禁动证书,
