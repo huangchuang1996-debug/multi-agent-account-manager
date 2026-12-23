@@ -17,6 +17,21 @@ if ! command -v go >/dev/null 2>&1; then
   fi
 fi
 
+# xcodegen 同理——工程生成依赖,钉版路径幂等注入(用户 ~/bin 与 ios-tools 双候选)
+if ! command -v xcodegen >/dev/null 2>&1; then
+  for XCG in "$HOME/bin" "/Users/huangchuang/Documents/Codex/2026-12-17/codex-2026-12-17-mac-multi/work/ios-tools/xcodegen/bin"; do
+    if [ -x "$XCG/xcodegen" ]; then
+      export PATH="$XCG:$PATH"
+      echo "[ios] xcodegen 钉版路径注入: $XCG"
+      break
+    fi
+  done
+  if ! command -v xcodegen >/dev/null 2>&1; then
+    echo "[ios] 缺 xcodegen 且钉版路径不可用——工程无法生成,中止" >&2
+    exit 1
+  fi
+fi
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
