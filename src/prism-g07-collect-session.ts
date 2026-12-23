@@ -12,6 +12,9 @@ export const G07_PUBLIC_PACKAGES = [
 
 export const G07_HOSTS = { controller: "084", viewer: "Lenovo" } as const;
 export const G07_RETRY_MS = 30 * 60 * 1000;
+// 观测新鲜度上限：两个宿主周期。凡依赖连接证据的决定，陈旧观测一律明示阻塞，
+// 不得把导入时刻的快照冒充为当前连接状态（G07-R1 评审修复）。
+export const G07_OBSERVATION_FRESH_MS = 120_000;
 export const G07_DISPLAY_IDLE_SEC = 600;
 export const G07_SCRCPY_PANEL_OFF = ["--turn-screen-off", "--no-power-on"] as const;
 export const G07_SCRCPY_VIEW_ONLY = ["--no-control"] as const;
@@ -331,7 +334,7 @@ export function retryKey(task: Pick<G07RetryTask, "businessDay" | "storeId" | "p
   return [task.businessDay, task.storeId, task.platform, task.taskId, task.deviceId, task.timeZone].join("|");
 }
 
-export function planG07MissingConnectionRetry(task: G07RetryTask, obs: G07RetryObservation) {
+export function planG07MissingConnectionRetry(task: G07RetryTask, obs: G07RetryObservation, tickNow = Date.now()) {
   const key = retryKey(task);
   if (["completed", "paused", "revoked", "superseded"].includes(task.status)) {
     return { key, action: "skip" as const, reason: `任务已${task.status}，不再执行`, task };
@@ -340,6 +343,22 @@ export function planG07MissingConnectionRetry(task: G07RetryTask, obs: G07RetryO
   if (!obs.taskValid) return { key, action: "skip" as const, reason: "任务有效期已过", task };
   if (obs.locked === true) return { key, action: "blocked_locked" as const, reason: "锁屏不当作未连接，不自动解锁", task };
   if (!obs.authorized) return { key, action: "blocked_unauthorized" as const, reason: "未授权不当作未连接", task };
+
+  // 等待判定只看真实时钟：观测快照的 now 是取证时刻不是当前时间——
+  // 用 obs.now 比较会让到期任务永远卡在等待（评审复现的静默卡死）。
+  if (task.status === "waiting_retry" && task.nextDueAt && tickNow < task.nextDueAt) {
+    return { key, action: "wait" as const, reason: "未到 30 分钟，提前恢复也不提前执行", task };
+  }
+  // 新鲜度门：凡依赖连接证据的决定（到期判定/派发/终结），陈旧观测一律明示阻塞。
+  const observationStale = tickNow - obs.now > G07_OBSERVATION_FRESH_MS;
+  if (observationStale) {
+    return {
+      key,
+      action: "blocked_observation" as const,
+      reason: "补采观测不可用或已陈旧，明示阻塞；不拿陈旧证据冒充连接状态，等待新鲜授权观测",
+      task,
+    };
+  }
 
   if (!obs.connected) {
     if (task.retryCount >= 1 || task.status === "pending_access" || task.status === "running") {
@@ -351,17 +370,14 @@ export function planG07MissingConnectionRetry(task: G07RetryTask, obs: G07RetryO
       };
     }
     if (task.status === "waiting_retry") {
-      if (task.nextDueAt && obs.now < task.nextDueAt) {
-        return { key, action: "wait" as const, reason: "未到 30 分钟，提前恢复也不提前执行", task };
-      }
       return {
         key,
         action: "pending_access" as const,
         reason: "补采时刻仍无连接，标待接入并合并报告，不无限重试",
-        task: { ...task, status: "pending_access" as const, lastDetectAt: obs.now },
+        task: { ...task, status: "pending_access" as const, lastDetectAt: tickNow },
       };
     }
-    const nextDueAt = obs.now + G07_RETRY_MS;
+    const nextDueAt = tickNow + G07_RETRY_MS;
     return {
       key,
       action: "schedule_retry" as const,
@@ -370,7 +386,7 @@ export function planG07MissingConnectionRetry(task: G07RetryTask, obs: G07RetryO
         ...task,
         status: "waiting_retry" as const,
         retryCount: 0,
-        lastDetectAt: obs.now,
+        lastDetectAt: tickNow,
         nextDueAt,
         businessDay: task.businessDay,
         storeId: task.storeId,
@@ -383,9 +399,6 @@ export function planG07MissingConnectionRetry(task: G07RetryTask, obs: G07RetryO
   }
 
   if (task.status === "waiting_retry") {
-    if (!task.nextDueAt || obs.now < task.nextDueAt) {
-      return { key, action: "wait" as const, reason: "设备已恢复但仍未到补采时刻", task };
-    }
     if (obs.executorId !== G07_HOSTS.controller) {
       return { key, action: "skip" as const, reason: "仅 084 可执行补采，Lenovo 只看不跑", task };
     }
@@ -418,7 +431,7 @@ export function restoreG07RetryLedger(raw: { tasks?: G07RetryTask[] } | G07Retry
   return tasks.map((task) => ({ ...task }));
 }
 
-export function tickG07PhoneRetries(tasks: G07RetryTask[], obsByKey: Record<string, G07RetryObservation>, executorId: string) {
+export function tickG07PhoneRetries(tasks: G07RetryTask[], obsByKey: Record<string, G07RetryObservation>, executorId: string, tickNow = Date.now()) {
   const receipts: { key: string; action: string; reason: string; nextDueAt?: number | null }[] = [];
   const next = [];
   for (const task of tasks) {
@@ -429,7 +442,7 @@ export function tickG07PhoneRetries(tasks: G07RetryTask[], obsByKey: Record<stri
       receipts.push({ key, action: "skip", reason: "本轮无观察，保持原状态" });
       continue;
     }
-    const planned = planG07MissingConnectionRetry(task, { ...base, executorId });
+    const planned = planG07MissingConnectionRetry(task, { ...base, executorId }, tickNow);
     next.push(planned.task);
     receipts.push({ key, action: planned.action, reason: planned.reason, nextDueAt: planned.task.nextDueAt ?? null });
   }
@@ -528,17 +541,17 @@ export function setG07RetryObservations(obsByKey: Record<string, G07RetryObserva
   g07RetryObservations = obsByKey ? { ...obsByKey } : null;
 }
 
-export function tickStoredG07Retries(obsByKey: Record<string, G07RetryObservation>, executorId: string) {
-  const result = tickG07PhoneRetries(g07RetryTasks, obsByKey, executorId);
+export function tickStoredG07Retries(obsByKey: Record<string, G07RetryObservation>, executorId: string, tickNow = Date.now()) {
+  const result = tickG07PhoneRetries(g07RetryTasks, obsByKey, executorId, tickNow);
   g07RetryTasks = result.tasks;
   return result;
 }
 
-export function tickStoredG07RetriesIfObserved(executorId: string) {
+export function tickStoredG07RetriesIfObserved(executorId: string, tickNow = Date.now()) {
   if (!g07RetryObservations) {
     return { tasks: g07RetryTasks.slice(), receipts: [], busyWait: false, fullBatchRerun: false, skipped: true as const };
   }
-  return { ...tickStoredG07Retries(g07RetryObservations, executorId), skipped: false as const };
+  return { ...tickStoredG07Retries(g07RetryObservations, executorId, tickNow), skipped: false as const };
 }
 
 export function summarizeG07Retries() {

@@ -134,59 +134,59 @@ test("wrap-up homes only when safe; otherwise records reason and never late-home
 test("missing connection retry: 29:59 wait, 30:00 run, no early run, one retry only", () => {
   const miss = planG07MissingConnectionRetry(baseTask(), {
     now: NOW, connected: false, locked: false, authorized: true, taskValid: true, executorId: "084",
-  });
+  }, NOW);
   assert.equal(miss.action, "schedule_retry");
   assert.equal(miss.task.nextDueAt, NOW + G07_RETRY_MS);
   assert.equal(miss.task.businessDay, "2026-12-22");
 
   const early = planG07MissingConnectionRetry(miss.task, {
     now: NOW + G07_RETRY_MS - 1000, connected: true, locked: false, authorized: true, taskValid: true, executorId: "084",
-  });
+  }, NOW + G07_RETRY_MS - 1000);
   assert.equal(early.action, "wait");
 
   const due = planG07MissingConnectionRetry(miss.task, {
     now: NOW + G07_RETRY_MS, connected: true, locked: false, authorized: true, taskValid: true, executorId: "084",
-  });
+  }, NOW + G07_RETRY_MS);
   assert.equal(due.action, "run_retry");
   assert.equal(due.task.retryCount, 1);
 
   const stillOffline = planG07MissingConnectionRetry(miss.task, {
     now: NOW + G07_RETRY_MS, connected: false, locked: false, authorized: true, taskValid: true, executorId: "084",
-  });
+  }, NOW + G07_RETRY_MS);
   assert.equal(stillOffline.action, "pending_access");
   assert.equal(stillOffline.task.status, "pending_access");
   assert.equal(stillOffline.task.nextDueAt, miss.task.nextDueAt);
 
   const again = planG07MissingConnectionRetry({ ...due.task, status: "waiting_retry", retryCount: 1 }, {
     now: NOW + G07_RETRY_MS + 1, connected: false, locked: false, authorized: true, taskValid: true, executorId: "084",
-  });
+  }, NOW + G07_RETRY_MS + 1);
   assert.equal(again.action, "pending_access");
 });
 
 test("retry skips revoke, lock is not disconnect, dual executor does not double run", () => {
   const waiting = planG07MissingConnectionRetry(baseTask(), {
     now: NOW, connected: false, locked: false, authorized: true, taskValid: true, executorId: "084",
-  }).task;
+  }, NOW).task;
   assert.equal(planG07MissingConnectionRetry({ ...waiting, status: "revoked" }, {
     now: NOW + G07_RETRY_MS, connected: true, locked: false, authorized: true, taskValid: true, executorId: "084",
-  }).action, "skip");
+  }, NOW + G07_RETRY_MS).action, "skip");
   assert.equal(planG07MissingConnectionRetry(baseTask(), {
     now: NOW, connected: true, locked: true, authorized: true, taskValid: true, executorId: "084",
-  }).action, "blocked_locked");
+  }, NOW).action, "blocked_locked");
   const claimed = planG07MissingConnectionRetry({ ...waiting, executorId: "Lenovo" }, {
     now: NOW + G07_RETRY_MS, connected: true, locked: false, authorized: true, taskValid: true, executorId: "084",
-  });
+  }, NOW + G07_RETRY_MS);
   assert.equal(claimed.action, "skip");
 });
 
 test("cross-day keeps original business day; restart uses persisted nextDueAt", () => {
   const miss = planG07MissingConnectionRetry(baseTask({ businessDay: "2026-12-22", dueAt: Date.parse("2026-12-22T23:50:00+08:00") }), {
     now: Date.parse("2026-12-22T23:50:00+08:00"), connected: false, locked: false, authorized: true, taskValid: true, executorId: "084",
-  });
+  }, Date.parse("2026-12-22T23:50:00+08:00"));
   assert.equal(miss.task.businessDay, "2026-12-22");
   const afterMidnight = planG07MissingConnectionRetry(miss.task, {
     now: Date.parse("2026-12-23T00:20:00+08:00"), connected: true, locked: false, authorized: true, taskValid: true, executorId: "084",
-  });
+  }, Date.parse("2026-12-23T00:20:00+08:00"));
   assert.equal(afterMidnight.action, "run_retry");
   assert.equal(afterMidnight.task.businessDay, "2026-12-22");
 });
@@ -194,8 +194,8 @@ test("cross-day keeps original business day; restart uses persisted nextDueAt", 
 test("tick merge does not busy-wait or rerun the full batch", () => {
   const task = baseTask();
   const key = [task.businessDay, task.storeId, task.platform, task.taskId, task.deviceId, task.timeZone].join("|");
-  const once = tickG07PhoneRetries([task], { [key]: { now: NOW, connected: false, locked: false, authorized: true, taskValid: true, executorId: "084" } }, "084");
-  const twice = tickG07PhoneRetries(once.tasks, { [key]: { now: NOW + 1000, connected: false, locked: false, authorized: true, taskValid: true, executorId: "Lenovo" } }, "Lenovo");
+  const once = tickG07PhoneRetries([task], { [key]: { now: NOW, connected: false, locked: false, authorized: true, taskValid: true, executorId: "084" } }, "084", NOW);
+  const twice = tickG07PhoneRetries(once.tasks, { [key]: { now: NOW + 1000, connected: false, locked: false, authorized: true, taskValid: true, executorId: "Lenovo" } }, "Lenovo", NOW + 1000);
   assert.equal(once.busyWait, false);
   assert.equal(twice.fullBatchRerun, false);
   assert.equal(twice.tasks[0].nextDueAt, once.tasks[0].nextDueAt);
@@ -269,17 +269,17 @@ test("wrap-up covers completed failed cancelled; collect-end retry skips finishe
 test("restart restores persisted nextDueAt; dual trigger at 30:00 runs once", () => {
   const miss = planG07MissingConnectionRetry(baseTask(), {
     now: NOW, connected: false, locked: false, authorized: true, taskValid: true, executorId: "084",
-  });
+  }, NOW);
   const restored = restoreG07RetryLedger(serializeG07RetryLedger([miss.task]));
   assert.equal(restored[0].nextDueAt, NOW + G07_RETRY_MS);
   assert.equal(restored[0].businessDay, "2026-12-22");
   const key = [miss.task.businessDay, miss.task.storeId, miss.task.platform, miss.task.taskId, miss.task.deviceId, miss.task.timeZone].join("|");
   const dueObs = { now: NOW + G07_RETRY_MS, connected: true, locked: false, authorized: true, taskValid: true, executorId: "084" };
-  const first = tickG07PhoneRetries(restored, { [key]: dueObs }, "084");
+  const first = tickG07PhoneRetries(restored, { [key]: dueObs }, "084", NOW + G07_RETRY_MS);
   assert.equal(first.receipts[0].action, "run_retry");
-  const secondHost = tickG07PhoneRetries(first.tasks, { [key]: { ...dueObs, executorId: "Lenovo" } }, "Lenovo");
+  const secondHost = tickG07PhoneRetries(first.tasks, { [key]: { ...dueObs, executorId: "Lenovo" } }, "Lenovo", NOW + G07_RETRY_MS);
   assert.equal(secondHost.receipts[0].action, "skip");
-  const secondSame = tickG07PhoneRetries(first.tasks, { [key]: dueObs }, "084");
+  const secondSame = tickG07PhoneRetries(first.tasks, { [key]: dueObs }, "084", NOW + G07_RETRY_MS);
   assert.equal(secondSame.receipts[0].action, "skip");
 });
 

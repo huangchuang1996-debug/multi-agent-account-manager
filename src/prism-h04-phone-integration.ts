@@ -450,7 +450,7 @@ export function upsertG07RetryObservation(storage: StorageLike, key: string, tas
   return { status: "accepted" as const, tasks: loaded.tasks, observations };
 }
 
-export function tickPersistedG07Retries(storage: StorageLike, key: string, executorId: string) {
+export function tickPersistedG07Retries(storage: StorageLike, key: string, executorId: string, tickNow = Date.now()) {
   const loaded = loadG07RetryStoreIntoSession(storage, key);
   if (loaded.status !== "accepted") {
     const skipReceipts: { key: string; action: string; reason: string; nextDueAt?: number | null }[] = [
@@ -464,7 +464,7 @@ export function tickPersistedG07Retries(storage: StorageLike, key: string, execu
       skipped: true as const,
     };
   }
-  const result = tickStoredG07RetriesIfObserved(executorId);
+  const result = tickStoredG07RetriesIfObserved(executorId, tickNow);
   if (!result.skipped) {
     try {
       writeG07RetryStore(storage, key, result.tasks, loaded.observations, Date.now());

@@ -4,12 +4,14 @@ import { opsStatusSyncConfigured, recordOpsStatusProjection, syncStoredOpsStatus
 import { teamGate } from "./prism-team";
 import { consumeOpsReportStatus } from "./prism-ops-report-d02";
 import type { OpsAnomalyGrid } from "./prism-ops-anomaly-grid";
-import { summarizeG07Retries } from "./prism-g07-collect-session";
+import { G07_HOSTS, retryKey, summarizeG07Retries, type G07RetryTask } from "./prism-g07-collect-session";
 import {
   g07RetryStorageKey,
   installG07RetrySnapshot,
+  readG07RetryStore,
   resolveG07ExecutorHost,
   tickPersistedG07Retries,
+  upsertG07RetryObservation,
 } from "./prism-h04-phone-integration";
 
 type OpsStatus={
@@ -202,8 +204,17 @@ export function productionScheduleButtonsEnabled(){
 const G07_RETRY_HOST_MS=60_000;
 let g07RetryHostTimer:number|null=null;
 let g07RetryHostCtx:PrismUiCtx|null=null;
+let g07RetryHostTickInFlight=false;
 
-function tickG07RetryHost(){
+// 重观测接缝：到期补采前宿主通过本接缝取回设备的**连接事实**。
+// 观察者只回报可实证的事实（connected/locked），授权与任务有效性
+// 一律继承台账前次授权观测——接缝永远不得伪造授权证明。
+// 返回 null 或抛错表示观测不可用，tick 将经新鲜度门明示阻塞。
+export type G07RetryObservationFacts={connected:boolean;locked?:boolean|null};
+export type G07RetryHostObserver=(task:G07RetryTask)=>Promise<G07RetryObservationFacts|null>;
+let g07RetryHostObserver:G07RetryHostObserver|null=null;
+
+async function tickG07RetryHost(){
   const ctx=g07RetryHostCtx;
   if(!ctx)return;
   try{
@@ -213,17 +224,75 @@ function tickG07RetryHost(){
     const storage=typeof localStorage==="undefined"?null:localStorage;
     if(!storage)return;
     const key=ledgerKey(state);
-    tickPersistedG07Retries(storage,g07RetryStorageKey(key),resolveG07ExecutorHost(state));
+    const storeKey=g07RetryStorageKey(key);
+    const executorId=resolveG07ExecutorHost(state);
+    const now=Date.now();
+    // 重观测纪律：仅 084 控制端、仅已到期等待任务、每任务每轮一次；
+    // Lenovo 只看永不探测，未到期不提前探测。
+    if(executorId===G07_HOSTS.controller&&g07RetryHostObserver){
+      const loaded=readG07RetryStore(storage,storeKey);
+      if(loaded.status==="accepted"){
+        for(const task of loaded.tasks){
+          if(task.status!=="waiting_retry"||!task.nextDueAt||now<task.nextDueAt)continue;
+          const taskKey=retryKey(task);
+          const previous=loaded.observations[taskKey];
+          if(!previous)continue;
+          try{
+            const facts=await g07RetryHostObserver(task);
+            if(facts&&typeof facts.connected==="boolean"){
+              upsertG07RetryObservation(storage,storeKey,taskKey,{
+                now,
+                connected:facts.connected,
+                locked:facts.locked??null,
+                authorized:previous.authorized,
+                taskValid:previous.taskValid,
+                executorId:previous.executorId,
+                ...(previous.userReclaimed?{userReclaimed:true}:{}),
+              },now);
+            }
+          }catch{
+            // 观测通道失败：不写任何证据，新鲜度门将在 tick 内明示阻塞
+          }
+        }
+      }
+    }
+    return tickPersistedG07Retries(storage,storeKey,executorId,now);
   }catch{
     // host 不得因单轮异常崩溃应用；持久台账未损，下一轮继续
+    return undefined;
   }
 }
 
-export function startG07RetryHost(ctx:PrismUiCtx){
+function tickG07RetryHostGuarded(){
+  if(g07RetryHostTickInFlight)return undefined;
+  g07RetryHostTickInFlight=true;
+  return tickG07RetryHost().finally(()=>{ g07RetryHostTickInFlight=false; });
+}
+
+export function startG07RetryHost(ctx:PrismUiCtx,opts?:{observe?:G07RetryHostObserver}){
   g07RetryHostCtx=ctx;
+  if(opts?.observe)g07RetryHostObserver=opts.observe;
   if(g07RetryHostTimer!==null)return;
   if(typeof window==="undefined"||typeof window.setInterval!=="function")return;
-  g07RetryHostTimer=window.setInterval(tickG07RetryHost,G07_RETRY_HOST_MS);
+  g07RetryHostTimer=window.setInterval(tickG07RetryHostGuarded,G07_RETRY_HOST_MS);
+}
+
+// 生产观察者：经既有 prism_devices scan 通道实证 USB 连接。
+// scan 失败=观测不可用（返回 null）；设备缺席=诚实的不连接；
+// 仅 ready 计为可采集连接，authorize/offline 均不冒充就绪。
+export function createG07RetryDeviceObserver(invoke:<T>(cmd:string,args?:Record<string,unknown>)=>Promise<T>):G07RetryHostObserver{
+  return async(task)=>{
+    let status:{phones?:{id:string;state:string}[]}|null=null;
+    try{
+      status=await invoke<{phones?:{id:string;state:string}[]}>("prism_devices",{action:"scan"});
+    }catch{
+      return null;
+    }
+    const phones=Array.isArray(status?.phones)?status!.phones!:[];
+    const phone=phones.find(row=>row.id===task.deviceId);
+    if(!phone)return {connected:false,locked:null};
+    return {connected:phone.state==="ready",locked:null};
+  };
 }
 
 export function bindOpsSchedule(ctx:PrismUiCtx) {

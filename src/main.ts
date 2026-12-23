@@ -1,4 +1,5 @@
 import { newOrder, mailCommand, type MailOrder } from "./prism-mail-order";
+import { startG07RetryHost, createG07RetryDeviceObserver } from "./prism-ops-schedule";
 import { sideState } from "./prism-side";
 import { pairedContacts, nextVisible } from "./prism-contacts";
 import { loadLibrary } from "./prism-library";
@@ -27808,6 +27809,12 @@ async function bootstrap(): Promise<void> {
   try {
     snapshot = await invoke<ManagerSnapshot>("get_manager_state");
     queueOpsFiveStoreHostIngest(snapshot);
+    // G07 缺连接补采宿主冷启动：不等待运营面板打开，应用级单例；
+    // 生产观察者经既有 scan 通道实证连接，观测不可用由新鲜度门明示阻塞。
+    startG07RetryHost(
+      { getState: () => snapshot } as Parameters<typeof startG07RetryHost>[0],
+      { observe: createG07RetryDeviceObserver((cmd, args) => invoke(cmd, args)) },
+    );
   } catch (error) {
     const root = document.getElementById("app");
     const errText = String(error);

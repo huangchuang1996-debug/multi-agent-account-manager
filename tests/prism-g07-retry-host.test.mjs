@@ -130,26 +130,23 @@ test("host tick drives persisted ledger to execution without any page interactio
     const installed = phoneBridge.installG07RetrySnapshot(h.storage, storeKey, snapshot, 4000);
     assert.equal(installed.status, "accepted", "seed ledger must install through canonical path");
 
-    // fire the host tick with NO page bind/import interaction — the overdue
-    // waiting_retry task must transition exactly once to pending_access
-    host.fn();
+    // G07-R1 契约更新：导入观测随时间陈旧。无观察者重观测时，
+    // 宿主不得把陈旧快照当证据做终结——必须保持等待并明示阻塞。
+    // （新鲜观测驱动的一次性迁移见 R1 系列用例）
+    await host.fn();
     const stored = JSON.parse(h.storage._map.get(storeKey));
     assert.equal(stored.tasks.length, 1);
-    assert.equal(stored.tasks[0].status, "pending_access", "overdue retry must execute its one-shot transition autonomously");
+    assert.equal(stored.tasks[0].status, "waiting_retry", "stale observation must not drive any transition");
 
-    // idempotent across subsequent host ticks: no further transition, no duplication
-    host.fn();
-    host.fn();
+    // idempotent across subsequent host ticks: no transition, no fabrication
+    await host.fn();
+    await host.fn();
     const again = JSON.parse(h.storage._map.get(storeKey));
-    assert.equal(again.tasks.length, 1, "same task executes once only, never duplicated");
-    assert.equal(again.tasks[0].status, "pending_access", "terminal transition stable across ticks");
+    assert.equal(again.tasks.length, 1, "same task, never duplicated");
+    assert.equal(again.tasks[0].status, "waiting_retry", "still honestly waiting for fresh evidence");
 
-    // restart compensation: a fresh module-state host reading the same persisted
-    // ledger must not resurrect or re-run the finished transition
-    const before = JSON.stringify(again.tasks);
-    host.fn();
-    const after = JSON.parse(h.storage._map.get(storeKey));
-    assert.equal(JSON.stringify(after.tasks), before, "persisted nextDueAt discipline survives repeated ticks");
+    // 持久台账未被伪造成交：观测时间戳保持导入原值
+    assert.equal(again.observations[taskKey].now, 5000, "stale observation left untouched, no fabricated refresh");
   } finally {
     h.restore();
   }
@@ -174,6 +171,303 @@ test("static wiring: bindOpsSchedule starts the host and host tick reuses persis
   const panel = readFileSync("src/prism-ops-schedule.ts", "utf8");
   assert.match(panel, /export function startG07RetryHost/);
   assert.match(panel, /startG07RetryHost\(ctx\)/);
-  assert.match(panel, /tickPersistedG07Retries\(storage,g07RetryStorageKey\(key\),resolveG07ExecutorHost\(state\)\)/);
+  assert.match(panel, /tickPersistedG07Retries\(storage,storeKey,executorId,now\)/);
+  assert.match(panel, /createG07RetryDeviceObserver/);
+  assert.match(panel, /G07_HOSTS\.controller&&g07RetryHostObserver/, "re-observation is controller-only");
   assert.match(panel, /G07_RETRY_HOST_MS=60_000/);
+});
+
+
+// ---------- G07-R1 评审回归：时钟推进/真实宿主重启/无页面/跨进程 ----------
+
+function clockHarness() {
+  const h = harness();
+  let now = 0;
+  const realNow = Date.now;
+  Date.now = () => now;
+  return {
+    ...h,
+    setNow: (v) => { now = v; },
+    getNow: () => now,
+    restore() { Date.now = realNow; h.restore(); },
+  };
+}
+
+const R1 = {
+  day: "2026-12-23", store: "su02", platform: "xhs", taskId: "t-r1",
+  device: "huawei-g07", tz: "Asia/Shanghai",
+};
+const r1TaskKey = [R1.day, R1.store, R1.platform, R1.taskId, R1.device, R1.tz].join("|");
+const r1LedgerKey = 'prism:business:v1:' + JSON.stringify(["084-mac", "single"]);
+const r1StoreKey = r1LedgerKey + ":g07-phone-retry:v1";
+
+function seedR1Ledger(storage, extraTask = {}, obsOverrides = {}) {
+  const task = {
+    businessDay: R1.day, storeId: R1.store, platform: R1.platform, taskId: R1.taskId,
+    deviceId: R1.device, timeZone: R1.tz,
+    dueAt: 1000, status: "waiting_retry", retryCount: 0, nextDueAt: 1805000,
+    ...extraTask,
+  };
+  const snapshot = {
+    schema: "prism-h04-phone-retry-ledger-v1",
+    tasks: [task],
+    observations: {
+      [r1TaskKey]: { now: 5000, connected: false, locked: false, authorized: true, taskValid: true, executorId: "084-mac", ...obsOverrides },
+    },
+    updatedAt: 4000,
+  };
+  return phoneBridge.installG07RetrySnapshot(storage, r1StoreKey, snapshot, 4000);
+}
+
+function observerHarness() {
+  const calls = [];
+  return {
+    calls,
+    // behavior: "disconnect" | "restore" | "unavailable" | (task)=>...
+    make(behavior) {
+      return async (task) => {
+        calls.push({ task: task.taskId, at: Date.now() });
+        if (behavior === "unavailable") return null;
+        const connected = behavior === "restore";
+        // 生产观察者语义：继承既有授权/有效性，仅刷新连接与时间
+        return { now: Date.now(), connected, locked: null, authorized: true, taskValid: true, executorId: "084-mac" };
+      };
+    },
+  };
+}
+
+test("R1 repro: clock advance without reimport must not strand retry in wait forever", async () => {
+  const h = clockHarness();
+  try {
+    const schedule = await freshSchedule("r1-clock");
+    const obs = observerHarness();
+    schedule.startG07RetryHost(h.ctx, { observe: obs.make("disconnect") });
+    const host = h.intervals[0];
+    assert.ok(host, "host registered");
+    assert.equal(seedR1Ledger(h.storage).status, "accepted");
+
+    h.setNow(5000);
+    await host.fn();
+    let stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(stored.tasks[0].status, "waiting_retry", "not yet due: still waiting");
+    assert.equal(obs.calls.length, 0, "not due: observer must not be probed early");
+
+    h.setNow(1805000);
+    await host.fn();
+    stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(obs.calls.length, 1, "at due: exactly one fresh observation attempt");
+    assert.equal(stored.tasks[0].status, "pending_access",
+      "due + fresh disconnected observation -> terminal pending_access, never infinite retry");
+
+    h.setNow(1865000);
+    await host.fn();
+    h.setNow(3605000);
+    await host.fn();
+    stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(stored.tasks[0].status, "pending_access", "terminal stable across later ticks");
+    assert.equal(obs.calls.length, 1, "terminal tasks are never re-observed or re-dispatched");
+  } finally {
+    h.restore();
+  }
+});
+
+test("R1 restored connection: exactly one real dispatch with receipt, no replay", async () => {
+  const h = clockHarness();
+  try {
+    const schedule = await freshSchedule("r1-restore");
+    const obs = observerHarness();
+    schedule.startG07RetryHost(h.ctx, { observe: obs.make("restore") });
+    const host = h.intervals[0];
+    assert.equal(seedR1Ledger(h.storage).status, "accepted");
+
+    h.setNow(1805000);
+    await host.fn();
+    const stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(stored.tasks[0].status, "running", "restored connection at due -> dispatch");
+    assert.equal(stored.tasks[0].retryCount, 1, "the one allowed retry consumed");
+    assert.equal(stored.tasks[0].executorId, "084", "controller claims execution");
+    // 观测必须被刷新为到期时刻的实证，不允许沿用 5000 的陈旧记录
+    assert.equal(stored.observations[r1TaskKey].now, 1805000, "fresh observation persisted, no stale replay");
+
+    await host.fn();
+    await host.fn();
+    const again = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(again.tasks[0].status, "running", "no duplicate dispatch while running");
+    assert.equal(obs.calls.length, 1, "no re-observation after dispatch");
+  } finally {
+    h.restore();
+  }
+});
+
+test("R1 unavailable observation explicitly blocked, never fabricated, recovers honestly", async () => {
+  const h = clockHarness();
+  try {
+    const schedule = await freshSchedule("r1-blocked");
+    const gate = { behavior: "unavailable" };
+    const obs = observerHarness();
+    const observe = (task) => obs.make(gate.behavior)(task);
+    schedule.startG07RetryHost(h.ctx, { observe });
+    const host = h.intervals[0];
+    assert.equal(seedR1Ledger(h.storage).status, "accepted");
+
+    h.setNow(1805000);
+    await host.fn();
+    const stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(stored.tasks[0].status, "waiting_retry",
+      "unavailable observation: task must wait for honest evidence, not terminal, not dispatch");
+
+    // 观测恢复后，同一到期任务按真实连接执行一次
+    gate.behavior = "restore";
+    h.setNow(1805000 + 60_000);
+    await host.fn();
+    const recovered = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(recovered.tasks[0].status, "running", "recovered observation enables the one dispatch");
+  } finally {
+    h.restore();
+  }
+});
+
+test("R1 stale replay forbidden: no observer at all -> explicit blocked, not silent eternal wait", async () => {
+  const h = clockHarness();
+  try {
+    const schedule = await freshSchedule("r1-nostale");
+    schedule.startG07RetryHost(h.ctx); // 无观察者：宿主不得拿陈旧导入冒充新鲜证据
+    const host = h.intervals[0];
+    assert.equal(seedR1Ledger(h.storage).status, "accepted");
+
+    h.setNow(1805000);
+    const result = await host.fn();
+    const stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(stored.tasks[0].status, "waiting_retry", "still waiting: no fabrication either way");
+    assert.equal(stored.observations[r1TaskKey].now, 5000, "stale imported observation left untouched");
+    // 关键：回执必须明示阻塞而非静默 wait——评审复现的静默卡死即此分歧
+    const receipts = result?.receipts ?? [];
+    const mine = receipts.find((r) => r.key === r1TaskKey) ?? receipts[0];
+    assert.ok(mine, "tick must produce a receipt for the due task");
+    assert.notEqual(mine.action, "wait", "past-due task may not report wait — that is the silent stranding");
+    assert.match(String(mine.action + " " + mine.reason), /观测|observation|blocked/i,
+      "receipt must explicitly surface the observation blockage");
+  } finally {
+    h.restore();
+  }
+});
+
+test("R1 cold start without ops panel: host alone drives due retry to execution", async () => {
+  const h = clockHarness();
+  try {
+    const schedule = await freshSchedule("r1-coldstart");
+    const obs = observerHarness();
+    // 冷启动路径：从不调用 bindOpsSchedule，宿主独立存在
+    schedule.startG07RetryHost(h.ctx, { observe: obs.make("restore") });
+    assert.equal(seedR1Ledger(h.storage).status, "accepted");
+    h.setNow(1805000);
+    await h.intervals[0].fn();
+    const stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(stored.tasks[0].status, "running", "cold-start host executes without any page");
+  } finally {
+  h.restore();
+  }
+});
+
+test("R1 actual host restart: fresh module on same ledger never duplicates dispatch", async () => {
+  const h = clockHarness();
+  try {
+    const first = await freshSchedule("r1-boot1");
+    const obs = observerHarness();
+    first.startG07RetryHost(h.ctx, { observe: obs.make("restore") });
+    assert.equal(seedR1Ledger(h.storage).status, "accepted");
+    h.setNow(1805000);
+    await h.intervals[0].fn();
+    let stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(stored.tasks[0].status, "running", "first boot dispatches");
+    assert.equal(obs.calls.length, 1);
+
+    // 真实重启语义：全新模块实例（模块级单例与会话缓存归零），
+    // 同一持久台账同一存储——重启后宿主不得重跑已领取的派发
+    const intervalCountBefore = h.intervals.length;
+    const second = await freshSchedule("r1-boot2");
+    const obs2 = observerHarness();
+    second.startG07RetryHost(h.ctx, { observe: obs2.make("restore") });
+    assert.ok(h.intervals.length > intervalCountBefore, "restart registers a fresh host interval");
+    const restartedHost = h.intervals[h.intervals.length - 1];
+    await restartedHost.fn();
+    await restartedHost.fn();
+    stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(stored.tasks[0].status, "running", "restarted host must not duplicate the claimed dispatch");
+    assert.equal(stored.tasks[0].executorId, "084", "claim preserved");
+    assert.equal(obs2.calls.length, 0, "running tasks are not re-observed after restart");
+
+    // 重启补偿正向路径：首期未完成且仍到期等待的任务，重启后按持久 nextDueAt 补做
+    const h2 = clockHarness();
+    try {
+      const boot1 = await freshSchedule("r1-rc1");
+      boot1.startG07RetryHost(h2.ctx, { observe: observerHarness().make("unavailable") });
+      assert.equal(seedR1Ledger(h2.storage).status, "accepted");
+      h2.setNow(1805000);
+      await h2.intervals[0].fn();
+      let s2 = JSON.parse(h2.storage._map.get(r1StoreKey));
+      assert.equal(s2.tasks[0].status, "waiting_retry", "blocked before restart: nothing executed");
+
+      const boot2 = await freshSchedule("r1-rc2");
+      boot2.startG07RetryHost(h2.ctx, { observe: observerHarness().make("restore") });
+      h2.setNow(1805000 + 60_000);
+      await h2.intervals[h2.intervals.length - 1].fn();
+      s2 = JSON.parse(h2.storage._map.get(r1StoreKey));
+      assert.equal(s2.tasks[0].status, "running", "restart compensation: persisted due task executes after reboot");
+    } finally {
+      h2.restore();
+    }
+  } finally {
+    h.restore();
+  }
+});
+
+test("R1 cross-process shared ledger: 084 executes once, Lenovo never observes nor executes", async () => {
+  const h = clockHarness();
+  try {
+    // 两个独立模块实例共享同一 storage——模拟共享同步台账的两个进程
+    const p084 = await freshSchedule("r1-x-084");
+    const pLenovo = await freshSchedule("r1-x-lenovo");
+    const obs084 = observerHarness();
+    const obsLenovo = observerHarness();
+    const lenovoState = {
+      teamModeEnabled: false, localDeviceId: "Lenovo-notebook",
+      settings: { webdav: { syncDeviceId: "Lenovo-notebook" } }, groupChats: [], accounts: [],
+    };
+    p084.startG07RetryHost(h.ctx, { observe: obs084.make("restore") });
+    pLenovo.startG07RetryHost({ getState: () => lenovoState }, { observe: obsLenovo.make("restore") });
+    assert.equal(seedR1Ledger(h.storage).status, "accepted");
+
+    // Lenovo 先 tick：只看——不观测、不执行、不改变任务
+    h.setNow(1805000);
+    const lenovoHost = h.intervals.find((row) => row !== h.intervals[0]) ?? h.intervals[1];
+    await h.intervals[1].fn();
+    let stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(stored.tasks[0].status, "waiting_retry", "Lenovo viewer must not consume the retry");
+    assert.equal(obsLenovo.calls.length, 0, "Lenovo never probes the device");
+
+    // 084 tick：执行一次并持久化领取
+    await h.intervals[0].fn();
+    stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(stored.tasks[0].status, "running", "084 dispatches");
+    assert.equal(stored.tasks[0].executorId, "084");
+
+    // Lenovo 再 tick + 084 重复 tick：不二次派发
+    await h.intervals[1].fn();
+    await h.intervals[0].fn();
+    stored = JSON.parse(h.storage._map.get(r1StoreKey));
+    assert.equal(stored.tasks[0].status, "running", "still exactly one dispatch");
+    assert.equal(obs084.calls.length, 1, "084 probed exactly once");
+    assert.equal(obsLenovo.calls.length, 0, "Lenovo never probed");
+  } finally {
+    h.restore();
+  }
+});
+
+test("R1 static wiring: cold startup path starts the host outside the ops panel", async () => {
+  const { readFileSync } = await import("node:fs");
+  const main = readFileSync("src/main.ts", "utf8");
+  assert.match(main, /startG07RetryHost/, "main.ts must wire the host at startup, not only via panel bind");
+  const panel = readFileSync("src/prism-ops-schedule.ts", "utf8");
+  assert.match(panel, /observe/, "host accepts a re-observation seam");
 });

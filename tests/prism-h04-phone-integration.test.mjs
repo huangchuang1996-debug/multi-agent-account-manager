@@ -251,7 +251,7 @@ test("H04 持久补采：重启恢复、29:59 等待、30:00 仅 084 跑一次�
     observations: { [rkey]: firstObs },
   }, NOW);
   assert.equal(installed.status, "accepted");
-  const first = tickPersistedG07Retries(storage, key, "084");
+  const first = tickPersistedG07Retries(storage, key, "084", NOW);
   assert.equal(first.receipts[0].action, "schedule_retry");
   assert.equal(first.tasks[0].nextDueAt, NOW + 30 * 60 * 1000);
 
@@ -259,23 +259,23 @@ test("H04 持久补采：重启恢复、29:59 等待、30:00 仅 084 跑一次�
   setG07RetryObservations(null);
   const beforeDue = { ...firstObs, now: NOW + 30 * 60 * 1000 - 1, connected: true };
   upsertG07RetryObservation(storage, key, rkey, beforeDue, beforeDue.now);
-  const early = tickPersistedG07Retries(storage, key, "084");
+  const early = tickPersistedG07Retries(storage, key, "084", NOW + 30 * 60 * 1000 - 1);
   assert.equal(early.receipts[0].action, "wait");
   assert.equal(early.tasks[0].status, "waiting_retry");
 
   const dueObs = { ...firstObs, now: NOW + 30 * 60 * 1000, connected: true };
   upsertG07RetryObservation(storage, key, rkey, dueObs, dueObs.now);
-  const viewer = tickPersistedG07Retries(storage, key, "Lenovo");
+  const viewer = tickPersistedG07Retries(storage, key, "Lenovo", NOW + 30 * 60 * 1000);
   assert.equal(viewer.receipts[0].action, "skip");
   assert.equal(viewer.tasks[0].status, "waiting_retry", "Lenovo 只看不得吃掉补采");
-  const controller = tickPersistedG07Retries(storage, key, "084");
+  const controller = tickPersistedG07Retries(storage, key, "084", NOW + 30 * 60 * 1000);
   assert.equal(controller.receipts[0].action, "run_retry");
   assert.equal(controller.tasks[0].status, "running");
-  const duplicate = tickPersistedG07Retries(storage, key, "084");
+  const duplicate = tickPersistedG07Retries(storage, key, "084", NOW + 30 * 60 * 1000 + 1);
   assert.equal(duplicate.receipts[0].action, "skip");
   const completed = markG07RetryTaskStatus(storage, key, rkey, "completed", dueObs.now + 1);
   assert.equal(completed.status, "accepted");
-  const afterDone = tickPersistedG07Retries(storage, key, "084");
+  const afterDone = tickPersistedG07Retries(storage, key, "084", NOW + 30 * 60 * 1000 + 2);
   assert.equal(afterDone.receipts[0].action, "skip");
   assert.equal(afterDone.tasks[0].status, "completed");
 });
