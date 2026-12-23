@@ -1025,7 +1025,7 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
     if (shhPending.size) {
       for (const [key, pending] of [...shhPending.entries()]) {
         try {
-          const resumed = await resumePendingShhDispatch({ pending, snapshot: currentSnapshot() ?? snapshot, now: now() });
+          const resumed = await resumePendingShhDispatch({ pending, snapshot: currentSnapshot() ?? snapshot, now: now(), invoke: options.invoke });
           if (resumed.outcome === "dispatched") {
             shhPending.set(key, { ...pending, loopRecord: resumed.loopRecord });
             persistShhPending();
@@ -1114,5 +1114,17 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
     return run;
   }
 
-  return {loop, approval, transport, ingestSnapshot};
+  /**
+   * 0347 项4:UI 采集在途归并——页面触发的 dispatched 动作凭据并入宿主同一在途登记,
+   * 下轮 ingest 补扫续跑收敛。纪律:只接受带完整 pendingResume 凭据的轨迹,
+   * 键与 consume 同规则(workOrderId:subtaskId),重复归并幂等覆盖同键。
+   */
+  function adoptShhPending(trace: ShhDispatchTrace): { adopted: boolean; key?: string; reason?: string } {
+    if (!trace.pendingResume) return { adopted: false, reason: "轨迹无在途凭据——只有 dispatched 且凭据完整的动作可归并" };
+    if (trace.outcome !== "dispatched") return { adopted: false, reason: "非在途轨迹不得归并——已收敛动作无需续跑" };
+    shhPending.set(`${trace.workOrderId ?? ""}:${trace.subtaskId}`, trace.pendingResume);
+    persistShhPending();
+    return { adopted: true, key: `${trace.workOrderId ?? ""}:${trace.subtaskId}` };
+  }
+  return {loop, approval, transport, ingestSnapshot, adoptShhPending};
 }

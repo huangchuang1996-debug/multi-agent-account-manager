@@ -1615,6 +1615,8 @@ export interface PrismCtx {
   isGroupEligible(state: ManagerSnapshot, acc: AccountRecord): boolean;
   saveMethodInjection(enabled: boolean): Promise<void>;
   openWorkOrders(): void;
+  /** 0347 项4:打开苏杭汇采集面板——工单行内「采集」按钮的真实创建入口 */
+  openShhCollect?(workOrderId: string): void;
 }
 
 const WORK_ORDER_STATUS_LABEL: Record<WorkOrderStatus, string> = {
@@ -1754,6 +1756,11 @@ export function renderWorkOrderBoard(state: ManagerSnapshot): string {
       if (gate.canWrite) {
         ops.push(`<button class="mini-btn" data-prism-wo-edit="${prismEsc(o.id)}" type="button">编辑</button>`);
         ops.push(`<button class="mini-btn danger-text" data-prism-wo-delete="${prismEsc(o.id)}" type="button">删除</button>`);
+      }
+      // A00-R4-1224-0347 项4:苏杭汇采集真实创建入口——经营工单(门店+平台绑定、原群、在途)
+      // 行内发起;点击打开采集面板,经创建模块构造意图走宿主真实审批/执行/回读/复盘链
+      if (gate.canWrite && o.sourceKind === "group" && o.storeId && o.platform && ["pending", "in_progress", "paused"].includes(o.status)) {
+        ops.push(`<button class="mini-btn primary-text" data-shh-collect="${prismEsc(o.id)}" type="button">采集</button>`);
       }
       if (gate.canWrite && (o.status === "in_progress" || o.status === "pending"))
         ops.push(`<button class="mini-btn" data-prism-wo-status="paused" data-prism-wo-id="${prismEsc(o.id)}" type="button">暂停</button>`);
@@ -2233,6 +2240,12 @@ export function bindPrismEvents(ctx: PrismCtx): void {
   document.querySelector("#prism-open-workorders-btn")?.addEventListener("click", () => ctx.openWorkOrders());
 
   // 工单板编辑/删除（删除不弹确认，撤销=重建工单，新 id）
+  document.querySelectorAll<HTMLButtonElement>("[data-shh-collect]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.shhCollect ?? "";
+      if (id && ctx.openShhCollect) ctx.openShhCollect(id);
+    });
+  });
   document.querySelectorAll<HTMLButtonElement>("[data-prism-wo-edit]").forEach((btn) => {
     btn.addEventListener("click", () => {
       prismUi.editingWorkOrderId = btn.dataset.prismWoEdit ?? "";

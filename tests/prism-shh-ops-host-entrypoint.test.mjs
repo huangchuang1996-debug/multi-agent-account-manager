@@ -5,7 +5,7 @@ import {build} from "esbuild";
 // A00-R4-1224 退修项1红测:苏杭汇派发消费点必须接入宿主真实调度输入。
 // 纪律:测试一律从 H47 信封快照 ingest(真实调度输入)启动——不从 registry/helper 直启;
 // 最外层平台 I/O(invoke)为唯一替换接缝,审批/工单/挑战/回读全走宿主真实链。
-const entry='export * as host from "./src/prism-ops-fivestore-host";export * as ops from "./src/prism-ops-fivestore";export * as registry from "./src/prism-shh-ops-registry";';
+const entry='export * as host from "./src/prism-ops-fivestore-host";export * as ops from "./src/prism-ops-fivestore";export * as registry from "./src/prism-shh-ops-registry";export * as create from "./src/prism-shh-ops-create";';
 const bundleResult=await build({stdin:{contents:entry,resolveDir:process.cwd()},bundle:true,write:false,platform:"node",format:"esm"});
 const p=await import("data:text/javascript;base64,"+Buffer.from(bundleResult.outputFiles[0].contents).toString("base64"));
 
@@ -75,8 +75,15 @@ function makeSnapshot({withGrant=true}={}){
 function makeInvoke(state,calls,scanReply,orderStoreName="苏杭汇"){
   let sendSeq=0;
   let orderSeq=(state.workOrders??[]).length;
+  // 0347:媒体字节注册表——deliver 原件经 cacheFile 通道可读,宿主独立回读重算的隔离接缝
+  state.cacheRegistry=state.cacheRegistry??new Map();
   return async function invoke(cmd,args={}){
     calls.push({cmd,args:structuredClone(args)});
+    if(cmd==="load_cached_media"){
+      const bytes=state.cacheRegistry.get(args.cacheFile);
+      if(!bytes)throw new Error("媒体缓存不存在");
+      return {filename:args.cacheFile,mimeType:"application/octet-stream",sizeBytes:bytes.length,dataBase64:Buffer.from(bytes).toString("base64")};
+    }
     if(cmd==="create_work_order"){
       let order=(state.workOrders??[]).find(o=>o.sourceKind==="group"&&o.groupId===args.groupId&&o.content===args.content&&["pending","in_progress","paused"].includes(o.status));
       if(!order){
@@ -134,6 +141,15 @@ function shhIntent(over={}){
     ...over,
   };
 }
+// 0347:fresh_capture 意图统一构造——真实创建入口算规格摘要,绝不审批前预算未来字节哈希
+async function freshIntent(entrypoint,actionId,over={}){
+  const created=await p.create.createShhActionIntent({
+    storeId:over.storeId??"S1",entrypoint,analysisRef:over.analysisRef??"analysis-1",
+    now:BASE,...(over.coverageDimension?{coverageDimension:over.coverageDimension}:{}),
+  });
+  if(!created.ok)throw new Error("创建入口拒绝:"+created.reason);
+  return shhIntent({entrypoint,actionId,payloadFingerprint:created.intent.payloadFingerprint,proofMode:"fresh_capture",...over});
+}
 function addUserEnvelope(state,id,envelope,atMs){
   state.groupChats[0].messages.push({id,role:"user",sender:null,senderName:"我",content:MARKER+JSON.stringify(envelope),createdAtMs:atMs,status:"done",targets:[],error:null});
 }
@@ -175,8 +191,18 @@ function workOrderSpecFromLoop(host,subtaskId="ST-OPS"){
   }
   return null;
 }
-function addDeliverMessage(state,envelope,atMs){
-  state.groupChats[0].messages.push({id:envelope.messageId??"m-deliver-1",role:"assistant",sender:SEAT02,senderName:"02席",content:MARKER+JSON.stringify(envelope),createdAtMs:atMs,status:"done",targets:[],error:null});
+function addDeliverMessage(state,envelope,atMs,artifactBytes){
+  // 0347:deliver 原件经媒体通道到达——contentSha256+cacheFile 与生产同步层同形状;
+  // 字节入注册表,宿主独立回读(load_cached_media)读到的就是这些字节。
+  const hash=envelope.loop.ops.artifactHash;
+  const media=[];
+  if(artifactBytes){
+    const cacheFile=`cache-${hash.slice(0,16)}`;
+    state.cacheRegistry=state.cacheRegistry??new Map();
+    state.cacheRegistry.set(cacheFile,artifactBytes);
+    media.push({contentSha256:hash,cacheFile,kind:"image",sizeBytes:artifactBytes.length});
+  }
+  state.groupChats[0].messages.push({id:envelope.messageId??"m-deliver-1",role:"assistant",sender:SEAT02,senderName:"02席",content:MARKER+JSON.stringify(envelope),createdAtMs:atMs,status:"done",targets:[],error:null,media});
 }
 
 function makeHost(state,{scanReply,clearStorage=true,orderStoreName}={}){
@@ -200,12 +226,22 @@ function registerHostUpstream(){
 }
 
 test("真实调度输入正例:approve→在途→真实deliver回执到达→续跑核验收敛(真实桥协议三幕)",async()=>{
-  // A00-R4-1224-0142:效果指纹唯一诚实来源是05席端 deliver 回执的原件哈希(ops-fivestore-proof-v2)。
-  // 载荷指纹=预期原件哈希——回读核验两者一致。异步本质:approve 当场回执必然未达,续跑方收敛。
+  // A00-R4-1224-0347 项5:新鲜采集语义——审批时原件尚不存在,数学上不可能预知字节哈希。
+  // 载荷指纹=采集规格摘要(创建入口真实构造);采集后才生成文件,核验三件套:
+  // 回执哈希形状合法+采集晚于批准时序+原件字节独立回读重算一致。
+  const created=await p.create.createShhActionIntent({
+    storeId:"S1",entrypoint:"exposure_verify",analysisRef:"analysis-1",now:BASE,
+  });
+  assert.ok(created.ok,"真实创建入口必须接受合法输入");
+  assert.equal(created.intent.proofMode,"fresh_capture","无素材输入默认新鲜采集");
+  // 采集字节在 approve 后才产生——真实时序,绝不审批前预算未来哈希
   const artifactBytes=realArtifactBytes("曝光核验-1");
-  const artifactHash=createHash("sha256").update(artifactBytes).digest("hex");
   const state=makeSnapshot();
-  addUserEnvelope(state,"m-approve",approvalEnvelope(shhIntent({payloadFingerprint:artifactHash})),BASE);
+  addUserEnvelope(state,"m-approve",approvalEnvelope(shhIntent({
+    payloadFingerprint:created.intent.payloadFingerprint,
+    actionId:created.intent.actionId,
+    proofMode:"fresh_capture",
+  })),BASE);
   const {host,clock}=makeHost(state);
   registerHostUpstream();
 
@@ -225,7 +261,7 @@ test("真实调度输入正例:approve→在途→真实deliver回执到达→�
   const spec=workOrderSpecFromLoop(host);
   assert.ok(spec,"工单台账必须含真实签发的 opsExecution——生产下发凭证");
   const envelope=makeDeliverEnvelope({spec,artifactBytes,capturedAtMs,subtaskId:"ST-OPS"});
-  addDeliverMessage(state,envelope,capturedAtMs);
+  addDeliverMessage(state,envelope,capturedAtMs,artifactBytes);
 
   // 幕三:时钟推进再扫——续跑重投,回执核验通过,reviewed 收敛出列
   clock.now=BASE+10000;
@@ -271,14 +307,79 @@ test("指纹不一致判失败:deliver 原件哈希与申报载荷不符,续跑�
   const spec=workOrderSpecFromLoop(host);
   assert.ok(spec,"工单台账必须含真实签发 spec");
   const envelope=makeDeliverEnvelope({spec,artifactBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS"});
-  addDeliverMessage(state,envelope,BASE+5000);
+  // 0347:字节通道正确注册——executor 独立回读通过,失败必须发生在 loop 层指纹比对,
+  // 否则反例被字节缺失短路,核验语义不纯(派单:原先匹配固定素材的反例继续有效)
+  addDeliverMessage(state,envelope,BASE+5000,artifactBytes);
   clock.now=BASE+10000;
   const round=await host.ingestSnapshot(state);
   const resumeTraces=(round.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??""));
   assert.equal(resumeTraces.length,1);
   assert.equal(resumeTraces[0].outcome,"rejected","指纹不一致必须失败入账");
   assert.match(resumeTraces[0].reason??"",/不一致|失败/);
+  assert.match(resumeTraces[0].reason??"",/回读不一致|期望效果/,"失败必须源于载荷指纹比对——preknown 语义核验点");
 });
+test("0347反例:原件错误——deliver 自述哈希与字节重算不符,executor 诚实失败",async()=>{
+  const realBytes=realArtifactBytes("真实采集内容");
+  const wrongBytes=realArtifactBytes("被替换的副本");
+  const state=makeSnapshot();
+  addUserEnvelope(state,"m-approve",approvalEnvelope(await freshIntent("exposure_verify","shh-act-1")),BASE);
+  const {host,clock}=makeHost(state);
+  registerHostUpstream();
+  await host.ingestSnapshot(state);
+  const spec=workOrderSpecFromLoop(host);
+  assert.ok(spec);
+  // proof 自述真实字节哈希,但媒体通道注册的是被替换字节——独立回读重算必不一致
+  const envelope=makeDeliverEnvelope({spec,artifactBytes:realBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS"});
+  addDeliverMessage(state,envelope,BASE+5000,wrongBytes);
+  clock.now=BASE+10000;
+  const round=await host.ingestSnapshot(state);
+  const resumed=(round.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??""));
+  assert.equal(resumed.length,1);
+  assert.equal(resumed[0].outcome,"rejected","原件错误必须失败——不得凭自述哈希冒充核验");
+  assert.match(resumed[0].reason??"",/重算不一致|原件错误/);
+});
+
+test("0347反例:采集时间早于批准——批准前旧件不得冒充本次采集",async()=>{
+  const artifactBytes=realArtifactBytes("批准前的旧件");
+  const state=makeSnapshot();
+  addUserEnvelope(state,"m-approve",approvalEnvelope(await freshIntent("exposure_verify","shh-act-1")),BASE);
+  const {host,clock}=makeHost(state);
+  registerHostUpstream();
+  await host.ingestSnapshot(state);
+  const spec=workOrderSpecFromLoop(host);
+  assert.ok(spec);
+  // capturedAtMs 早于批准时间(BASE)——先采后批时序倒置,核验必败
+  const envelope=makeDeliverEnvelope({spec,artifactBytes,capturedAtMs:BASE-5000,subtaskId:"ST-OPS"});
+  addDeliverMessage(state,envelope,BASE+5000,artifactBytes);
+  clock.now=BASE+10000;
+  const round=await host.ingestSnapshot(state);
+  const resumed=(round.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??""));
+  assert.equal(resumed.length,1);
+  assert.equal(resumed[0].outcome,"rejected","时序倒置必须失败");
+  // proof 校验链深层防御(采集未晚于挑战签发)与 loop 层时序核验(早于批准)皆合法拦截点
+  assert.match(resumed[0].reason??"",/早于批准|来源时间|先批后采|核验失败|伪归属|旧作业/,"时序倒置必须在某一层被诚实拦截");
+});
+
+test("0347反例:字节通道缺失——fresh_capture 缺独立回读不得冒充核验通过",async()=>{
+  const artifactBytes=realArtifactBytes("无字节通道的采集");
+  const state=makeSnapshot();
+  addUserEnvelope(state,"m-approve",approvalEnvelope(await freshIntent("exposure_verify","shh-act-1")),BASE);
+  const {host,clock}=makeHost(state);
+  registerHostUpstream();
+  await host.ingestSnapshot(state);
+  const spec=workOrderSpecFromLoop(host);
+  assert.ok(spec);
+  // deliver 不注册字节——executor 层原件读回缺失,诚实失败(缺接口明示不放宽)
+  const envelope=makeDeliverEnvelope({spec,artifactBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS"});
+  addDeliverMessage(state,envelope,BASE+5000);
+  clock.now=BASE+10000;
+  const round=await host.ingestSnapshot(state);
+  const resumed=(round.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??""));
+  assert.equal(resumed.length,1);
+  assert.equal(resumed[0].outcome,"rejected","字节缺失必须失败——fresh 核验三件套不可缺");
+  assert.match(resumed[0].reason??"",/读回缺失|独立回读|核验失败/);
+});
+
 
 test("拒绝零调用:无有效授权 grant 时 executor 零调用且轨迹明示 needs_human",async()=>{
   const state=makeSnapshot();
@@ -389,11 +490,10 @@ test("宿主换主注册作废:unregister 后 ingest 不再派发,阻塞明示",
 // A00-R4-1224 退修项1补强:核销/入口图/各维度与五品牌六实体矩阵
 test("核销维度全链:payment_verify 三幕——审批在途、真实核销回执续跑收敛、合同证据齐备",async()=>{
   const artifactBytes=realArtifactBytes("核销核验");
-  const artifactHash=createHash("sha256").update(artifactBytes).digest("hex");
   const state=makeSnapshot();
   // payment_verify 资源为 payment-verify-local-original——grant 必须显式涵盖,否则 blocked 是正确安全语义
   state.approvalGrants=[grant({resources:["current-store-local-original","entry-image-current-local-original","payment-verify-local-original"]})];
-  addUserEnvelope(state,"m-approve",approvalEnvelope(shhIntent({entrypoint:"payment_verify",actionId:"shh-pay-1",payloadFingerprint:artifactHash})),BASE);
+  addUserEnvelope(state,"m-approve",approvalEnvelope(await freshIntent("payment_verify","shh-pay-1")),BASE);
   const {host,clock}=makeHost(state);
   registerHostUpstream();
   const first=await host.ingestSnapshot(state);
@@ -405,7 +505,7 @@ test("核销维度全链:payment_verify 三幕——审批在途、真实核销�
   // 续跑收敛:真实 deliver(嵌套 metrics 协议形状,spec 取工单台账)到达后核验通过
   const spec=workOrderSpecFromLoop(host);
   assert.ok(spec,"核销工单必须含真实签发 spec");
-  addDeliverMessage(state,makeDeliverEnvelope({spec,artifactBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS"}),BASE+5000);
+  addDeliverMessage(state,makeDeliverEnvelope({spec,artifactBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS"}),BASE+5000,artifactBytes);
   clock.now=BASE+10000;
   const third=await host.ingestSnapshot(state);
   const resumed=(third.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??""));
@@ -464,9 +564,8 @@ test("PARTYKING 跨店拒绝:S5 授权不得用于 S6 派发",async()=>{
 
 test("宿主重建在途恢复:同一持久存储新实例续跑收敛——不重派不误判(0238)",async()=>{
   const artifactBytes=realArtifactBytes("重建恢复核验");
-  const artifactHash=createHash("sha256").update(artifactBytes).digest("hex");
   const state=makeSnapshot();
-  addUserEnvelope(state,"m-approve",approvalEnvelope(shhIntent({payloadFingerprint:artifactHash})),BASE);
+  addUserEnvelope(state,"m-approve",approvalEnvelope(await freshIntent("exposure_verify","shh-act-1")),BASE);
   memory.clear();
   // 宿主实例1:approve consume→在途登记并持久化
   const first=p.host.createOpsFiveStoreH48Host({invoke:makeInvoke(state,[]),getSnapshot:()=>state,now:()=>BASE});
@@ -482,7 +581,7 @@ test("宿主重建在途恢复:同一持久存储新实例续跑收敛——不�
   // 恢复实证:deliver 回执到达后,重建宿主续跑收敛——在途不丢
   const spec=workOrderSpecFromLoop(first);
   assert.ok(spec,"工单 spec 在台账");
-  addDeliverMessage(state,makeDeliverEnvelope({spec,artifactBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS"}),BASE+5000);
+  addDeliverMessage(state,makeDeliverEnvelope({spec,artifactBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS"}),BASE+5000,artifactBytes);
   const r2=await second.ingestSnapshot(state);
   const resumed=(r2.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??""));
   assert.equal(resumed.length,1,"重建宿主必须恢复在途并续跑收敛");
@@ -517,9 +616,8 @@ test("篡改凭据不复活:持久副本挑战被换时重建宿主不恢复在�
 
 test("默认宿主配置正例:不注入 opsChallenge 工厂(生产 main.ts 形态)全链收敛(0238固化)",async()=>{
   const artifactBytes=realArtifactBytes("默认配置核验");
-  const artifactHash=createHash("sha256").update(artifactBytes).digest("hex");
   const state=makeSnapshot();
-  addUserEnvelope(state,"m-approve",approvalEnvelope(shhIntent({payloadFingerprint:artifactHash})),BASE);
+  addUserEnvelope(state,"m-approve",approvalEnvelope(await freshIntent("exposure_verify","shh-act-1")),BASE);
   // 生产配置:无 opsChallenge 注入——挑战由 loop defaultOpsChallengeId 签发
   const {host,clock}=makeHost(state,{scanReply:{useDefaultChallenge:true}});
   registerHostUpstream();
@@ -531,7 +629,7 @@ test("默认宿主配置正例:不注入 opsChallenge 工厂(生产 main.ts 形�
   // 全链收敛:deliver 按真实工单 spec 驱动续跑通过
   const spec=workOrderSpecFromLoop(host);
   assert.ok(spec?.challengeId?.startsWith("ops-challenge-"),"默认配置挑战必须来自 loop 真实签发来源");
-  addDeliverMessage(state,makeDeliverEnvelope({spec,artifactBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS"}),BASE+5000);
+  addDeliverMessage(state,makeDeliverEnvelope({spec,artifactBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS"}),BASE+5000,artifactBytes);
   clock.now=BASE+10000;
   const third=await host.ingestSnapshot(state);
   assert.equal((third.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??"")&&t.outcome==="executed").length,1,"默认配置全链必须收敛");

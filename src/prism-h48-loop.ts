@@ -117,6 +117,8 @@ export interface H48SubtaskInput {
     storeNumber?: string;
     coverageDimension?: string;
     coverageCollected?: {ref: string; at: number; dimension?: string}[];
+    /** 0347 项5:核验语义——preknown_material 比对事先素材;fresh_capture 新鲜采集三件套 */
+    proofMode?: "preknown_material" | "fresh_capture";
   };
 }
 

@@ -38,6 +38,9 @@ import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n
 import { createOpsFiveStoreH48Host, OPS_H47_ENVELOPE_MARKER } from "./prism-ops-fivestore-host";
 import { registerShhOpsDispatchUpstream, unregisterShhOpsDispatchUpstream, shhOpsHostUpstreamHandler } from "./prism-shh-ops-registry";
 import { appendShhTraces, emptyShhTraceLedger, validShhTraceLedger } from "./prism-shh-trace-ledger";
+import { shhCollectDispatchCore } from "./prism-shh-collect-dispatch";
+import { SHH_ENTRYPOINT_REGISTRY, type ShhEntrypoint } from "./prism-shh-ops-dispatch";
+
 
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
   const raw = prov?.name ?? "";
@@ -767,6 +770,7 @@ type ModalMode =
     }
   | { kind: "update" }
   | { kind: "dot-mail"; uuid: string }
+  | { kind: "shh-collect"; workOrderId: string; entrypoint?: string; coverageDimension?: string; busy?: boolean; error?: string; result?: string }
   | { kind: "community" }
   | { kind: "sponsor" }
   | { kind: "cue-auth"; providerId?: ProviderId; uuid: string }
@@ -2362,6 +2366,21 @@ let snapshotEventSeq = 0;
 
 let snapshot: ManagerSnapshot | null = null;
 
+// A00-R4-1224-0142:苏杭汇派发轨迹持久台账——trace 消费展示的唯一落点。
+// scope 隔离(ownerKey+deviceId)防跨席位混杂;读写防御——畸形数据不崩渲染,重置为空账。
+// 0347:提升为模块级——宿主 ingest 与 UI 采集面板提交共用同一台账通道。
+function shhTraceLedgerKey(ownerKey:string):string{ return `prism:shh-traces:${ownerKey}`; }
+function shhTraceLedgerRead(ownerKey:string){
+  try{
+    const raw=localStorage.getItem(shhTraceLedgerKey(ownerKey));
+    if(!raw)return emptyShhTraceLedger(ownerKey,Date.now());
+    const parsed=validShhTraceLedger(JSON.parse(raw));
+    return parsed??emptyShhTraceLedger(ownerKey,Date.now());
+  }catch{return emptyShhTraceLedger(ownerKey,Date.now());}
+}
+function shhTraceLedgerWrite(ownerKey:string,ledger:ReturnType<typeof emptyShhTraceLedger>):void{
+  try{localStorage.setItem(shhTraceLedgerKey(ownerKey),JSON.stringify(ledger));}catch{/* 存储满等失败不崩宿主 */}
+}
 let opsFiveStoreHost: ReturnType<typeof createOpsFiveStoreH48Host> | null = null;
 let opsFiveStoreHostOwnerKey = "";
 let opsFiveStoreHostQueue: Promise<void> = Promise.resolve();
@@ -2392,20 +2411,7 @@ function queueOpsFiveStoreHostIngest(state: ManagerSnapshot): void {
       return;
     }
   }
-  // A00-R4-1224-0142:苏杭汇派发轨迹持久台账——trace 消费展示的唯一落点。
-// scope 隔离(ownerKey+deviceId)防跨席位混杂;读写防御——畸形数据不崩渲染,重置为空账。
-function shhTraceLedgerKey(ownerKey:string):string{ return `prism:shh-traces:${ownerKey}`; }
-function shhTraceLedgerRead(ownerKey:string){
-  try{
-    const raw=localStorage.getItem(shhTraceLedgerKey(ownerKey));
-    if(!raw)return emptyShhTraceLedger(ownerKey,Date.now());
-    const parsed=validShhTraceLedger(JSON.parse(raw));
-    return parsed??emptyShhTraceLedger(ownerKey,Date.now());
-  }catch{return emptyShhTraceLedger(ownerKey,Date.now());}
-}
-function shhTraceLedgerWrite(ownerKey:string,ledger:ReturnType<typeof emptyShhTraceLedger>):void{
-  try{localStorage.setItem(shhTraceLedgerKey(ownerKey),JSON.stringify(ledger));}catch{/* 存储满等失败不崩宿主 */}
-}
+
 const host = opsFiveStoreHost;
   opsFiveStoreHostQueue = opsFiveStoreHostQueue.then(async () => {
     if (opsFiveStoreHost !== host || opsFiveStoreHostOwnerKey !== ownerKey) return;
@@ -7709,6 +7715,9 @@ function prismCtx(): PrismCtx {
     openWorkOrders: () => {
       void openBrainModal("workorders");
     },
+    openShhCollect: (workOrderId) => {
+      void setModal({ kind: "shh-collect", workOrderId });
+    },
     saveMethodInjection: async (enabled) => {
       const cur = snapshot?.settings;
       if (!cur) return;
@@ -8129,6 +8138,87 @@ function mailSeat(s:ManagerSnapshot,uuid:string){
 function mailButton(s:ManagerSnapshot,a:AccountRecord){
   return a.providerId==='muse' && mailSeat(s,a.uuid) ? `<button class="btn" type="button" data-mail-seat="${escapeHtml(a.uuid)}">邮件协作</button>` : '';
 }
+/** 0347 项4:UI 采集提交——真实创建入口全链。
+ * 纪律与宿主 consume 同源:工单挑战自 loop 台账按 workOrderId 绑定提取,
+ * 无挑战诚实失败绝不平行签发;executor 走真实只读回执+独立字节回读;
+ * 结果(含拒绝)入账 trace 台账,工单看板行内可溯。 */
+async function shhCollectSubmit(state:ManagerSnapshot,workOrderId:string):Promise<void>{
+  if(modal.kind!=="shh-collect")return;
+  const host=opsFiveStoreHost;
+  if(!host){modal={...modal,error:"经营宿主未接管——采集入口不可用"};render();return;}
+  const entrypoint=(modal.entrypoint??"exposure_verify") as ShhEntrypoint;
+  modal={...modal,busy:true,error:undefined,result:undefined};
+  render();
+  try{
+    // 0347 项4:链路核心在 prism-shh-collect-dispatch——页面与测试同一逻辑,不得分叉
+    const outcome=await shhCollectDispatchCore({
+      snapshot:state,
+      workOrderId,
+      entrypoint,
+      coverageDimension:entrypoint==="coverage_recover"?(modal.kind==="shh-collect"?modal.coverageDimension:undefined):undefined,
+      loopDecisions:host.loop.snapshot().decisions??[],
+      approvalContract:host.approval,
+      invoke,
+      now:Date.now(),
+    });
+    // 结果入账 trace——含拒绝,工单看板行内可溯
+    if(outcome.trace&&opsFiveStoreHostOwnerKey){
+      const ledger=shhTraceLedgerRead(opsFiveStoreHostOwnerKey);
+      const appended=appendShhTraces(ledger,[outcome.trace],Date.now());
+      if(appended.appended)shhTraceLedgerWrite(opsFiveStoreHostOwnerKey,appended.ledger);
+    }
+    // 在途归并:dispatched 动作凭据并入宿主同一在途登记——下轮快照补扫续跑收敛,
+    // 收敛轨迹经 ingest 既有管线入账(在途→收敛同链可溯);归并失败如实提示不冒充
+    if(outcome.trace?.outcome==="dispatched"&&outcome.trace.pendingResume){
+      const adopt=host.adoptShhPending(outcome.trace);
+      if(!adopt.adopted){
+        if(modal.kind==="shh-collect"){modal={...modal,busy:false,error:`在途归并失败:${adopt.reason??"未知"}——动作已派发但无法续跑,请核查`};render();}
+        return;
+      }
+    }
+    if(modal.kind!=="shh-collect")return;
+    if(!outcome.ok){modal={...modal,busy:false,error:outcome.reason};}
+    else{
+      const t=outcome.trace!;
+      modal={...modal,busy:false,result:`已${t.outcome==="dispatched"?"派发在途——采集回执到达后自动续跑核验":t.outcome==="executed"?"执行并核验通过":"入账:"+t.outcome}${t.reason?`(${t.reason})`:""}——详情见工单行内轨迹`};
+    }
+    render();
+  }catch(error){
+    if(modal.kind==="shh-collect"){modal={...modal,busy:false,error:`派发异常:${error instanceof Error?error.message:String(error)}`};render();}
+  }
+}
+
+/** A00-R4-1224-0347 项4:苏杭汇采集面板——工单看板「采集」按钮的真实创建入口。
+ * 意图经创建模块构造(fresh_capture 新鲜采集语义),派发只走 registry 注册上游,
+ * 工单挑战自 loop 台账真实提取——无挑战的工单诚实拒绝,绝不平行签发。 */
+function shhCollectModal(state:ManagerSnapshot,m:Extract<ModalMode,{kind:"shh-collect"}>):string{
+  const order=(state.workOrders??[]).find(o=>o.id===m.workOrderId);
+  if(!order)return `<div class="${modalOverlayClass()}" role="dialog" aria-modal="true"><div class="modal-card"><div class="modal-title">发起经营采集</div><div class="modal-desc">工单不存在或已移除</div><div style="display:flex;justify-content:flex-end"><button class="btn" id="modal-cancel-btn" type="button">关闭</button></div></div></div>`;
+  const entries=(Object.keys(SHH_ENTRYPOINT_REGISTRY) as ShhEntrypoint[]).map(ep=>{
+    const spec=SHH_ENTRYPOINT_REGISTRY[ep];
+    const sel=(m.entrypoint??"exposure_verify")===ep?" selected":"";
+    return `<option value="${ep}"${sel}>${escapeHtml(spec.dimension)}(${escapeHtml(ep)})${spec.actionKind==="publish"?"——投放类硬拒,只读范围外":""}</option>`;
+  }).join("");
+  const dims=[
+    ["products","商品/套餐"],["reviews","评价"],["exposure","曝光"],["service","服务"],
+    ["violation","违规处罚"],["clearance","许可公示"],["qualification","主体资质"],["payment","核销"],
+  ].map(([v,l])=>`<option value="${v}"${(m.coverageDimension??"reviews")===v?" selected":""}>${l}</option>`).join("");
+  const isCoverage=(m.entrypoint??"")==="coverage_recover";
+  return `<div class="${modalOverlayClass()}" role="dialog" aria-modal="true"><div class="modal-card" style="width:min(560px,92vw);display:grid;gap:12px">
+    <div class="modal-title">发起经营采集</div>
+    <div class="modal-desc">工单:${escapeHtml(order.title||order.id)} · 门店 ${escapeHtml(order.storeId||"-")} · 平台 ${escapeHtml(order.platform||"-")}</div>
+    <label style="display:grid;gap:4px"><span style="font-size:12px;opacity:.75">采集入口</span><select data-shh-entrypoint ${m.busy?"disabled":""} style="padding:8px;border:1px solid #92929270;border-radius:8px;color:inherit;background:transparent">${entries}</select></label>
+    ${isCoverage?`<label style="display:grid;gap:4px"><span style="font-size:12px;opacity:.75">补采维度</span><select data-shh-coverage-dim ${m.busy?"disabled":""} style="padding:8px;border:1px solid #92929270;border-radius:8px;color:inherit;background:transparent">${dims}</select></label>`:""}
+    <div class="modal-desc" style="font-size:12px;opacity:.8">新鲜采集语义:批准对象先下发,采集回执独立回读字节重算核验,采集时间不得早于批准。意图不在本地预拼信封——审批、挑战、执行、回读全链经宿主真实通道。</div>
+    ${m.error?`<div style="color:#e5534b;font-size:12px">${escapeHtml(m.error)}</div>`:""}
+    ${m.result?`<div style="color:#2a9d6f;font-size:12px">${escapeHtml(m.result)}</div>`:""}
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button class="btn" id="modal-cancel-btn" type="button">关闭</button>
+      <button class="mini-btn primary" data-shh-collect-submit="${escapeHtml(m.workOrderId)}" type="button" ${m.busy?"disabled":""}>${m.busy?"派发中…":"创建并派发"}</button>
+    </div>
+  </div></div>`;
+}
+
 function mailModal(s:ManagerSnapshot,uuid:string){
   const key=mailKey(s,uuid), j=orderFor(key,s,uuid), busy=mailPending.has(key);
   mailScanReceipts(key,s,uuid);
@@ -8190,6 +8280,22 @@ function mailModal(s:ManagerSnapshot,uuid:string){
     <div class="modal-footer"><button class="btn" id="modal-cancel-btn">关闭</button></div>
   </div></div>`;
 }
+/** 0347 项4:采集面板交互绑定——入口/维度选择联动重渲染,提交走真实创建链。 */
+function bindShhCollect(s:ManagerSnapshot){
+  if(modal.kind!=="shh-collect")return;
+  const ep=document.querySelector<HTMLSelectElement>("[data-shh-entrypoint]");
+  if(ep)ep.onchange=()=>{if(modal.kind==="shh-collect"){modal={...modal,entrypoint:ep.value};render();}};
+  const dim=document.querySelector<HTMLSelectElement>("[data-shh-coverage-dim]");
+  if(dim)dim.onchange=()=>{if(modal.kind==="shh-collect"){modal={...modal,coverageDimension:dim.value};render();}};
+  document.querySelectorAll<HTMLButtonElement>("[data-shh-collect-submit]").forEach(btn=>{
+    btn.onclick=()=>{
+      const woId=btn.dataset.shhCollectSubmit??"";
+      if(!woId||modal.kind!=="shh-collect"||modal.busy)return;
+      void shhCollectSubmit(s,woId);
+    };
+  });
+}
+
 function bindMail(s:ManagerSnapshot){
   document.querySelectorAll<HTMLElement>('[data-mail-seat]').forEach(b=>b.onclick=()=>{
     const uuid=b.dataset.mailSeat!;
@@ -8271,6 +8377,7 @@ function bindMail(s:ManagerSnapshot){
 
 function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   if(modal.kind==="dot-mail")return mailSeat(state,modal.uuid)?mailModal(state,modal.uuid):"";
+  if(modal.kind==="shh-collect")return shhCollectModal(state,modal);
   const platform = state.platform;
   if (modal.kind === "none") {
     if (!isMobilePlatform(platform)) {
@@ -17176,6 +17283,7 @@ async function openIsolatedMuse(state: ManagerSnapshot, uuid: string) {
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   bindMail(state);
+  bindShhCollect(state);
   bindPrismEvents(prismCtx());
   document.querySelectorAll<HTMLButtonElement>("[data-muse-side]").forEach(btn => {
     btn.onclick = () => void openIsolatedMuse(state, btn.dataset.museSide!);

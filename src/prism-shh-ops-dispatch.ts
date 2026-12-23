@@ -70,6 +70,8 @@ export type ShhDispatchRequest = {
   storeNumber?: string;
   payloadFingerprint: string;
   analysisRef: string;
+  /** 0347 项5:核验语义分流——preknown_material 比对事先素材(缺省);fresh_capture 新鲜采集三件套 */
+  proofMode?: "preknown_material" | "fresh_capture";
   /** 真实审批合同:createOpsFiveStoreApproval 产出——不接受 fake 宽免 */
   approvalContract: H48ApprovalContract;
   /** 真实审批请求基底:可信工单绑定+一次性挑战+席位+规则版本——与宿主内构造同形状 */
@@ -179,6 +181,7 @@ export async function dispatchShhAction(req: ShhDispatchRequest): Promise<ShhDis
     kind: spec.kind,
     dimension: spec.dimension,
     payloadFingerprint: req.payloadFingerprint,
+    proofMode: req.proofMode,
     analysisRef: req.analysisRef,
     createdAt: req.now,
     storeNumber: req.storeNumber,

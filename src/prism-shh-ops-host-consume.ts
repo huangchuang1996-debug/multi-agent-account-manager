@@ -57,6 +57,11 @@ export function createShhOpsReadbackExecutor(input: {
   challengeId: string;
   spec: Parameters<typeof validateOpsFiveStoreEventProof>[1];
   now: () => number;
+  /** A00-R4-1224-0347 项5:原件字节独立回读通道——deliver 自述 artifactHash 不得
+   * 直接充当核验;经同步层读回原件字节重算 sha256 比对一致才算独立回读。
+   * 生产由宿主接线注入同步附件存储实现;未注入即缺接口——fresh_capture 核验必败,
+   * 诚实明示,绝不放宽。返回 null 为原件缺失/未达。 */
+  readArtifactBytes?: (hash: string) => Promise<Uint8Array | null>;
 }): ShhExecutor {
   return async (intent: ShhActionIntent): Promise<ShhExecutionReceipt> => {
     const snapshot = input.getSnapshot();
@@ -64,7 +69,7 @@ export function createShhOpsReadbackExecutor(input: {
       return { ok: false, detail: "宿主快照不可用——无法核验经营回执,缺能力明示阻塞" };
     }
     const now = input.now();
-    const receipts: { hash: string; at: number }[] = [];
+    const receipts: { hash: string; at: number; capturedAtMs?: number }[] = [];
     const rejections: string[] = [];
     for (const group of snapshot.groupChats ?? []) {
       for (const message of group.messages ?? []) {
@@ -93,7 +98,7 @@ export function createShhOpsReadbackExecutor(input: {
           continue;
         }
         const proof = validated.proof;
-        if (proof?.artifactHash) receipts.push({ hash: proof.artifactHash, at: proof.artifactCapturedAtMs ?? now });
+        if (proof?.artifactHash) receipts.push({ hash: proof.artifactHash, at: now, ...(typeof proof.artifactCapturedAtMs === "number" ? { capturedAtMs: proof.artifactCapturedAtMs } : {}) });
       }
     }
     if (rejections.length && !receipts.length) {
@@ -109,12 +114,79 @@ export function createShhOpsReadbackExecutor(input: {
     if (receipts.length > 1) {
       return { ok: false, detail: "同一挑战的经营回执不唯一——须人工核销,不得擅自采纳" };
     }
+    // 0347 项5:独立回读——deliver 自述哈希必须经原件字节重算复核。
+    // 字节通道缺失时如实标记未核验(fresh_capture 将由 loop 判失败),绝不用自述冒充核验。
+    let bytesVerified = false;
+    let byteNote = "";
+    if (input.readArtifactBytes) {
+      const bytes = await input.readArtifactBytes(receipts[0].hash);
+      if (!bytes) {
+        return { ok: false, detail: `原件字节读回缺失——hash ${receipts[0].hash.slice(0, 16)}… 同步层无对应字节,不得凭自述哈希核验` };
+      }
+      const digest = await sha256Hex(bytes);
+      if (digest !== receipts[0].hash) {
+        return { ok: false, detail: `原件字节重算不一致——自述 ${receipts[0].hash.slice(0, 16)}… 实算 ${digest.slice(0, 16)}…,原件错误按失败入账` };
+      }
+      bytesVerified = true;
+      byteNote = ";原件字节独立回读重算一致";
+    } else {
+      byteNote = ";缺字节回读接口——独立核验未完成";
+    }
     return {
       ok: true,
       effectFingerprint: receipts[0].hash,
-      detail: `经营只读回执核验:挑战 ${input.challengeId} 绑定原件哈希在案(采集于 ${receipts[0].at})`,
+      ...(receipts[0].capturedAtMs != null ? { capturedAtMs: receipts[0].capturedAtMs } : {}),
+      artifactBytesVerified: bytesVerified,
+      detail: `经营只读回执核验:挑战 ${input.challengeId} 绑定原件哈希在案(采集于 ${receipts[0].capturedAtMs ?? receipts[0].at})${byteNote}`,
     };
   };
+}
+
+/** 生产字节回读实现:遍历快照群消息媒体定位 hash 对应 cacheFile,
+ * 经 load_cached_media 官方命令读回字节(base64 解码)——真实通道,非测试替身。 */
+export function createSnapshotArtifactReader(input: {
+  getSnapshot: () => ManagerSnapshot | null;
+  invoke: HostInvoke;
+}): (hash: string) => Promise<Uint8Array | null> {
+  return async (hash: string): Promise<Uint8Array | null> => {
+    const snapshot = input.getSnapshot();
+    if (!snapshot) return null;
+    for (const group of snapshot.groupChats ?? []) {
+      for (const message of group.messages ?? []) {
+        for (const media of (message as { media?: { contentSha256?: string | null; syncBlobSha256?: string | null; cacheFile?: string | null }[] }).media ?? []) {
+          const mediaHash = (media.contentSha256 ?? "") || (media.syncBlobSha256 ?? "");
+          if (mediaHash !== hash) continue;
+          const cacheFile = typeof media.cacheFile === "string" && media.cacheFile ? media.cacheFile : null;
+          if (!cacheFile) return null;
+          try {
+            const payload = await input.invoke<{ dataBase64?: string }>("load_cached_media", { cacheFile });
+            if (!payload || typeof payload.dataBase64 !== "string") return null;
+            const binary = atob(payload.dataBase64);
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+            return bytes;
+          } catch {
+            return null;
+          }
+        }
+      }
+    }
+    return null;
+  };
+}
+
+/** sha256 hex——宿主侧原件重算唯一实现;优先 subtle,退化 node crypto(测试/隔离运行)。 */
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const subtle = (globalThis as { crypto?: { subtle?: SubtleCrypto } }).crypto?.subtle;
+  if (subtle) {
+    const digest = await subtle.digest("SHA-256", bytes as BufferSource);
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  const nodeCrypto = (globalThis as { process?: unknown }).process ? await import("node:crypto") : null;
+  if (nodeCrypto) {
+    return nodeCrypto.createHash("sha256").update(bytes).digest("hex");
+  }
+  throw new Error("sha256 不可用——无法独立回读,缺能力明示");
 }
 
 export type ShhDispatchTrace = {
@@ -207,6 +279,7 @@ export async function consumeShhActionIntents(input: {
       challengeId,
       spec,
       now: () => input.now,
+      readArtifactBytes: createSnapshotArtifactReader({ getSnapshot: () => activeSnapshot, invoke: input.invoke }),
     });
     const result = await triggerShhDispatchFromRegisteredUpstream({
       snapshot: input.snapshot,
@@ -216,6 +289,7 @@ export async function consumeShhActionIntents(input: {
         entrypoint: entrypoint as ShhEntrypoint,
         actionId: clean(intent.actionId),
         payloadFingerprint: clean(intent.payloadFingerprint),
+        proofMode: (intent as { proofMode?: "preknown_material" | "fresh_capture" }).proofMode,
         analysisRef: clean(intent.analysisRef),
         storeNumber: clean(intent.storeNumber) || undefined,
         opsExecution: spec,
@@ -257,45 +331,66 @@ export async function consumeShhActionIntents(input: {
     };
     // 在途登记:续跑所需的全部凭据随轨迹携带——宿主实例持久记忆,下轮补扫重投
     if (dispatch.outcome === "dispatched") {
-      // storeKey 与 loop prepareOpsExecution 同规则派生——恢复验证对照持久副本的唯一键
       const namespace = clean((subtask as unknown as Record<string, unknown>).groupId) || clean((input.scope as unknown as Record<string, unknown> | undefined)?.groupId) || "ungrouped";
       const ruleVersion = clean((subtask as unknown as Record<string, unknown>).ruleVersion) || clean((input.scope as unknown as Record<string, unknown> | undefined)?.ruleVersion) || input.version;
-      const storeKey = `ops-fivestore-exec:${encodeURIComponent(`${namespace}:${ruleVersion}:${input.decisionId}:${subtaskId}`)}:1`;
-      trace.pendingResume = {
-        loopRecord: dispatch.loop.loop,
-        challengeId,
-        storeKey,
-        spec,
-        // 与 dispatch 内部同规则重建——续跑时 runShhActionLoop 直接复用
-        intent: {
-          actionId: clean(intent.actionId),
-          storeId: dispatch.loop.loop.storeId,
-          // brand 复盘元数据——取自 dispatch 真实台账(溯源工单推导链),绝不虚构
-          brand: dispatch.loop.loop.brand ?? dispatch.loop.loop.storeId,
-          kind: SHH_ENTRYPOINT_REGISTRY[entrypoint as ShhEntrypoint]?.kind ?? "entry_image_exposure",
-          dimension: SHH_ENTRYPOINT_REGISTRY[entrypoint as ShhEntrypoint]?.dimension ?? "",
-          payloadFingerprint: clean(intent.payloadFingerprint),
-          analysisRef: clean(intent.analysisRef),
-          createdAt: input.now,
-          storeNumber: clean(intent.storeNumber) || undefined,
-        },
-        approval: {
-          approvalId: dispatch.approvalId,
-          actionId: clean(intent.actionId),
-          storeId: dispatch.loop.loop.storeId,
-          payloadFingerprint: clean(intent.payloadFingerprint),
-          grantedBy: "ops-fivestore-approval",
-          grantedAt: input.now,
-          expiresAt: input.now + 10 * 60 * 1000,
-        },
-        precondition: { status: "verified", facts: { source: "host-work-order-binding", workOrderId } },
-        entrypoint,
-        workOrderId,
-      };
+      trace.pendingResume = buildShhPendingResume({
+        dispatch, intent, spec, challengeId, entrypoint, workOrderId,
+        namespace, ruleVersion, decisionId: input.decisionId, subtaskId, now: input.now,
+      });
     }
     traces.push(trace);
   }
   return traces;
+}
+
+/** 在途凭据构造——consume 与 UI 采集链共享的唯一构造器(0347 项4):
+ * 续跑所需全部凭据(loop 记录/挑战/spec/意图/审批)按 dispatch 真实台账重建,
+ * brand 等复盘元数据取自台账溯源,绝不虚构。 */
+export function buildShhPendingResume(args: {
+  dispatch: { loop: { loop: import("./prism-shh-action-loop").ShhLoopRecord }; approvalId: string };
+  intent: { actionId?: unknown; payloadFingerprint?: unknown; analysisRef?: unknown; storeNumber?: unknown; proofMode?: "preknown_material" | "fresh_capture" };
+  spec: import("./prism-ops-fivestore").OpsFiveStoreExecutionSpec;
+  challengeId: string;
+  entrypoint: string;
+  workOrderId: string;
+  namespace: string;
+  ruleVersion: string;
+  decisionId: string;
+  subtaskId: string;
+  now: number;
+}): NonNullable<ShhDispatchTrace["pendingResume"]> {
+  const { dispatch, intent, spec, challengeId, entrypoint, workOrderId, namespace, ruleVersion, decisionId, subtaskId, now } = args;
+  const storeKey = `ops-fivestore-exec:${encodeURIComponent(`${namespace}:${ruleVersion}:${decisionId}:${subtaskId}`)}:1`;
+  return {
+    loopRecord: dispatch.loop.loop,
+    challengeId,
+    storeKey,
+    spec,
+    intent: {
+      actionId: clean(intent.actionId),
+      storeId: dispatch.loop.loop.storeId,
+      brand: dispatch.loop.loop.brand ?? dispatch.loop.loop.storeId,
+      kind: SHH_ENTRYPOINT_REGISTRY[entrypoint as ShhEntrypoint]?.kind ?? "entry_image_exposure",
+      dimension: SHH_ENTRYPOINT_REGISTRY[entrypoint as ShhEntrypoint]?.dimension ?? "",
+      payloadFingerprint: clean(intent.payloadFingerprint),
+      proofMode: intent.proofMode,
+      analysisRef: clean(intent.analysisRef),
+      createdAt: now,
+      storeNumber: clean(intent.storeNumber) || undefined,
+    },
+    approval: {
+      approvalId: dispatch.approvalId,
+      actionId: clean(intent.actionId),
+      storeId: dispatch.loop.loop.storeId,
+      payloadFingerprint: clean(intent.payloadFingerprint),
+      grantedBy: "ops-fivestore-approval",
+      grantedAt: now,
+      expiresAt: now + 10 * 60 * 1000,
+    },
+    precondition: { status: "verified", facts: { source: "host-work-order-binding", workOrderId } },
+    entrypoint,
+    workOrderId,
+  };
 }
 
 /**
@@ -307,12 +402,16 @@ export async function resumePendingShhDispatch(input: {
   pending: NonNullable<ShhDispatchTrace["pendingResume"]>;
   snapshot: ManagerSnapshot;
   now: number;
+  /** 0347 项5:字节回读经官方 load_cached_media 命令——宿主 invoke 真实通道 */
+  invoke: HostInvoke;
 }): Promise<{ outcome: "reviewed" | "failed" | "dispatched" | "rejected"; reason: string; loopRecord: import("./prism-shh-action-loop").ShhLoopRecord }> {
   const executor = createShhOpsReadbackExecutor({
     getSnapshot: () => input.snapshot,
     challengeId: input.pending.challengeId,
     spec: input.pending.spec,
     now: () => input.now,
+    // 0347 项5:生产字节回读——同步媒体 cacheFile 官方通道,缺媒体/缺字节如实 null
+    readArtifactBytes: createSnapshotArtifactReader({ getSnapshot: () => input.snapshot, invoke: input.invoke }),
   });
   const result = await runShhActionLoop({
     intent: input.pending.intent,

@@ -27,6 +27,14 @@ export type ShhActionIntent = {
   analysisRef: string;
   createdAt: number;
   storeNumber?: string;
+  /** A00-R4-1224-0347 项5:核验语义分流——
+   * preknown_material(缺省):事先已知素材比对(既存图/文件),payloadFingerprint 即素材
+   *   字节哈希,回读效果指纹必须相等(原固定素材语义不变);
+   * fresh_capture:新鲜采集——下单时原图/报表字节尚未存在,数学上不可能预知哈希。
+   *   payloadFingerprint 为采集规格摘要(门店+入口+维度+参数 canonical hash);
+   *   回读核验三件套替代相等性:回执哈希形状合法+来源时序(采集晚于批准)+
+   *   原件字节独立回读重算一致——不得去掉校验或伪造证据。 */
+  proofMode?: "preknown_material" | "fresh_capture";
 };
 
 export type ShhApproval = {
@@ -51,6 +59,10 @@ export type ShhExecutionReceipt = {
   detail?: string;
   /** 异步在途:经营回执尚未到达——不是终态失败,不得记 execution 收敛,须留待续跑核验 */
   pending?: boolean;
+  /** 0347 项5:原件采集时间(毫秒)——fresh_capture 时序核验证据:必须先批后采 */
+  capturedAtMs?: number;
+  /** 0347 项5:执行器已对原件字节独立回读重算——fresh_capture 核验要件;preknown 不要求 */
+  artifactBytesVerified?: boolean;
 };
 export type ShhExecutor = (intent: ShhActionIntent) => Promise<ShhExecutionReceipt>;
 
@@ -167,7 +179,11 @@ export async function runShhActionLoop(input: {
     };
   }
   if (execError || !receipt || typeof receipt !== "object" || receipt.ok !== true) {
-    const detail = execError ?? "执行回执无法验证（非 {ok:true} 形状）";
+    // 0347:executor 的诚实失败原因(原件重算不一致/字节缺失/校验阻断)必须原样上传,
+    // 不得用通用文案吞掉——复盘证据链依赖真实原因
+    const detail = execError ?? (receipt && typeof receipt === "object" && typeof receipt.detail === "string" && receipt.detail
+      ? receipt.detail
+      : "执行回执无法验证（非 {ok:true} 形状）");
     const failed: ShhLoopRecord = {
       ...loop,
       stage: "failed",
@@ -180,8 +196,33 @@ export async function runShhActionLoop(input: {
   loop.stage = "executed";
   loop.execution = { at: now, receiptDetail: receipt.detail };
 
-  // 回读核验：效果指纹必须与授权载荷一致——不一致即明示失败，不假成功
-  const verified = receipt.effectFingerprint === intent.payloadFingerprint;
+  // A00-R4-1224-0347 项5:回读核验按证明模式分流——不得去掉校验,也不拿审批前
+  // 不可能预知的未来字节哈希冒充比对对象。
+  const proofMode = intent.proofMode ?? "preknown_material";
+  let verified = false;
+  let failReason = "";
+  if (proofMode === "preknown_material") {
+    // 事先已知素材:效果指纹必须与授权载荷一致——不一致即明示失败,不假成功(原语义不变)
+    verified = receipt.effectFingerprint === intent.payloadFingerprint;
+    if (!verified) failReason = `回读不一致：期望效果 ${intent.payloadFingerprint}，实读 ${receipt.effectFingerprint ?? "缺失"}，按失败处理不假成功`;
+  } else {
+    // 新鲜采集三件套分别核验:
+    // ①回执哈希形状合法(sha256 hex)——deliver 自述原件哈希
+    // ②来源时序:采集必须晚于批准(先批后采)——防止拿批准前的旧件冒充本次采集
+    // ③原件字节独立回读重算一致——executor 经同步层读回字节重算 sha256 的诚实标记
+    const hashShape = typeof receipt.effectFingerprint === "string" && /^[0-9a-f]{64}$/.test(receipt.effectFingerprint);
+    const capturedAt = typeof receipt.capturedAtMs === "number" && Number.isFinite(receipt.capturedAtMs) ? receipt.capturedAtMs : null;
+    const afterApproval = capturedAt !== null && approval !== null && capturedAt >= approval.grantedAt;
+    const bytesVerified = receipt.artifactBytesVerified === true;
+    verified = hashShape && afterApproval && bytesVerified;
+    if (!verified) {
+      const gaps: string[] = [];
+      if (!hashShape) gaps.push("回执原件哈希缺失或形状非法");
+      if (!afterApproval) gaps.push(capturedAt === null ? "采集来源时间缺失——无法证明先批后采" : `采集时间 ${capturedAt} 早于批准时间 ${approval?.grantedAt}——批准前旧件不得冒充本次采集`);
+      if (!bytesVerified) gaps.push("原件字节未经独立回读重算——不得以自述哈希充当核验");
+      failReason = `新鲜采集回读核验失败：${gaps.join("；")}，按失败处理不假成功`;
+    }
+  }
   loop.readback = {
     verified,
     expectedFingerprint: intent.payloadFingerprint,
@@ -192,8 +233,8 @@ export async function runShhActionLoop(input: {
     loop.stage = "failed";
     return {
       stage: "failed",
-      reason: `回读不一致：期望效果 ${intent.payloadFingerprint}，实读 ${receipt.effectFingerprint ?? "缺失"}，按失败处理不假成功`,
-      loop: withReview(loop, "failed", now, intent, ["回读效果与授权载荷不一致"]),
+      reason: failReason,
+      loop: withReview(loop, "failed", now, intent, [proofMode === "preknown_material" ? "回读效果与授权载荷不一致" : "新鲜采集回读核验三件套不齐全"]),
     };
   }
 

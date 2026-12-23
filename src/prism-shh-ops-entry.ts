@@ -29,6 +29,8 @@ export type ShhScheduleEntryRequest = {
   payloadFingerprint: string;
   analysisRef: string;
   storeNumber?: string;
+  /** 0347 项5:核验语义——preknown 比对事先素材(缺省);fresh_capture 新鲜采集三件套 */
+  proofMode?: "preknown_material" | "fresh_capture";
   /** 宿主签发的一次性挑战(opsExecution)——调度入口不伪造 */
   opsExecution: H48ApprovalRequest["opsExecution"];
   seat: string;
@@ -80,6 +82,7 @@ export async function dispatchShhActionFromWorkOrder(input: {
     brand: brand ?? clean((snapshot.decisions ?? []).find((d) => d.id === clean(order.decisionId))?.brief?.area) ?? storeId,
     storeNumber: request.storeNumber,
     payloadFingerprint: request.payloadFingerprint,
+    proofMode: request.proofMode,
     analysisRef: request.analysisRef,
     approvalContract: input.approvalContract,
     approvalBase: {

@@ -1,0 +1,123 @@
+/**
+ * A00-R4-1224-0347 项4:苏杭汇 UI 采集派发链路核心——可从页面与测试共用的纯逻辑层。
+ * 纪律与宿主 consume 同源:
+ * - 工单挑战自 loop 台账按 workOrderId 绑定提取,无挑战诚实失败,绝不平行签发;
+ * - 意图经 createShhActionIntent 真实构造(fresh_capture 新采语义);
+ * - 触发只走 registry 注册上游——断开注册即诚实失败,不存在直调通道;
+ * - 结果(含拒绝)转 trace 形状由调用方入账——成功与失败同链可溯。
+ */
+import type { ManagerSnapshot } from "./types";
+import type { H48ApprovalContract } from "./prism-h48-loop";
+import { createShhActionIntent } from "./prism-shh-ops-create";
+import { buildShhPendingResume, createShhOpsReadbackExecutor, createSnapshotArtifactReader, type ShhDispatchTrace } from "./prism-shh-ops-host-consume";
+import { triggerShhDispatchFromRegisteredUpstream } from "./prism-shh-ops-registry";
+import type { ShhEntrypoint } from "./prism-shh-ops-dispatch";
+
+export type ShhCollectDispatchInput = {
+  snapshot: ManagerSnapshot;
+  workOrderId: string;
+  entrypoint: ShhEntrypoint;
+  coverageDimension?: string;
+  /** loop 台账只读视图——宿主 loop.snapshot() 形状 */
+  loopDecisions: { subtasks?: { workOrderId?: string; opsExecution?: unknown; seat?: string; tool?: string; subtaskId?: string }[] }[];
+  approvalContract: H48ApprovalContract;
+  invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  now: number;
+};
+
+export type ShhCollectDispatchOutcome =
+  | { ok: true; trace: ShhDispatchTrace }
+  | { ok: false; reason: string; trace?: ShhDispatchTrace };
+
+/** UI 采集提交核心——真实创建入口全链,返回 trace 供入账。 */
+export async function shhCollectDispatchCore(input: ShhCollectDispatchInput): Promise<ShhCollectDispatchOutcome> {
+  const order = (input.snapshot.workOrders ?? []).find((o) => o.id === input.workOrderId);
+  if (!order) return { ok: false, reason: "工单不存在或已移除" };
+  // 1. 工单挑战自 loop 台账真实提取
+  let task: { opsExecution?: unknown; seat?: string; tool?: string; subtaskId?: string } | null = null;
+  for (const decision of input.loopDecisions ?? []) {
+    const hit = (decision.subtasks ?? []).find((t) => t.workOrderId === input.workOrderId && t.opsExecution);
+    if (hit) { task = hit; break; }
+  }
+  if (!task?.opsExecution) {
+    return {
+      ok: false,
+      reason: "该工单无已下发的一次性挑战(loop 台账无绑定执行规格)——采集必须依附已下发工单,不得平行签发;请先经调度宿主下发该工单",
+    };
+  }
+  // 2. 真实创建入口构造意图
+  const created = await createShhActionIntent({
+    storeId: order.storeId ?? "",
+    entrypoint: input.entrypoint,
+    analysisRef: `wo:${input.workOrderId}`,
+    now: input.now,
+    coverageDimension: input.coverageDimension,
+  });
+  if (!created.ok) return { ok: false, reason: `创建入口拒绝:${created.reason}` };
+  const intent = created.intent;
+  // 3. executor 与 consume 同构造——真实只读回执+独立字节回读通道
+  const spec = task.opsExecution as { challengeId: string };
+  const executor = createShhOpsReadbackExecutor({
+    getSnapshot: () => input.snapshot,
+    challengeId: spec.challengeId,
+    spec: task.opsExecution as never,
+    now: () => input.now,
+    readArtifactBytes: createSnapshotArtifactReader({ getSnapshot: () => input.snapshot, invoke: input.invoke }),
+  });
+  // 4. 经 registry 注册上游——唯一合规触发通道
+  const result = await triggerShhDispatchFromRegisteredUpstream({
+    snapshot: input.snapshot,
+    approvalContract: input.approvalContract,
+    request: {
+      workOrderId: input.workOrderId,
+      entrypoint: intent.entrypoint as ShhEntrypoint,
+      actionId: intent.actionId,
+      payloadFingerprint: intent.payloadFingerprint,
+      proofMode: intent.proofMode,
+      analysisRef: intent.analysisRef,
+      storeNumber: intent.storeNumber,
+      opsExecution: task.opsExecution as never,
+      subtaskId: task.subtaskId ?? "",
+      seat: task.seat ?? "",
+      tool: task.tool ?? "",
+      version: "v1",
+      attempt: 1,
+      precondition: { status: "verified", facts: { source: "ui-work-order-collect", workOrderId: input.workOrderId } },
+      executor,
+      now: input.now,
+      coverageDimension: intent.coverageDimension,
+    } as never,
+  });
+  // 5. 结果转 trace——含拒绝,成功与失败同链
+  const traceBase = { subtaskId: task.subtaskId ?? input.workOrderId, entrypoint: intent.entrypoint, workOrderId: input.workOrderId, at: input.now };
+  if (result.outcome === "rejected") {
+    return { ok: false, reason: result.detail, trace: { ...traceBase, outcome: "rejected", reason: result.detail } };
+  }
+  if (result.result.outcome === "rejected") {
+    return { ok: false, reason: result.result.reason, trace: { ...traceBase, outcome: "rejected", reason: result.result.reason } };
+  }
+  const dispatch = result.result.result;
+  const trace: ShhDispatchTrace = {
+    ...traceBase,
+    outcome: dispatch.outcome as ShhDispatchTrace["outcome"],
+    reason: "reason" in dispatch ? dispatch.reason : undefined,
+    approvalId: "approvalId" in dispatch ? dispatch.approvalId : undefined,
+  };
+  // 在途凭据——与 consume 同一构造器(不分叉):宿主归并后下轮补扫续跑收敛
+  if (dispatch.outcome === "dispatched") {
+    trace.pendingResume = buildShhPendingResume({
+      dispatch: dispatch as never,
+      intent: { actionId: intent.actionId, payloadFingerprint: intent.payloadFingerprint, analysisRef: intent.analysisRef, storeNumber: intent.storeNumber, proofMode: intent.proofMode },
+      spec: task.opsExecution as never,
+      challengeId: spec.challengeId,
+      entrypoint: intent.entrypoint,
+      workOrderId: input.workOrderId,
+      namespace: order.groupId ?? "ungrouped",
+      ruleVersion: order.ruleVersion ?? "v1",
+      decisionId: order.decisionId ?? "",
+      subtaskId: task.subtaskId ?? input.workOrderId,
+      now: input.now,
+    });
+  }
+  return { ok: true, trace };
+}
