@@ -234,7 +234,7 @@ test("missing collection items flagged for re-collect, never fabricated", async 
   for (const dimension of ["商品", "短视频", "直播", "评价", "竞品"]) {
     const coverage = mod.assessShhCoverage({
       storeId: "S1", dimension,
-      collected: dimension === "直播" ? [] : [{ ref: "item-1", at: NOW - 1000 }],
+      collected: dimension === "直播" ? [] : [{ ref: "item-1", at: NOW - 1000, dimension }],
       now: NOW,
     });
     if (dimension === "直播") {

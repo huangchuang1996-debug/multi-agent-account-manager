@@ -202,14 +202,19 @@ function withReview(loop: ShhLoopRecord, outcome: "completed" | "failed", now: n
   };
 }
 
-// 覆盖评估：商品/短视频/直播/评价/竞品五维——缺项诚实标记补采，不伪造齐全。
+// 覆盖评估：商品/短视频/直播/评价/竞品五维——按真实缺项维度逐维评估，
+// 采集记录携带维度标记,只判定所评维度的台账;缺项诚实标记补采,不伪造齐全。
+// A00-R4 审计修复:不得把全量采集的有无当作单一维度的有无——商品齐而评价缺时,
+// 评价维度必须独立判定为缺,商品维度不得被误标。
 export function assessShhCoverage(input: {
   storeId: string;
   dimension: ShhCoverageDimension | string;
-  collected: { ref: string; at: number }[];
+  collected: { ref: string; at: number; dimension?: string }[];
   now: number;
 }): { status: "present" | "missing"; reCollect: boolean; dimension: string } {
-  const missing = input.collected.length === 0;
+  // 维度化过滤:无维度标记的旧记录只算入明确匹配;评价缺只由评价台账判定
+  const dimensionCollected = input.collected.filter((row) => row.dimension === input.dimension);
+  const missing = dimensionCollected.length === 0;
   return {
     status: missing ? "missing" : "present",
     reCollect: missing,

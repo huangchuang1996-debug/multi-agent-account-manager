@@ -93,8 +93,10 @@ export type ShhDispatchRequest = {
   executor: ShhExecutor;
   now: number;
   priorLoop?: ShhLoopRecord;
-  /** 覆盖缺项补采的采集台账(仅 coverage_recover 入口使用) */
-  coverageCollected?: { ref: string; at: number }[];
+  /** 覆盖缺项补采的采集台账(仅 coverage_recover 入口使用)——记录携带维度标记 */
+  coverageCollected?: { ref: string; at: number; dimension?: string }[];
+  /** 补采目标维度:商品/短视频/直播/评价/竞品——按门店真实缺项维度给出,不得缺省 */
+  coverageDimension?: string;
 };
 
 export type ShhDispatchResult =
@@ -110,11 +112,20 @@ export async function dispatchShhAction(req: ShhDispatchRequest): Promise<ShhDis
   const spec = SHH_ENTRYPOINT_REGISTRY[req.entrypoint];
   if (!spec) return { outcome: "rejected", entrypoint: req.entrypoint, reason: `未知业务入口 ${req.entrypoint}` };
 
-  // 缺项补采入口:先评估覆盖台账——有缺项诚实标记补采,不伪造齐全
+  // 缺项补采入口:按门店+真实缺项维度逐维评估——评价缺只补评价,
+  // 商品齐不得误标;缺维度声明诚实拒绝,不默认商品兜底。
   if (req.entrypoint === "coverage_recover") {
+    const dimension = typeof req.coverageDimension === "string" && req.coverageDimension.trim() ? req.coverageDimension.trim() : null;
+    if (!dimension) {
+      return {
+        outcome: "rejected",
+        entrypoint: req.entrypoint,
+        reason: "缺项补采必须声明真实缺项维度(商品/短视频/直播/评价/竞品)——不得缺省兜底,避免误补",
+      };
+    }
     const coverage = assessShhCoverage({
       storeId: req.storeId,
-      dimension: req.coverageCollected ? "商品" : "商品",
+      dimension,
       collected: req.coverageCollected ?? [],
       now: req.now,
     });
@@ -122,7 +133,7 @@ export async function dispatchShhAction(req: ShhDispatchRequest): Promise<ShhDis
       return {
         outcome: "recollect_required",
         entrypoint: req.entrypoint,
-        reason: `覆盖缺项(${coverage.dimension}):必须先补采再评估,不得在缺项口径下执行更不伪造齐全`,
+        reason: `门店 ${req.storeId} 覆盖缺项(${coverage.dimension}):必须先补采该维度再评估,不得在缺项口径下执行更不伪造齐全`,
         dimension: coverage.dimension,
       };
     }

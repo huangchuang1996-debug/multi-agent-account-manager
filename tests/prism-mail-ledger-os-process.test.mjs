@@ -143,15 +143,30 @@ test("OS-process: late receipt after restart lands via rescan; wrong-order text 
   assert.equal(s2.orders.find((o) => o.id === ID_B).stage, "sent", "orphan never mismatches onto other orders");
 });
 
-test("OS-process honesty boundary: ledger model carries no attachments — documented gap, not fabricated", () => {
-  // 指令「原附件」维度:邮件台账模型字段无 attachments(附件属 cue 消息层)——
-  // 本测试锁定该事实,防止将来有人用假字段冒充已验证。
+test("OS-process: invalid attachment shapes rejected — fake fields must not roundtrip (无效附件拒绝反例)", () => {
+  // A00-R4 项3 后台账模型携带严格 attachments 契约(direction/hash/orderRef/addedAt)。
+  // 本测试锁定无效形状的诚实拒绝:伪造字段(字符串数组)使整单校验失败,
+  // 绝不静默 roundtrip——无效附件拒绝反例,按指令保留。
   const f1 = join(dir, "att1.json");
   const ord = order(ID_A, "带附件语义单", "owner-a", "device-p1");
-  ord.attachments = ["fake.png"]; // 注入伪造字段
+  ord.attachments = ["fake.png"]; // 注入伪造字段——非严格附件形状
   runChild("upsert", f1, { order: ord, nowMs: 1000 });
   const s = runChild("summary", f1);
-  const kept = s.orders.find((o) => o.id === ID_A);
-  assert.equal("attachments" in kept === false || kept.attachments === undefined, true,
-    "attachment fields are not part of ledger contract — fake fields must not roundtrip");
+  const kept = (s.orders ?? []).find((o) => o.id === ID_A);
+  assert.equal(kept, undefined,
+    "invalid attachment shape must fail whole-record validation — fake fields never roundtrip");
+});
+
+test("OS-process: valid strict attachments roundtrip — direction/hash/orderRef contract", () => {
+  // 正面对照:严格形状的附件(direction+hash+orderRef+addedAt)合法入册并持久化。
+  const f1 = join(dir, "att2.json");
+  const ord = order(ID_A, "严格附件单", "owner-a", "device-p1");
+  ord.attachments = [{ direction: "out", hash: "sha256-real", orderRef: ID_A, byteSize: 1024, addedAt: 1000 }];
+  runChild("upsert", f1, { order: ord, nowMs: 1000 });
+  const s = runChild("summary", f1);
+  const kept = (s.orders ?? []).find((o) => o.id === ID_A);
+  assert.ok(kept, "strict attachment record accepted");
+  assert.equal(kept.attachments.length, 1);
+  assert.equal(kept.attachments[0].orderRef, ID_A, "附件绑定本单号");
+  assert.equal(kept.attachments[0].direction, "out");
 });

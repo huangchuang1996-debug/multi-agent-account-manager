@@ -138,24 +138,66 @@ for (const entrypoint of ["exposure_verify", "conversion", "product", "payment_v
   });
 }
 
-test("正例·缺项补采:台账有采集记录时经审批执行", async () => {
+test("正例·缺项补采:所评维度台账有采集记录时经审批执行", async () => {
   const { executor, calls } = executorSpy();
   const res = await p.dispatch.dispatchShhAction(dispatchReq("coverage_recover", {
     executor,
-    coverageCollected: [{ ref: "collected-1", at: BASE - 60000 }],
+    coverageDimension: "商品",
+    coverageCollected: [{ ref: "collected-1", at: BASE - 60000, dimension: "商品" }],
   }));
   assert.equal(res.outcome, "executed");
   assert.equal(calls.length, 1);
+});
+
+test("维度精确·商品齐而评价缺:评价维度补采要求只补评价,商品不误标", async () => {
+  const { executor, calls } = executorSpy();
+  // 商品台账齐全、评价台账为空——评估评价维度必须单独判缺
+  const res = await p.dispatch.dispatchShhAction(dispatchReq("coverage_recover", {
+    executor,
+    coverageDimension: "评价",
+    coverageCollected: [
+      { ref: "product-1", at: BASE - 60000, dimension: "商品" },
+      { ref: "product-2", at: BASE - 50000, dimension: "商品" },
+    ],
+  }));
+  assert.equal(res.outcome, "recollect_required");
+  assert.equal(res.dimension, "评价", "缺项维度精确为评价——不是商品");
+  assert.match(res.reason, /评价/);
+  assert.equal(calls.length, 0, "executor 零调用");
+});
+
+test("维度精确·评价齐商品不缺:评价维度评估通过不误判缺失", async () => {
+  const { executor, calls } = executorSpy();
+  const res = await p.dispatch.dispatchShhAction(dispatchReq("coverage_recover", {
+    executor,
+    coverageDimension: "评价",
+    coverageCollected: [{ ref: "review-1", at: BASE - 60000, dimension: "评价" }],
+  }));
+  assert.equal(res.outcome, "executed", "评价维度有台账即通过——不重复补采");
+  assert.equal(calls.length, 1);
+});
+
+test("维度纪律·缺维度声明:诚实拒绝不兜底商品", async () => {
+  const { executor, calls } = executorSpy();
+  const res = await p.dispatch.dispatchShhAction(dispatchReq("coverage_recover", {
+    executor,
+    coverageCollected: [{ ref: "c1", at: BASE - 60000, dimension: "商品" }],
+  }));
+  assert.equal(res.outcome, "rejected");
+  assert.match(res.reason, /真实缺项维度/);
+  assert.equal(calls.length, 0);
 });
 
 test("反例·缺项补采:台账为空时诚实要求补采,不进入审批更不执行", async () => {
   const { executor, calls } = executorSpy();
   const res = await p.dispatch.dispatchShhAction(dispatchReq("coverage_recover", {
     executor,
+    coverageDimension: "商品",
     coverageCollected: [],
   }));
   assert.equal(res.outcome, "recollect_required");
   assert.match(res.reason, /补采/);
+  assert.match(res.reason, /S1/, "补采要求按门店区分——携带店号");
   assert.equal(calls.length, 0, "executor 零调用");
 });
 
@@ -295,4 +337,25 @@ test("回读不一致按失败处理不假成功", async () => {
   assert.equal(res.loop.stage, "failed");
   assert.match(res.loop.reason, /回读不一致/);
   assert.equal(res.loop.loop.review.outcome, "failed", "复盘诚实记失败");
+});
+
+test("静态一致性·投放与只读范围:publish 语义如实申报,资源写域不混入只读白名单", async () => {
+  // 入口映射表审计:除 ad_placement 外全部 read;ad_placement 必须 publish 如实申报——
+  // 禁止以 read 伪装通过只读合同,也禁止真实发布(合同 deny+资源写域隔离双保险)。
+  const reg = p.dispatch.SHH_ENTRYPOINT_REGISTRY;
+  for (const [key, spec] of Object.entries(reg)) {
+    if (key === "ad_placement") {
+      assert.equal(spec.actionKind, "publish", "投放必须如实申报 publish——不得伪装 read 混过只读审批");
+      assert.match(spec.resource, /write/, "投放资源域诚实标记 write——与只读白名单天然互斥");
+    } else {
+      assert.equal(spec.actionKind, "read", `${key} 采集核验类必须 read`);
+      assert.doesNotMatch(spec.resource, /write/, `${key} 只读资源域不得含 write`);
+    }
+  }
+  // 双保险实证:即使审批层意外放行,投放资源 ad-placement-write 不在任何只读 grant
+  // 资源白名单内——grantMismatches 必含"资源"缺失,真实合同永不可放行。
+  const { executor, calls } = executorSpy();
+  const res = await p.dispatch.dispatchShhAction(dispatchReq("ad_placement", { executor }));
+  assert.equal(res.outcome, "denied");
+  assert.equal(calls.length, 0, "无真实发布——任何路径下投放不得执行");
 });

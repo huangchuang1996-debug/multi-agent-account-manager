@@ -67,7 +67,7 @@ try {
     out.ok = true;
   } else if (op === "summary") {
     const cur = load(nowMs);
-    out.orders = cur.orders.map((o) => ({ id: o.id, stage: o.stage, ownerKey: o.ownerKey, deviceId: o.deviceId, brief: o.brief, repliedAt: o.repliedAt ?? 0 }));
+    out.orders = cur.orders.map((o) => ({ id: o.id, stage: o.stage, ownerKey: o.ownerKey, deviceId: o.deviceId, brief: o.brief, repliedAt: o.repliedAt ?? 0, ...(o.attachments ? { attachments: o.attachments } : {}) }));
     out.orphans = cur.orphans.length;
     out.conflicts = cur.conflicts.length;
     out.ok = true;

@@ -10,6 +10,19 @@ export const MAIL_LEDGER_SCHEMA = "prism-mail-ledger-v1";
 
 export type MailOrderStage = "draft" | "sent" | "replied";
 
+// A00-R4 项3:原图附件双向机械化——附件元数据随单持久化,hash 与订单号双绑定。
+// 纪律:附件不许脱离订单独立存在;同 hash 同方向幂等;回执侧附件(in)与
+// 发出侧附件(out)分列,互不冒充。
+export type MailOrderAttachment = {
+  direction: "out" | "in";
+  /** 原图内容 hash——脱敏核验锚点,绝不记明文路径当证据 */
+  hash: string;
+  /** 绑定订单号——附件不得跨单挪用 */
+  orderRef: string;
+  byteSize?: number;
+  addedAt: number;
+};
+
 export type MailOrderRecord = {
   id: string;
   muse: string;
@@ -24,6 +37,9 @@ export type MailOrderRecord = {
   ownerKey: string;
   deviceId: string;
   uuid: string;
+  attachments?: MailOrderAttachment[];
+  /** 失败重试机械化:发送失败次数与最近失败原因——重试不抹掉失败事实 */
+  sendFailures?: { at: number; reason: string }[];
 };
 
 export type MailLedgerConflict = {
@@ -80,6 +96,10 @@ export function validMailOrderRecord(raw: unknown): MailOrderRecord | null {
   if (row.sentAt !== undefined && sentAt == null) return null;
   const repliedAt = row.repliedAt === undefined ? undefined : ms(row.repliedAt);
   if (row.repliedAt !== undefined && repliedAt == null) return null;
+  const attachments = validAttachments(row.attachments);
+  if (row.attachments !== undefined && !attachments) return null;
+  const sendFailures = validSendFailures(row.sendFailures);
+  if (row.sendFailures !== undefined && !sendFailures) return null;
   return {
     id,
     muse,
@@ -94,7 +114,43 @@ export function validMailOrderRecord(raw: unknown): MailOrderRecord | null {
     ownerKey,
     deviceId,
     uuid,
+    ...(attachments?.length ? { attachments } : {}),
+    ...(sendFailures?.length ? { sendFailures } : {}),
   };
+}
+
+function validAttachments(raw: unknown): MailOrderAttachment[] | null {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) return null;
+  const out: MailOrderAttachment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") return null;
+    const row = item as Record<string, unknown>;
+    const direction = row.direction;
+    const hash = text(row.hash);
+    const orderRef = text(row.orderRef);
+    const addedAt = ms(row.addedAt);
+    if ((direction !== "out" && direction !== "in") || !hash || !orderRef || addedAt === null) return null;
+    const byteSize = row.byteSize === undefined ? undefined : ms(row.byteSize);
+    if (row.byteSize !== undefined && byteSize == null) return null;
+    out.push({ direction, hash, orderRef, addedAt, ...(byteSize != null ? { byteSize } : {}) });
+  }
+  return out;
+}
+
+function validSendFailures(raw: unknown): { at: number; reason: string }[] | null {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) return null;
+  const out: { at: number; reason: string }[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") return null;
+    const row = item as Record<string, unknown>;
+    const at = ms(row.at);
+    const reason = typeof row.reason === "string" ? row.reason : null;
+    if (at === null || reason === null) return null;
+    out.push({ at, reason: reason.slice(0, 300) });
+  }
+  return out;
 }
 
 export function emptyMailLedger(now: number): MailLedger {
@@ -110,6 +166,8 @@ function mergeSameOrder(a: MailOrderRecord, b: MailOrderRecord): MailOrderRecord
   const evidence = [a, b]
     .filter((row) => row.replyEvidence)
     .sort((x, y) => (x.repliedAt ?? Number.MAX_SAFE_INTEGER) - (y.repliedAt ?? Number.MAX_SAFE_INTEGER))[0]?.replyEvidence;
+  const attachments = mergeAttachments(a.attachments ?? [], b.attachments ?? []);
+  const sendFailures = mergeSendFailures(a.sendFailures ?? [], b.sendFailures ?? []);
   return {
     ...primary,
     createdAt: Math.min(a.createdAt, b.createdAt),
@@ -117,7 +175,30 @@ function mergeSameOrder(a: MailOrderRecord, b: MailOrderRecord): MailOrderRecord
     ...(repliedCandidates.length ? { repliedAt: Math.min(...repliedCandidates) } : {}),
     ...(evidence ? { replyEvidence: evidence } : primary.replyEvidence ? { replyEvidence: primary.replyEvidence } : {}),
     follow: primary.follow,
+    ...(attachments.length ? { attachments } : {}),
+    ...(sendFailures.length ? { sendFailures } : {}),
   };
+}
+
+// 附件合并:方向+hash+订单号三元组幂等去重,双向分列不混;跨单挪用
+// 由 orderRef 绑定天然排除(订单号即本单 id,异单附件进不了本单并集)。
+export function mergeAttachments(a: MailOrderAttachment[], b: MailOrderAttachment[]): MailOrderAttachment[] {
+  const seen = new Map<string, MailOrderAttachment>();
+  for (const item of [...a, ...b]) {
+    const key = `${item.direction}:${item.hash}:${item.orderRef}`;
+    const existing = seen.get(key);
+    if (!existing || item.addedAt < existing.addedAt) seen.set(key, existing ? { ...item, addedAt: Math.min(existing.addedAt, item.addedAt) } : { ...item });
+  }
+  return [...seen.values()].sort((x, y) => x.addedAt - y.addedAt || x.hash.localeCompare(y.hash));
+}
+
+function mergeSendFailures(a: { at: number; reason: string }[], b: { at: number; reason: string }[]): { at: number; reason: string }[] {
+  const seen = new Map<string, { at: number; reason: string }>();
+  for (const item of [...a, ...b]) {
+    const key = `${item.at}:${item.reason}`;
+    if (!seen.has(key)) seen.set(key, { ...item });
+  }
+  return [...seen.values()].sort((x, y) => x.at - y.at);
 }
 
 export function upsertMailOrder(
@@ -163,6 +244,52 @@ export function markMailOrderSent(
   const orders = ledger.orders.slice();
   orders[index] = { ...existing, stage: "sent", sentAt: existing.sentAt ?? now };
   return { outcome: "sent", ledger: { ...ledger, orders, updatedAt: now } };
+}
+
+/** 登记原图附件:hash 与订单号双绑定;同三元组幂等;订单不存在诚实 unknown。 */
+export function attachMailOrderImage(
+  ledger: MailLedger,
+  orderId: string,
+  attachment: { direction: "out" | "in"; hash: string; byteSize?: number },
+  now: number,
+): { outcome: "attached" | "dedup" | "unknown"; ledger: MailLedger } {
+  const index = ledger.orders.findIndex((row) => row.id === orderId);
+  if (index < 0) return { outcome: "unknown", ledger };
+  const existing = ledger.orders[index];
+  const entry: MailOrderAttachment = {
+    direction: attachment.direction,
+    hash: attachment.hash,
+    orderRef: orderId,
+    addedAt: now,
+    ...(attachment.byteSize != null ? { byteSize: attachment.byteSize } : {}),
+  };
+  const current = existing.attachments ?? [];
+  const key = `${entry.direction}:${entry.hash}:${entry.orderRef}`;
+  if (current.some((row) => `${row.direction}:${row.hash}:${row.orderRef}` === key)) {
+    return { outcome: "dedup", ledger };
+  }
+  const orders = ledger.orders.slice();
+  orders[index] = { ...existing, attachments: mergeAttachments(current, [entry]) };
+  return { outcome: "attached", ledger: { ...ledger, orders, updatedAt: now } };
+}
+
+/** 记录发送失败:失败事实入册不丢;重试成功后失败记录仍保留——历史不抹。 */
+export function markMailOrderSendFailed(
+  ledger: MailLedger,
+  orderId: string,
+  reason: string,
+  now: number,
+): { outcome: "recorded" | "dedup" | "unknown"; ledger: MailLedger } {
+  const index = ledger.orders.findIndex((row) => row.id === orderId);
+  if (index < 0) return { outcome: "unknown", ledger };
+  const existing = ledger.orders[index];
+  const failures = existing.sendFailures ?? [];
+  if (failures.some((row) => row.at === now && row.reason === reason)) {
+    return { outcome: "dedup", ledger };
+  }
+  const orders = ledger.orders.slice();
+  orders[index] = { ...existing, sendFailures: [...failures, { at: now, reason: reason.slice(0, 300) }] };
+  return { outcome: "recorded", ledger: { ...ledger, orders, updatedAt: now } };
 }
 
 export function matchMailReceipt(

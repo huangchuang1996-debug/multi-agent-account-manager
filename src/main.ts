@@ -34,6 +34,7 @@ import { createTimingView, type TimingEvent } from "./group-timing";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
 import { createOpsFiveStoreH48Host, OPS_H47_ENVELOPE_MARKER } from "./prism-ops-fivestore-host";
+import { registerShhOpsDispatchUpstream, unregisterShhOpsDispatchUpstream, shhOpsHostUpstreamHandler } from "./prism-shh-ops-registry";
 
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
   const raw = prov?.name ?? "";
@@ -2368,7 +2369,10 @@ function queueOpsFiveStoreHostIngest(state: ManagerSnapshot): void {
   );
   if (!hasEnvelope) return;
   const ownerKey = prismOwnerKey(state);
-  if (opsFiveStoreHost && opsFiveStoreHostOwnerKey !== ownerKey) opsFiveStoreHost = null;
+  if (opsFiveStoreHost && opsFiveStoreHostOwnerKey !== ownerKey) {
+    opsFiveStoreHost = null;
+    unregisterShhOpsDispatchUpstream(opsFiveStoreHostOwnerKey);
+  }
   if (!opsFiveStoreHost) {
     try {
       opsFiveStoreHost = createOpsFiveStoreH48Host({
@@ -2376,6 +2380,9 @@ function queueOpsFiveStoreHostIngest(state: ManagerSnapshot): void {
         getSnapshot: () => snapshot
       });
       opsFiveStoreHostOwnerKey = ownerKey;
+      // A00-R4:调度宿主注册苏杭汇派发入口——上游触发唯一合规通道;
+      // 宿主换主时旧注册随之作废(下方换主检测),断开注册后触发诚实失败。
+      registerShhOpsDispatchUpstream(shhOpsHostUpstreamHandler, ownerKey, Date.now());
     } catch (error) {
       console.warn("五店机经营闭环宿主初始化失败", error);
       return;
