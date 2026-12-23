@@ -853,6 +853,7 @@ export interface ManagerSnapshot {
   remoteHosts?: RemoteHostPresence[];
   remoteControlSyncAllowed?: boolean;
   cloudAccount?: CloudAccountSnapshot;
+  seatLoginEvidenceInbox?: unknown[];
   teamTemplates?: TeamTemplate[];
   roleMethods?: RoleMethod[];
   workOrders?: WorkOrder[];
