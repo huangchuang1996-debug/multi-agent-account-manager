@@ -136,4 +136,91 @@ test("0451项2:同单追问回信链保留——追问回复(无单号)与原单
   ],EF01,new Set());
   assert.equal(rows.length,2,"同单追问回信链完整可见——0347 轮次机成果保留");
 });
+// ============ 0553 项3:跨 user 消息迟到回件——切块归属恢复 ============
+// 派单精确场景:本单用户派单→用户另问排期→assistant 明确写 EF01 回件携同一已绑定图。
+// 修前:next 切块在首个 user 消息硬截断,迟到回件根本到不了过滤层——正文图片均丢失。
+// 修复语义:以明确单号、台账归属恢复跨消息迟到回件;不得靠放行所有无编号闲聊解决。
+
+test("0553项3:跨 user 消息迟到回件恢复——明确单号正文+归属图,正文图片都显示",()=>{
+  const messages=[
+    {role:"user",content:`01 总控，邮件协作单 ${EF01}。请催小鲸回复材料`},
+    {role:"assistant",content:"好的,已催"},
+    {role:"user",content:"排期表什么时候出?"},  // 用户另起话题——修前在此硬截断
+    {role:"assistant",content:`${EF01} 小鲸回件:材料已备齐,明日可自取`,media:[{contentSha256:HASH_EF01}]},
+  ];
+  const result=p.pipe.collectMailModalRows(messages,EF01,new Set([HASH_EF01]));
+  assert.equal(result.rows.length,2,"首段块内回复+跨段迟到回件——两行都在");
+  const late=result.rows.find(r=>r.message.content.includes("材料已备齐"));
+  assert.ok(late,"明确单号迟到回件必须恢复——正文显示");
+  assert.equal(late.media.length,1,"归属图同恢复——图片显示");
+  assert.equal(late.media[0].contentSha256,HASH_EF01,"渲染件即已绑定图");
+  assert.ok(result.rows[0].message.content.includes("已催"),"首段块内回复保持(0451语义)");
+});
+
+test("0553项3:块内首段语义不变——派单直接回复段无单号纯文本仍放行(0451保留)",()=>{
+  const messages=[
+    {role:"user",content:`01 总控，邮件协作单 ${EF01}。请催小鲸`},
+    {role:"assistant",content:"答复如下:材料明日可自取"},  // 首段无单号迟到回信——放行
+  ];
+  const result=p.pipe.collectMailModalRows(messages,EF01,new Set());
+  assert.equal(result.rows.length,1,"首段无单号纯文本放行——0451 语义保留");
+});
+
+test("0553项3:跨段闲聊不放行——user 另起话题后无归属证据的 assistant 闲聊不得混入",()=>{
+  const messages=[
+    {role:"user",content:`01 总控，邮件协作单 ${EF01}。请催小鲸`},
+    {role:"assistant",content:"已催"},
+    {role:"user",content:"排期表什么时候出?"},
+    {role:"assistant",content:"排期表周五给您"},  // 跨段无单号纯文本——闲聊,不得混入本单
+  ];
+  const result=p.pipe.collectMailModalRows(messages,EF01,new Set());
+  assert.equal(result.rows.length,1,"首段块内回复保留");
+  assert.ok(result.rows[0].message.content.includes("已催"),"块内行");
+  assert.ok(!result.rows.some(r=>r.message.content.includes("排期表周五")),"跨段无归属证据闲聊绝不放行——不能靠放行所有闲聊解决");
+});
+
+test("0553项3:跨段异单正文仍拒绝——迟到恢复不削弱异单防护",()=>{
+  const messages=[
+    {role:"user",content:`01 总控，邮件协作单 ${EF01}。请催小鲸`},
+    {role:"user",content:"顺便问下另一单"},
+    {role:"assistant",content:`${EF02} 已收到回复`,media:[{contentSha256:HASH_EF01}]},  // 跨段异单叙事,哪怕图属本单
+  ];
+  const result=p.pipe.collectMailModalRows(messages,EF01,new Set([HASH_EF01]));
+  assert.equal(result.rows.length,0,"跨段异单正文显式拒绝——恢复语义不削弱既有防护");
+  assert.ok(result.reviewMedia.length>=1,"异单行内媒体逐件待核存证");
+});
+
+test("0553项3:跨段无单号但媒体台账归属本单——事件归属证据恢复",()=>{
+  const messages=[
+    {role:"user",content:`01 总控，邮件协作单 ${EF01}。请催小鲸`},
+    {role:"user",content:"排期呢?"},
+    {role:"assistant",content:"原图见附件",media:[{contentSha256:HASH_EF01}]},  // 无单号但图已台账归属本单
+  ];
+  const result=p.pipe.collectMailModalRows(messages,EF01,new Set([HASH_EF01]));
+  assert.equal(result.rows.length,1,"台账归属媒体即事件归属证据——恢复");
+  assert.equal(result.rows[0].media.length,1);
+});
+
+test("0553项3:派单锚点定位——最后一条派单指令为锚,之前消息不进块",()=>{
+  const messages=[
+    {role:"assistant",content:"派单前的闲聊不应出现"},
+    {role:"user",content:`01 总控，邮件协作单 ${EF01}。第一次派单`},
+    {role:"assistant",content:"第一轮回复"},
+    {role:"user",content:`01 总控，邮件协作单 ${EF01}。跟进再催`},  // 跟进重置锚点
+    {role:"assistant",content:"跟进后回复:已再催"},
+  ];
+  const result=p.pipe.collectMailModalRows(messages,EF01,new Set());
+  assert.equal(result.rows.length,1,"仅跟进锚点后内容——跨轮去重");
+  assert.match(result.rows[0].message.content,/已再催/,"最新轮回复");
+});
+
+test("0553项3:跨段多单同提仍歧义隔离——恢复语义不削弱歧义防护",()=>{
+  const messages=[
+    {role:"user",content:`01 总控，邮件协作单 ${EF01}。请催`},
+    {role:"user",content:"另一事"},
+    {role:"assistant",content:`${EF01} ${EF02} 两单都有回复`},
+  ];
+  const result=p.pipe.collectMailModalRows(messages,EF01,new Set());
+  assert.equal(result.rows.length,0,"跨段多单同提整行歧义——不渲染");
+});
 

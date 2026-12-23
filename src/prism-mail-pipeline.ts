@@ -233,6 +233,7 @@ export function filterMailModalRows<T extends { content: string; media?: M[] }, 
   messages: T[],
   orderId: string,
   ownMediaHashes: ReadonlySet<string>,
+  opts?: { requireAttribution?: boolean },
 ): { rows: MailModalFilteredRow<T, M>[]; reviewMedia: MailModalReviewItem[] } {
   const rows: MailModalFilteredRow<T, M>[] = [];
   const reviewMedia: MailModalReviewItem[] = [];
@@ -268,6 +269,10 @@ export function filterMailModalRows<T extends { content: string; media?: M[] }, 
     // 语义上即本单会话回复;无单号纯文本行(迟到回信常态)必须放行,不得误伤。
     // 跨单防护由显式异单拒绝+多单歧义+媒体逐件归属承担,不靠无单号连坐。
     if (!hasMedia && !mentionsOwn && idSet.size > 0) continue;
+    // 0553 项3 严格模式(跨 user 消息段):块外 assistant 行不再享有块语境归属——
+    // 无单号纯文本行无任何归属证据,放行即闲聊混入,必须跳过;
+    // 含本单号正文/归属媒体的行不受限——明确单号与台账归属即恢复证据。
+    if (opts?.requireAttribution && !hasMedia && !mentionsOwn) continue;
     // 媒体逐件归属——归属本单才进渲染子集;无摘要/异单逐件剔除+待核
     const visible: M[] = [];
     let ownCount = 0;
@@ -286,6 +291,59 @@ export function filterMailModalRows<T extends { content: string; media?: M[] }, 
     }
     if (hasMedia && !ownCount && !mentionsOwn) continue; // 媒体行无本单件且正文不含本单——整行不显示
     rows.push({ message: m, media: visible });
+  }
+  return { rows, reviewMedia };
+}
+
+/**
+ * A00-R4-1224-0553 项3:mailModal 跨消息迟到回件恢复——派单锚点定位+分段归属。
+ * 修前缺陷:调用方以首个 user 消息硬截断切块,用户在回件前另发消息即切断归属链,
+ * 其后 assistant 明确写单号的迟到回件根本到不了过滤层——正文图片双丢。
+ *
+ * 归属语义:
+ * - 锚点:最后一条「01 总控，邮件协作单 {orderId}。」user 派单指令——跟进重置锚点,跨轮去重;
+ * - 首段(派单直接回复段):块语境归属,无单号纯文本放行(0451 语义保留);
+ * - 后续段(user 另发消息之后):严格归属——恢复仅凭明确单号正文/台账归属媒体,
+ *   无归属证据闲聊绝不放行(不靠放行所有无编号闲聊解决);
+ * - 异单/歧义/逐件存证由 filterMailModalRows 全段统一承担,恢复不削弱既有防护。
+ */
+export function collectMailModalRows<T extends { role?: string; content: string; media?: M[] }, M extends MailModalRowMedia = MailModalRowMedia>(
+  messages: T[],
+  orderId: string,
+  ownMediaHashes: ReadonlySet<string>,
+): { rows: MailModalFilteredRow<T, M>[]; reviewMedia: MailModalReviewItem[] } {
+  const dispatchPrefix = `01 总控，邮件协作单 ${orderId}。`;
+  let anchorIdx = -1;
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (m.role === "user" && typeof m.content === "string" && m.content.startsWith(dispatchPrefix)) anchorIdx = i;
+  }
+  const empty = { rows: [] as MailModalFilteredRow<T, M>[], reviewMedia: [] as MailModalReviewItem[] };
+  if (anchorIdx < 0) return empty;
+  const tail = messages.slice(anchorIdx + 1);
+  // 按 user 消息分段——首段块语境宽松,后续段严格归属
+  const segments: { rows: T[]; strict: boolean }[] = [];
+  let current: T[] = [];
+  let seenUser = false;
+  for (const m of tail) {
+    if (m.role === "user") {
+      if (current.length) segments.push({ rows: current, strict: seenUser });
+      current = [];
+      seenUser = true;
+      continue;
+    }
+    if (m.role === "assistant") current.push(m);
+  }
+  if (current.length) segments.push({ rows: current, strict: seenUser });
+  const rows: MailModalFilteredRow<T, M>[] = [];
+  const reviewMedia: MailModalReviewItem[] = [];
+  const pushReview = (hash: string, reason: string) => {
+    if (!reviewMedia.some((r) => r.hash === hash && r.reason === reason)) reviewMedia.push({ hash, reason });
+  };
+  for (const seg of segments) {
+    const filtered = filterMailModalRows<T, M>(seg.rows, orderId, ownMediaHashes, seg.strict ? { requireAttribution: true } : undefined);
+    rows.push(...filtered.rows);
+    for (const r of filtered.reviewMedia) pushReview(r.hash, r.reason);
   }
   return { rows, reviewMedia };
 }

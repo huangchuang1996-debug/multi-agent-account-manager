@@ -7,7 +7,7 @@ import {
   type MailLedger,
 } from "./prism-mail-ledger";
 import {
-  filterMailModalRows,
+  collectMailModalRows,
   scanReceiptsWithAttachments,
   submitMailOrderTo01,
 } from "./prism-mail-pipeline";
@@ -8243,13 +8243,10 @@ function mailModal(s:ManagerSnapshot,uuid:string){
   const ownMediaHashes=new Set((mineForRows?.attachments??[]).filter(a=>a.direction==='in').map(a=>a.hash));
   const rows=(s.cueDirectChats??[]).filter(c=>c.providerId==='muse'&&c.accountUuid===uuid)
     .flatMap(c=>{
-      const idx=c.messages.map(m=>m.role==='user'&&m.content.startsWith('01 总控，邮件协作单 '+j.id+'。')).lastIndexOf(true);
-      if(idx<0)return [];
-      const block=c.messages.slice(idx+1);
-      const next=block.findIndex(m=>m.role==='user');
-      const assistantRows=block.slice(0,next<0?undefined:next).filter(m=>m.role==='assistant');
-      // 0347:行过滤真相源在 pipeline 纯函数——UI 与测试同一逻辑,不得分叉
-      return filterMailModalRows(assistantRows,j.id,ownMediaHashes);
+      // 0553 项3:分段归属真相源在 pipeline 纯函数 collectMailModalRows——
+      // 修前 next 切块在首个 user 消息硬截断,跨消息迟到回件根本到不了过滤层;
+      // 修复后首段块语境+后续段严格归属(明确单号/台账媒体),UI 与测试同一逻辑。
+      return collectMailModalRows(c.messages,j.id,ownMediaHashes);
     });
   // 0451 项2:按块过滤结果合并——rows 逐件归属子集(媒体保留附件全字段形状),reviewMedia 跨块去重汇总
   const mailRows=(rows as ({rows:{message:GroupChatMessage;media:import("./types").GroupMediaAttachment[]}[];reviewMedia:{hash:string;reason:string}[]})[]).flatMap(f=>f.rows);
