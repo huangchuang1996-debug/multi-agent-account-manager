@@ -190,3 +190,25 @@ deviation 延续:tauri spawn makensis.exe ENOENT 上游未定性(脚本化手动
 | macOS dmg 37.3MB | 326cc810af9ea6f23d8d7797e2669ce80c1d7a130f1049fdf29ab9c5af16da89 | codesign strict PASS(adhoc);资产嵌入;sing-box 入包;spctl rejected 如实 |
 | Windows setup 24.9MB | 4f748cc41e664b2fee7af48822308946ebe759e0ce828a652a700766e8bf0a53 | 7z 终验 sing-box.exe 36975104 字节钉版实嵌;makensis 零 error |
 | iOS ipa 25.7MB | 7b8d5e467b766e628902880e6ca5f7d1e48efb48ea225d2e06b66093a2555b57 | BUILD SUCCEEDED;index.html/资产字节级一致 |
+
+---
+
+# 0451 增量终验(串项错判与邮件逐件归属退修)
+
+## 测试验证总账
+
+- 全量电池 **2123 pass+1 skip+0 fail**(迟到修复后重跑);tsc 0 错
+- 宿主 19/19(含席端接到正确请求直接证据);UI 14/14(串项冒领/维度错配/空指标/blocked 绿显/持久化重开跨重启/乱序矩阵)
+- 邮件 modal-rows 14/14(派单端到端序列+迟到回信+渲染契约);邮件全套 73/73
+
+## 三端终建(构建基点 ae509443;vite 资产 index-SHcc4tba.js;src 零改动锁定)
+
+| 平台 | sha256 | 核验 |
+|---|---|---|
+| macOS dmg | `94256dc4e7831b44487543536885e33977f9054d875eb899eea7c87307d9ab5d` | codesign --verify --deep --strict PASS(adhoc 无凭据);资产名嵌入二进制;dist 含「在途冲突/无摘要媒体不放行」0451 修复特征串;spctl rejected 如实 |
+| Windows setup 26.1MB | `40d4f932860f7505a48cffbdbbe3841da4f060c5b0fbdb59b5071a5741d7c87d` | makensis 手动落尾接管(tauri spawn ENOENT 上游未定性延续);7z 终验 sing-box.exe 36,975,104 字节**与钉版源 BYTE-MATCH**;主 exe 69,740,544 实嵌 |
+| iOS ipa 27.1MB | `d7a924fe55c0943c4f237f99e5582c257cf29c7fef260e6f48c2d3cc3a4bfac1` | BUILD SUCCEEDED;index.html/资产 index-SHcc4tba.js 与 dist **byte-match**;0347 旧资产零残留;0.9.0 移动线 |
+
+## 脚本固化
+
+- build-ios-ipa.sh:go 工具链钉版路径幂等注入(mobile sing-box 编译依赖,缺失静默 panic 已堵);xcodegen 钉版注入;xcode-script SKIP 守卫模板漂移显式化(npm run→node 形态漂移实证);**dist→gen/apple/assets 显式同步**(tauri ios init 仅首拷,0347 旧资产滞留缺陷根治)
