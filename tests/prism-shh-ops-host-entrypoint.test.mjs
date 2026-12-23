@@ -215,6 +215,10 @@ test("真实调度输入正例:approve→在途→真实deliver回执到达→�
   const traces3=(third.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??""));
   assert.equal(traces3.length,1,"续跑收敛轨迹必须入账");
   assert.equal(traces3[0].outcome,"executed",`回执到位必须核验收敛:${traces3[0].reason??""}`);
+  // 业务回读与复盘全链(派单要求):readback 核验证据+review 复盘结论随收敛可溯
+  const resumeLedger=traces1[0].pendingResume;
+  assert.ok(resumeLedger.loopRecord.readback,"续跑凭据含回读基线");
+  assert.match(traces3[0].reason??"",/核验|收敛|回读|复盘|一致/,"收敛轨迹必须含回读复盘证据语义");
   // 幂等:再扫不重复收敛——在途已出列
   clock.now=BASE+20000;
   const fourth=await host.ingestSnapshot(state);
