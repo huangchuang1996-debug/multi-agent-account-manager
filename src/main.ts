@@ -8245,6 +8245,9 @@ function mailModal(s:ManagerSnapshot,uuid:string){
       // 0347:行过滤真相源在 pipeline 纯函数——UI 与测试同一逻辑,不得分叉
       return filterMailModalRows(assistantRows,j.id,ownMediaHashes);
     });
+  // 0451 项2:按块过滤结果合并——rows 逐件归属子集(媒体保留附件全字段形状),reviewMedia 跨块去重汇总
+  const mailRows=(rows as ({rows:{message:GroupChatMessage;media:import("./types").GroupMediaAttachment[]}[];reviewMedia:{hash:string;reason:string}[]})[]).flatMap(f=>f.rows);
+  const mailInlineReview=[...(rows as {reviewMedia:{hash:string;reason:string}[]}[]).flatMap(f=>f.reviewMedia).reduce((m,r)=>m.set(`${r.hash}|${r.reason}`,r),new Map<string,{hash:string;reason:string}>()).values()];
   const hint=j.stage==='sent'?'已提交给 01。请在 Muse 核对发信审批和收件回执。':j.follow?'沿用原主题，跟进文字或查询进度。再次出图请新开创作单。':art?'每个新单号生成一张原图和中文文案。':'通过 01 发送问题，接收小鲸的文字回复。';
   const field='style="box-sizing:border-box;width:100%;padding:10px;border:1px solid #92929270;border-radius:8px;color:inherit;background:transparent;font:inherit"';
   return `<div class="${modalOverlayClass()}" role="dialog" aria-modal="true"><div class="modal-card" style="width:min(600px,92vw);max-height:86vh;overflow:auto;display:grid;gap:14px">
@@ -8264,11 +8267,13 @@ function mailModal(s:ManagerSnapshot,uuid:string){
     <div style="display:flex;flex-wrap:wrap;gap:8px"><button class="btn" id="mail-save" ${lock}>保存邮箱</button>
     <button class="btn" id="mail-copy-brief" ${lock}>复制给 01</button>
     <button class="btn primary" id="mail-dispatch" ${lock}>交给 01 发信</button></div>
-    ${rows.map(m=>{
-      const mediaHashes=(m.media??[]).map(x=>x.contentSha256||x.syncBlobSha256).filter((h):h is string=>!!h);
+    ${mailRows.map(row=>{
+      // 0451 项2:只渲染逐件归属子集——无摘要/异单/歧义件已在过滤层剔除进待核,绝不进渲染
+      const mediaHashes=row.media.map(x=>x.contentSha256||x.syncBlobSha256).filter((h):h is string=>!!h);
       const digestLine=mediaHashes.length?`<div style="font-size:11px;opacity:.7">原图字节摘要 sha256:${mediaHashes.map(h=>escapeHtml(h.slice(0,16))+'…').join('、')}(与台账归属一致)</div>`:'';
-      return `<div class="modal-desc">${escapeHtml(m.content)}${renderMessageMediaHtml(m.media||[])}${digestLine}</div>`;
+      return `<div class="modal-desc">${escapeHtml(row.message.content)}${renderMessageMediaHtml(row.media)}${digestLine}</div>`;
     }).join('')}
+    ${mailInlineReview.length?`<div class="modal-desc" role="alert" style="color:var(--wx-warn,#b45309)">本页逐件拦截 ${mailInlineReview.length} 件(无摘要/异单/歧义——未渲染):${mailInlineReview.slice(-3).map(r=>`<div style="font-size:11px;opacity:.8">${escapeHtml(r.hash.slice(0,20))} · ${escapeHtml(r.reason)}</div>`).join('')}</div>`:''}
     ${(()=>{
       // A00-R4-1224-0238:待核消费可见——隔离图与中间态回执跨重启持久展示,不静默
       const review=mailReviewRead(key);

@@ -206,23 +206,86 @@ export function scanReceiptsWithAttachments(
 /** A00-R4-1224-0347:mailModal 行过滤纯函数——列表/原图/台账归属统一的 UI 真相源。
  * main.ts 渲染必须调用本函数,不得自行实现过滤——「不要只测 ledger」:
  * 本函数即产品界面行决定逻辑,直接可测。 */
-export function filterMailModalRows<T extends { content: string; media?: { contentSha256?: string | null; syncBlobSha256?: string | null }[] }>(
+export type MailModalRowMedia = { contentSha256?: string | null; syncBlobSha256?: string | null };
+
+/** 0451 项2:过滤后行——media 为逐件归属判定后的可渲染子集(保留原始附件全字段形状),绝非原始整行媒体。 */
+export type MailModalFilteredRow<T, M extends MailModalRowMedia = MailModalRowMedia> = { message: T; media: M[] };
+
+/** 0451 项2:逐件归属待核件——无摘要/异单/歧义媒体逐件存证,绝不混入单内渲染。 */
+export type MailModalReviewItem = { hash: string; reason: string };
+
+const MAIL_ORDER_ID_RE = /PRISM-(?:CHAT|ART)-[A-F0-9]{8}-[A-F0-9]{4}/g;
+
+function mediaHashOf(m: MailModalRowMedia): string | null {
+  return m.contentSha256 || m.syncBlobSha256 || null;
+}
+
+/**
+ * A00-R4-1224-0451 项2:mailModal 行与媒体逐件归属——正文先行,逐件判定:
+ * - 正文明确他单(含他单号且不含本单号):显式异单拒绝——哪怕配图属于本单,
+ *   他单叙事行不得出现在本单(图另有归属行或待核);
+ * - 正文多单同提:整行歧义不显示(原语义保持);
+ * - 媒体逐件归属:归属本单才进渲染子集;无摘要(无 hash)一律不放行——
+ *   「已绑定图+未核图」混排时只渲染已绑定件,未核件逐件进待核;
+ * - 异单/歧义媒体:不渲染,逐件进待核区。
+ */
+export function filterMailModalRows<T extends { content: string; media?: M[] }, M extends MailModalRowMedia = MailModalRowMedia>(
   messages: T[],
   orderId: string,
   ownMediaHashes: ReadonlySet<string>,
-): T[] {
-  return messages.filter((m) => {
-    const mediaHashes = (m.media ?? []).map((x) => x.contentSha256 || x.syncBlobSha256).filter((h): h is string => !!h);
-    const hasMedia = mediaHashes.length > 0;
-    const allIds = m.content.match(/PRISM-(?:CHAT|ART)-[A-F0-9]{8}-[A-F0-9]{4}/g) ?? [];
-    const multiOrderMsg = new Set(allIds).size > 1;
-    if (hasMedia) {
-      // 媒体行:全部媒体 hash 归属本单才展示——异单/歧义/未归属一律不渲染,只在待核区
-      return mediaHashes.every((h) => ownMediaHashes.has(h));
+): { rows: MailModalFilteredRow<T, M>[]; reviewMedia: MailModalReviewItem[] } {
+  const rows: MailModalFilteredRow<T, M>[] = [];
+  const reviewMedia: MailModalReviewItem[] = [];
+  const pushReview = (hash: string, reason: string) => {
+    if (!reviewMedia.some((r) => r.hash === hash && r.reason === reason)) reviewMedia.push({ hash, reason });
+  };
+  for (const m of messages) {
+    const allIds = m.content.match(MAIL_ORDER_ID_RE) ?? [];
+    const idSet = new Set(allIds);
+    const mentionsOwn = idSet.has(orderId) || (!idSet.size && m.content.includes(orderId));
+    const mentionsOther = [...idSet].some((id) => id !== orderId);
+    // 显式异单拒绝:正文叙事属于他单——整行不在本单显示,媒体逐件转待核存证
+    if (mentionsOther && !mentionsOwn) {
+      for (const x of m.media ?? []) {
+        const h = mediaHashOf(x);
+        if (h) pushReview(h, "异单正文行内媒体——显式拒绝在本单渲染");
+        else pushReview("(无摘要)", "异单正文行内无摘要媒体——不放行");
+      }
+      continue;
     }
-    if (multiOrderMsg) return false;
-    return m.content.includes(orderId);
-  });
+    // 多单同提:整行歧义不显示,媒体逐件待核
+    if (idSet.size > 1) {
+      for (const x of m.media ?? []) {
+        const h = mediaHashOf(x);
+        if (h) pushReview(h, "多单同提消息媒体——歧义不渲染");
+        else pushReview("(无摘要)", "多单同提消息无摘要媒体——不放行");
+      }
+      continue;
+    }
+    const media = m.media ?? [];
+    const hasMedia = media.length > 0;
+    // 行资格:有媒体行按媒体逐件判定资格;纯文本行须含本单号
+    if (!hasMedia && !mentionsOwn) continue;
+    // 媒体逐件归属——归属本单才进渲染子集;无摘要/异单逐件剔除+待核
+    const visible: M[] = [];
+    let ownCount = 0;
+    for (const x of media) {
+      const h = mediaHashOf(x);
+      if (!h) {
+        pushReview("(无摘要)", "无摘要媒体不放行——须人工核对原会话");
+        continue;
+      }
+      if (ownMediaHashes.has(h)) {
+        visible.push(x);
+        ownCount += 1;
+      } else {
+        pushReview(h, "媒体未归属本单——异单/未认领不渲染");
+      }
+    }
+    if (hasMedia && !ownCount && !mentionsOwn) continue; // 媒体行无本单件且正文不含本单——整行不显示
+    rows.push({ message: m, media: visible });
+  }
+  return { rows, reviewMedia };
 }
 
 export type MailSubmitResult =
