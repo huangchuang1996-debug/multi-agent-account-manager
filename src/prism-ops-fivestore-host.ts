@@ -1126,5 +1126,15 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
     persistShhPending();
     return { adopted: true, key: `${trace.workOrderId ?? ""}:${trace.subtaskId}` };
   }
-  return {loop, approval, transport, ingestSnapshot, adoptShhPending};
+  /**
+   * 0347 项4 重复闸:同工单同入口在途查询——重复发起必须不成功。
+   * UI/调度入口派发前必查;在途动作未完成核验前,同工种不得再派。
+   */
+  function hasShhPendingInFlight(workOrderId: string, entrypoint: string): boolean {
+    for (const [, pending] of shhPending.entries()) {
+      if (pending.workOrderId === workOrderId && pending.entrypoint === entrypoint) return true;
+    }
+    return false;
+  }
+  return {loop, approval, transport, ingestSnapshot, adoptShhPending, hasShhPendingInFlight};
 }

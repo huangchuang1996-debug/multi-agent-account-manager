@@ -23,6 +23,8 @@ export type ShhCollectDispatchInput = {
   approvalContract: H48ApprovalContract;
   invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   now: number;
+  /** 0347 项4 重复闸:同工单同入口在途查询——宿主 hasShhPendingInFlight 真实通道,必传 */
+  hasInFlight: (workOrderId: string, entrypoint: string) => boolean;
 };
 
 export type ShhCollectDispatchOutcome =
@@ -55,6 +57,11 @@ export async function shhCollectDispatchCore(input: ShhCollectDispatchInput): Pr
   });
   if (!created.ok) return { ok: false, reason: `创建入口拒绝:${created.reason}` };
   const intent = created.intent;
+  // 2.5 重复闸:同工单同入口已有在途——重复发起必须不成功(派单实证矩阵要件)
+  if (input.hasInFlight(input.workOrderId, intent.entrypoint)) {
+    const reason = `工单 ${input.workOrderId} 的 ${intent.entrypoint} 采集已在途——重复发起被拒绝,待在途核验收敛后再发起`;
+    return { ok: false, reason, trace: { subtaskId: task.subtaskId ?? input.workOrderId, entrypoint: intent.entrypoint, outcome: "rejected", reason, workOrderId: input.workOrderId, at: input.now } };
+  }
   // 3. executor 与 consume 同构造——真实只读回执+独立字节回读通道
   const spec = task.opsExecution as { challengeId: string };
   const executor = createShhOpsReadbackExecutor({

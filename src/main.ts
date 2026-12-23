@@ -8160,6 +8160,7 @@ async function shhCollectSubmit(state:ManagerSnapshot,workOrderId:string):Promis
       approvalContract:host.approval,
       invoke,
       now:Date.now(),
+      hasInFlight:(woId,ep)=>host.hasShhPendingInFlight(woId,ep),
     });
     // 结果入账 trace——含拒绝,工单看板行内可溯
     if(outcome.trace&&opsFiveStoreHostOwnerKey){

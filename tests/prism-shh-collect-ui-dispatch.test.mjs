@@ -186,6 +186,7 @@ test("UI真实输入三幕正例:UI触发在途→归并宿主→deliver到达�
     snapshot: state, workOrderId: "wo-ops-1", entrypoint: "exposure_verify",
     loopDecisions: decisions, approvalContract: makeContract(state, BASE + 10000),
     invoke: makeInvoke(state), now: BASE + 10000,
+    hasInFlight: (wo, ep) => host.hasShhPendingInFlight(wo, ep),
   });
   assert.equal(first.ok, true, `UI 触发必须派发:第一幕 ${first.reason ?? ""}`);
   assert.equal(first.trace.outcome, "dispatched", `无回执时必须诚实在途:${first.trace.reason ?? ""}`);
@@ -214,6 +215,7 @@ test("UI反例:工单无已下发挑战——诚实拒绝,绝不平行签发", a
     snapshot: state, workOrderId: "wo-ops-1", entrypoint: "exposure_verify",
     loopDecisions: [{ decisionId: "D-X", subtasks: [] }], // 台账无绑定执行规格
     approvalContract: makeContract(state), invoke: makeInvoke(state), now: BASE,
+    hasInFlight: () => false,
   });
   assert.equal(outcome.ok, false);
   assert.match(outcome.reason, /无已下发的一次性挑战|平行签发/);
@@ -228,6 +230,7 @@ test("UI反例:断开注册——触发诚实失败,不存在直调通道", asyn
     snapshot: state, workOrderId: "wo-ops-1", entrypoint: "exposure_verify",
     loopDecisions: decisions, approvalContract: makeContract(state),
     invoke: makeInvoke(state), now: BASE,
+    hasInFlight: () => false,
   });
   assert.equal(outcome.ok, false);
   assert.match(outcome.reason, /未注册|未接管/, "断开注册必须诚实失败入账");
@@ -243,6 +246,7 @@ test("UI反例:跨店工单——S2 工单不得用 S1 授权派发", async () =
     snapshot: state, workOrderId: "wo-ops-1", entrypoint: "exposure_verify",
     loopDecisions: decisions, approvalContract: makeContract(state),
     invoke: makeInvoke(state), now: BASE,
+    hasInFlight: () => false,
   });
   // 跨店拦截可以发生在入口核验(rejected/ok:false)或审批合同(blocked)——
   // 关键纪律:绝不派发到 S2 执行,绝不进在途
@@ -269,6 +273,7 @@ test("UI反例:原件错误——自述哈希与字节重算不符,核验失败�
     snapshot: state, workOrderId: "wo-ops-1", entrypoint: "exposure_verify",
     loopDecisions: decisions, approvalContract: makeContract(state),
     invoke: makeInvoke(state), now: BASE + 10000,
+    hasInFlight: () => false,
   });
   // 派发链会执行但核验必须失败——trace 不得是 executed
   if (outcome.ok) {
@@ -278,6 +283,42 @@ test("UI反例:原件错误——自述哈希与字节重算不符,核验失败�
     assert.match(outcome.reason, /重算不一致|原件错误|失败|阻断/);
   }
   p.registry.unregisterShhOpsDispatchUpstream("owner-test");
+});
+
+test("UI反例:重复发起——同工单同入口在途必须拒绝,收敛后才可再发", async () => {
+  const artifactBytes = realArtifactBytes("dupe-collect");
+  const state = makeSnapshot();
+  const decisions = makeLoopDecisions();
+  const spec = decisions[0].subtasks[0].opsExecution;
+  const clock = { now: BASE + 10000 };
+  const host = p.approval.createOpsFiveStoreH48Host({
+    invoke: makeInvoke(state), getSnapshot: () => state, ownerKey: "owner-dupe-test",
+    now: () => clock.now,
+  });
+  p.registry.registerShhOpsDispatchUpstream(p.registry.shhOpsHostUpstreamHandler, "owner-dupe-test", BASE);
+  const input = () => ({
+    snapshot: state, workOrderId: "wo-ops-1", entrypoint: "exposure_verify",
+    loopDecisions: decisions, approvalContract: makeContract(state, clock.now),
+    invoke: makeInvoke(state), now: clock.now,
+    hasInFlight: (wo, ep) => host.hasShhPendingInFlight(wo, ep),
+  });
+  // 第一次:派发在途+归并
+  const first = await p.mod.shhCollectDispatchCore(input());
+  assert.equal(first.trace.outcome, "dispatched");
+  host.adoptShhPending(first.trace);
+  // 重复发起:必须不成功——在途未完成核验前同工种不得再派
+  const dupe = await p.mod.shhCollectDispatchCore(input());
+  assert.equal(dupe.ok, false, "重复发起必须被拒绝");
+  assert.match(dupe.reason, /已在途|重复发起/);
+  assert.equal(dupe.trace.outcome, "rejected", "拒绝必须转 trace 可入账");
+  // 收敛后:deliver 到达+续跑核验收敛——再发应允许
+  addDeliverProof(state, { spec, artifactBytes, capturedAtMs: BASE + 15000 });
+  clock.now = BASE + 20000;
+  const ing = await host.ingestSnapshot(state);
+  assert.equal((ing.shhDispatches ?? []).filter((t) => /续跑/.test(t.reason ?? ""))[0]?.outcome, "executed", "续跑必须收敛");
+  const after = await p.mod.shhCollectDispatchCore(input());
+  assert.notEqual(after.trace?.outcome, "rejected", "收敛后不得再被重复闸拦截");
+  p.registry.unregisterShhOpsDispatchUpstream("owner-dupe-test");
 });
 
 test("UI反例:授权过期——expired grant 不得派发任何动作", async () => {
@@ -292,6 +333,7 @@ test("UI反例:授权过期——expired grant 不得派发任何动作", async 
     snapshot: state, workOrderId: "wo-ops-1", entrypoint: "exposure_verify",
     loopDecisions: decisions, approvalContract: makeContract(state),
     invoke: makeInvoke(state), now: BASE,
+    hasInFlight: () => false,
   });
   if (outcome.ok) {
     assert.notEqual(outcome.trace.outcome, "executed", "过期授权不得执行成功");
@@ -309,6 +351,7 @@ test("UI反例:非在途工单——已结工单不得派发", async () => {
     snapshot: state, workOrderId: "wo-ops-1", entrypoint: "exposure_verify",
     loopDecisions: decisions, approvalContract: makeContract(state),
     invoke: makeInvoke(state), now: BASE,
+    hasInFlight: () => false,
   });
   assert.equal(outcome.ok, false);
   assert.match(outcome.reason, /不在在途|已结|状态/);
