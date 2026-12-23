@@ -244,4 +244,4 @@ deviation 延续:tauri spawn makensis.exe ENOENT 上游未定性(脚本化手动
 |---|---|---|
 | macOS dmg 39.1MB | `666f0dc47b2524d67731f9933cd62fc32ee25281f588db7d706c6fd5f83ba6ab` | codesign --verify --deep --strict PASS(adhoc);资产名嵌入二进制;dist 0553 特征串(采集资源唯一许可目标/必需字段/requireAttribution)全 FOUND;spctl rejected 如实 |
 | Windows setup 26.1MB | `13331b01866c65e06deb3248af7b1f1357c89c285d6c14c497be9c20b566184e` | sing-box.exe 36,975,104 字节与钉版源 BYTE-MATCH;主 exe 资产名 index-BVehZm1a 一致 |
-| iOS ipa | (终审填入) | (终审填入) |
+| iOS ipa 28.4MB | `739495da4685cd9b08918854f127858147ed155a34c169e2e07387b61a29a58a` | BUILD SUCCEEDED(rc=0);index.html/资产与 dist **BYTE-MATCH**;index-*.js 唯一零旧残留;env 发现注入实证 |
