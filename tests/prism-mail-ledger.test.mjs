@@ -189,9 +189,9 @@ test("corrupt or foreign ledger storage rejected honestly, never silently truste
 test("static wiring: main.ts persists multi-order ledger, scans receipts, migrates legacy slot", async () => {
   const { readFileSync } = await import("node:fs");
   const main = readFileSync("src/main.ts", "utf8");
-  assert.match(main, /upsertMailOrder/, "dispatch must persist orders into the ledger");
-  assert.match(main, /markMailOrderSent/, "sent transition mechanically recorded");
-  assert.match(main, /scanMessagesForReceipts/, "late replies mechanically matched");
+  // A00-R4-1224 退修项2:接线经机械化管线模块——submit/scan 全部入账语义在管线内
+  assert.match(main, /submitMailOrderTo01/, "dispatch must submit via mechanized pipeline");
+  assert.match(main, /scanReceiptsWithAttachments/, "receipts scanned via pipeline with attachment evidence");
   assert.match(main, /migrateLegacyMailSlot/, "legacy single-slot migrated once");
   assert.match(main, /mailScanReceipts\(key,s,uuid\)/, "scan wired at panel render");
   // 自我错配防护：只有 assistant 来信计入回执匹配
@@ -199,4 +199,8 @@ test("static wiring: main.ts persists multi-order ledger, scans receipts, migrat
   const ledger = readFileSync("src/prism-mail-ledger.ts", "utf8");
   assert.match(ledger, /mergeMailLedgers/, "two-process replay primitive present");
   assert.match(ledger, /outcome: "conflict"/, "wrong-order conflict explicit");
+  assert.match(ledger, /markMailOrderSendFailed/, "send failure primitive present");
+  assert.match(ledger, /sent_confirmed/, "submit/confirmed/replied stage distinction present");
+  const pipe = readFileSync("src/prism-mail-pipeline.ts", "utf8");
+  assert.match(pipe, /attachMailOrderImage/, "attachment intake wired in pipeline");
 });

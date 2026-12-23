@@ -8,7 +8,9 @@
 
 export const MAIL_LEDGER_SCHEMA = "prism-mail-ledger-v1";
 
-export type MailOrderStage = "draft" | "sent" | "replied";
+// A00-R4-1224 退修项2:阶段细分——sent 诚实语义为「已提交 01」(非邮箱已发);
+// sent_confirmed 为 01 回执确认邮件已发出;replied 为收到回件。单调不回退。
+export type MailOrderStage = "draft" | "sent" | "sent_confirmed" | "replied";
 
 // A00-R4 项3:原图附件双向机械化——附件元数据随单持久化,hash 与订单号双绑定。
 // 纪律:附件不许脱离订单独立存在;同 hash 同方向幂等;回执侧附件(in)与
@@ -32,6 +34,8 @@ export type MailOrderRecord = {
   stage: MailOrderStage;
   createdAt: number;
   sentAt?: number;
+  sentConfirmedAt?: number;
+  sendConfirmEvidence?: string;
   repliedAt?: number;
   replyEvidence?: string;
   ownerKey: string;
@@ -64,7 +68,7 @@ export type MailLedger = {
 };
 
 const ORDER_ID = /^PRISM-(CHAT|ART)-[A-F0-9]{8}-[A-F0-9]{4}$/;
-const STAGE_RANK: Record<MailOrderStage, number> = { draft: 0, sent: 1, replied: 2 };
+const STAGE_RANK: Record<MailOrderStage, number> = { draft: 0, sent: 1, sent_confirmed: 2, replied: 3 };
 
 function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
@@ -91,11 +95,13 @@ export function validMailOrderRecord(raw: unknown): MailOrderRecord | null {
   const uuid = text(row.uuid);
   if (!id || !ORDER_ID.test(id) || !muse || !dot || brief === null || createdAt === null || !ownerKey || !deviceId || !uuid) return null;
   const stage = row.stage;
-  if (stage !== "draft" && stage !== "sent" && stage !== "replied") return null;
+  if (stage !== "draft" && stage !== "sent" && stage !== "sent_confirmed" && stage !== "replied") return null;
   const sentAt = row.sentAt === undefined ? undefined : ms(row.sentAt);
   if (row.sentAt !== undefined && sentAt == null) return null;
   const repliedAt = row.repliedAt === undefined ? undefined : ms(row.repliedAt);
   if (row.repliedAt !== undefined && repliedAt == null) return null;
+  const sentConfirmedAt = row.sentConfirmedAt === undefined ? undefined : ms(row.sentConfirmedAt);
+  if (row.sentConfirmedAt !== undefined && sentConfirmedAt == null) return null;
   const attachments = validAttachments(row.attachments);
   if (row.attachments !== undefined && !attachments) return null;
   const sendFailures = validSendFailures(row.sendFailures);
@@ -109,6 +115,8 @@ export function validMailOrderRecord(raw: unknown): MailOrderRecord | null {
     stage,
     createdAt,
     ...(sentAt != null ? { sentAt } : {}),
+    ...(sentConfirmedAt != null ? { sentConfirmedAt } : {}),
+    ...(text(row.sendConfirmEvidence) ? { sendConfirmEvidence: String(row.sendConfirmEvidence) } : {}),
     ...(repliedAt != null ? { repliedAt } : {}),
     ...(text(row.replyEvidence) ? { replyEvidence: String(row.replyEvidence) } : {}),
     ownerKey,
@@ -290,6 +298,29 @@ export function markMailOrderSendFailed(
   const orders = ledger.orders.slice();
   orders[index] = { ...existing, sendFailures: [...failures, { at: now, reason: reason.slice(0, 300) }] };
   return { outcome: "recorded", ledger: { ...ledger, orders, updatedAt: now } };
+}
+
+/** 01 回执确认邮件已发出——sent_confirmed 单调前进,绝不从 replied 回退。 */
+export function markMailOrderSentConfirmed(
+  ledger: MailLedger,
+  orderId: string,
+  evidence: string,
+  now: number,
+): { outcome: "confirmed" | "dedup" | "orphaned"; ledger: MailLedger } {
+  const index = ledger.orders.findIndex((row) => row.id === orderId);
+  if (index < 0) {
+    if (ledger.orphans.some((row) => row.orderId === orderId)) return { outcome: "orphaned", ledger };
+    return {
+      outcome: "orphaned",
+      ledger: { ...ledger, orphans: [...ledger.orphans, { orderId, evidence: evidence.slice(0, 500), at: now }], updatedAt: now },
+    };
+  }
+  const existing = ledger.orders[index];
+  if (STAGE_RANK[existing.stage] >= STAGE_RANK.sent_confirmed) return { outcome: "dedup", ledger };
+  if (existing.stage !== "sent") return { outcome: "dedup", ledger };
+  const orders = ledger.orders.slice();
+  orders[index] = { ...existing, stage: "sent_confirmed", sentConfirmedAt: now, sendConfirmEvidence: evidence.slice(0, 500) };
+  return { outcome: "confirmed", ledger: { ...ledger, orders, updatedAt: now } };
 }
 
 export function matchMailReceipt(

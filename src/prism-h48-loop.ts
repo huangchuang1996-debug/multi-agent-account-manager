@@ -105,6 +105,19 @@ export interface H48SubtaskInput {
   accountKey?: H48AccountKeyRef;
   /** F02 结构化经营工单范围；非经营工单不得伪造该字段。 */
   opsProfile?: H48OpsExecutionProfile;
+  /**
+   * A00-R4-1224 苏杭汇业务动作意图（可选）：宿主调度消费点的派发依据。
+   * 仅声明意图——审批/挑战/工单绑定全部由宿主真实链核验，意图本身不携带任何授权效力。
+   */
+  shhAction?: {
+    entrypoint: string;
+    actionId: string;
+    payloadFingerprint: string;
+    analysisRef: string;
+    storeNumber?: string;
+    coverageDimension?: string;
+    coverageCollected?: {ref: string; at: number; dimension?: string}[];
+  };
 }
 
 export interface H48LoopPayload {

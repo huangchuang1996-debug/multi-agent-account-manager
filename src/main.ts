@@ -3,12 +3,13 @@ import {
   emptyMailLedger,
   migrateLegacyMailSlot,
   readMailLedger,
-  scanMessagesForReceipts,
-  upsertMailOrder,
-  markMailOrderSent,
   writeMailLedger,
   type MailLedger,
 } from "./prism-mail-ledger";
+import {
+  scanReceiptsWithAttachments,
+  submitMailOrderTo01,
+} from "./prism-mail-pipeline";
 import { startG07RetryHost, createG07RetryDeviceObserver, createG07RetryDeviceExecutor } from "./prism-ops-schedule";
 import {
   applyInboxEntries,
@@ -8032,10 +8033,11 @@ function mailScanReceipts(key:string,s:ManagerSnapshot,uuid:string){
     .filter(c=>c.providerId==='muse'&&c.accountUuid===uuid)
     .flatMap(c=>c.messages)
     .filter(m=>m.role==='assistant')
-    .map(m=>({id:m.id,text:String(m.content??''),at:m.createdAtMs}));
+    .map(m=>({id:m.id,text:String(m.content??''),at:m.createdAtMs,media:m.media??[]}));
   if(!messages.length)return;
   const ledger=mailLedgerEnsure(key,s,uuid);
-  const scan=scanMessagesForReceipts(ledger,messages,Date.now());
+  // A00-R4-1224:管线扫描——回执机械分类(确认发送/回件)+媒体附件 hash 证据入账
+  const scan=scanReceiptsWithAttachments(ledger,messages,Date.now());
   if(scan.ledger!==ledger)mailLedgerWrite(key,scan.ledger);
 }
 
@@ -8152,22 +8154,32 @@ function bindMail(s:ManagerSnapshot){
     const btn=document.getElementById('mail-dispatch') as HTMLButtonElement|null;
     if(btn){btn.disabled=true;btn.textContent='正在提交…';}
     try {
-      const result=await invoke<ManagerSnapshot>('send_direct_message',{providerId:'muse',uuid,content});
-      if(mailKey(result,uuid)!==key)return;
-      j.stage='sent';
-      localStorage.setItem(key+':last',JSON.stringify({id:j.id,muse:j.muse,dot:j.dot,stage:'sent'}));
-      // 机械化台账：多单按编号持久——同一编号迟到重复幂等，异内容错单明示冲突
-      if(result){
-        const scope=mailLedgerScope(result,uuid);
-        let ledger=mailLedgerEnsure(key,result,uuid);
-        ledger=upsertMailOrder(ledger,{
-          id:j.id,muse:j.muse,dot:j.dot,follow:j.follow,brief:j.brief.trim(),
-          stage:'draft',createdAt:Date.now(),...scope,
-        },Date.now()).ledger;
-        ledger=markMailOrderSent(ledger,j.id,Date.now()).ledger;
-        mailLedgerWrite(key,ledger);
+      // A00-R4-1224 退修项2:提交走机械化管线——submitted≠邮箱确认发送;
+      // 失败 markMailOrderSendFailed 入册不丢,异常形状按未知,重试保留失败历史。
+      const scope0=mailLedgerScope(snapshot,uuid);
+      const ledger0=mailLedgerEnsure(key,snapshot,uuid);
+      const submit=await submitMailOrderTo01({
+        ledger:ledger0,
+        order:{id:j.id,muse:j.muse,dot:j.dot,follow:j.follow,brief:j.brief.trim()},
+        scope:scope0,
+        content,
+        invoke:(cmd,args)=>invoke(cmd,args),
+        providerId:'muse',
+        uuid,
+        now:Date.now(),
+      });
+      mailLedgerWrite(key,submit.ledger);
+      if(submit.outcome==='submitted'){
+        const result=submit.snapshot as ManagerSnapshot|undefined;
+        if(result&&typeof result==='object'&&mailKey(result,uuid)!==key)return;
+        j.stage='sent';
+        localStorage.setItem(key+':last',JSON.stringify({id:j.id,muse:j.muse,dot:j.dot,stage:'sent'}));
+        if(result&&typeof result==='object'&&valid())snapshot=result;
+      }else if(submit.outcome==='unknown'){
+        if(valid())showInlineNotice('提交状态未知，请核对 01 原会话后再决定是否重试——不要重复派单。');
+      }else{
+        if(valid())showInlineNotice('提交未确认，请核对 01 原会话。'+(submit.reason??''));
       }
-      if(valid())snapshot=result;
     }catch(e){if(valid())showInlineNotice('提交未确认，请核对 01 原会话。'+String(e));}
     finally {mailPending.delete(key);if(valid())render();}
   });

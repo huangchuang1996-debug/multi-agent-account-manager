@@ -22,6 +22,7 @@ import {
   validateOpsMachineExecutionTiming,
 } from "./prism-ops-machine-handoff";
 import { createOpsFiveStoreBusinessSink } from "./prism-ops-fivestore-business";
+import { consumeShhActionIntents, type ShhDispatchTrace } from "./prism-shh-ops-host-consume";
 import type {
   AccountKey,
   ApprovalGrant,
@@ -76,6 +77,8 @@ export interface OpsFiveStoreHostIngestResult {
   conflict: number;
   errors: string[];
   results: {messageId: string; status: string; reason?: string}[];
+  /** A00-R4-1224 苏杭汇动作派发调用轨迹——含拒绝与阻塞,不得静默。 */
+  shhDispatches?: ShhDispatchTrace[];
 }
 
 const clean = (value: unknown) => typeof value === "string" ? value.trim() : "";
@@ -978,6 +981,34 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
       else if (consumed.status === "needs_clarification") result.needsClarification += 1;
       else if (consumed.status === "conflict") result.conflict += 1;
       result.results.push({messageId: candidate.message.id, status: consumed.status, reason: consumed.reason});
+
+      // A00-R4-1224 退修项1:苏杭汇动作宿主调度消费点——工单 accepted 后,
+      // subtask 携带的 shhAction 意图经宿主真实审批/挑战/只读通道全链派发。
+      // deduped 不重发(天然幂等,重复不执行);轨迹(含拒绝与阻塞)入账不静默。
+      if (consumed.status === "accepted" && envelope.loop?.subtasks?.some((subtask) => subtask.shhAction)) {
+        try {
+          const traces = await consumeShhActionIntents({
+            subtasks: envelope.loop.subtasks,
+            snapshot: activeSnapshot,
+            approvalContract: approval,
+            invoke: options.invoke,
+            opsChallenge: options.opsChallenge ?? (() => ""),
+            decisionId: clean(envelope.loop.decisionId),
+            version: clean(envelope.loop.version) || "v1",
+            scope: envelope.loop.scope as H48ApprovalRequest["scope"],
+            now: now(),
+          });
+          result.shhDispatches = [...(result.shhDispatches ?? []), ...traces];
+        } catch (error) {
+          result.shhDispatches = [...(result.shhDispatches ?? []), {
+            subtaskId: "",
+            entrypoint: "unknown",
+            outcome: "rejected",
+            reason: `苏杭汇派发消费点异常:${errorText(error)}——按失败入账不静默`,
+            at: now(),
+          }];
+        }
+      }
     }
 
     if (shouldRetry) await retryPendingOpsTasks();

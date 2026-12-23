@@ -34,13 +34,17 @@ export type ShhScheduleEntryRequest = {
   seat: string;
   tool: string;
   version: string;
+  /** 经营执行逻辑子任务号——宿主消费点传入真实 subtask,与合同重复守卫的同一执行豁免对齐 */
+  subtaskId?: string;
   attempt?: number;
   knowledgeRefs?: never;
   precondition: ShhPrecondition;
   executor: ShhExecutor;
   now: number;
   priorLoop?: ShhLoopRecord;
-  coverageCollected?: { ref: string; at: number }[];
+  coverageCollected?: { ref: string; at: number; dimension?: string }[];
+  /** 缺项补采目标维度——按门店真实缺项给出,不得缺省 */
+  coverageDimension?: string;
 };
 
 export type ShhScheduleEntryResult =
@@ -81,7 +85,7 @@ export async function dispatchShhActionFromWorkOrder(input: {
     approvalBase: {
       opsExecution: request.opsExecution,
       decisionId: clean(order.decisionId),
-      subtaskId: clean(order.dedupeKey) || request.actionId,
+      subtaskId: clean(request.subtaskId) || clean(order.dedupeKey) || request.actionId,
       seat: request.seat,
       tool: request.tool,
       version: request.version,
@@ -103,6 +107,7 @@ export async function dispatchShhActionFromWorkOrder(input: {
     now: request.now,
     priorLoop: request.priorLoop,
     coverageCollected: request.coverageCollected,
+    coverageDimension: request.coverageDimension,
   });
   return { outcome: "dispatched", workOrderId: orderId, result };
 }
