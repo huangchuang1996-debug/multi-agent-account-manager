@@ -3286,7 +3286,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
     Ok(())
   }
 
-  fn classify_chromium_dialog(title: &str) -> &'static str {
+  pub(crate) fn classify_chromium_dialog(title: &str) -> &'static str {
     let text = title.to_lowercase();
     if text.contains("xdg-open") || text.contains("外部") || text.contains("external") {
       "chromium_external"
@@ -3301,7 +3301,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
     }
   }
 
-  fn gate_chromium_dialog_action(args: &Value) -> Result<(), String> {
+  pub(crate) fn gate_chromium_dialog_action(args: &Value) -> Result<(), String> {
     let Some(title) = args.get("dialogTitle").and_then(|v| v.as_str()) else {
       return Ok(());
     };
@@ -3374,6 +3374,83 @@ pub async fn execute_desktop_tool(
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[cfg(desktop)]
+  use desktop_impl::{classify_chromium_dialog, gate_chromium_dialog_action};
+
+  // A00-R4-1224 退修项4:原生弹窗独立验证——真实 gate 层正反例。
+  // 与 tests/prism-chromium-dialog-e03-caller.test.mjs 的静态接线互证:
+  // 接线测试证明 desktop_mouse 必经此 gate;本组证明 gate 自身判定语义。
+  fn dialog_args(title: &str, buttons: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+      "dialogTitle": title,
+      "dialogButtons": buttons,
+      "latestFrame": true,
+      "humanTakeover": false,
+      "authorizedWindow": true,
+      "sensitive": false,
+      "identityCheck": false,
+      "privilegeExpand": false
+    })
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn chromium_dialog_classify_five_kinds() {
+    assert_eq!(classify_chromium_dialog("xdg-open 外部应用"), "chromium_external");
+    assert_eq!(classify_chromium_dialog("发现新版本,请升级"), "in_site_upgrade");
+    assert_eq!(classify_chromium_dialog("需要授权访问相册"), "authorization");
+    assert_eq!(classify_chromium_dialog("商品整改通知"), "business_rectify");
+    assert_eq!(classify_chromium_dialog("系统提示"), "unknown");
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn chromium_dialog_gate_positive_authorized_cancel_passes() {
+    // 正例:外部应用类+确定取消+最新画面+已授权+非接管——gate 放行
+    let args = dialog_args("xdg-open 外部应用", &["取消", "打开"]);
+    assert!(gate_chromium_dialog_action(&args).is_ok(), "确定取消的已授权外部对话框应放行");
+    let english = dialog_args("xdg-open external", &["Cancel", "Open"]);
+    assert!(gate_chromium_dialog_action(&english).is_ok(), "英文 Cancel 同样确定");
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn chromium_dialog_gate_negative_matrix_all_stop() {
+    // 反例矩阵:每一类必须停的场景——gate 错误文案可归因
+    let base = dialog_args("xdg-open 外部应用", &["取消", "打开"]);
+    // 无最新画面
+    let mut a = base.clone();
+    a["latestFrame"] = serde_json::json!(false);
+    assert_eq!(gate_chromium_dialog_action(&a).unwrap_err(), "无最新画面，停止");
+    // 已被人接管——用户在场不得抢鼠标
+    let mut b = base.clone();
+    b["humanTakeover"] = serde_json::json!(true);
+    assert!(gate_chromium_dialog_action(&b).is_err());
+    // 站内升级/授权/整改/未知类——非取消类别一律停
+    for title in ["发现新版本,请升级", "需要授权访问相册", "商品整改通知", "系统提示"] {
+      let args = dialog_args(title, &["取消", "确定"]);
+      assert!(gate_chromium_dialog_action(&args).is_err(), "{} 必须停", title);
+    }
+    // 敏感/身份验证/扩权——明确禁越权
+    for key in ["sensitive", "identityCheck", "privilegeExpand"] {
+      let mut c = base.clone();
+      c[key] = serde_json::json!(true);
+      assert!(gate_chromium_dialog_action(&c).is_err(), "{} 必须停", key);
+    }
+    // 取消按钮不确定——无取消或仅「打开」不得盲按
+    let no_cancel = dialog_args("xdg-open 外部应用", &["打开"]);
+    assert!(gate_chromium_dialog_action(&no_cancel).is_err());
+    let empty_buttons = dialog_args("xdg-open 外部应用", &[]);
+    assert!(gate_chromium_dialog_action(&empty_buttons).is_err());
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn chromium_dialog_gate_absent_title_passes_through() {
+    // 无 dialogTitle 的普通鼠标动作——gate 不拦截(非弹窗场景)
+    let args = serde_json::json!({"x": 100, "y": 200});
+    assert!(gate_chromium_dialog_action(&args).is_ok());
+  }
 
   #[test]
   fn desktop_schemas_cover_all_eight_tools() {

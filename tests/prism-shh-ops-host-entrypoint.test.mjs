@@ -72,7 +72,7 @@ function makeSnapshot({withGrant=true}={}){
     groupChats:[{id:GROUP,name:"经营原群",members:[SEAT02,SEAT03],createdAtMs:BASE-5000,messages:[],sharedContext:"",sharedSkills:[],memberRoles:[]}],
   };
 }
-function makeInvoke(state,calls,scanReply){
+function makeInvoke(state,calls,scanReply,orderStoreName="苏杭汇"){
   let sendSeq=0;
   let orderSeq=(state.workOrders??[]).length;
   return async function invoke(cmd,args={}){
@@ -84,7 +84,7 @@ function makeInvoke(state,calls,scanReply){
         order={
           id:`wo-ops-${orderSeq}`,dedupeKey:`dedupe:${args.content}`,title:args.title,content:args.content,sourceKind:args.sourceKind,
           groupId:args.groupId,account:args.account,status:"pending",workflowMode:args.workflowMode,rootMsgId:args.rootMsgId,
-          decisionId:"",ruleVersion:"",storeId:"",storeName:"苏杭汇",platform:"",lastError:null,position:args.position,createdAtMs:BASE,updatedAtMs:BASE,workEpoch:args.rootMsgId,
+          decisionId:"",ruleVersion:"",storeId:"",storeName:orderStoreName,platform:"",lastError:null,position:args.position,createdAtMs:BASE,updatedAtMs:BASE,workEpoch:args.rootMsgId,
         };
         state.workOrders.push(order);
       }
@@ -137,10 +137,10 @@ function shhIntent(over={}){
 function addUserEnvelope(state,id,envelope,atMs){
   state.groupChats[0].messages.push({id,role:"user",sender:null,senderName:"我",content:MARKER+JSON.stringify(envelope),createdAtMs:atMs,status:"done",targets:[],error:null});
 }
-function makeHost(state,{scanReply,clearStorage=true}={}){
+function makeHost(state,{scanReply,clearStorage=true,orderStoreName}={}){
   if(clearStorage)memory.clear();
   const calls=[];
-  const invoke=makeInvoke(state,calls,scanReply);
+  const invoke=makeInvoke(state,calls,scanReply,orderStoreName);
   const clock={now:BASE};
   let challengeSeq=0;
   const host=p.host.createOpsFiveStoreH48Host({
@@ -265,4 +265,70 @@ test("宿主换主注册作废:unregister 后 ingest 不再派发,阻塞明示",
   assert.equal(calls.filter(c=>c.cmd==="prism_devices").length,0);
   // 恢复注册供后续用例隔离
   registerHostUpstream();
+});
+
+// A00-R4-1224 退修项1补强:核销/入口图/各维度与五品牌六实体矩阵
+test("核销维度全链:payment_verify 经宿主 ingest 审批后执行,轨迹含真实合同证据",async()=>{
+  const state=makeSnapshot();
+  // payment_verify 资源为 payment-verify-local-original——grant 必须显式涵盖,否则 blocked 是正确安全语义
+  state.approvalGrants=[grant({resources:["current-store-local-original","entry-image-current-local-original","payment-verify-local-original"]})];
+  addUserEnvelope(state,"m-approve",approvalEnvelope(shhIntent({entrypoint:"payment_verify",actionId:"shh-pay-1",payloadFingerprint:"fp-pay-1"})),BASE);
+  const scanReply={notice:"scan ok",factEvidence:{fingerprint:"fp-pay-1",observedAt:BASE+50}};
+  const {host,calls}=makeHost(state,{scanReply});
+  registerHostUpstream();
+  const result=await host.ingestSnapshot(state);
+  const traces=result.shhDispatches??[];
+  assert.equal(traces.length,1);
+  assert.equal(traces[0].entrypoint,"payment_verify");
+  assert.ok(["executed","recollect_required","needs_human"].includes(traces[0].outcome),`核销轨迹须入账:${traces[0].outcome}:${traces[0].reason??""}`);
+  assert.ok(traces[0].approvalId,"核销必须经真实审批合同");
+});
+
+test("五品牌六实体矩阵:六店各经宿主派发,店号/品牌/实体严格对齐注册表",async()=>{
+  // 第三列注册品牌族(派发校验),第四列 ROUTES 看板分店入账名——PARTYKING 两店按分店名入账
+  const STORES=[
+    ["S1","苏杭汇","昆山首创奥特莱斯店","苏杭汇"],
+    ["S2","江南公社","奥特莱斯店","江南公社"],
+    ["S3","海屿季","昆山奥莱店","海屿季"],
+    ["S4","芝小官","太仓华发广场店","芝小官"],
+    ["S5","PARTYKING","工业园区星悦里","PARTYKING星悦里"],
+    ["S6","PARTYKING","昆山钜潮荟","PARTYKING钜潮荟"],
+  ];
+  for(const [storeId,brand,entity,ledgerName] of STORES){
+    const state=makeSnapshot();
+    // grant 必须对齐该店——店号不匹配即 missing 是正确安全语义,矩阵验证的是对齐后的全链
+    state.approvalGrants=[grant({storeId,workEpoch:`m-approve-${storeId}`})];
+    const env=approvalEnvelope(shhIntent({entrypoint:"exposure_verify",actionId:`shh-mx-${storeId}`,payloadFingerprint:`fp-mx-${storeId}`}));
+    env.loop.scope={...env.loop.scope,storeId,store:ledgerName,entity};
+    // 子任务 opsProfile 门店对齐——否则派发层推导品牌/实体与 scope 不符
+    env.loop.subtasks[0].opsProfile={...env.loop.subtasks[0].opsProfile,storeId,storeName:ledgerName,entityName:entity};
+    addUserEnvelope(state,`m-approve-${storeId}`,env,BASE);
+    const scanReply={notice:"scan ok",factEvidence:{fingerprint:`fp-mx-${storeId}`}};
+    const {host}=makeHost(state,{scanReply,orderStoreName:brand});
+    registerHostUpstream();
+    const result=await host.ingestSnapshot(state);
+    const traces=result.shhDispatches??[];
+    assert.equal(traces.length,1,`${brand}${entity} 必须入账派发轨迹`);
+    assert.notEqual(traces[0].outcome,"rejected",`${brand}${entity} 正例不得被拒:${traces[0].reason??""}`);
+    p.registry.unregisterShhOpsDispatchUpstream("mac-main");
+  }
+});
+
+test("PARTYKING 跨店拒绝:S5 授权不得用于 S6 派发",async()=>{
+  const state=makeSnapshot();
+  // 授权范围 S5,但工单门店推导为 S6——跨店必须拒绝
+  const env=approvalEnvelope(shhIntent({entrypoint:"exposure_verify",actionId:"shh-xs-1",payloadFingerprint:"fp-xs-1"}));
+  env.loop.scope={...env.loop.scope,storeId:"S5",store:"PARTYKING",entity:"工业园区星悦里"};
+  addUserEnvelope(state,"m-approve-xs",env,BASE);
+  // 宿主工单 storeId 与授权一致时才能派——此处模拟调度事实为 S6
+  state.opsFiveStoreProfile={...state.opsFiveStoreProfile,storeId:"S6"};
+  const scanReply={notice:"scan ok",factEvidence:{fingerprint:"fp-xs-1"}};
+  const {host,calls}=makeHost(state,{scanReply});
+  registerHostUpstream();
+  const result=await host.ingestSnapshot(state);
+  const traces=result.shhDispatches??[];
+  if(traces.length>0&&traces[0].outcome==="executed"){
+    assert.fail(`跨店授权不得执行:S5授权S6执行=${JSON.stringify(traces[0])}`);
+  }
+  // 拒绝或阻塞均可接受,唯独不得 executed
 });

@@ -175,3 +175,33 @@ test("跨重启恢复:台账持久化 roundtrip 后阶段与附件齐备",async(
   assert.equal(validRows[0].sentConfirmedAt>0,true);
   assert.equal(validRows[0].attachments.length,1);
 });
+
+test("追问路径:follow 单经同一管线提交,编号独立台账分列不串",async()=>{
+  const calls=[];
+  let ledger=p.ledger.emptyMailLedger(BASE);
+  // 新单
+  const first=await p.pipe.submitMailOrderTo01({
+    ledger,order:makeOrder(),scope:SCOPE,content:"01 总控,新单…",
+    invoke:successInvoke(calls),providerId:"muse",uuid:"u-01",now:BASE,
+  });
+  ledger=first.ledger;
+  // 追问单——独立编号 follow:true
+  const FOLLOW_ID="PRISM-CHAT-ABCD1234-EF02";
+  const follow=await p.pipe.submitMailOrderTo01({
+    ledger,order:makeOrder({id:FOLLOW_ID,follow:true,brief:"追问:补充原图尺寸要求"}),scope:SCOPE,content:"01 总控,追问…",
+    invoke:successInvoke(calls),providerId:"muse",uuid:"u-01",now:BASE+1000,
+  });
+  ledger=follow.ledger;
+  assert.equal(follow.outcome,"submitted");
+  assert.equal(ledger.orders.length,2,"新单与追问必须分列两单");
+  const followRow=ledger.orders.find(r=>r.id===FOLLOW_ID);
+  assert.equal(followRow.follow,true);
+  assert.equal(followRow.stage,"sent");
+  // 追问回执独立匹配,不串新单
+  const scan=p.pipe.scanReceiptsWithAttachments(ledger,[
+    {text:`回复 ${FOLLOW_ID}:追问已处理`,at:BASE+2000},
+  ],BASE+2000);
+  assert.deepEqual(scan.matched,[FOLLOW_ID]);
+  assert.equal(scan.ledger.orders.find(r=>r.id===ORDER_ID).stage,"sent","新单不得被追问回执污染");
+  assert.equal(scan.ledger.orders.find(r=>r.id===FOLLOW_ID).stage,"replied");
+});
