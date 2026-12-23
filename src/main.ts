@@ -1,4 +1,14 @@
 import { newOrder, mailCommand, type MailOrder } from "./prism-mail-order";
+import {
+  emptyMailLedger,
+  migrateLegacyMailSlot,
+  readMailLedger,
+  scanMessagesForReceipts,
+  upsertMailOrder,
+  markMailOrderSent,
+  writeMailLedger,
+  type MailLedger,
+} from "./prism-mail-ledger";
 import { startG07RetryHost, createG07RetryDeviceObserver, createG07RetryDeviceExecutor } from "./prism-ops-schedule";
 import { sideState } from "./prism-side";
 import { pairedContacts, nextVisible } from "./prism-contacts";
@@ -7833,7 +7843,40 @@ function renderRealLinkProbePanel(
 const mailOrders = new Map<string, MailOrder>();
 const mailPending = new Set<string>();
 const mailKey = (s:ManagerSnapshot, uuid:string) => 'prism:mail:1:'+JSON.stringify([prismOwnerKey(s),s.localDeviceId,uuid]);
-function orderFor(key:string):MailOrder {
+
+// 01 邮件协作单机械化台账（A00-R3-R2）：多单持久化、迟到错单去重、
+// 回执按编号机械匹配、两进程回放确定性合并——替代只有最后一单的 :last 单槽。
+function mailLedgerScope(s:ManagerSnapshot, uuid:string){
+  return { ownerKey: prismOwnerKey(s), deviceId: String(s.localDeviceId??''), uuid };
+}
+function mailLedgerRead(key:string):MailLedger|null{
+  try{
+    const loaded=readMailLedger(localStorage,key+':ledger');
+    return loaded.status==='accepted'?loaded.ledger:null;
+  }catch{ return null; }
+}
+function mailLedgerWrite(key:string,ledger:MailLedger){
+  try{ writeMailLedger(localStorage,key+':ledger',ledger,Date.now()); }catch{ /* 持久化失败不阻断界面 */ }
+}
+function mailLedgerEnsure(key:string,s:ManagerSnapshot,uuid:string):MailLedger{
+  migrateLegacyMailSlot(localStorage,key+':ledger',mailLedgerScope(s,uuid),Date.now());
+  return mailLedgerRead(key)??emptyMailLedger(Date.now());
+}
+// 回执机械化扫描：仅 assistant 来信计入——用户自己的派单原文同样携带编号，
+// 不过滤会自我错配为已回复。迟到回复在每次面板渲染时补匹配并持久化。
+function mailScanReceipts(key:string,s:ManagerSnapshot,uuid:string){
+  const messages=(s.cueDirectChats??[])
+    .filter(c=>c.providerId==='muse'&&c.accountUuid===uuid)
+    .flatMap(c=>c.messages)
+    .filter(m=>m.role==='assistant')
+    .map(m=>({id:m.id,text:String(m.content??''),at:m.createdAtMs}));
+  if(!messages.length)return;
+  const ledger=mailLedgerEnsure(key,s,uuid);
+  const scan=scanMessagesForReceipts(ledger,messages,Date.now());
+  if(scan.ledger!==ledger)mailLedgerWrite(key,scan.ledger);
+}
+
+function orderFor(key:string,s?:ManagerSnapshot,uuid?:string):MailOrder {
   let j=mailOrders.get(key);
   if(!j){
     let m='',d='';
@@ -7845,6 +7888,13 @@ function orderFor(key:string):MailOrder {
         j.id=last.id;j.stage='sent';
       }
     }catch { /* No old order to display */ }
+    // 台账恢复优先于单槽：本会话最近一单按编号持久，跨重启不丢单
+    if(s&&uuid){
+      const ledger=mailLedgerEnsure(key,s,uuid);
+      const mine=ledger.orders.filter(row=>row.uuid===uuid&&row.muse===m&&row.dot===d)
+        .sort((a,b)=>b.createdAt-a.createdAt)[0];
+      if(mine&&mine.stage!=='draft'){ j.id=mine.id; j.stage='sent'; j.follow=false; }
+    }
     mailOrders.set(key,j);
   }
   return j;
@@ -7856,7 +7906,8 @@ function mailButton(s:ManagerSnapshot,a:AccountRecord){
   return a.providerId==='muse' && mailSeat(s,a.uuid) ? `<button class="btn" type="button" data-mail-seat="${escapeHtml(a.uuid)}">邮件协作</button>` : '';
 }
 function mailModal(s:ManagerSnapshot,uuid:string){
-  const key=mailKey(s,uuid), j=orderFor(key), busy=mailPending.has(key);
+  const key=mailKey(s,uuid), j=orderFor(key,s,uuid), busy=mailPending.has(key);
+  mailScanReceipts(key,s,uuid);
   const lock=j.stage!=='draft'||busy?'disabled':'';
   const art=j.id.startsWith('PRISM-ART-');
   const rows=(s.cueDirectChats??[]).filter(c=>c.providerId==='muse'&&c.accountUuid===uuid)
@@ -7897,7 +7948,7 @@ function bindMail(s:ManagerSnapshot){
     if(mailSeat(s,uuid))void setModal({kind:'dot-mail',uuid});
   });
   if(modal.kind!=='dot-mail')return;
-  const uuid=modal.uuid, key=mailKey(s,uuid), j=orderFor(key);
+  const uuid=modal.uuid, key=mailKey(s,uuid), j=orderFor(key,s,uuid);
   const valid=()=>snapshot && modal.kind==='dot-mail' && modal.uuid===uuid && mailSeat(snapshot,uuid) && key===mailKey(snapshot,uuid) && orderFor(key)===j;
   for(const k of ['muse','dot','brief'] as const){
     const el=document.querySelector<HTMLInputElement|HTMLTextAreaElement>('#mail-'+k);
@@ -7942,6 +7993,17 @@ function bindMail(s:ManagerSnapshot){
       if(mailKey(result,uuid)!==key)return;
       j.stage='sent';
       localStorage.setItem(key+':last',JSON.stringify({id:j.id,muse:j.muse,dot:j.dot,stage:'sent'}));
+      // 机械化台账：多单按编号持久——同一编号迟到重复幂等，异内容错单明示冲突
+      if(result){
+        const scope=mailLedgerScope(result,uuid);
+        let ledger=mailLedgerEnsure(key,result,uuid);
+        ledger=upsertMailOrder(ledger,{
+          id:j.id,muse:j.muse,dot:j.dot,follow:j.follow,brief:j.brief.trim(),
+          stage:'draft',createdAt:Date.now(),...scope,
+        },Date.now()).ledger;
+        ledger=markMailOrderSent(ledger,j.id,Date.now()).ledger;
+        mailLedgerWrite(key,ledger);
+      }
       if(valid())snapshot=result;
     }catch(e){if(valid())showInlineNotice('提交未确认，请核对 01 原会话。'+String(e));}
     finally {mailPending.delete(key);if(valid())render();}
