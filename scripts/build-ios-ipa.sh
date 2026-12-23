@@ -149,10 +149,24 @@ if "        NSAppTransportSecurity:" not in text:
 text = text.replace("      - path: LaunchScreen.storyboard\n", "")
 text = text.replace("        UILaunchStoryboardName: LaunchScreen\n", "        UILaunchScreen: {}\n")
 
-old_script = '          npm run -- tauri ios xcode-script'
-new_script = '          [ "${SKIP_TAURI_XCODE_SCRIPT:-0}" = "1" ] || npm run -- tauri ios xcode-script'
-if new_script not in text and old_script in text:
-    text = text.replace(old_script, new_script, 1)
+# SKIP 守卫注入:模板可能为 npm run 或 node 直调两种形态——任一命中即替换;
+# 两形态都不命中且未含守卫时必须显式失败,杜绝静默 no-op 导致 xcode 阶段
+# 重入 tauri xcode-script 索要 cli-options-server.json 而 BUILD FAILED
+_injected = False
+for old_script in (
+    '          npm run -- tauri ios xcode-script',
+    '          node tauri ios xcode-script',
+):
+    new_script = '          [ "${SKIP_TAURI_XCODE_SCRIPT:-0}" = "1" ] || ' + old_script.strip()
+    if new_script in text:
+        _injected = True
+        break
+    if old_script in text:
+        text = text.replace(old_script, new_script, 1)
+        _injected = True
+        break
+if not _injected and 'SKIP_TAURI_XCODE_SCRIPT' not in text:
+    raise SystemExit("xcode-script SKIP 守卫注入失败:project.yml 模板漂移——显式中止,不得静默继续")
 
 icons_block = (
     "        CFBundleIcons:\n"
