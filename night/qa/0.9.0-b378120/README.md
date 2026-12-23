@@ -173,3 +173,20 @@ R4 全部修复（项1 构建可复现 `1dde64f9`/项2 苏杭汇真链 `5e36c6a0
 | iOS ipa | 折光_0.9.0_ios-unsigned.ipa 26.9MB | `755ffcc421d54db67214acdc68d11feaf631a2c1bffc8c68b524216ac8a5111e` | xcodebuild **BUILD SUCCEEDED**(-lresolv 重注入+脚本幂等固化——gen/apple regen 丢失问题根除);index.html 与 dist 逐字节一致;资产字节级一致且含 0238 修复串;CODE_SIGNING_ALLOWED=NO 官方无签名路径 |
 
 deviation 延续:tauri spawn makensis.exe ENOENT 上游未定性(脚本化手动落尾接管);proc-macro LINKEDIT 上游缺陷未根治(本轮编译未复发——strip=none 全链);iOS ld 警告两轮 UIUtilities/SwiftUICore framework 缺失警告(系统 SDK 层,xcodebuild 仍 SUCCEEDED,不影响产物结构)。未测项全部保留:安装/启动/退出/真台账/实机验收原编号不动。
+
+## 0347 轮追加(追问与真实入口退修)
+
+| 项 | 提交 | 证据 |
+|---|---|---|
+| 邮件三项(轮次机/UI归属/中间态) | 907ffbf4 | pipeline 纯函数 filterMailModalRows UI/测试同逻辑;ledger 有序轮次+去重+原回复不覆盖+真冲突禁发;派单精确输入 esbuild 实测全过;邮件全套 68/68 |
+| 五店创建入口+指纹语义 | c93240b9+53a6bea6 | createShhActionIntent 唯一构造器;UI 工单看板「采集」按钮→面板→registry 上游唯一通道;在途归并同一机制;fresh_capture 三件套核验;宿主 19/19+UI 8/8+关联 64/64;重复闸正反 |
+
+电池 2110 pass+1 skip+0 fail(0347 全量);tsc 0 错。
+
+### 0347 三端终建产物(同码 53a6bea6,资产 index-BvNkjzZ5.js 三端一致)
+
+| 平台 | sha256 | 核验要点 |
+|---|---|---|
+| macOS dmg 37.3MB | 326cc810af9ea6f23d8d7797e2669ce80c1d7a130f1049fdf29ab9c5af16da89 | codesign strict PASS(adhoc);资产嵌入;sing-box 入包;spctl rejected 如实 |
+| Windows setup 24.9MB | 4f748cc41e664b2fee7af48822308946ebe759e0ce828a652a700766e8bf0a53 | 7z 终验 sing-box.exe 36975104 字节钉版实嵌;makensis 零 error |
+| iOS ipa 25.7MB | 7b8d5e467b766e628902880e6ca5f7d1e48efb48ea225d2e06b66093a2555b57 | BUILD SUCCEEDED;index.html/资产字节级一致 |
