@@ -53,7 +53,7 @@ test("D04 模板为空走独立分支", () => {
     platform: "抖音来客",
     templates: [{ id: "empty", source: "platform", body: "  ", platform: "抖音来客" }],
   });
-  assert.equal(draft.branch, "empty_template");
+  assert.equal(draft.branch, "template_missing");
 });
 
 test("D04 生日券、商品整改、未决评价按业务对象核销", () => {

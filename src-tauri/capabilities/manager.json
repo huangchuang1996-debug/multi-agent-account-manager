@@ -107,6 +107,8 @@
     "allow-select-group-chat",
     "allow-create-group-chat",
     "allow-update-group-chat",
+    "allow-revoke-group-persona-config",
+    "allow-update-group-persona-config",
     "allow-delete-group-chat",
     "allow-prepare-group-routes",
     "allow-send-group-message",

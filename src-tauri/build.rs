@@ -96,6 +96,8 @@ const APP_COMMANDS: &[&str] = &[
   "select_group_chat",
   "create_group_chat",
   "update_group_chat",
+  "update_group_persona_config",
+  "revoke_group_persona_config",
   "delete_group_chat",
   "prepare_group_routes",
   "send_group_message",

@@ -2,6 +2,8 @@
 // 验收点: 事件透传字段无损/写失败排队不丢/复盘事件检索可见/第二轮引用第一轮证据。
 import test from "node:test";
 import assert from "node:assert/strict";
+import {registerTsRuntime} from "./prism-f07-ts-runtime.mjs";
+registerTsRuntime();
 
 const bridge = await import("../src/prism-h48-knowledge-bridge.ts").catch(() => null);
 const knowledge = await import("../src/prism-knowledge.ts");

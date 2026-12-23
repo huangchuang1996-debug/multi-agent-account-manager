@@ -99,7 +99,7 @@ test("真实办公室按钮逐项提报，防连点，回读后不再整案派�
   globalThis.localStorage={getItem:k=>rows.get(k),setItem:(k,v)=>rows.set(k,v)};
   const buttons=["task/0","task/1","submit"].map(officeAction=>({dataset:{officeAction},disabled:false}));
   const page={querySelectorAll:q=>q==="[data-office-action]"?buttons:[]};
-  globalThis.document={querySelector:q=>q===".po-composer"?{parentElement:page}:null};
+  globalThis.document={querySelectorAll:()=>[],querySelector:q=>q===".po-composer"?{parentElement:page}:null};
   const calls=[];
   let current=s;
   const ctx={getState:()=>current,setState:s=>current=s,rerender:()=>{},invoke:async(cmd,args)=>{
@@ -177,7 +177,7 @@ test("勾选两项一次批准，执行人分开、共用独立复核，派单�
   const boxes=pick.indices.map(i=>({dataset:{claimIndex:String(i)}}));
   const page={querySelectorAll:q=>q==="[data-office-action]"?[btn]:q.startsWith("[data-claim-index]")?boxes:[],
     querySelector:q=>q.includes("office-action")?btn:{value:String(pick[q.split('"')[1]])}};
-  globalThis.document={querySelector:q=>q===".po-composer"?{parentElement:page}:null};
+  globalThis.document={querySelectorAll:()=>[],querySelector:q=>q===".po-composer"?{parentElement:page}:null};
   p.bindOffice(ctx,()=>owner);
   boxes[0].onchange();assert.equal(btn.disabled,false);
   await Promise.all([btn.onclick(),btn.onclick()]);
@@ -241,7 +241,7 @@ test("智库练习不用业务项目，切换或提报都不会留下工单",asy
   globalThis.localStorage={getItem:()=>null,setItem:(...args)=>writes.push(args)};
   const buttons=["example","submit","batch","new"].map(officeAction=>({dataset:{officeAction},disabled:false}));
   const page={querySelectorAll:q=>q==="[data-office-action]"?buttons:[]};
-  globalThis.document={querySelector:q=>q===".po-composer"?{parentElement:page}:null};
+  globalThis.document={querySelectorAll:()=>[],querySelector:q=>q===".po-composer"?{parentElement:page}:null};
   const ctx={getState:()=>s,rerender:()=>{},invoke:async(cmd)=>calls.push(cmd)};
   p.officePage(s,owner);
   p.bindOffice(ctx,()=>owner);

@@ -1,5 +1,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
+import {registerTsRuntime} from "./prism-f07-ts-runtime.mjs";
+registerTsRuntime();
 
 const formal=await import("../src/prism-business-formal.ts");
 const business=await import("../src/prism-business.ts");

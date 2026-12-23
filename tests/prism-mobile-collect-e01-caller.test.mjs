@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import {
-  claimMobileDevice,
+import {registerTsRuntime} from "./prism-f07-ts-runtime.mjs";
+registerTsRuntime();
+const {claimMobileDevice,
   mobileCollectSequenceWithLease,
-  reclaimMobileDevice,
-} from "../src/prism-mobile-collect.ts";
+  reclaimMobileDevice,} = await import("../src/prism-mobile-collect.ts");
 
 const boot = { status: "ok" };
 const attach = { status: "ok" };

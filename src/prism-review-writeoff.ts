@@ -20,7 +20,7 @@ export type DraftInput = {
 export type DraftResult =
   | { branch: "missing_id"; submit: false; reason: string }
   | { branch: "unknown_submit"; submit: false; reason: string }
-  | { branch: "empty_template"; submit: false; reason: string }
+  | { branch: "template_missing"; submit: false; reason: string }
   | { branch: "already_submitted"; submit: false; reason: string }
   | { branch: "draft"; submit: false; templateId: string; source: TemplateSource; body: string };
 
@@ -55,11 +55,11 @@ export function draftReviewReply(input: DraftInput): DraftResult {
     return { branch: "already_submitted", submit: false, reason: "已提交，不重复发送" };
   }
   if (!input.templates.length || input.templates.every((item) => !item.body.trim())) {
-    return { branch: "empty_template", submit: false, reason: "模板为空，停止拟稿" };
+    return { branch: "template_missing", submit: false, reason: "模板为空，停止拟稿" };
   }
   const template = selectDraftTemplate(input.templates, input.platform);
   if (!template) {
-    return { branch: "empty_template", submit: false, reason: "没有可用平台模板或兜底话术" };
+    return { branch: "template_missing", submit: false, reason: "没有可用平台模板或兜底话术" };
   }
   return {
     branch: "draft",

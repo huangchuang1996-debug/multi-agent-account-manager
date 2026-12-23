@@ -82,7 +82,7 @@ function harness(){
     if(!elements.has(selector))elements.set(selector,{});
     return elements.get(selector);
   }};
-  globalThis.document={querySelector:q=>q==="[data-pr-recovery]"?panel:null};
+  globalThis.document={querySelectorAll:()=>[],querySelector:q=>q==="[data-pr-recovery]"?panel:null};
   const initial={...structuredClone(state),groupChats:[{id:"a",name:"示例甲",sharedContext:"[prism-auto-team-protocol v1]"}],
     accounts:[],workOrders:[],decisions:[]};
   let current=initial;

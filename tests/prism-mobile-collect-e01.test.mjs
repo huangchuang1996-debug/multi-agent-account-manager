@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import {
-  claimMobileDevice,
+import {registerTsRuntime} from "./prism-f07-ts-runtime.mjs";
+registerTsRuntime();
+const {claimMobileDevice,
   reclaimMobileDevice,
-  releaseMobileDevice,
-} from "../src/prism-mobile-collect.ts";
+  releaseMobileDevice,} = await import("../src/prism-mobile-collect.ts");
 
 const base = {
   deviceId: "phone-a",
