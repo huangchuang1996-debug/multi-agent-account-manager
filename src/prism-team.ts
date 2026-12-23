@@ -2,6 +2,8 @@
 // 数据来源 prism-brain feat/v04-cognition-runtime；方法 78 项由 methods-ref.tsv 生成（勿手改数组）。
 // 渲染贴合 main.ts 现有 modal/skill-card/mini-btn 模式；事件在 bindPrismEvents 内统一委托绑定。
 import { personaConfigFor, validatePersonaConfigInput, validatePersonaConfigReadback } from "./prism-team-v2";
+import { shhTracesForWorkOrder, validShhTraceLedger, SHH_TRACE_OUTCOME_LABEL, type ShhTraceLedger } from "./prism-shh-trace-ledger";
+import { prismOwnerKey } from "./prism-ui";
 import type {
   AccountKey,
   AccountRecord,
@@ -1689,6 +1691,31 @@ export function renderTeamTemplateSection(state: ManagerSnapshot, saving: boolea
 }
 
 // ---------------- 渲染：全局工单进度板 ----------------
+// A00-R4-1224-0142:苏杭汇派发轨迹行——trace 消费展示。
+// 台账在 localStorage(宿主 ingest 消费入账);读取全防御:无浏览器存储/畸形/跨 scope 一律空,
+// 展示缺失不影响工单看板本体——宁缺毋假。
+function shhTraceLedgerForRender(state: ManagerSnapshot): ShhTraceLedger | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(`prism:shh-traces:${prismOwnerKey(state)}`);
+    return raw ? validShhTraceLedger(JSON.parse(raw)) : null;
+  } catch {
+    return null;
+  }
+}
+
+function renderShhTraceLine(ledger: ShhTraceLedger | null, workOrderId: string): string {
+  const rows = shhTracesForWorkOrder(ledger, workOrderId);
+  if (!rows.length) return "";
+  const items = rows.slice(-3).map((row) => {
+    const label = SHH_TRACE_OUTCOME_LABEL[row.outcome] ?? row.outcome;
+    const reason = row.reason ? ` — ${row.reason.slice(0, 80)}` : "";
+    return `<div class="skill-card-desc shh-trace-row" data-shh-trace="${prismEsc(row.key)}">苏杭汇 · ${prismEsc(row.entrypoint)} · ${prismEsc(label)}${prismEsc(reason)}</div>`;
+  });
+  const more = rows.length > 3 ? `<div class="skill-card-desc">…共 ${rows.length} 条派发轨迹在册</div>` : "";
+  return items.join("") + more;
+}
+
 export function renderWorkOrderBoard(state: ManagerSnapshot): string {
   const gate = teamGate(state);
   const orders = [...(state.workOrders ?? [])].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
@@ -1722,6 +1749,7 @@ export function renderWorkOrderBoard(state: ManagerSnapshot): string {
   const rows = shown
     .map((o) => {
       const taskEventLine = hiveTaskProjectionSummary(o.id, "real", state);
+      const shhTraceLine = renderShhTraceLine(shhTraceLedgerForRender(state), o.id);
       const ops: string[] = [];
       if (gate.canWrite) {
         ops.push(`<button class="mini-btn" data-prism-wo-edit="${prismEsc(o.id)}" type="button">编辑</button>`);
@@ -1759,6 +1787,7 @@ export function renderWorkOrderBoard(state: ManagerSnapshot): string {
           </div>
           <div class="skill-card-desc">${WORK_ORDER_STATUS_LABEL[o.status]} · ${o.sourceKind === "group" ? "群发" : "单发"} · ${prismEsc(groupName(o))}${(() => { const pid = workOrderPositionId(state, o); return pid ? ` · <span class="pr-position-tag">${prismEsc(teamPositionName(state, pid))}</span>` : ""; })()}${o.workflowMode ? ` · ${prismEsc(o.workflowMode)}` : ""} · ${fmtTime(o.updatedAtMs)}${o.lastError ? ` · ${prismEsc(o.lastError)}` : ""}</div>
           ${taskEventLine ? `<div class="skill-card-desc">${prismEsc(taskEventLine)}</div>` : ""}
+          ${shhTraceLine}
           <div class="skill-card-desc">${prismEsc(o.content.slice(0, 160))}</div>
           ${editForm}
         </div>`;

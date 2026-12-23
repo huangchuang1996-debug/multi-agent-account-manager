@@ -36,6 +36,7 @@ import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
 import { createOpsFiveStoreH48Host, OPS_H47_ENVELOPE_MARKER } from "./prism-ops-fivestore-host";
 import { registerShhOpsDispatchUpstream, unregisterShhOpsDispatchUpstream, shhOpsHostUpstreamHandler } from "./prism-shh-ops-registry";
+import { appendShhTraces, emptyShhTraceLedger, validShhTraceLedger } from "./prism-shh-trace-ledger";
 
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
   const raw = prov?.name ?? "";
@@ -2389,11 +2390,31 @@ function queueOpsFiveStoreHostIngest(state: ManagerSnapshot): void {
       return;
     }
   }
-  const host = opsFiveStoreHost;
+  // A00-R4-1224-0142:苏杭汇派发轨迹持久台账——trace 消费展示的唯一落点。
+// scope 隔离(ownerKey+deviceId)防跨席位混杂;读写防御——畸形数据不崩渲染,重置为空账。
+function shhTraceLedgerKey(ownerKey:string):string{ return `prism:shh-traces:${ownerKey}`; }
+function shhTraceLedgerRead(ownerKey:string){
+  try{
+    const raw=localStorage.getItem(shhTraceLedgerKey(ownerKey));
+    if(!raw)return emptyShhTraceLedger(ownerKey,Date.now());
+    const parsed=validShhTraceLedger(JSON.parse(raw));
+    return parsed??emptyShhTraceLedger(ownerKey,Date.now());
+  }catch{return emptyShhTraceLedger(ownerKey,Date.now());}
+}
+function shhTraceLedgerWrite(ownerKey:string,ledger:ReturnType<typeof emptyShhTraceLedger>):void{
+  try{localStorage.setItem(shhTraceLedgerKey(ownerKey),JSON.stringify(ledger));}catch{/* 存储满等失败不崩宿主 */}
+}
+const host = opsFiveStoreHost;
   opsFiveStoreHostQueue = opsFiveStoreHostQueue.then(async () => {
     if (opsFiveStoreHost !== host || opsFiveStoreHostOwnerKey !== ownerKey) return;
     try {
-      await host.ingestSnapshot(state);
+      const ingestResult = await host.ingestSnapshot(state);
+      // trace 消费展示:派发轨迹(含在途/收敛/拒绝)持久入账——产生后不得丢弃
+      if (ingestResult?.shhDispatches?.length) {
+        const ledger = shhTraceLedgerRead(ownerKey);
+        const appended = appendShhTraces(ledger, ingestResult.shhDispatches, Date.now());
+        if (appended.appended) shhTraceLedgerWrite(ownerKey, appended.ledger);
+      }
     } catch (error) {
       console.warn("五店机经营闭环宿主消费失败", error);
     }
