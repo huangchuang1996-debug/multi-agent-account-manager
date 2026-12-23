@@ -275,4 +275,8 @@ deviation 延续:tauri spawn makensis.exe ENOENT 上游未定性(脚本化手动
 
 ## 终验(0653)
 - 关联套件:entrypoint 29/29、UI 17/17、dispatch 24/24、action-loop 10/10、ops-host 30/30、ledger 10/10;tsc 0 错
-- 全量电池/三端终建:(待终验回填)
+- 全量电池 **2150 pass+1 skip+0 fail**;tsc 0 错
+- 三端终建(vite 资产 index-DARyuoE0.js 三端一致):
+  - macOS dmg 39.1MB sha256 1a230610c7ac…(dmg-signed)codesign strict PASS(adhoc),spctl rejected 如实
+  - Windows setup 26.1MB sha256 6f4b2711bebe…sing-box 36,975,104 字节钉版 BYTE-MATCH(7zz 终验)
+  - iOS ipa 27M sha256 9c4bb4594238…BUILD SUCCEEDED,index.html/资产 dist BYTE-MATCH 零旧残留
