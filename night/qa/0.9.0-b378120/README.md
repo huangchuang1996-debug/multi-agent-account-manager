@@ -245,3 +245,34 @@ deviation 延续:tauri spawn makensis.exe ENOENT 上游未定性(脚本化手动
 | macOS dmg 39.1MB | `666f0dc47b2524d67731f9933cd62fc32ee25281f588db7d706c6fd5f83ba6ab` | codesign --verify --deep --strict PASS(adhoc);资产名嵌入二进制;dist 0553 特征串(采集资源唯一许可目标/必需字段/requireAttribution)全 FOUND;spctl rejected 如实 |
 | Windows setup 26.1MB | `13331b01866c65e06deb3248af7b1f1357c89c285d6c14c497be9c20b566184e` | sing-box.exe 36,975,104 字节与钉版源 BYTE-MATCH;主 exe 资产名 index-BVehZm1a 一致 |
 | iOS ipa 28.4MB | `739495da4685cd9b08918854f127858147ed155a34c169e2e07387b61a29a58a` | BUILD SUCCEEDED(rc=0);index.html/资产与 dist **BYTE-MATCH**;index-*.js 唯一零旧残留;env 发现注入实证 |
+
+
+---
+
+# A00-R4-1224-0653 续跑维度和跨店串用和原件相反
+
+## 项1 续跑 trace 维度贯穿
+- 复现:真实执行后 resumed executed 但维度缺失,collected.rows 空,再评估仍 recollect_required
+- 修复:ShhActionIntent.coverageDimension 全链贯穿(创建参数→在途凭据→host.ts:1080 恢复续跑→续跑 trace 入账物化);宿主正例直接 seed 模式废除,三幕真实续跑闭环
+- 复验矩阵:重启(直采 review 跨重启守恒)/迟到(超挑战窗即拒不入已采)/重复(在途闸)/缺项(异维度不顶数)/失败不入已采(derive 仅 executed+reviewed)
+
+## 项2a 跨日跨店串用禁止
+- assessShhCoverage 四维比对(店/平台/业务日/维度);行缺上下文不得补齐;30天前异店异平台行 recollect_required 实证
+- UI core 总取首项修复(按真实目标选中);核验类注册表不再携带 coverageDimension(不得不当充当商品采集);PARTYKING S5/S6 隔离实证
+- dispatch 套件异上下文反例矩阵:异店/异平台/30天前/缺上下文行一律无效
+
+## 项2b 核销原件内容相反不得判过
+- 复现:申报 0/3 原件 87/99——附件完整竟核验通过
+- 修复:parseOpsOriginalReport/buildOpsOriginalReport 协议层真实报表形状;executor 字节核验后业务事实核验——上下文矛盾失败/申报不一致失败/不支持解析待核/缺字段待核;合法零正例保留,正例全部结构化同源原件(测试基建信封即事实源自动派生)
+- 敏感防护:本地只读核验,原件内容不进群不外发,失败原因不带原件值
+
+## 项2c 曝光口径+指令字段名对齐
+- 曝光 people(曝光人数,对齐既有报表数据源)+visitorCount(访问人数);转化 clickCount 分母/conversionCount 分子;必需字段全命中缺一即缺项(合法零有效)
+- 指令按动作精确「回执必需字段:」行——单一真值源同名,泛称 verified/pending 废除;席端替身按指令字段行解析回报——错位即红实证闭环
+
+## 尾款根治
+- dispatch/action-loop 套件 assessShhCoverage 语义升级尾款:rows 补四维上下文真实化+反例矩阵增强(非削弱)
+
+## 终验(0653)
+- 关联套件:entrypoint 29/29、UI 17/17、dispatch 24/24、action-loop 10/10、ops-host 30/30、ledger 10/10;tsc 0 错
+- 全量电池/三端终建:(待终验回填)

@@ -755,4 +755,49 @@ test("0653持久化贯穿:直采类(review)跨重启恢复续跑——维度+上
     globalThis.localStorage = prevLS;
   }
 });
+test("0653持久化贯穿:coverage_recover 跨重启恢复续跑——补采维度随凭据守恒(派单点名含 coverage_recover)", async () => {
+  // coverage_recover 的在途贯穿:维度来自创建参数(非注册表)——凭据链与直采共用但维度源独立,
+  // 跨重启守恒必须独立实证,不得借直采类推
+  const state = makeSnapshot({ approvalGrants: [grant({ resources: ["current-store-local-original", "entry-image-current-local-original", "coverage-recollect-local-original"] })] });
+  const decisions = makeLoopDecisions({}, "coverage_recover");
+  const spec = decisions[0].subtasks[0].opsExecution;
+  const clock = { now: BASE + 10000 };
+  const memory = new Map();
+  const sharedStorage = { getItem: (k) => memory.get(k) ?? null, setItem: (k, v) => memory.set(k, String(v)) };
+  const prevLS = globalThis.localStorage;
+  globalThis.localStorage = sharedStorage;
+  try {
+    const storeKey = `ops-fivestore-exec:${encodeURIComponent(`oc_ops_original:1:D-F02-HOST:ST-OPS`)}:1`;
+    sharedStorage.setItem(`prism:f02:ops-execution:v1:${storeKey}`, JSON.stringify(spec));
+    const host1 = p.approval.createOpsFiveStoreH48Host({ invoke: makeInvoke(state), getSnapshot: () => state, ownerKey: "owner-cov-dim", now: () => clock.now, pendingStorage: sharedStorage });
+    p.registry.registerShhOpsDispatchUpstream(p.registry.shhOpsHostUpstreamHandler, "owner-cov-dim", BASE);
+    // 评价维度已有同上下文采集——评估通过,coverage_recover 真派发
+    const collectedRows = [{ ref: "seed-1", at: clock.now - 1000, dimension: "评价", storeId: "S1", platform: "抖音来客", businessDay: "2026-12-22" }];
+    const first = await p.mod.shhCollectDispatchCore({
+      snapshot: state, workOrderId: "wo-ops-1", entrypoint: "coverage_recover", coverageDimension: "评价",
+      loopDecisions: decisions, approvalContract: makeContract(state, clock.now),
+      invoke: makeInvoke(state), now: clock.now,
+      hasInFlight: (wo, e) => host1.hasShhPendingInFlight(wo, e),
+      inFlightEntrypointForSubtask: (wo, st) => host1.shhPendingEntrypointForSubtask(wo, st),
+      coverageCollected: collectedRows,
+    });
+    assert.equal(first.trace.outcome, "dispatched", `评估通过必须真派发:${first.reason ?? first.trace?.reason ?? ""}`);
+    assert.equal(first.trace.coverageDimension, "评价", "coverage_recover 挂接 trace 物化创建参数维度");
+    host1.adoptShhPending(first.trace);
+    // 宿主重建——跨重启恢复
+    const host2 = p.approval.createOpsFiveStoreH48Host({ invoke: makeInvoke(state), getSnapshot: () => state, ownerKey: "owner-cov-dim", now: () => clock.now, pendingStorage: sharedStorage });
+    addDeliverProof(state, { spec, capturedAtMs: BASE + 15000, entrypoint: "coverage_recover", coverageDimension: "评价" });
+    clock.now = BASE + 20000;
+    const ing = await host2.ingestSnapshot(state);
+    const resumed = (ing.shhDispatches ?? []).filter((t) => /续跑/.test(t.reason ?? ""));
+    assert.equal(resumed.length, 1, "重建宿主续跑恢复在途");
+    assert.equal(resumed[0].outcome, "executed", `coverage_recover 恢复续跑收敛:${resumed[0].reason ?? ""}`);
+    assert.equal(resumed[0].coverageDimension, "评价", "coverage_recover 重启后维度贯穿——创建参数维度随凭据守恒");
+    assert.equal(resumed[0].storeId, spec.profile.storeId, "上下文店号贯穿");
+    assert.equal(resumed[0].businessDay, spec.profile.businessDay, "上下文业务日贯穿");
+    p.registry.unregisterShhOpsDispatchUpstream("owner-cov-dim");
+  } finally {
+    globalThis.localStorage = prevLS;
+  }
+});
 
