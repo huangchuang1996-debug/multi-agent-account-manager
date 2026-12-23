@@ -57,6 +57,35 @@ export function evidenceLedgerKey(groupKey: string) {
   return String(groupKey || "default-sync-group");
 }
 
+/** 真实同步组键派生——与 rust 入站落地同规则：`serverUrl:userId`。
+ * 未登录官方同步服务（无设备授权层）返回 null——证据层不激活,绝不退化为固定组冒充隔离。 */
+export function syncGroupKeyFromCloudAccount(cloudAccount?: { loggedIn?: boolean; serverUrl?: string; userId?: string } | null): string | null {
+  if (!cloudAccount || cloudAccount.loggedIn !== true) return null;
+  const url = String(cloudAccount.serverUrl ?? "").trim();
+  const uid = String(cloudAccount.userId ?? "").trim();
+  if (!url || !uid) return null;
+  return `${url}:${uid}`;
+}
+
+/** 入站收件箱条目形状(rust 落地时包接收组键)。 */
+export type SeatLoginInboxEntry = {
+  groupKey?: string;
+  receivedAtMs?: number;
+  event?: SeatLoginEvent;
+};
+
+/** 入站合并:只把属于指定组的事件合入该组账本——切组迟件不串组。
+ * 返回新合入事件数(幂等:已存在事件 id 不重复计)。 */
+export function applyInboxEntries(storage: StorageLike, groupKey: string, entries: SeatLoginInboxEntry[]): number {
+  let applied = 0;
+  for (const entry of entries ?? []) {
+    if (!entry || typeof entry !== "object" || !entry.event) continue;
+    if (String(entry.groupKey ?? "") !== groupKey) continue; // 组隔离:非本组事件不落本组账本
+    if (applyEvent(storage, groupKey, entry.event)) applied += 1;
+  }
+  return applied;
+}
+
 function storeKey(groupKey: string) {
   return `prism:seat-login-evidence:v1:${groupKey}`;
 }

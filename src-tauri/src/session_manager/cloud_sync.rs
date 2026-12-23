@@ -2879,6 +2879,45 @@ impl SessionManager {
     );
   }
 
+  /// 跨设备登录证据出站：前端证据台账事件经官方同步事件流推送。
+  /// 本端只能推送自证类（deviceId 等于本机）或以本机为 revoker 的撤销事件——
+  /// 与入站信封认证同一规则,出站先自验,防本端逻辑错误污染他端。
+  pub(crate) async fn push_seat_login_evidence(&self, app: &AppHandle, evidence: serde_json::Value) -> Result<(), String> {
+    let (cfg, dev_id) = {
+      let locked = self.inner.lock().await;
+      let cfg = locked.store.settings.webdav.clone();
+      if !cfg.sync_non_sensitive_only || cfg.sync_device_id.trim().is_empty() {
+        return Err("非敏感同步未开启或设备身份缺失,证据事件不出站".to_string());
+      }
+      let dev_id = cfg.sync_device_id.trim().to_string();
+      (cfg, dev_id)
+    };
+    let ev_kind = evidence.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let ev_device = evidence.get("deviceId").and_then(|v| v.as_str()).unwrap_or("");
+    let ev_revoker = evidence
+      .get("payload")
+      .and_then(|p| p.get("revokerDeviceId"))
+      .and_then(|v| v.as_str())
+      .unwrap_or("");
+    if !crate::team_sync::seat_login_evidence_event_authentic(ev_kind, ev_device, ev_revoker, &dev_id) {
+      return Err("证据事件未过本端自验:自证类只能签本机,撤销类发起端必须是本机".to_string());
+    }
+    let ev_id = evidence.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    Self::spawn_self_hosted_event_push(
+      app,
+      &cfg,
+      &self.self_hosted_rt,
+      "seat_login_evidence_upsert",
+      if ev_id.is_empty() { dev_id.clone() } else { ev_id },
+      crate::self_hosted_sync::SyncEventPayload::SeatLoginEvidenceUpsert {
+        device_id: dev_id,
+        evidence,
+        updated_at_ms: now_ms(),
+      },
+    );
+    Ok(())
+  }
+
   pub(crate) async fn push_local_host_presence(&self, app: &AppHandle) {
     #[cfg(desktop)]
     {
@@ -2991,6 +3030,22 @@ impl SessionManager {
           } = &payload
           {
             if !crate::team_sync::seat_directory_event_authentic(device_id, seats, &env.device_id) {
+              continue;
+            }
+          }
+          if let crate::self_hosted_sync::SyncEventPayload::SeatLoginEvidenceUpsert {
+            evidence, ..
+          } = &payload
+          {
+            // 信封认证生产消费:自证类只认本端信封,撤销类 revoker 必须是发起端。
+            let ev_kind = evidence.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            let ev_device = evidence.get("deviceId").and_then(|v| v.as_str()).unwrap_or("");
+            let ev_revoker = evidence
+              .get("payload")
+              .and_then(|p| p.get("revokerDeviceId"))
+              .and_then(|v| v.as_str())
+              .unwrap_or("");
+            if !crate::team_sync::seat_login_evidence_event_authentic(ev_kind, ev_device, ev_revoker, &env.device_id) {
               continue;
             }
           }
@@ -3173,6 +3228,33 @@ impl SessionManager {
               &local_dev,
             ) > 0
             {
+              changed = true;
+            }
+          }
+          crate::self_hosted_sync::SyncEventPayload::SeatLoginEvidenceUpsert { evidence, .. } => {
+            // 信封认证已在解密阶段完成;此处幂等落地收件箱(按事件 id 去重,上限截断防爆)。
+            let ev_id = evidence.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if !ev_id.is_empty()
+              && !locked.remote_seat_login_evidence.iter().any(|e| {
+                e.get("event").and_then(|ev| ev.get("id")).and_then(|v| v.as_str()) == Some(ev_id)
+              })
+            {
+              // 接收组键随事件落地:前端只把事件合入其所属组账本,切组迟件不串组。
+              let group_key = format!(
+                "{}:{}",
+                locked.store.cloud_account.server_url.trim(),
+                locked.store.cloud_account.user_id.trim()
+              );
+              locked.remote_seat_login_evidence.push(serde_json::json!({
+                "groupKey": group_key,
+                "receivedAtMs": now_ms(),
+                "event": evidence.clone(),
+              }));
+              const EVIDENCE_INBOX_CAP: usize = 2000;
+              let len = locked.remote_seat_login_evidence.len();
+              if len > EVIDENCE_INBOX_CAP {
+                locked.remote_seat_login_evidence.drain(..len - EVIDENCE_INBOX_CAP);
+              }
               changed = true;
             }
           }

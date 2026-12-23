@@ -96,6 +96,16 @@ async fn select_provider(
 }
 
 #[tauri::command]
+async fn sync_push_seat_login_evidence(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  evidence: serde_json::Value,
+) -> Result<(), String> {
+  mgr.require_team_command("sync_push_seat_login_evidence").await?;
+  mgr.push_seat_login_evidence(&app, evidence).await
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn add_account(
   app: AppHandle,
@@ -5074,6 +5084,7 @@ pub fn run() {
       prism_library::prism_read_libraries,
       get_manager_state,
       select_provider,
+      sync_push_seat_login_evidence,
       add_account,
       rename_account,
       test_account_proxy,

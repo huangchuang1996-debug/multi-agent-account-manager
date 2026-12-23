@@ -1,6 +1,7 @@
 const APP_COMMANDS: &[&str] = &[
   "get_manager_state",
   "select_provider",
+  "sync_push_seat_login_evidence",
   "add_account",
   "rename_account",
   "test_account_proxy",

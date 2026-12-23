@@ -140,6 +140,16 @@ pub enum SyncEventPayload {
     #[serde(rename = "updatedAtMs")]
     updated_at_ms: u64,
   },
+  /// 跨设备登录证据事件：自证类（在场/身份/验证）只认本端信封，撤销类记发起端。
+  /// evidence 为前端证据台账事件 JSON（kind/deviceId/account/atMs/payload），不含任何登录资料。
+  SeatLoginEvidenceUpsert {
+    #[serde(rename = "deviceId")]
+    device_id: String,
+    #[serde(default)]
+    evidence: serde_json::Value,
+    #[serde(rename = "updatedAtMs")]
+    updated_at_ms: u64,
+  },
   RemoteHostPresence {
     #[serde(rename = "deviceId")]
     device_id: String,
@@ -241,6 +251,7 @@ impl SyncEventPayload {
       Self::NoteUpsert { .. } => "note_upsert",
       Self::NoteDelete { .. } => "note_delete",
       Self::SeatDirectoryUpsert { .. } => "seat_directory_upsert",
+      Self::SeatLoginEvidenceUpsert { .. } => "seat_login_evidence_upsert",
       Self::RemoteHostPresence { .. } => "remote_host_presence",
       Self::RemoteTaskDispatch { .. } => "remote_task_dispatch",
       Self::RemoteApprovalDecision { .. } => "remote_approval_decision",

@@ -11,8 +11,14 @@ import {
 } from "./prism-mail-ledger";
 import { startG07RetryHost, createG07RetryDeviceObserver, createG07RetryDeviceExecutor } from "./prism-ops-schedule";
 import {
+  applyInboxEntries,
   evaluateSeatLogin,
   evidenceLedgerKey,
+  exportEvents,
+  revokeSeatAuthorization,
+  syncGroupKeyFromCloudAccount,
+  upsertDirectoryEntry,
+  type SeatLoginInboxEntry,
   type SeatLoginState,
 } from "./prism-seat-login-evidence";
 import { sideState } from "./prism-side";
@@ -2468,23 +2474,135 @@ const SEAT_LOGIN_STATE_LABELS: Record<SeatLoginState, string> = {
   unavailable_local: "本端不可用",
 };
 
-/** 本机证据账本（localStorage）；跨设备事件经同步服务回放合并——回放管线接线见回执。 */
-function seatLoginEvidenceLine(seat: TeamSeatView): string {
+/** 真实同步组键：官方同步服务（设备授权层）未登录时证据层不激活——绝不退化为固定组冒充隔离。 */
+function seatLoginGroupKey(state: ManagerSnapshot): string | null {
+  return syncGroupKeyFromCloudAccount(state.cloudAccount);
+}
+
+function seatLoginStateHtml(v: { state: SeatLoginState; usable: boolean }, prefix: string): string {
+  const label = SEAT_LOGIN_STATE_LABELS[v.state] ?? v.state;
+  const cls = v.usable ? "seat-login-verified" : "seat-login-unusable";
+  return `<span class="${cls}">${tHtml("{0}：{1}", prefix, label)}</span>`;
+}
+
+/** 本端与来源分列：来源机（席位执行端）证据状态 + 本机对同席的证据状态,两者独立推导互不冒充。 */
+function seatLoginEvidenceLine(seat: TeamSeatView, state: ManagerSnapshot): string {
   try {
     if (!seat.account || !seat.hostDeviceId) return "";
-    const v = evaluateSeatLogin(
-      window.localStorage,
-      evidenceLedgerKey("default-sync-group"),
-      seat.account,
-      seat.hostDeviceId,
-      Date.now()
-    );
-    const label = SEAT_LOGIN_STATE_LABELS[v.state] ?? v.state;
-    const cls = v.usable ? "seat-login-verified" : "seat-login-unusable";
-    return `<span class="${cls}">${tHtml("登录同步：{0}", label)}</span>`;
+    const groupKey = seatLoginGroupKey(state);
+    if (!groupKey) {
+      return `<span class="seat-login-unusable">${tHtml("登录同步：同步服务未连接（无官方设备授权,阻塞)")}</span>`;
+    }
+    const now = Date.now();
+    const key = evidenceLedgerKey(groupKey);
+    const sourceV = evaluateSeatLogin(window.localStorage, key, seat.account, seat.hostDeviceId, now);
+    const parts = [seatLoginStateHtml(sourceV, "来源")];
+    const localId = state.localDeviceId ?? "";
+    if (localId && localId !== seat.hostDeviceId) {
+      const localV = evaluateSeatLogin(window.localStorage, key, seat.account, localId, now);
+      parts.push(seatLoginStateHtml(localV, "本端"));
+    }
+    // 撤销入口:来源端已验证时可由本人在本机发起撤销(事件经官方同步流送达,目标端回执不得复权)
+    if (sourceV.usable) {
+      parts.push(
+        `<button type="button" class="seat-login-revoke-btn" data-revoke-device="${escapeHtml(seat.hostDeviceId)}" data-revoke-provider="${escapeHtml(seat.account.providerId)}" data-revoke-uuid="${escapeHtml(seat.account.uuid)}">${tHtml("撤销授权")}</button>`
+      );
+    }
+    return parts.join(" ");
   } catch {
     return ""; // 证据层异常不得阻塞目录渲染——宁缺毋假
   }
+}
+
+let seatLoginRevokeListenerBound = false;
+function bindSeatLoginRevokeListener(): void {
+  if (seatLoginRevokeListenerBound) return;
+  seatLoginRevokeListenerBound = true;
+  document.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement | null)?.closest?.(".seat-login-revoke-btn") as HTMLElement | null;
+    if (!btn || !snapshot) return;
+    const device = btn.dataset.revokeDevice ?? "";
+    const providerId = btn.dataset.revokeProvider ?? "";
+    const uuid = btn.dataset.revokeUuid ?? "";
+    if (!device || !providerId || !uuid) return;
+    if (!window.confirm(t("确认撤销该设备此席位的跨设备登录授权?旧设备旧回执将立即失效且不得复权。"))) return;
+    revokeSeatLoginLocal(snapshot, { providerId, uuid }, device);
+    render();
+  });
+}
+
+/** 出站已推事件 id（内存级;重启后重复推送由 rust/服务端幂等吸收,事件 id 稳定）。 */
+const seatLoginOutboxSentIds = new Set<string>();
+
+/** 证据同步管线（每快照周期执行,全幂等）：
+ * 1. 目录心跳派生写入——远端目录与本端账号自报,复用原链路不占新流量;
+ * 2. 入站合并——只把属于当前组的已认证事件合入本组账本,切组迟件不串组;
+ * 3. 出站推送——只推本端自证/本端撤销事件,出站自验规则与 rust 信封认证一致。 */
+function syncSeatLoginEvidence(state: ManagerSnapshot): void {
+  try {
+    const groupKey = seatLoginGroupKey(state);
+    if (!groupKey) return; // 无官方设备授权——明确阻塞,证据层不激活
+    const key = evidenceLedgerKey(groupKey);
+    const storage = window.localStorage;
+    const now = Date.now();
+    // 1. 目录派生:远端席位目录(已经 seat_directory_upsert 同步到手)
+    for (const seat of state.teamSeatDirectory ?? []) {
+      if (!seat.account || !seat.hostDeviceId) continue;
+      upsertDirectoryEntry(storage, key, {
+        hostDeviceId: seat.hostDeviceId,
+        account: seat.account,
+        alias: seat.alias ?? "",
+        available: seat.available === true,
+        hostDeviceName: seat.hostDeviceName ?? "",
+        updatedAtMs: now,
+      }, now);
+    }
+    // 本端账号自报(authState 为协议层维护的登录态;只传布尔不传凭据)
+    const localId = state.localDeviceId ?? "";
+    for (const acc of state.accounts ?? []) {
+      if (!localId || acc.providerId !== "muse") continue;
+      upsertDirectoryEntry(storage, key, {
+        hostDeviceId: localId,
+        account: { providerId: acc.providerId, uuid: acc.uuid },
+        alias: acc.alias ?? "",
+        available: acc.authState === "authenticated",
+        hostDeviceName: state.localDeviceName ?? "",
+        updatedAtMs: now,
+      }, now);
+    }
+    // 2. 入站合并:仅当前组事件入当前组账本
+    applyInboxEntries(storage, groupKey, (state.seatLoginEvidenceInbox ?? []) as SeatLoginInboxEntry[]);
+    // 3. 出站推送:本端产生的未推事件
+    if (localId) {
+      for (const ev of exportEvents(storage, key)) {
+        if (seatLoginOutboxSentIds.has(ev.id)) continue;
+        const selfAttest = (ev.kind === "directory" || ev.kind === "identity" || ev.kind === "verification") && ev.deviceId === localId;
+        const selfRevoke = ev.kind === "revoke" && String(ev.payload?.revokerDeviceId ?? "") === localId;
+        if (!selfAttest && !selfRevoke) continue; // 他端事件不转推——防回环与代签
+        seatLoginOutboxSentIds.add(ev.id);
+        void invoke("sync_push_seat_login_evidence", { evidence: ev }).catch(() => {
+          seatLoginOutboxSentIds.delete(ev.id); // 失败允许下周期重试
+        });
+      }
+    }
+  } catch {
+    // 证据管线异常不得影响主界面——宁缺毋假
+  }
+}
+
+/** 撤销入口：本人在本机发起对指定设备席位的授权撤销,revoker 记本机。 */
+function revokeSeatLoginLocal(state: ManagerSnapshot, account: { providerId: string; uuid: string }, targetDeviceId: string): void {
+  const groupKey = seatLoginGroupKey(state);
+  const localId = state.localDeviceId ?? "";
+  if (!groupKey || !localId) return;
+  revokeSeatAuthorization(window.localStorage, evidenceLedgerKey(groupKey), {
+    deviceId: targetDeviceId,
+    account,
+    atMs: Date.now(),
+    reason: "本人撤销",
+    revokerDeviceId: localId,
+  });
+  syncSeatLoginEvidence(state); // 立即触发出站推送
 }
 
 /** H46：远端执行端席位目录（非敏感——不含任何登录资料）。 */
@@ -2506,7 +2624,7 @@ function renderTeamSeatDirectory(state: ManagerSnapshot, _busyAny: boolean): str
           ${status}
           <span class="seat-scope">${scope || tHtml("未标注分岗")}</span>
         </div>
-        <div class="seat-row-sub">${tHtml("执行端：{0} · 更新于 {1}", seat.hostDeviceName || seat.hostDeviceId, lastSeen)} ${seatLoginEvidenceLine(seat)}</div>
+        <div class="seat-row-sub">${tHtml("执行端：{0} · 更新于 {1}", seat.hostDeviceName || seat.hostDeviceId, lastSeen)} ${seatLoginEvidenceLine(seat, state)}</div>
         ${notice}
       </div>`;
     })
@@ -27455,6 +27573,7 @@ async function bootstrap(): Promise<void> {
     const prevSnapshot = snapshot;
     const nextSnapshot = event.payload;
     queueOpsFiveStoreHostIngest(nextSnapshot);
+    syncSeatLoginEvidence(nextSnapshot);
     if (prevSnapshot && prismOwnerKey(prevSnapshot) !== prismOwnerKey(nextSnapshot)) {
       imeComposing = pendingRenderAfterComposition = pendingFullRenderAfterBlur = false;
       snapshot = nextSnapshot;
@@ -27909,6 +28028,8 @@ async function bootstrap(): Promise<void> {
   try {
     snapshot = await invoke<ManagerSnapshot>("get_manager_state");
     queueOpsFiveStoreHostIngest(snapshot);
+    syncSeatLoginEvidence(snapshot);
+    bindSeatLoginRevokeListener();
     // G07 缺连接补采宿主冷启动：不等待运营面板打开，应用级单例；
     // 生产观察者经既有 scan 通道实证连接，观测不可用由新鲜度门明示阻塞。
     startG07RetryHost(

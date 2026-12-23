@@ -212,6 +212,9 @@ pub struct ManagerSnapshot {
   /// H46 团队非敏感同步：远端执行端的席位目录与原执行端在线判定。
   #[serde(default)]
   pub team_seat_directory: Vec<crate::team_sync::TeamSeatView>,
+  /// 经信封认证的远端登录证据事件收件箱(证据 JSON 数组;前端幂等合并后可持续截断)。
+  #[serde(default)]
+  pub seat_login_evidence_inbox: Vec<serde_json::Value>,
   #[serde(default)]
   pub team_non_sensitive_sync: bool,
 }
@@ -523,6 +526,8 @@ pub(crate) struct InnerState {
   self_hosted_sync_status: crate::self_hosted_sync::SelfHostedSyncStatus,
   pub(crate) remote_hosts: HashMap<String, crate::storage::RemoteHostPresence>,
   pub(crate) remote_seat_directory: Vec<crate::team_sync::SeatDirectoryEntry>,
+  /// 跨设备登录证据收件箱：仅经信封认证的远端证据事件落地此处,随快照暴露给前端台账合并。
+  pub(crate) remote_seat_login_evidence: Vec<serde_json::Value>,
   last_direct_stream_push_ms: HashMap<String, u64>,
   /// Logged-in team user id (team mode only; None = single-user or
   /// not yet logged in). In-memory only: restart requires re-login.
@@ -1337,6 +1342,7 @@ impl SessionManager {
         self_hosted_sync_status: Default::default(),
         remote_hosts: HashMap::new(),
         remote_seat_directory: Vec::new(),
+        remote_seat_login_evidence: Vec::new(),
         last_direct_stream_push_ms: HashMap::new(),
         current_team_user_id: None,
         current_team_server_token: None,
@@ -2979,6 +2985,11 @@ impl SessionManager {
         Vec::new()
       } else {
         crate::team_sync::seat_views(&locked.remote_seat_directory, now_ms())
+      },
+      seat_login_evidence_inbox: if anonymous {
+        Vec::new()
+      } else {
+        locked.remote_seat_login_evidence.clone()
       },
       team_non_sensitive_sync: locked.store.settings.webdav.sync_non_sensitive_only,
     }

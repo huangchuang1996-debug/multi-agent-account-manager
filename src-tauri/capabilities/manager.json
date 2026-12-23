@@ -14,6 +14,7 @@
     "core:event:allow-unlisten",
     "allow-get-manager-state",
     "allow-select-provider",
+    "allow-sync-push-seat-login-evidence",
     "allow-add-account",
     "allow-rename-account",
     "allow-test-account-proxy",

@@ -321,3 +321,149 @@ test("cross-device revocation: Lenovo revokes STORE5 authorization, revoker iden
   assert.equal(revokeEv.payload.revokerDeviceId, LENOVO, "revoker device recorded for envelope auth");
   assert.equal(m.evaluateSeatLogin(s, KEY, seatKey, STORE5, 2200).state, "revoked");
 });
+
+// ---------- 22:34 指令六项:真实同步组隔离矩阵 ----------
+
+test("group isolation: same-named seats in two groups never cross-contaminate", async () => {
+  const m = await fresh("groups-1");
+  const sA = memStorage(), sB = memStorage(); // 两个独立设备/存储
+  const GROUP_A = "sync-a.example.com:user-01";
+  const GROUP_B = "sync-b.example.com:user-99";
+  const keyA = m.evidenceLedgerKey(GROUP_A);
+  const keyB = m.evidenceLedgerKey(GROUP_B);
+
+  // 两组同名席位(同 providerId+uuid):A 组全链 verified
+  m.upsertDirectoryEntry(sA, keyA, dirEntry(MAC), 1000);
+  m.registerSeatIdentity(sA, keyA, { account: seatKey, expectedIdentityFp: META_FP, atMs: 900 });
+  m.attestIdentity(sA, keyA, { deviceId: MAC, account: seatKey, identityFp: META_FP, atMs: 1100 });
+  m.attestVerification(sA, keyA, { deviceId: MAC, account: seatKey, verifierSeat: "03", result: "pass", origin: "readback", evidenceDetail: "rb", atMs: 1200 });
+
+  // B 组同名席位只有目录——不得因 A 组证据泄漏而升级
+  m.upsertDirectoryEntry(sB, keyB, dirEntry(MAC), 1050);
+  const vB = m.evaluateSeatLogin(sB, keyB, seatKey, MAC, 2000);
+  assert.equal(vB.state, "identity_unknown", "B 组同名席位不受 A 组证据影响");
+  assert.equal(vB.usable, false);
+  const vA = m.evaluateSeatLogin(sA, keyA, seatKey, MAC, 2000);
+  assert.equal(vA.usable, true, "A 组独立可用");
+});
+
+test("source online but target absent: remote directory presence never implies target usability", async () => {
+  const m = await fresh("src-online-1");
+  const s = memStorage();
+  const GROUP = "sync.example.com:user-01";
+  const key = m.evidenceLedgerKey(GROUP);
+  // Mac(源)在线且全链 verified;目标 Lenovo 无任何证据
+  m.upsertDirectoryEntry(s, key, dirEntry(MAC), 1000);
+  m.registerSeatIdentity(s, key, { account: seatKey, expectedIdentityFp: META_FP, atMs: 900 });
+  m.attestIdentity(s, key, { deviceId: MAC, account: seatKey, identityFp: META_FP, atMs: 1100 });
+  m.attestVerification(s, key, { deviceId: MAC, account: seatKey, verifierSeat: "03", result: "pass", origin: "readback", evidenceDetail: "rb", atMs: 1200 });
+  assert.equal(m.evaluateSeatLogin(s, key, seatKey, MAC, 2000).usable, true, "source verified");
+  const targetV = m.evaluateSeatLogin(s, key, seatKey, LENOVO, 2000);
+  assert.equal(targetV.usable, false, "target absent: source online never implies target usable");
+  // 他端目录可见而本端无登记:identity_unknown 且理由明示「他端已登录不等于本端已登录」——
+  // 这正是「Mac 同席在线、目标 Windows 无授权」时来源与本端必须区分的语义
+  assert.equal(targetV.state, "identity_unknown");
+  assert.match(targetV.reason, /不等于本端/);
+  // 他端目录在簿时,任意无登记设备一致得到「仅见他端目录」——不随设备名漂移
+  const neverSeen = m.evaluateSeatLogin(s, key, seatKey, "never-seen-device", 2000);
+  assert.equal(neverSeen.state, "identity_unknown");
+  // absent 仅当该席位全网无任何目录事件(全新账本)
+  const sEmpty = memStorage();
+  assert.equal(m.evaluateSeatLogin(sEmpty, key, seatKey, LENOVO, 2000).state, "absent");
+});
+
+test("group switch late events: inbox entries only merge into their own group ledger", async () => {
+  const m = await fresh("grpswitch-1");
+  const s = memStorage();
+  const GROUP_A = "sync-a.example.com:user-01";
+  const GROUP_B = "sync-b.example.com:user-99";
+  const keyA = m.evidenceLedgerKey(GROUP_A);
+  const keyB = m.evidenceLedgerKey(GROUP_B);
+
+  // A 组期间构造事件并导出(模拟 rust inbox 落地形状)
+  m.upsertDirectoryEntry(s, keyA, dirEntry(MAC), 1000);
+  const eventsA = m.exportEvents(s, keyA);
+  const inboxEntries = eventsA.map((ev) => ({ groupKey: GROUP_A, receivedAtMs: 1100, event: ev }));
+
+  // 切组到 B 后迟到的 A 组 inbox——不得合入 B 组账本
+  const appliedToB = m.applyInboxEntries(s, GROUP_B, inboxEntries);
+  assert.equal(appliedToB, 0, "late group-A events never merge into group-B ledger");
+  assert.equal(m.exportEvents(s, keyB).length, 0, "group-B ledger stays empty");
+
+  // 同组归组:A 组账本正常合并(幂等——已存在不重计)
+  const appliedToA = m.applyInboxEntries(s, GROUP_A, inboxEntries);
+  assert.equal(appliedToA, 0, "already-present events idempotent");
+});
+
+test("isolated revocation: revoke in group A never affects group B same-named seat", async () => {
+  const m = await fresh("isorevoke-1");
+  const s = memStorage();
+  const GROUP_A = "sync-a.example.com:user-01";
+  const GROUP_B = "sync-b.example.com:user-99";
+  const keyA = m.evidenceLedgerKey(GROUP_A);
+  const keyB = m.evidenceLedgerKey(GROUP_B);
+  for (const [key, t0] of [[keyA, 1000], [keyB, 1050]]) {
+    m.upsertDirectoryEntry(s, key, dirEntry(MAC), t0);
+    m.registerSeatIdentity(s, key, { account: seatKey, expectedIdentityFp: META_FP, atMs: t0 - 100 });
+    m.attestIdentity(s, key, { deviceId: MAC, account: seatKey, identityFp: META_FP, atMs: t0 + 100 });
+    m.attestVerification(s, key, { deviceId: MAC, account: seatKey, verifierSeat: "03", result: "pass", origin: "readback", evidenceDetail: "rb", atMs: t0 + 200 });
+  }
+  assert.equal(m.evaluateSeatLogin(s, keyA, seatKey, MAC, 2000).usable, true);
+  assert.equal(m.evaluateSeatLogin(s, keyB, seatKey, MAC, 2000).usable, true);
+
+  m.revokeSeatAuthorization(s, keyA, { deviceId: MAC, account: seatKey, atMs: 3000, reason: "A组撤销" });
+  assert.equal(m.evaluateSeatLogin(s, keyA, seatKey, MAC, 3100).state, "revoked", "A revoked");
+  assert.equal(m.evaluateSeatLogin(s, keyB, seatKey, MAC, 3100).usable, true, "B unaffected by A revocation");
+});
+
+test("source process exit: two independent processes with isolated storages, bidirectional readback after restart", async () => {
+  // 进程隔离模拟:两个模块实例+两个独立存储,经"同步服务"(事件搬运)交换
+  const m1 = await fresh("proc-1");
+  const m2 = await fresh("proc-2");
+  const sP1 = memStorage(), sP2 = memStorage();
+  const GROUP = "sync.example.com:user-01";
+  const key = m1.evidenceLedgerKey(GROUP);
+
+  // P1(源):建链 verified,事件经同步流向 P2
+  m1.upsertDirectoryEntry(sP1, key, dirEntry(MAC), 1000);
+  m1.registerSeatIdentity(sP1, key, { account: seatKey, expectedIdentityFp: META_FP, atMs: 900 });
+  m1.attestIdentity(sP1, key, { deviceId: MAC, account: seatKey, identityFp: META_FP, atMs: 1100 });
+  m1.attestVerification(sP1, key, { deviceId: MAC, account: seatKey, verifierSeat: "03", result: "pass", origin: "readback", evidenceDetail: "rb", atMs: 1200 });
+  const sync1 = m1.exportEvents(sP1, key).map((ev) => ({ groupKey: GROUP, receivedAtMs: 1300, event: ev }));
+  m2.applyInboxEntries(sP2, GROUP, sync1);
+  assert.equal(m2.evaluateSeatLogin(sP2, key, seatKey, MAC, 2000).usable, true, "P2 sees P1 verified");
+
+  // P2 建自己本端链,反向流回 P1——双向回读
+  m2.upsertDirectoryEntry(sP2, key, dirEntry(LENOVO), 1400);
+  m2.registerSeatIdentity(sP2, key, { account: seatKey, expectedIdentityFp: META_FP, atMs: 900 });
+  m2.attestIdentity(sP2, key, { deviceId: LENOVO, account: seatKey, identityFp: META_FP, atMs: 1500 });
+  m2.attestVerification(sP2, key, { deviceId: LENOVO, account: seatKey, verifierSeat: "03", result: "pass", origin: "readback", evidenceDetail: "rb", atMs: 1600 });
+  const sync2 = m2.exportEvents(sP2, key)
+    .filter((ev) => ev.deviceId === LENOVO) // 出站只推本端事件(防回环)
+    .map((ev) => ({ groupKey: GROUP, receivedAtMs: 1700, event: ev }));
+  m1.applyInboxEntries(sP1, GROUP, sync2);
+  assert.equal(m1.evaluateSeatLogin(sP1, key, seatKey, LENOVO, 2000).usable, true, "P1 reads back Lenovo chain");
+
+  // 源进程退出:P1 模块与存储整体销毁,P2 不受影响继续独立工作
+  const sP1Restart = memStorage(); // P1 冷启动空存储
+  assert.equal(m2.evaluateSeatLogin(sP2, key, seatKey, MAC, 3000).usable, true, "P2 unaffected by P1 exit");
+  // P1 重启:从同步服务重放恢复(事件流是唯一事实源,非内存)
+  const m1r = await fresh("proc-1-restart");
+  m1r.applyInboxEntries(sP1Restart, GROUP, sync1);
+  m1r.applyInboxEntries(sP1Restart, GROUP, sync2);
+  assert.equal(m1r.evaluateSeatLogin(sP1Restart, key, seatKey, MAC, 3000).usable, true, "P1 restart replays own chain");
+  assert.equal(m1r.evaluateSeatLogin(sP1Restart, key, seatKey, LENOVO, 3000).usable, true, "P1 restart reads Lenovo chain");
+});
+
+test("syncGroupKeyFromCloudAccount: no official authorization means null, never fabricated group", async () => {
+  const m = await fresh("grpkey-1");
+  assert.equal(m.syncGroupKeyFromCloudAccount(null), null);
+  assert.equal(m.syncGroupKeyFromCloudAccount({ loggedIn: false, serverUrl: "https://sync.example.com", userId: "u1" }), null, "logged out -> null");
+  assert.equal(m.syncGroupKeyFromCloudAccount({ loggedIn: true, serverUrl: "", userId: "u1" }), null, "empty url -> null");
+  assert.equal(m.syncGroupKeyFromCloudAccount({ loggedIn: true, serverUrl: "https://sync.example.com", userId: "" }), null, "empty uid -> null");
+  assert.equal(
+    m.syncGroupKeyFromCloudAccount({ loggedIn: true, serverUrl: "https://sync.example.com", userId: "u1" }),
+    "https://sync.example.com:u1",
+    "real group key derived only from official cloud account"
+  );
+});
