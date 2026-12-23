@@ -4,6 +4,19 @@ set -euo pipefail
 unset HOMEBREW_ASK
 export IPHONEOS_DEPLOYMENT_TARGET="16.0"
 
+# mobile sing-box 依赖 go 编译——本机 go 工具链在 ios-tools 钉版路径,幂等注入;
+# 系统 PATH 已有 go 时不覆盖,缺失时补钉版路径,均无则明示失败而非静默 panic
+if ! command -v go >/dev/null 2>&1; then
+  GO_PINNED="/Users/huangchuang/Documents/Codex/2026-12-17/codex-2026-12-17-mac-multi/work/ios-tools/go/bin"
+  if [ -x "$GO_PINNED/go" ]; then
+    export PATH="$GO_PINNED:$PATH"
+    echo "[ios] go 工具链钉版路径注入: $GO_PINNED"
+  else
+    echo "[ios] 缺 go 工具链且钉版路径不可用——mobile sing-box 无法编译,中止" >&2
+    exit 1
+  fi
+fi
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
