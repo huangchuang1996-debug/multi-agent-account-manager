@@ -70,11 +70,11 @@ test("0347项1:异单文本行不渲染",()=>{
   assert.equal(rows.length,0,"EF02 文本行不在 EF01 单内");
 });
 
-test("0347项1:无单号无媒体闲聊不渲染——单内列表只留本单证据",()=>{
+test("0451项2:无单号纯文本行放行——迟到回信必须可见(块语境归属由调用方切分保证,取代0347误伤连坐)",()=>{
   const {rows}=p.pipe.filterMailModalRows([
-    {content:"今天天气不错"},
+    {content:"答复如下:材料已备齐,明日可自取"},
   ],EF01,new Set());
-  assert.equal(rows.length,0);
+  assert.equal(rows.length,1,"迟到回信常态即无单号纯文——块内 assistant 行不得误伤");
 });
 test("0451项2:正文明确 EF02 而媒体 hash 属 EF01——显式异单拒绝,EF01 单内不显示该行",()=>{
   const {rows,reviewMedia}=p.pipe.filterMailModalRows([
@@ -128,5 +128,12 @@ test("0451项2:端到端序列——派单脚本场景连续判定,EF01 视图�
   assert.equal(rows.reduce((n,r)=>n+r.media.length,0),1,"全序列仅一件进渲染——逐件归属收敛");
   assert.ok(reviewMedia.some(r=>r.hash==="(无摘要)"),"无摘要件待核");
   assert.ok(reviewMedia.some(r=>r.hash===HASH_EF01),"歧义/异单行内本单件亦待核存证");
+});
+test("0451项2:同单追问回信链保留——追问回复(无单号)与原单回信同块可见",()=>{
+  const {rows}=p.pipe.filterMailModalRows([
+    {content:`${EF01} 已收到,答复如下`},
+    {content:"补充:追问的材料清单如下"},  // 同单追问迟到回信——无单号
+  ],EF01,new Set());
+  assert.equal(rows.length,2,"同单追问回信链完整可见——0347 轮次机成果保留");
 });
 

@@ -264,8 +264,10 @@ export function filterMailModalRows<T extends { content: string; media?: M[] }, 
     }
     const media = m.media ?? [];
     const hasMedia = media.length > 0;
-    // 行资格:有媒体行按媒体逐件判定资格;纯文本行须含本单号
-    if (!hasMedia && !mentionsOwn) continue;
+    // 行资格(0451 迟到回信修正):输入已由调用方按派单块切分——块内 assistant 行
+    // 语义上即本单会话回复;无单号纯文本行(迟到回信常态)必须放行,不得误伤。
+    // 跨单防护由显式异单拒绝+多单歧义+媒体逐件归属承担,不靠无单号连坐。
+    if (!hasMedia && !mentionsOwn && idSet.size > 0) continue;
     // 媒体逐件归属——归属本单才进渲染子集;无摘要/异单逐件剔除+待核
     const visible: M[] = [];
     let ownCount = 0;
