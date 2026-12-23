@@ -4738,6 +4738,7 @@
 
       let _ = std::fs::remove_dir_all(&temp_dir);
     }
+  }
 
   // H08-R3：人设配置命令级 roundtrip——保存/冲突/编辑/撤销/重开持久化，
   // 全部使用合成内容，未授权门在非团队模式放行（team_accounts.rs:338）。
@@ -4973,4 +4974,3 @@
     assert_eq!(both.len(), 2, "两人都在则全保留");
   }
 
-  }
