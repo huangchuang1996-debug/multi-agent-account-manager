@@ -162,3 +162,74 @@ test("端到端读回:临时真实图片字节→hash入账→读回字节复核
   assert.equal(att.orderRef,ORDER_ID);
   assert.equal(readBack.length,png.length,"字节长度一致,内容无截断");
 });
+
+// ============ A00-R4-1224-0238 新增实测回归(派单精确输入) ============
+const ORDER_ID2="PRISM-CHAT-BBCD1234-EF02";
+function scan0238(ledger,messages,now){
+  return p.pipe.scanReceiptsWithAttachments(ledger,messages.map(m=>({text:m.text,at:m.at,media:m.media})),now);
+}
+function stageOf0238(ledger,id=ORDER_ID){
+  return ledger.orders.find(o=>o.id===id)?.stage;
+}
+
+test("0238反例:仅单号无证据不得进 replied——待核",async()=>{
+  const ledger=await submittedLedger();
+  const r=scan0238(ledger,[{text:ORDER_ID,at:BASE+3000}],BASE+3000);
+  assert.equal(stageOf0238(r.ledger),"sent","仅单号无回信证据不得推进");
+});
+
+test("0238反例:「发送失败」不得进 replied——否定证据待核",async()=>{
+  const ledger=await submittedLedger();
+  const r=scan0238(ledger,[{text:`${ORDER_ID} 发送失败`,at:BASE+3000}],BASE+3000);
+  assert.equal(stageOf0238(r.ledger),"sent","发送失败是否定证据不得当回件");
+});
+
+test("0238反例:「正在排版,请等一下」不得进 replied——中间态待核",async()=>{
+  const ledger=await submittedLedger();
+  const r=scan0238(ledger,[{text:`${ORDER_ID} 正在排版,请等一下`,at:BASE+3000}],BASE+3000);
+  assert.equal(stageOf0238(r.ledger),"sent","排版中间态不得当回件");
+});
+
+test("0238反例:「已发送吗」无问号不得进 sent_confirmed——疑问不依赖问号字符",async()=>{
+  const ledger=await submittedLedger();
+  const r=scan0238(ledger,[{text:`${ORDER_ID} 已发送吗`,at:BASE+3000}],BASE+3000);
+  assert.equal(stageOf0238(r.ledger),"sent","吗字疑问无问号也不得确认");
+});
+
+test("0238反例:两单共用一条含两单号及一图的消息——歧义待核不重复绑定",async()=>{
+  let ledger=await submittedLedger();
+  ledger=p.ledger.upsertMailOrder(ledger,makeOrder({id:ORDER_ID2}),BASE).ledger;
+  const r=scan0238(ledger,[{text:`${ORDER_ID} ${ORDER_ID2} 两单回执附图`,at:BASE+3000,media:[{contentSha256:"c".repeat(64),kind:"image"}]}],BASE+3000);
+  assert.equal(r.attached.length,0,"歧义图不得绑定任何单");
+  assert.equal(r.pendingMedia.length,1,"歧义图必须隔离待核");
+  assert.match(r.pendingMedia[0].reason,/多单|歧义/);
+  assert.equal(r.ledger.orders.find(o=>o.id===ORDER_ID)?.attachments?.length??0,0);
+  assert.equal(r.ledger.orders.find(o=>o.id===ORDER_ID2)?.attachments?.length??0,0);
+});
+
+test("0238反例:单号已发送后插入无关对话再发无单号图——归属链打断不得认领",async()=>{
+  const ledger=await submittedLedger();
+  const r=scan0238(ledger,[
+    {text:`${ORDER_ID} 已发送`,at:BASE+1000},
+    {text:"今天天气怎么样",at:BASE+2000},
+    {text:"",at:BASE+2500,media:[{contentSha256:"d".repeat(64),kind:"image"}]},
+  ],BASE+3000);
+  assert.equal(r.ledger.orders.find(o=>o.id===ORDER_ID)?.attachments?.length??0,0,"打断后不得认领");
+  assert.equal(r.pendingMedia.length,1,"必须隔离待核");
+});
+
+test("0238正例:单号后紧随无号图(无打断)仍正确归属——修复不误伤",async()=>{
+  const ledger=await submittedLedger();
+  const r=scan0238(ledger,[
+    {text:`${ORDER_ID} 已发送`,at:BASE+1000},
+    {text:"",at:BASE+1000+3*60*1000,media:[{contentSha256:"e".repeat(64),kind:"image"}]},
+  ],BASE+3000);
+  assert.equal(r.ledger.orders.find(o=>o.id===ORDER_ID)?.attachments?.length??0,1,"紧随未打断仍归属");
+});
+
+test("0238回归:跨会话扫描独立——归属链不跨扫描调用残留",async()=>{
+  const ledger=await submittedLedger();
+  const r1=scan0238(ledger,[{text:`${ORDER_ID} 已发送`,at:BASE+1000}],BASE+2000);
+  const r2=scan0238(r1.ledger,[{text:"",at:BASE+2500,media:[{contentSha256:"f".repeat(64),kind:"image"}]}],BASE+3000);
+  assert.equal(r2.ledger.orders.find(o=>o.id===ORDER_ID)?.attachments?.length??0,0,"lastSeen 不跨调用残留——跨会话隔离由分组扫描与本语义双层保证");
+});

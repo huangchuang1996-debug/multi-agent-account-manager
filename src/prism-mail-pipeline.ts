@@ -25,9 +25,14 @@ const CONFIRM_PATTERN = /已发送|已寄出|发信完成|发送成功|已投递
 /** A00-R4-1224-0142:否定/疑问/中间态标记——出现即不得按强证据推进。
  * 「尚未发送」含确认词但语义为未发;「是否已发送?」为疑问非确认;
  * 「没有证据证明已发送」为否定;「暂未收到回复」为中间态——全部不推进。 */
-const NEGATION_PATTERN = /尚未|暂未|还没有|仍未|未能|没有|无证据|未发|未收到|不确定|不清楚|不知道/;
-const QUESTION_PATTERN = /[?？]|吗\b|是否|能否|有没有/;
-const PENDING_PATTERN = /等待确认|正在核实|核实中|处理中|排队|稍后|待确认|暂未|尚未/;
+const NEGATION_PATTERN = /尚未|暂未|还没有|仍未|未能|没有|无证据|未发|未收到|不确定|不清楚|不知道|失败|无法发送|发不出/;
+// A00-R4-1224-0238:中文「吗」无 ASCII 词边界——\b 对中文恒假,疑问漏判。
+// 「吗」在中文事务文本几乎仅用于疑问句尾,直接匹配;句末问号独立覆盖。
+const QUESTION_PATTERN = /[?？]|吗|是否|能否|有没有/;
+const PENDING_PATTERN = /等待确认|正在核实|核实中|处理中|排队|稍后|待确认|暂未|尚未|等一下|稍等|正在排版|排版中|正在整理|整理中/;
+/** A00-R4-1224-0238:明确回信证据——禁止「非确认且不在黑名单」一概当回件。
+ * reply 必须有事務性回信语义证据;含单号但无任何证据的一律待核不推进。 */
+const REPLY_EVIDENCE_PATTERN = /回复|答复|回信|已办|已处理|处理完|材料|附件|请查收|查收|结果|反馈|完成情况|已补充|已提交|说明如下|如下:/;
 
 /**
  * 回执文本机械分类(强证据推进):
@@ -39,7 +44,9 @@ const PENDING_PATTERN = /等待确认|正在核实|核实中|处理中|排队|�
 export function classifyMailReceiptText(text: string, orderId: string): "confirmed" | "reply" | "pending" | "none" {
   if (!text || !orderId || !text.includes(orderId)) return "none";
   if (NEGATION_PATTERN.test(text) || QUESTION_PATTERN.test(text) || PENDING_PATTERN.test(text)) return "pending";
-  return CONFIRM_PATTERN.test(text) ? "confirmed" : "reply";
+  if (CONFIRM_PATTERN.test(text)) return "confirmed";
+  // 0238:reply 须明确回信证据——仅单号/无事务语义一律待核,不一概当回件
+  return REPLY_EVIDENCE_PATTERN.test(text) ? "reply" : "pending";
 }
 
 export type MailPipelineMessage = {
@@ -88,6 +95,11 @@ export function scanReceiptsWithAttachments(
     const ids = message.text.match(RECEIPT_ID);
     if (!ids) {
       const mediaAt = typeof message.at === "number" ? message.at : now;
+      // 0238:无关文本消息打断归属链——单号与图之间插入其他对话后,
+      // 图的指向不再连续,不得靠残余 lastSeen 认领;media-only 消息本身不打断。
+      const hasText = typeof message.text === "string" && message.text.trim().length > 0;
+      const hasMedia = (message.media ?? []).length > 0;
+      if (hasText && !hasMedia) lastSeen = null;
       // 唯一指向检查:preceding 单必须在窗口内,且该单是扫描时间线内唯一活跃单
       const uniqueOrderIds = new Set(
         ordered.flatMap((m) => (typeof m?.text === "string" ? m.text.match(RECEIPT_ID) ?? [] : [])),
@@ -114,8 +126,18 @@ export function scanReceiptsWithAttachments(
       }
       continue;
     }
-    lastSeen = { orderId: ids[ids.length - 1] ?? "", at: typeof message.at === "number" ? message.at : now };
-    for (const orderId of new Set(ids)) {
+    const uniqueIds = [...new Set(ids)];
+    lastSeen = { orderId: uniqueIds[uniqueIds.length - 1] ?? "", at: typeof message.at === "number" ? message.at : now };
+    // 0238:一条消息提多单——图归属歧义,不得重复绑定;媒体一律隔离待核
+    const multiOrderMessage = uniqueIds.length > 1;
+    if (multiOrderMessage) {
+      for (const media of message.media ?? []) {
+        const hash = clean(media?.contentSha256) || clean(media?.syncBlobSha256);
+        if (!hash) continue;
+        pendingMedia.push({ hash, at: typeof message.at === "number" ? message.at : now, reason: "一条消息涉及多单——图归属歧义隔离待核,不得重复绑定" });
+      }
+    }
+    for (const orderId of uniqueIds) {
       const kind = classifyMailReceiptText(message.text, orderId);
       if (kind === "pending") {
         if (!pending.includes(orderId)) pending.push(orderId);
@@ -131,6 +153,8 @@ export function scanReceiptsWithAttachments(
         current = result.ledger;
       }
       // 附件入账:仅采纳带 hash 证据的媒体——双向分列由调用方语义保证(会话内媒体为回件方向 in)
+      // 0238:多单歧义消息已整批隔离待核,此处跳过防重复绑定
+      if (multiOrderMessage) continue;
       for (const media of message.media ?? []) {
         const hash = clean(media?.contentSha256) || clean(media?.syncBlobSha256);
         if (!hash) continue;

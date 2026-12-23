@@ -8058,6 +8058,8 @@ function mailScanReceipts(key:string,s:ManagerSnapshot,uuid:string){
   if(!chats.length)return;
   let ledger=mailLedgerEnsure(key,s,uuid);
   const before=ledger;
+  const reviewMedia=new Map<string,{hash:string,at:number,reason:string}>();
+  const reviewPending=new Set<string>();
   for(const chat of chats){
     const messages=(chat.messages??[])
       .filter(m=>m.role==='assistant')
@@ -8065,8 +8067,36 @@ function mailScanReceipts(key:string,s:ManagerSnapshot,uuid:string){
     if(!messages.length)continue;
     const scan=scanReceiptsWithAttachments(ledger,messages,Date.now());
     ledger=scan.ledger;
+    // A00-R4-1224-0238:pendingMedia/pending 不得丢弃——聚合持久化,重开后可见待核
+    for(const pm of scan.pendingMedia??[])if(!reviewMedia.has(pm.hash))reviewMedia.set(pm.hash,pm);
+    for(const pid of scan.pending??[])reviewPending.add(pid);
   }
   if(ledger!==before)mailLedgerWrite(key,ledger);
+  mailReviewWrite(key,[...reviewMedia.values()],[...reviewPending]);
+}
+
+// 待核存证持久化(0238):隔离图与中间态回执跨重开可见——hash/单号去重,
+// 滚动上限防膨胀;读取畸形即空,不崩面板。人工核对后当前无自动清除路径,如实滚动淘汰。
+function mailReviewWrite(key:string,media:{hash:string,at:number,reason:string}[],pending:string[]):void{
+  try{
+    const prior=mailReviewRead(key);
+    const mergedMedia=new Map<string,{hash:string,at:number,reason:string}>();
+    for(const m of [...prior.media,...media])if(!mergedMedia.has(m.hash))mergedMedia.set(m.hash,m);
+    const mergedPending=[...new Set([...prior.pending,...pending])];
+    const rows=[...mergedMedia.values()].sort((a,b)=>a.at-b.at).slice(-50);
+    localStorage.setItem(key+':review',JSON.stringify({schema:'prism-mail-review-v1',media:rows,pending:mergedPending.slice(-50),updatedAt:Date.now()}));
+  }catch{ /* 存储失败不崩扫描 */ }
+}
+function mailReviewRead(key:string):{media:{hash:string,at:number,reason:string}[],pending:string[]}{
+  try{
+    const raw=localStorage.getItem(key+':review');
+    if(!raw)return{media:[],pending:[]};
+    const parsed=JSON.parse(raw);
+    if(parsed?.schema!=='prism-mail-review-v1')return{media:[],pending:[]};
+    const media=(parsed.media??[]).filter((m:{hash?:unknown,at?:unknown})=>m&&typeof m.hash==='string'&&typeof m.at==='number');
+    const pending=(parsed.pending??[]).filter((x:unknown)=>typeof x==='string');
+    return{media,pending};
+  }catch{return{media:[],pending:[]}}
 }
 
 function orderFor(key:string,s?:ManagerSnapshot,uuid?:string):MailOrder {
@@ -8131,6 +8161,18 @@ function mailModal(s:ManagerSnapshot,uuid:string){
     <button class="btn" id="mail-copy-brief" ${lock}>复制给 01</button>
     <button class="btn primary" id="mail-dispatch" ${lock}>交给 01 发信</button></div>
     ${rows.map(m=>`<div class="modal-desc">${escapeHtml(m.content)}${renderMessageMediaHtml(m.media||[])}</div>`).join('')}
+    ${(()=>{
+      // A00-R4-1224-0238:待核消费可见——隔离图与中间态回执跨重启持久展示,不静默
+      const review=mailReviewRead(key);
+      const parts:string[]=[];
+      if(review.media.length){
+        parts.push(`<div class="modal-desc" role="alert" style="color:var(--wx-warn,#b45309)">待核图 ${review.media.length} 张(归属歧义/跨日/多单——未认领,请人工核对原会话):${review.media.slice(-3).map(m=>`<div style="font-size:11px;opacity:.8">hash ${escapeHtml(m.hash.slice(0,16))}… · ${escapeHtml(m.reason)}</div>`).join('')}</div>`);
+      }
+      if(review.pending.length){
+        parts.push(`<div class="modal-desc" role="status">中间态回执存证:${review.pending.slice(-5).map(id=>escapeHtml(id)).join('、')}(未推进,待核实)</div>`);
+      }
+      return parts.join('');
+    })()}
     <div class="modal-desc">本机记录邮箱和最近派单编号。请在 01 对话中核对发信审批及原图，未确认时不要重复派单。</div>
     <div class="modal-footer"><button class="btn" id="modal-cancel-btn">关闭</button></div>
   </div></div>`;
