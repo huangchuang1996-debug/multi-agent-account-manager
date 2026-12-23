@@ -65,10 +65,29 @@ export function scanReceiptsWithAttachments(
   const confirmed: string[] = [];
   const attached: { orderId: string; hash: string }[] = [];
   const ordered = messages.slice().sort((x, y) => (x.at ?? 0) - (y.at ?? 0));
+  // media-only 归属:01 出图常与确认文本分两条消息——图随文分离时,
+  // 附件保守归属同一时间线最近 preceding 含单号消息的同单;无前置单号不捏造归属。
+  let lastSeenOrderId = "";
   for (const message of ordered) {
     if (!message || typeof message.text !== "string") continue;
     const ids = message.text.match(RECEIPT_ID);
-    if (!ids) continue;
+    if (!ids) {
+      if (lastSeenOrderId) {
+        for (const media of message.media ?? []) {
+          const hash = clean(media?.contentSha256) || clean(media?.syncBlobSha256);
+          if (!hash) continue;
+          const result = attachMailOrderImage(current, lastSeenOrderId, {
+            direction: "in",
+            hash,
+            ...(typeof media.sizeBytes === "number" && Number.isFinite(media.sizeBytes) ? { byteSize: media.sizeBytes } : {}),
+          }, now);
+          current = result.ledger;
+          if (result.outcome === "attached") attached.push({ orderId: lastSeenOrderId, hash });
+        }
+      }
+      continue;
+    }
+    lastSeenOrderId = ids[ids.length - 1] ?? lastSeenOrderId;
     for (const orderId of new Set(ids)) {
       const kind = classifyMailReceiptText(message.text, orderId);
       if (kind === "confirmed") {

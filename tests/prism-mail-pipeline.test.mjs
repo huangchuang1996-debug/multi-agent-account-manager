@@ -205,3 +205,23 @@ test("追问路径:follow 单经同一管线提交,编号独立台账分列不�
   assert.equal(scan.ledger.orders.find(r=>r.id===ORDER_ID).stage,"sent","新单不得被追问回执污染");
   assert.equal(scan.ledger.orders.find(r=>r.id===FOLLOW_ID).stage,"replied");
 });
+
+test("media-only 回执:原图独立消息归属最近 preceding 单号,无前置单号则孤儿存证不捏造",async()=>{
+  let ledger=p.ledger.emptyMailLedger(BASE);
+  ledger=p.ledger.upsertMailOrder(ledger,{...makeOrder(),stage:"draft",createdAt:BASE,...SCOPE},BASE).ledger;
+  ledger=p.ledger.markMailOrderSent(ledger,ORDER_ID,BASE).ledger;
+  const imgHash="ef".repeat(32);
+  // 场景A:先含单号文本,随后 media-only 消息(图随文分离)——归属前单
+  const scanA=p.pipe.scanReceiptsWithAttachments(ledger,[
+    {text:`回复 ${ORDER_ID}:小鲸已出图`,at:BASE+1000},
+    {text:"",at:BASE+1100,media:[{contentSha256:imgHash,sizeBytes:2048}]},
+  ],BASE+1100);
+  assert.equal(scanA.attached.length,1,"media-only 须归属 preceding 单号");
+  assert.equal(scanA.attached[0].orderId,ORDER_ID);
+  assert.equal(scanA.attached[0].hash,imgHash);
+  // 场景B:media-only 但无任何 preceding 单号——孤儿存证,不错配
+  const scanB=p.pipe.scanReceiptsWithAttachments(ledger,[
+    {text:"",at:BASE+500,media:[{contentSha256:"aa".repeat(32)}]},
+  ],BASE+500);
+  assert.equal(scanB.attached.length,0,"无前置单号不得凭空归属");
+});
