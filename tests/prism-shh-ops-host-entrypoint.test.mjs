@@ -5,7 +5,7 @@ import {build} from "esbuild";
 // A00-R4-1224 退修项1红测:苏杭汇派发消费点必须接入宿主真实调度输入。
 // 纪律:测试一律从 H47 信封快照 ingest(真实调度输入)启动——不从 registry/helper 直启;
 // 最外层平台 I/O(invoke)为唯一替换接缝,审批/工单/挑战/回读全走宿主真实链。
-const entry='export * as host from "./src/prism-ops-fivestore-host";export * as ops from "./src/prism-ops-fivestore";export * as registry from "./src/prism-shh-ops-registry";export * as create from "./src/prism-shh-ops-create";';
+const entry='export * as host from "./src/prism-ops-fivestore-host";export * as ops from "./src/prism-ops-fivestore";export * as registry from "./src/prism-shh-ops-registry";export * as create from "./src/prism-shh-ops-create";export * as ledger from "./src/prism-shh-trace-ledger";';
 const bundleResult=await build({stdin:{contents:entry,resolveDir:process.cwd()},bundle:true,write:false,platform:"node",format:"esm"});
 const p=await import("data:text/javascript;base64,"+Buffer.from(bundleResult.outputFiles[0].contents).toString("base64"));
 
@@ -513,9 +513,57 @@ test("缺项补采维度:商品齐而评价缺时 coverage 按评价维度派发
   const result=await host.ingestSnapshot(state);
   const traces=result.shhDispatches??[];
   assert.equal(traces.length,1);
-  // 评价维度缺失——recollect_required 或按维度执行,不得误判商品
-  assert.ok(["executed","recollect_required"].includes(traces[0].outcome),`coverage 应按评价维度评估:${traces[0].outcome}:${traces[0].reason??""}`);
-  if(traces[0].outcome==="recollect_required")assert.match(traces[0].reason??"",/评价/);
+  // 0553:intent 自称已采不再构成事实——宿主 trace 台账空即真缺项,必须 recollect_required
+  assert.equal(traces[0].outcome,"recollect_required",`intent 自称商品已采不得顶数:${traces[0].outcome}`);
+  assert.match(traces[0].reason??"",/评价/);
+});
+
+test("0553 consume路径补采闭环:trace落账同维度→再次评估能结束(生产主链路实证)",async()=>{
+  // 生产时序:采集收敛 trace 入账(main.ts ingest 后落 localStorage)→
+  // coverage_recover consume 时宿主从台账派生 collected——同维度已采,评估不再卡缺项。
+  // 本测试直接驱动 consume 链路(host ingest),台账落账用 ledger 模块同一函数。
+  const ownerKey=""; // makeHost 未传 ownerKey——consume 注入 ?? "" 兜底键位(生产 main.ts 传真实键)
+  const ledgerKey=`prism:shh-traces:${ownerKey||"default"}`;
+  // 第一幕:台账空——recollect_required 诚实缺项
+  const state1=makeSnapshot();
+  state1.approvalGrants=[grant({resources:["current-store-local-original","entry-image-current-local-original","coverage-recollect-local-original","review-list-local-original"]})];
+  addUserEnvelope(state1,"m-approve",approvalEnvelope(await freshIntent("coverage_recover","shh-cov-1",{coverageDimension:"评价"})),BASE);
+  const scanReply={notice:"scan ok",factEvidence:{fingerprint:"fp-payload-1"}};
+  const h1=makeHost(state1,{scanReply});
+  registerHostUpstream();
+  const r1=await h1.host.ingestSnapshot(state1);
+  const t1=(r1.shhDispatches??[])[0];
+  assert.equal(t1?.outcome,"recollect_required",`台账空必须诚实缺项:${t1?.outcome}:${t1?.reason??""}`);
+  // 第二幕:评价维度采集收敛 trace 落账——appendShhTraces 生产同一函数,
+  // 维度入账物化(consume base 注册表映射:review→评价)
+  const empty=p.ledger.emptyShhTraceLedger("default",BASE);
+  const seeded=p.ledger.appendShhTraces(empty,[{
+    subtaskId:"ST-REVIEW",entrypoint:"review",outcome:"executed",reason:"核验通过",
+    workOrderId:"wo-review",at:BASE-500,coverageDimension:"评价",
+  }],BASE-500).ledger;
+  memory.set(ledgerKey,JSON.stringify(seeded));
+  // 派生实证——consume 注入同源函数,评价维度在册
+  const derived=p.ledger.deriveShhCoverageCollected(p.ledger.readShhTraceLedgerFromStorage("",{getItem:k=>memory.get(k)??null}));
+  assert.ok(derived.some(c=>c.dimension==="评价"),"派生必须含评价维度");
+  // 第三幕:再次 coverage_recover consume——同维度已补齐,不得再 recollect_required
+  const state2=makeSnapshot();
+  state2.approvalGrants=[grant({resources:["current-store-local-original","entry-image-current-local-original","coverage-recollect-local-original","review-list-local-original"]})];
+  addUserEnvelope(state2,"m-approve",approvalEnvelope(await freshIntent("coverage_recover","shh-cov-2",{coverageDimension:"评价"})),BASE);
+  const h2=makeHost(state2,{scanReply,clearStorage:false});
+  registerHostUpstream();
+  const r2=await h2.host.ingestSnapshot(state2);
+  const t2=(r2.shhDispatches??[])[0];
+  assert.ok(t2,"二次评估必须入账");
+  assert.notEqual(t2.outcome,"recollect_required",`同维度补齐后不得再卡缺项——consume 生产路径闭环实证:${t2.outcome}:${t2.reason??""}`);
+  // 第四幕对照:异维度(商品)评估——台账只有评价,仍须缺项
+  const state3=makeSnapshot();
+  state3.approvalGrants=[grant({resources:["current-store-local-original","entry-image-current-local-original","coverage-recollect-local-original"]})];
+  addUserEnvelope(state3,"m-approve",approvalEnvelope(await freshIntent("coverage_recover","shh-cov-3",{coverageDimension:"商品"})),BASE);
+  const h3=makeHost(state3,{scanReply,clearStorage:false});
+  registerHostUpstream();
+  const r3=await h3.host.ingestSnapshot(state3);
+  const t3=(r3.shhDispatches??[])[0];
+  assert.equal(t3?.outcome,"recollect_required",`异维度不得顶数:${t3?.outcome}`);
 });
 
 test("宿主换主注册作废:unregister 后 ingest 不再派发,阻塞明示",async()=>{
