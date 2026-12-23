@@ -10,6 +10,11 @@ import {
   type MailLedger,
 } from "./prism-mail-ledger";
 import { startG07RetryHost, createG07RetryDeviceObserver, createG07RetryDeviceExecutor } from "./prism-ops-schedule";
+import {
+  evaluateSeatLogin,
+  evidenceLedgerKey,
+  type SeatLoginState,
+} from "./prism-seat-login-evidence";
 import { sideState } from "./prism-side";
 import { pairedContacts, nextVisible } from "./prism-contacts";
 import { loadLibrary } from "./prism-library";
@@ -202,6 +207,7 @@ import type {
   SiteAdaptersSnapshot,
   SubscriptionNode,
   SyncImportSummary,
+  TeamSeatView,
   ThemeMode,
   UpdateCheckResult,
   UpdateProgressEvent,
@@ -2449,6 +2455,38 @@ function formatLastSeenTime(ms: number): string {
   return t("{0} 天前", Math.floor(diff / 86_400_000));
 }
 
+/** 跨设备登录证据状态中文标签——只显示证据链推导出的诚实状态，绝不伪造。 */
+const SEAT_LOGIN_STATE_LABELS: Record<SeatLoginState, string> = {
+  absent: "无登记",
+  directory_only: "只看到目录",
+  identity_unknown: "身份未知",
+  auth_pending: "授权待确认",
+  verified: "实测通过",
+  mismatch: "身份不符",
+  revoked: "已撤销",
+  stale: "证据过期待核",
+  unavailable_local: "本端不可用",
+};
+
+/** 本机证据账本（localStorage）；跨设备事件经同步服务回放合并——回放管线接线见回执。 */
+function seatLoginEvidenceLine(seat: TeamSeatView): string {
+  try {
+    if (!seat.account || !seat.hostDeviceId) return "";
+    const v = evaluateSeatLogin(
+      window.localStorage,
+      evidenceLedgerKey("default-sync-group"),
+      seat.account,
+      seat.hostDeviceId,
+      Date.now()
+    );
+    const label = SEAT_LOGIN_STATE_LABELS[v.state] ?? v.state;
+    const cls = v.usable ? "seat-login-verified" : "seat-login-unusable";
+    return `<span class="${cls}">${tHtml("登录同步：{0}", label)}</span>`;
+  } catch {
+    return ""; // 证据层异常不得阻塞目录渲染——宁缺毋假
+  }
+}
+
 /** H46：远端执行端席位目录（非敏感——不含任何登录资料）。 */
 function renderTeamSeatDirectory(state: ManagerSnapshot, _busyAny: boolean): string {
   const seats = state.teamSeatDirectory ?? [];
@@ -2468,7 +2506,7 @@ function renderTeamSeatDirectory(state: ManagerSnapshot, _busyAny: boolean): str
           ${status}
           <span class="seat-scope">${scope || tHtml("未标注分岗")}</span>
         </div>
-        <div class="seat-row-sub">${tHtml("执行端：{0} · 更新于 {1}", seat.hostDeviceName || seat.hostDeviceId, lastSeen)}</div>
+        <div class="seat-row-sub">${tHtml("执行端：{0} · 更新于 {1}", seat.hostDeviceName || seat.hostDeviceId, lastSeen)} ${seatLoginEvidenceLine(seat)}</div>
         ${notice}
       </div>`;
     })

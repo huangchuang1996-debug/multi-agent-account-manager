@@ -24,7 +24,31 @@ pub fn non_sensitive_event_kind_allowed(kind: &str) -> bool {
       | "note_upsert"
       | "note_delete"
       | "seat_directory_upsert"
+      | "seat_login_evidence_upsert"
   )
+}
+
+/// 跨设备登录证据事件（kind=seat_login_evidence_upsert）的信封真实性校验。
+/// payload 须含 evidence_kind 与 device_id：
+/// - directory/identity/verification 属自证类：payload.device_id 必须等于信封认证设备——任何设备不得代签他端的在场、身份或验证证据；
+/// - revoke 可跨设备发起：payload.revoker_device_id 必须等于信封认证设备——撤销者必须是真实发起端，目标设备可以是任意端。
+/// 校验只认服务端认证的信封设备，事件自报字段不作数。
+pub fn seat_login_evidence_event_authentic(
+  evidence_kind: &str,
+  payload_device_id: &str,
+  revoker_device_id: &str,
+  envelope_device_id: &str,
+) -> bool {
+  if envelope_device_id.trim().is_empty() {
+    return false;
+  }
+  match evidence_kind {
+    "directory" | "identity" | "verification" => {
+      !payload_device_id.trim().is_empty() && payload_device_id == envelope_device_id
+    }
+    "revoke" => !revoker_device_id.trim().is_empty() && revoker_device_id == envelope_device_id,
+    _ => false,
+  }
 }
 
 /// 目录心跳只能由执行端自报：事件声明的设备与每个席位的执行设备都必须等于服务端认证的信封设备。
@@ -706,8 +730,23 @@ mod tests {
   }
 
   #[test]
+  fn login_evidence_attestations_cannot_be_forged_for_another_device() {
+    // 自证类:本端证据只认本端信封
+    assert!(seat_login_evidence_event_authentic("verification", "lenovo", "", "lenovo"));
+    assert!(!seat_login_evidence_event_authentic("verification", "lenovo", "", "mac"), "mac cannot sign lenovo verification");
+    assert!(!seat_login_evidence_event_authentic("identity", "mac", "", "lenovo"), "lenovo cannot sign mac identity");
+    assert!(!seat_login_evidence_event_authentic("directory", "", "", "lenovo"), "empty device rejected");
+    // 撤销类:发起者必须是信封设备,目标可跨设备
+    assert!(seat_login_evidence_event_authentic("revoke", "mac", "lenovo", "lenovo"), "lenovo revokes mac authorization");
+    assert!(!seat_login_evidence_event_authentic("revoke", "mac", "mac", "lenovo"), "forged revoker rejected");
+    // 未知证据种类一律拒绝
+    assert!(!seat_login_evidence_event_authentic("unknown_kind", "lenovo", "", "lenovo"));
+    assert!(!seat_login_evidence_event_authentic("verification", "lenovo", "", ""), "unattested envelope");
+  }
+
+  #[test]
   fn non_sensitive_event_gate_blocks_private_and_remote_control_kinds() {
-    for ok in ["group_upsert", "group_message_upsert", "group_delete", "note_upsert", "note_delete", "seat_directory_upsert"] {
+    for ok in ["group_upsert", "group_message_upsert", "group_delete", "note_upsert", "note_delete", "seat_directory_upsert", "seat_login_evidence_upsert"] {
       assert!(non_sensitive_event_kind_allowed(ok), "{ok} should pass");
     }
     for blocked in ["direct_message_upsert", "remote_host_presence", "remote_task_dispatch", "remote_tool_call", "remote_tool_result", "", "GROUP_UPSERT"] {
