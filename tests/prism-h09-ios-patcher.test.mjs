@@ -20,6 +20,9 @@ function extractPatcher() {
 }
 
 function fixtureProject() {
+  // 0553 修正:xcodegen 原始生成真实形状——含 preBuildScripts 的 node 直调
+  // xcode-script 行(0451 c526467a 实证模板形态)。缺此段的 fixture 不真实:
+  // 真实模板必有 xcode-script,守卫注入以它为锚。
   return `name: multi-agent-account-manager
 targets:
   multi-agent-account-manager_iOS:
@@ -34,6 +37,11 @@ targets:
       - sdk: WebKit.framework
     buildSettings:
       PRODUCT_NAME: 叠号
+    preBuildScripts:
+      - script: |
+          node tauri ios xcode-script -v --platform "\${PLATFORM_DISPLAY_NAME:?}" --sdk-root "\${SDKROOT:?}"
+        name: Build Rust Code
+        basedOnDependencyAnalysis: false
 `;
 }
 
@@ -63,6 +71,26 @@ test('positive: real embedded iOS patcher derives display name from 折光 produ
   assert.match(output, /CFBundleShortVersionString: "0\.9\.0"/);
   assert.match(output, /CFBundleVersion: "0\.9\.0"/);
   assert.match(output, /PRODUCT_BUNDLE_IDENTIFIER: com\.ldjx\.accountmanager/);
+  assert.match(output, /SKIP_TAURI_XCODE_SCRIPT/, "xcode-script SKIP 守卫必须注入——真实模板形态实证");
+  assert.ok(output.includes('[ "${SKIP_TAURI_XCODE_SCRIPT:-0}" = "1" ] || node tauri ios xcode-script'), "node 直调形态守卫前缀正确");
+});
+
+test('positive: SKIP guard injection is idempotent — already-guarded template passes through', () => {
+  const guarded = fixtureProject().replace(
+    '          node tauri ios xcode-script',
+    '          [ "\${SKIP_TAURI_XCODE_SCRIPT:-0}" = "1" ] || node tauri ios xcode-script',
+  );
+  const { result, output } = runPatcher(guarded, { productName: '折光', version: '0.9.0' });
+  assert.equal(result.status, 0, `已含守卫必须幂等通过:${result.stderr}`);
+  const occurrences = (output.match(/SKIP_TAURI_XCODE_SCRIPT/g) ?? []).length;
+  assert.ok(occurrences >= 1 && occurrences <= 2, "守卫不得重复注入");
+});
+
+test('negative: template without any xcode-script line fails closed — 漂移显式中止不静默', () => {
+  const drifted = fixtureProject().replace(/    preBuildScripts:[\s\S]*?basedOnDependencyAnalysis: false\n/, '');
+  const { result } = runPatcher(drifted, { productName: '折光', version: '0.9.0' });
+  assert.notEqual(result.status, 0, "模板漂移必须显式中止——c526467a 安全姿态固化");
+  assert.match(result.stderr, /SKIP 守卫注入失败|模板漂移/);
 });
 
 test('positive: missing display-name line is inserted before LSRequiresIPhoneOS', () => {

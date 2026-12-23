@@ -212,3 +212,36 @@ deviation 延续:tauri spawn makensis.exe ENOENT 上游未定性(脚本化手动
 ## 脚本固化
 
 - build-ios-ipa.sh:go 工具链钉版路径幂等注入(mobile sing-box 编译依赖,缺失静默 panic 已堵);xcodegen 钉版注入;xcode-script SKIP 守卫模板漂移显式化(npm run→node 形态漂移实证);**dist→gen/apple/assets 显式同步**(tauri ios init 仅首拷,0347 旧资产滞留缺陷根治)
+
+# 0553 增量终验(席端实收和业务证据退修)
+
+## 测试验证总账(数据以终审电池为准)
+
+- tsc 0 错;宿主 entrypoint 22/22(含 consume 生产路径补采闭环);UI collect 16/16(席端指令解析驱动);邮件 modal-rows 21/21(跨消息迟到回件矩阵);h09 patcher 5/5(fixture 真实化+幂等+漂移负例)
+- 0451 尾款根治:c526467a 显式中止引入后未重跑电池——h09 fixture 缺真实 xcode-script 段漂移 fail 漏网,本轮 fixture 真实化修复并增强矩阵(非削弱:3 例→5 例含负例)
+
+## 项修复证据
+
+### 项1 席端指令四维要素(派单实测四者皆无→全链修复)
+- `buildOpsFiveStoreDispatchContent` 写入采集动作/资源(唯一许可目标)/补采维度——资源真值源为入口注册表,subtask 泛化占位不充当采集目标;指令缺目标时明示「席端不得凭猜测行动」
+- loop 透传 shhAction 意图(subtask 级);UI 挂接目标闸:任务无意图或意图与入口不符→拒绝并提示创建独立待审批任务,绝不挂接冒领
+- 测试席端完全从实际收到的指令解析资源/动作(seatParseDispatchObjective),makeDeliverEnvelope 补答案缺省废除——UI 套件 addDeliverProof 内部 seedDispatchInstruction 用生产同一构造函数下发指令
+
+### 项2 核销业务指标核验+采集事实闭环
+- `OPS_FIVESTORE_METRIC_KEYS` 扩展业务指标;executor 按入口核验必需字段——payment_verify 只收到 newReviews 不得判核销(派单精确输入实证);合法零有效、缺证据/无关指标/无注册口径一律明示未验证;敏感财务原件不进群(指标仅计数)
+- coverageCollected 闭环:coverage_recover 永不收敛根治——trace 入账维度物化(consume base 注册表映射),deriveShhCoverageCollected 零依赖派生;consume 生产路径与 UI 路径同源注入;**intent 自称已采不构成事实**(上游无从知道,自称即伪造面);同维度补齐再评估能结束、异维度不顶数——UI/consume 双路径实证
+
+### 项3 跨 user 消息迟到回件恢复
+- next 切块硬截断根治:collectMailModalRows 分段归属——最后派单指令为锚(跟进重置跨轮去重),首段块语境宽松(0451 语义保留),后续段严格归属(明确单号/台账媒体,闲聊绝不放行);异单/歧义/逐件存证全段统一
+- 派单精确场景实证:本单派单→用户另问排期→assistant 明确 EF01 回件携已绑定图——正文图片均恢复显示
+
+### 项4 构建脚本私人路径清除
+- ios/win 脚本 /Users/ 硬编码零残留:PRISM_GO_BIN/PRISM_XCODEGEN_BIN/PRISM_WINRES_BIN/PRISM_MAKENSIS/PRISM_CROSS_SHIM env 优先→PATH→通用候选;均无明确报缺+配置提示;env 注入实证(本轮三端构建即经此路径)
+
+## 三端终建(构建基点 8f8ed29c;vite 资产 index-BVehZm1a.js)
+
+| 平台 | sha256 | 核验 |
+|---|---|---|
+| macOS dmg 39.1MB | `666f0dc47b2524d67731f9933cd62fc32ee25281f588db7d706c6fd5f83ba6ab` | codesign --verify --deep --strict PASS(adhoc);资产名嵌入二进制;dist 0553 特征串(采集资源唯一许可目标/必需字段/requireAttribution)全 FOUND;spctl rejected 如实 |
+| Windows setup 26.1MB | `13331b01866c65e06deb3248af7b1f1357c89c285d6c14c497be9c20b566184e` | sing-box.exe 36,975,104 字节与钉版源 BYTE-MATCH;主 exe 资产名 index-BVehZm1a 一致 |
+| iOS ipa | (终审填入) | (终审填入) |
