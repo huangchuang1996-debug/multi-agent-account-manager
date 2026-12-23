@@ -233,3 +233,110 @@ test("0238回归:跨会话扫描独立——归属链不跨扫描调用残留",a
   const r2=scan0238(r1.ledger,[{text:"",at:BASE+2500,media:[{contentSha256:"f".repeat(64),kind:"image"}]}],BASE+3000);
   assert.equal(r2.ledger.orders.find(o=>o.id===ORDER_ID)?.attachments?.length??0,0,"lastSeen 不跨调用残留——跨会话隔离由分组扫描与本语义双层保证");
 });
+
+// ============ A00-R4-1224-0347 追问轮次与中间态(派单精确脚本固化) ============
+
+test("0347追问轮次:同公开单号追问不冲突——round_added 新轮 stage 重置 sent",async()=>{
+  let invokes=0;
+  const countingInvoke=async()=>{invokes++;return{ok:true};};
+  let ledger=await submittedLedger();
+  const s1=scan0238(ledger,[{text:`已收到小鲸回复,答复如下:甲 ${ORDER_ID}`,at:BASE+5000}],BASE+5000);
+  ledger=s1.ledger;
+  assert.equal(stageOf0238(ledger),"replied");
+  const r2=await p.pipe.submitMailOrderTo01({
+    ledger,order:makeOrder({follow:true,brief:"follow up"}),scope:SCOPE,content:"y",
+    invoke:countingInvoke,providerId:"muse",uuid:"u-01",now:BASE+6000,
+  });
+  assert.equal(r2.outcome,"submitted","追问必须可发送——同公开单号同主题是产品语义");
+  assert.equal(r2.ledger.conflicts.length,0,"追问不得误判冲突");
+  assert.equal(r2.ledger.orders[0].rounds.length,2,"必须两轮");
+  assert.equal(r2.ledger.orders[0].stage,"sent","新轮 stage 独立重置——不继承前轮 replied");
+});
+
+test("0347追问轮次:乙回执匹配第二轮,甲证据保留第一轮不覆盖",async()=>{
+  let ledger=await submittedLedger();
+  ledger=scan0238(ledger,[{text:`已收到小鲸回复,答复如下:甲 ${ORDER_ID}`,at:BASE+5000}],BASE+5000).ledger;
+  const r2=await p.pipe.submitMailOrderTo01({
+    ledger,order:makeOrder({follow:true,brief:"follow up"}),scope:SCOPE,content:"y",
+    invoke:async()=>({ok:true}),providerId:"muse",uuid:"u-01",now:BASE+6000,
+  });
+  ledger=r2.ledger;
+  const s2=scan0238(ledger,[
+    {text:`已收到小鲸回复,答复如下:甲 ${ORDER_ID}`,at:BASE+5000},
+    {text:`已收到小鲸回复,答复如下:乙 ${ORDER_ID}`,at:BASE+8000},
+  ],BASE+9000);
+  assert.deepEqual(s2.matched,[ORDER_ID],"乙必须匹配——matched 不再为空");
+  const round1=s2.ledger.orders[0].rounds.find(x=>x.round===1);
+  const round2=s2.ledger.orders[0].rounds.find(x=>x.round===2);
+  assert.ok(round1.replyEvidence.includes("甲"),"轮1甲证据原样保留不覆盖");
+  assert.ok(round2.replyEvidence.includes("乙"),"轮2乙证据独立入账——台账找得到乙");
+  assert.equal(round1.stage,"replied");
+  assert.equal(round2.stage,"replied");
+});
+
+test("0347追问轮次:乙未到重扫甲不能替第二轮完成",async()=>{
+  let ledger=await submittedLedger();
+  ledger=scan0238(ledger,[{text:`已收到小鲸回复,答复如下:甲 ${ORDER_ID}`,at:BASE+5000}],BASE+5000).ledger;
+  const r2=await p.pipe.submitMailOrderTo01({
+    ledger,order:makeOrder({follow:true,brief:"follow up"}),scope:SCOPE,content:"y",
+    invoke:async()=>({ok:true}),providerId:"muse",uuid:"u-01",now:BASE+6000,
+  });
+  ledger=r2.ledger;
+  const rescan=scan0238(ledger,[{text:`已收到小鲸回复,答复如下:甲 ${ORDER_ID}`,at:BASE+5000}],BASE+7000);
+  assert.equal(rescan.matched.length,0,"重扫甲幂等——归属轮1已 replied dedup");
+  assert.equal(rescan.ledger.orders[0].rounds.find(x=>x.round===2).stage,"sent","轮2不被前轮证据完成");
+  assert.equal(rescan.ledger.orders[0].stage,"sent","订单投影仍待乙——不得冒充回复");
+});
+
+test("0347真冲突禁发:同号异brief非follow——conflict outcome 且 invoke 零调用",async()=>{
+  let invokes=0;
+  const countingInvoke=async()=>{invokes++;return{ok:true};};
+  const ledger=await submittedLedger();
+  const r=await p.pipe.submitMailOrderTo01({
+    ledger,order:makeOrder({brief:"completely different content"}),scope:SCOPE,content:"z",
+    invoke:countingInvoke,providerId:"muse",uuid:"u-01",now:BASE+5000,
+  });
+  assert.equal(r.outcome,"conflict","同轮异内容必须判冲突");
+  assert.equal(invokes,0,"真冲突不能发送——invoke 零调用,防静默覆盖");
+});
+
+test("0347中间态三句:「请等待对方回复」「等待小鲸回信」「已提交给 01」全部不推进",async()=>{
+  for(const t of ["请等待对方回复","等待小鲸回信","已提交给 01"]){
+    const ledger=await submittedLedger();
+    const scan=scan0238(ledger,[{text:`${ORDER_ID} ${t}`,at:BASE+3000}],BASE+3000);
+    assert.equal(scan.ledger.orders[0].stage,"sent",`「${t}」是流程中间态——不得记 replied`);
+    assert.ok(scan.pending.includes(ORDER_ID),`「${t}」必须存证待核`);
+  }
+});
+
+test("0347待核转已解决:中间态后实质回件到达——pending 不再报,轮内存证保留",async()=>{
+  let ledger=await submittedLedger();
+  const s1=scan0238(ledger,[{text:`${ORDER_ID} 请等待对方回复`,at:BASE+3000}],BASE+3000);
+  assert.ok(s1.pending.includes(ORDER_ID),"中间态先报待核");
+  ledger=s1.ledger;
+  const s2=scan0238(ledger,[
+    {text:`${ORDER_ID} 请等待对方回复`,at:BASE+3000},
+    {text:`答复如下:办结 ${ORDER_ID}`,at:BASE+5000},
+  ],BASE+6000);
+  assert.equal(s2.ledger.orders[0].stage,"replied");
+  assert.ok(!s2.pending.includes(ORDER_ID),"轮 replied 后中间态转已解决——不再报待核");
+  const round1=s2.ledger.orders[0].rounds.find(x=>x.round===1);
+  assert.equal(round1.pendingEvidence.length,1,"中间态证据轮内保留不丢");
+});
+
+test("0347持久化:轮次结构跨重启完整恢复",async()=>{
+  let ledger=await submittedLedger();
+  ledger=scan0238(ledger,[{text:`已收到小鲸回复,答复如下:甲 ${ORDER_ID}`,at:BASE+5000}],BASE+5000).ledger;
+  const r2=await p.pipe.submitMailOrderTo01({
+    ledger,order:makeOrder({follow:true,brief:"follow up"}),scope:SCOPE,content:"y",
+    invoke:async()=>({ok:true}),providerId:"muse",uuid:"u-01",now:BASE+6000,
+  });
+  const store=new Map();
+  const adapter={getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,v),removeItem:k=>store.delete(k)};
+  p.ledger.writeMailLedger(adapter,"k",r2.ledger,Date.now());
+  const loaded=p.ledger.readMailLedger(adapter,"k");
+  assert.equal(loaded.status,"accepted");
+  assert.equal(loaded.ledger.orders[0].rounds.length,2,"轮次跨重启完整");
+  assert.equal(loaded.ledger.orders[0].rounds[0].stage,"replied","轮1状态恢复");
+  assert.equal(loaded.ledger.orders[0].rounds[1].stage,"sent","轮2状态恢复");
+});

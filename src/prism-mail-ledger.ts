@@ -25,6 +25,24 @@ export type MailOrderAttachment = {
   addedAt: number;
 };
 
+/** A00-R4-1224-0347:有序轮次——同一公开单号与邮件主题下的追问机械化。
+ * 每轮独立阶段/证据/失败史;回执按时间窗归属唯一轮次,前轮回复不覆盖,
+ * 重扫前轮回执不能替后轮完成。轮次号为订单内 1-based 递增,并合时按号对齐。 */
+export type MailOrderRound = {
+  round: number;
+  brief: string;
+  stage: MailOrderStage;
+  createdAt: number;
+  sentAt?: number;
+  sentConfirmedAt?: number;
+  sendConfirmEvidence?: string;
+  repliedAt?: number;
+  replyEvidence?: string;
+  /** 中间态回执存证(轮内幂等)——轮 replied 后自然转已解决,不再报待核 */
+  pendingEvidence?: string[];
+  sendFailures?: { at: number; reason: string }[];
+};
+
 export type MailOrderRecord = {
   id: string;
   muse: string;
@@ -44,6 +62,9 @@ export type MailOrderRecord = {
   attachments?: MailOrderAttachment[];
   /** 失败重试机械化:发送失败次数与最近失败原因——重试不抹掉失败事实 */
   sendFailures?: { at: number; reason: string }[];
+  /** 有序轮次(0347)——缺省视为单轮(顶层字段即轮次1投影),兼容旧台账。
+   * 有 rounds 时顶层 stage/repliedAt/replyEvidence 等为最新轮投影,轮次为真相源。 */
+  rounds?: MailOrderRound[];
 };
 
 export type MailLedgerConflict = {
@@ -106,6 +127,37 @@ export function validMailOrderRecord(raw: unknown): MailOrderRecord | null {
   if (row.attachments !== undefined && !attachments) return null;
   const sendFailures = validSendFailures(row.sendFailures);
   if (row.sendFailures !== undefined && !sendFailures) return null;
+  // 0347:轮次宽容校验——逐轮验证形状,畸形轮丢弃;全部畸形则回退单轮兼容(顶层投影)
+  let rounds: MailOrderRound[] | undefined;
+  if (Array.isArray(row.rounds)) {
+    const valid: MailOrderRound[] = [];
+    for (const raw2 of row.rounds) {
+      if (!raw2 || typeof raw2 !== "object") continue;
+      const rr = raw2 as Record<string, unknown>;
+      const roundNo = typeof rr.round === "number" && Number.isInteger(rr.round) && rr.round >= 1 ? rr.round : null;
+      const rbrief = typeof rr.brief === "string" ? rr.brief : null;
+      const rcreated = ms(rr.createdAt);
+      const rstage = rr.stage;
+      if (roundNo === null || rbrief === null || rcreated === null) continue;
+      if (rstage !== "draft" && rstage !== "sent" && rstage !== "sent_confirmed" && rstage !== "replied") continue;
+      const rfailures = validSendFailures(rr.sendFailures);
+      const rpend = Array.isArray(rr.pendingEvidence) ? rr.pendingEvidence.filter((x): x is string => typeof x === "string") : undefined;
+      valid.push({
+        round: roundNo,
+        brief: rbrief,
+        stage: rstage,
+        createdAt: rcreated,
+        ...(ms(rr.sentAt) != null ? { sentAt: ms(rr.sentAt)! } : {}),
+        ...(ms(rr.sentConfirmedAt) != null ? { sentConfirmedAt: ms(rr.sentConfirmedAt)! } : {}),
+        ...(text(rr.sendConfirmEvidence) ? { sendConfirmEvidence: String(rr.sendConfirmEvidence) } : {}),
+        ...(ms(rr.repliedAt) != null ? { repliedAt: ms(rr.repliedAt)! } : {}),
+        ...(text(rr.replyEvidence) ? { replyEvidence: String(rr.replyEvidence) } : {}),
+        ...(rpend?.length ? { pendingEvidence: rpend } : {}),
+        ...(rfailures?.length ? { sendFailures: rfailures } : {}),
+      });
+    }
+    if (valid.length) rounds = valid.sort((x, y) => x.round - y.round);
+  }
   return {
     id,
     muse,
@@ -124,6 +176,7 @@ export function validMailOrderRecord(raw: unknown): MailOrderRecord | null {
     uuid,
     ...(attachments?.length ? { attachments } : {}),
     ...(sendFailures?.length ? { sendFailures } : {}),
+    ...(rounds?.length ? { rounds } : {}),
   };
 }
 
@@ -161,6 +214,91 @@ function validSendFailures(raw: unknown): { at: number; reason: string }[] | nul
   return out;
 }
 
+// ============ A00-R4-1224-0347 轮次机辅助层 ============
+/** 归一化轮次:无 rounds 旧记录合成单轮(顶层字段即轮次1投影),兼容旧台账。 */
+export function roundsOfOrder(record: MailOrderRecord): MailOrderRound[] {
+  if (record.rounds && record.rounds.length) {
+    return record.rounds.slice().sort((x, y) => x.round - y.round);
+  }
+  return [{
+    round: 1,
+    brief: record.brief,
+    stage: record.stage,
+    createdAt: record.createdAt,
+    ...(record.sentAt != null ? { sentAt: record.sentAt } : {}),
+    ...(record.sentConfirmedAt != null ? { sentConfirmedAt: record.sentConfirmedAt } : {}),
+    ...(record.sendConfirmEvidence ? { sendConfirmEvidence: record.sendConfirmEvidence } : {}),
+    ...(record.repliedAt != null ? { repliedAt: record.repliedAt } : {}),
+    ...(record.replyEvidence ? { replyEvidence: record.replyEvidence } : {}),
+    ...(record.sendFailures?.length ? { sendFailures: record.sendFailures } : {}),
+  }];
+}
+
+/** 最新轮(当前活跃轮)。 */
+export function activeRoundOf(record: MailOrderRecord): MailOrderRound {
+  const rounds = roundsOfOrder(record);
+  return rounds[rounds.length - 1];
+}
+
+/** 回执时间窗归属:at 落入「createdAt<=at 的最后一轮」——前轮回执不能替后轮完成,
+ * 重扫历史消息时旧回执自然归属旧轮(dedup 幂等),不影响当前轮。 */
+export function roundForReceiptAt(record: MailOrderRecord, at: number): MailOrderRound {
+  const rounds = roundsOfOrder(record);
+  let chosen = rounds[0];
+  for (const round of rounds) {
+    if (round.createdAt <= at) chosen = round;
+  }
+  return chosen;
+}
+
+/** 轮内字段更新后重投影顶层——顶层 stage/repliedAt 等永远是最新轮投影,保持既有消费兼容。 */
+function projectLatestRound(record: MailOrderRecord, rounds: MailOrderRound[]): MailOrderRecord {
+  const sorted = rounds.slice().sort((x, y) => x.round - y.round);
+  const latest = sorted[sorted.length - 1];
+  return {
+    ...record,
+    stage: latest.stage,
+    ...(latest.sentAt != null ? { sentAt: latest.sentAt } : {}),
+    ...(latest.sentConfirmedAt != null ? { sentConfirmedAt: latest.sentConfirmedAt } : {}),
+    ...(latest.sendConfirmEvidence ? { sendConfirmEvidence: latest.sendConfirmEvidence } : {}),
+    ...(latest.repliedAt != null ? { repliedAt: latest.repliedAt } : {}),
+    ...(latest.replyEvidence ? { replyEvidence: latest.replyEvidence } : { replyEvidence: undefined }),
+    ...(latest.sendFailures?.length ? { sendFailures: latest.sendFailures } : {}),
+    rounds: sorted,
+  };
+}
+
+function mergeRounds(a: MailOrderRound[], b: MailOrderRound[]): MailOrderRound[] {
+  const byNo = new Map<number, MailOrderRound>();
+  for (const round of [...a, ...b]) {
+    const existing = byNo.get(round.round);
+    if (!existing) {
+      byNo.set(round.round, { ...round });
+      continue;
+    }
+    // 同轮确定性合并:阶段取高;时间取早;证据取先达(时间序);失败史/存证并集幂等
+    const primary = STAGE_RANK[existing.stage] >= STAGE_RANK[round.stage] ? existing : round;
+    const sentCandidates = [existing.sentAt, round.sentAt].filter((v): v is number => v != null);
+    const repliedCandidates = [existing.repliedAt, round.repliedAt].filter((v): v is number => v != null);
+    const confirmedCandidates = [existing.sentConfirmedAt, round.sentConfirmedAt].filter((v): v is number => v != null);
+    const evidences = [existing, round]
+      .filter((row) => row.replyEvidence)
+      .sort((x, y) => (x.repliedAt ?? Number.MAX_SAFE_INTEGER) - (y.repliedAt ?? Number.MAX_SAFE_INTEGER));
+    const pendingSet = [...new Set([...(existing.pendingEvidence ?? []), ...(round.pendingEvidence ?? [])])];
+    const failures = mergeSendFailures(existing.sendFailures ?? [], round.sendFailures ?? []);
+    byNo.set(round.round, {
+      ...primary,
+      createdAt: Math.min(existing.createdAt, round.createdAt),
+      ...(sentCandidates.length ? { sentAt: Math.min(...sentCandidates) } : {}),
+      ...(confirmedCandidates.length ? { sentConfirmedAt: Math.min(...confirmedCandidates) } : {}),
+      ...(evidences.length ? { replyEvidence: evidences[0].replyEvidence, repliedAt: Math.min(...repliedCandidates) } : {}),
+      ...(pendingSet.length ? { pendingEvidence: pendingSet } : {}),
+      ...(failures.length ? { sendFailures: failures } : {}),
+    });
+  }
+  return [...byNo.values()].sort((x, y) => x.round - y.round);
+}
+
 export function emptyMailLedger(now: number): MailLedger {
   return { schema: MAIL_LEDGER_SCHEMA, orders: [], orphans: [], conflicts: [], updatedAt: now };
 }
@@ -176,7 +314,9 @@ function mergeSameOrder(a: MailOrderRecord, b: MailOrderRecord): MailOrderRecord
     .sort((x, y) => (x.repliedAt ?? Number.MAX_SAFE_INTEGER) - (y.repliedAt ?? Number.MAX_SAFE_INTEGER))[0]?.replyEvidence;
   const attachments = mergeAttachments(a.attachments ?? [], b.attachments ?? []);
   const sendFailures = mergeSendFailures(a.sendFailures ?? [], b.sendFailures ?? []);
-  return {
+  // 0347:轮次按号确定性并合——跨进程同步回放时追问轮互不覆盖
+  const mergedRoundList = mergeRounds(roundsOfOrder(a), roundsOfOrder(b));
+  const base = {
     ...primary,
     createdAt: Math.min(a.createdAt, b.createdAt),
     ...(sentCandidates.length ? { sentAt: Math.min(...sentCandidates) } : {}),
@@ -186,6 +326,7 @@ function mergeSameOrder(a: MailOrderRecord, b: MailOrderRecord): MailOrderRecord
     ...(attachments.length ? { attachments } : {}),
     ...(sendFailures.length ? { sendFailures } : {}),
   };
+  return projectLatestRound(base, mergedRoundList);
 }
 
 // 附件合并:方向+hash+订单号三元组幂等去重,双向分列不混;跨单挪用
@@ -213,14 +354,42 @@ export function upsertMailOrder(
   ledger: MailLedger,
   record: MailOrderRecord,
   now: number,
-): { outcome: "added" | "dedup" | "conflict"; ledger: MailLedger } {
+): { outcome: "added" | "dedup" | "conflict" | "round_added"; ledger: MailLedger } {
   const index = ledger.orders.findIndex((row) => row.id === record.id);
   if (index < 0) {
-    return { outcome: "added", ledger: { ...ledger, orders: [...ledger.orders, { ...record }], updatedAt: now } };
+    const seeded: MailOrderRecord = {
+      ...record,
+      rounds: [{
+        round: 1,
+        brief: record.brief,
+        stage: record.stage,
+        createdAt: record.createdAt,
+      }],
+    };
+    return { outcome: "added", ledger: { ...ledger, orders: [...ledger.orders, seeded], updatedAt: now } };
   }
   const existing = ledger.orders[index];
-  if (fingerprint(existing) !== fingerprint(record)) {
-    // 错单：同编号异内容——明示冲突存证，原单一个字节都不覆盖
+  // A00-R4-1224-0347:轮次语义——同公开单号 follow 追问不是错单,是有序新轮。
+  // 同轮同 brief 幂等 dedup;同轮异 brief 真冲突(同轮次两个不同内容,绝不能发送);
+  // follow=true 且 brief 异于现有所有轮 → 追加新轮,前轮证据一个字节不动。
+  const existingRounds = roundsOfOrder(existing);
+  const sameBriefRound = existingRounds.find((row) => row.brief === record.brief);
+  if (!sameBriefRound) {
+    if (record.follow === true) {
+      const nextNo = existingRounds[existingRounds.length - 1].round + 1;
+      const newRound: MailOrderRound = {
+        round: nextNo,
+        brief: record.brief,
+        stage: record.stage,
+        createdAt: record.createdAt,
+      };
+      const rounds = [...existingRounds, newRound];
+      const projected = projectLatestRound({ ...existing }, rounds);
+      const orders = ledger.orders.slice();
+      orders[index] = { ...projected, follow: true };
+      return { outcome: "round_added", ledger: { ...ledger, orders, updatedAt: now } };
+    }
+    // 错单：同编号异内容且非追问——明示冲突存证，原单一个字节都不覆盖
     const conflict: MailLedgerConflict = {
       orderId: record.id,
       keptBrief: existing.brief.slice(0, 120),
@@ -246,11 +415,16 @@ export function markMailOrderSent(
   const index = ledger.orders.findIndex((row) => row.id === orderId);
   if (index < 0) return { outcome: "unknown", ledger };
   const existing = ledger.orders[index];
-  if (STAGE_RANK[existing.stage] >= STAGE_RANK.sent) {
+  // 0347:提交作用于最新轮——追问轮次提交后该轮独立 sent,前轮不动
+  const rounds = roundsOfOrder(existing);
+  const latest = rounds[rounds.length - 1];
+  if (STAGE_RANK[latest.stage] >= STAGE_RANK.sent) {
     return { outcome: "dedup", ledger };
   }
+  const updated = rounds.slice();
+  updated[updated.length - 1] = { ...latest, stage: "sent", sentAt: latest.sentAt ?? now };
   const orders = ledger.orders.slice();
-  orders[index] = { ...existing, stage: "sent", sentAt: existing.sentAt ?? now };
+  orders[index] = projectLatestRound(existing, updated);
   return { outcome: "sent", ledger: { ...ledger, orders, updatedAt: now } };
 }
 
@@ -291,12 +465,17 @@ export function markMailOrderSendFailed(
   const index = ledger.orders.findIndex((row) => row.id === orderId);
   if (index < 0) return { outcome: "unknown", ledger };
   const existing = ledger.orders[index];
-  const failures = existing.sendFailures ?? [];
+  // 0347:失败史进最新轮——前轮失败不被后轮抹掉,重试历史完整保留
+  const rounds = roundsOfOrder(existing);
+  const latest = rounds[rounds.length - 1];
+  const failures = latest.sendFailures ?? [];
   if (failures.some((row) => row.at === now && row.reason === reason)) {
     return { outcome: "dedup", ledger };
   }
+  const updated = rounds.slice();
+  updated[updated.length - 1] = { ...latest, sendFailures: [...failures, { at: now, reason: reason.slice(0, 300) }] };
   const orders = ledger.orders.slice();
-  orders[index] = { ...existing, sendFailures: [...failures, { at: now, reason: reason.slice(0, 300) }] };
+  orders[index] = projectLatestRound(existing, updated);
   return { outcome: "recorded", ledger: { ...ledger, orders, updatedAt: now } };
 }
 
@@ -306,6 +485,7 @@ export function markMailOrderSentConfirmed(
   orderId: string,
   evidence: string,
   now: number,
+  receiptAt?: number,
 ): { outcome: "confirmed" | "dedup" | "orphaned"; ledger: MailLedger } {
   const index = ledger.orders.findIndex((row) => row.id === orderId);
   if (index < 0) {
@@ -316,10 +496,16 @@ export function markMailOrderSentConfirmed(
     };
   }
   const existing = ledger.orders[index];
-  if (STAGE_RANK[existing.stage] >= STAGE_RANK.sent_confirmed) return { outcome: "dedup", ledger };
-  if (existing.stage !== "sent") return { outcome: "dedup", ledger };
+  // 0347:确认按回执时间窗归属轮次——前轮已 replied 不再回退,后轮独立确认
+  const rounds = roundsOfOrder(existing);
+  const target = roundForReceiptAt(existing, receiptAt ?? now);
+  if (STAGE_RANK[target.stage] >= STAGE_RANK.sent_confirmed) return { outcome: "dedup", ledger };
+  if (target.stage !== "sent") return { outcome: "dedup", ledger };
+  const updated = rounds.map((row) => row.round === target.round
+    ? { ...row, stage: "sent_confirmed" as const, sentConfirmedAt: row.sentConfirmedAt ?? now, sendConfirmEvidence: evidence.slice(0, 500) }
+    : row);
   const orders = ledger.orders.slice();
-  orders[index] = { ...existing, stage: "sent_confirmed", sentConfirmedAt: now, sendConfirmEvidence: evidence.slice(0, 500) };
+  orders[index] = projectLatestRound(existing, updated);
   return { outcome: "confirmed", ledger: { ...ledger, orders, updatedAt: now } };
 }
 
@@ -328,6 +514,7 @@ export function matchMailReceipt(
   orderId: string,
   evidence: string,
   now: number,
+  receiptAt?: number,
 ): { outcome: "replied" | "dedup" | "orphaned"; ledger: MailLedger } {
   const index = ledger.orders.findIndex((row) => row.id === orderId);
   if (index < 0) {
@@ -341,12 +528,58 @@ export function matchMailReceipt(
     };
   }
   const existing = ledger.orders[index];
-  if (existing.stage === "replied") {
+  // 0347:回执按时间窗归属唯一轮次——前轮的回复记前轮,不能替后轮完成;
+  // 轮内已 replied 幂等 dedup,原回复证据一个字节不覆盖。
+  const rounds = roundsOfOrder(existing);
+  const target = roundForReceiptAt(existing, receiptAt ?? now);
+  if (target.stage === "replied") {
     return { outcome: "dedup", ledger };
   }
+  const updated = rounds.map((row) => row.round === target.round
+    ? { ...row, stage: "replied" as const, repliedAt: row.repliedAt ?? now, replyEvidence: evidence.slice(0, 500) }
+    : row);
   const orders = ledger.orders.slice();
-  orders[index] = { ...existing, stage: "replied", repliedAt: existing.repliedAt ?? now, replyEvidence: evidence.slice(0, 500) };
+  orders[index] = projectLatestRound(existing, updated);
   return { outcome: "replied", ledger: { ...ledger, orders, updatedAt: now } };
+}
+
+/** 未知编号回执孤儿存证——0347:任何分类(confirmed/reply/pending)的未知编号
+ * 都必须孤儿入账,不得只在推进路径顺带存证;幂等同编号。 */
+export function recordMailOrphanEvidence(
+  ledger: MailLedger,
+  orderId: string,
+  evidence: string,
+  now: number,
+): { outcome: "orphaned" | "dedup" | "known"; ledger: MailLedger } {
+  if (ledger.orders.some((row) => row.id === orderId)) return { outcome: "known", ledger };
+  if (ledger.orphans.some((row) => row.orderId === orderId)) return { outcome: "dedup", ledger };
+  return {
+    outcome: "orphaned",
+    ledger: { ...ledger, orphans: [...ledger.orphans, { orderId, evidence: evidence.slice(0, 500), at: now }], updatedAt: now },
+  };
+}
+
+/** 中间态回执轮内存证——不推进阶段但证据不丢;轮 replied 后自然转已解决。 */
+export function recordMailRoundPending(
+  ledger: MailLedger,
+  orderId: string,
+  evidence: string,
+  now: number,
+  receiptAt?: number,
+): { outcome: "recorded" | "dedup" | "unknown"; ledger: MailLedger } {
+  const index = ledger.orders.findIndex((row) => row.id === orderId);
+  if (index < 0) return { outcome: "unknown", ledger };
+  const existing = ledger.orders[index];
+  const rounds = roundsOfOrder(existing);
+  const target = roundForReceiptAt(existing, receiptAt ?? now);
+  const slice = evidence.slice(0, 300);
+  if ((target.pendingEvidence ?? []).includes(slice)) return { outcome: "dedup", ledger };
+  const updated = rounds.map((row) => row.round === target.round
+    ? { ...row, pendingEvidence: [...(row.pendingEvidence ?? []), slice] }
+    : row);
+  const orders = ledger.orders.slice();
+  orders[index] = projectLatestRound(existing, updated);
+  return { outcome: "recorded", ledger: { ...ledger, orders, updatedAt: now } };
 }
 
 // 两独立进程同步回放：按编号取并集，同指纹单调合并，异指纹确定性取舍并双方存证。

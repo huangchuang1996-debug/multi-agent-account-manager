@@ -7,6 +7,7 @@ import {
   type MailLedger,
 } from "./prism-mail-ledger";
 import {
+  filterMailModalRows,
   scanReceiptsWithAttachments,
   submitMailOrderTo01,
 } from "./prism-mail-pipeline";
@@ -8133,13 +8134,21 @@ function mailModal(s:ManagerSnapshot,uuid:string){
   mailScanReceipts(key,s,uuid);
   const lock=j.stage!=='draft'||busy?'disabled':'';
   const art=j.id.startsWith('PRISM-ART-');
+  // A00-R4-1224-0347:列表/原图/台账归属统一——此前 m.media?.length 放行一切带图消息,
+  // 当前单 EF01 下渲染 EF02 的原图。修复:文本行须含当前单号;媒体行须台账归属当前单
+  // (in 方向附件 hash 证据);异单媒体不展示,歧义/未归属媒体只在待核区,绝不混入单内。
+  const ledgerForRows=mailLedgerEnsure(key,s,uuid);
+  const mineForRows=ledgerForRows.orders.find(o=>o.id===j.id);
+  const ownMediaHashes=new Set((mineForRows?.attachments??[]).filter(a=>a.direction==='in').map(a=>a.hash));
   const rows=(s.cueDirectChats??[]).filter(c=>c.providerId==='muse'&&c.accountUuid===uuid)
     .flatMap(c=>{
       const idx=c.messages.map(m=>m.role==='user'&&m.content.startsWith('01 总控，邮件协作单 '+j.id+'。')).lastIndexOf(true);
       if(idx<0)return [];
       const block=c.messages.slice(idx+1);
       const next=block.findIndex(m=>m.role==='user');
-      return block.slice(0,next<0?undefined:next).filter(m=>m.role==='assistant' && (m.content.includes(j.id)||m.media?.length));
+      const assistantRows=block.slice(0,next<0?undefined:next).filter(m=>m.role==='assistant');
+      // 0347:行过滤真相源在 pipeline 纯函数——UI 与测试同一逻辑,不得分叉
+      return filterMailModalRows(assistantRows,j.id,ownMediaHashes);
     });
   const hint=j.stage==='sent'?'已提交给 01。请在 Muse 核对发信审批和收件回执。':j.follow?'沿用原主题，跟进文字或查询进度。再次出图请新开创作单。':art?'每个新单号生成一张原图和中文文案。':'通过 01 发送问题，接收小鲸的文字回复。';
   const field='style="box-sizing:border-box;width:100%;padding:10px;border:1px solid #92929270;border-radius:8px;color:inherit;background:transparent;font:inherit"';
@@ -8149,7 +8158,7 @@ function mailModal(s:ManagerSnapshot,uuid:string){
     <div style="display:flex;gap:8px">
       <button type="button" class="btn ${!art?'primary':''}" id="mail-chat" ${busy?'disabled':''}>新对话</button>
       <button type="button" class="btn ${art?'primary':''}" id="mail-art" ${busy?'disabled':''}>新创作单</button>
-      <button type="button" class="btn" id="mail-follow" ${busy||j.stage!=='sent'?'disabled':''}>跟进本单</button>
+      <button type="button" class="btn" id="mail-follow" ${busy||j.stage==='draft'?'disabled':''}>跟进本单</button>
     </div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
       <label>01 发件邮箱<input ${field} id="mail-muse" type="email" placeholder="账号@muse.ai" value="${escapeHtml(j.muse)}" ${lock}></label>
@@ -8160,7 +8169,11 @@ function mailModal(s:ManagerSnapshot,uuid:string){
     <div style="display:flex;flex-wrap:wrap;gap:8px"><button class="btn" id="mail-save" ${lock}>保存邮箱</button>
     <button class="btn" id="mail-copy-brief" ${lock}>复制给 01</button>
     <button class="btn primary" id="mail-dispatch" ${lock}>交给 01 发信</button></div>
-    ${rows.map(m=>`<div class="modal-desc">${escapeHtml(m.content)}${renderMessageMediaHtml(m.media||[])}</div>`).join('')}
+    ${rows.map(m=>{
+      const mediaHashes=(m.media??[]).map(x=>x.contentSha256||x.syncBlobSha256).filter((h):h is string=>!!h);
+      const digestLine=mediaHashes.length?`<div style="font-size:11px;opacity:.7">原图字节摘要 sha256:${mediaHashes.map(h=>escapeHtml(h.slice(0,16))+'…').join('、')}(与台账归属一致)</div>`:'';
+      return `<div class="modal-desc">${escapeHtml(m.content)}${renderMessageMediaHtml(m.media||[])}${digestLine}</div>`;
+    }).join('')}
     ${(()=>{
       // A00-R4-1224-0238:待核消费可见——隔离图与中间态回执跨重启持久展示,不静默
       const review=mailReviewRead(key);
@@ -8198,7 +8211,8 @@ function bindMail(s:ManagerSnapshot){
   for(const type of ['chat','art','follow'] as const){
     on(type,()=>{
       if(mailPending.has(key))return;
-      if(type==='follow' && j.stage!=='sent')return;
+      // 0347:replied 后追问是核心场景——draft 才禁止跟进(还没发过无单可跟)
+      if(type==='follow' && j.stage==='draft')return;
       if(j.stage==='draft'&&j.brief.trim()&&type!=='follow'){
         j.id=newOrder('','',type==='art'?'ART':'CHAT').id;j.follow=false;
       }else{

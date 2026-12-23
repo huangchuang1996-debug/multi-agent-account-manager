@@ -12,6 +12,9 @@ import {
   markMailOrderSent,
   markMailOrderSentConfirmed,
   matchMailReceipt,
+  recordMailOrphanEvidence,
+  recordMailRoundPending,
+  roundForReceiptAt,
   upsertMailOrder,
   type MailLedger,
 } from "./prism-mail-ledger";
@@ -29,10 +32,14 @@ const NEGATION_PATTERN = /尚未|暂未|还没有|仍未|未能|没有|无证据
 // A00-R4-1224-0238:中文「吗」无 ASCII 词边界——\b 对中文恒假,疑问漏判。
 // 「吗」在中文事务文本几乎仅用于疑问句尾,直接匹配;句末问号独立覆盖。
 const QUESTION_PATTERN = /[?？]|吗|是否|能否|有没有/;
-const PENDING_PATTERN = /等待确认|正在核实|核实中|处理中|排队|稍后|待确认|暂未|尚未|等一下|稍等|正在排版|排版中|正在整理|整理中/;
+// A00-R4-1224-0347:「请等待对方回复」「等待小鲸回信」「已提交给 01」均为流程中间态——
+// 等待类语义与流程自述不得当回件证据;单号+明确回件+当前轮匹配共同决定状态,不能只靠关键词。
+const PENDING_PATTERN = /等待确认|正在核实|核实中|处理中|排队|稍后|待确认|暂未|尚未|等一下|稍等|正在排版|排版中|正在整理|整理中|请等待|等待.{0,8}(回复|回信|处理|确认|反馈)|已提交给|已转发|转交中|催办中/;
 /** A00-R4-1224-0238:明确回信证据——禁止「非确认且不在黑名单」一概当回件。
  * reply 必须有事務性回信语义证据;含单号但无任何证据的一律待核不推进。 */
-const REPLY_EVIDENCE_PATTERN = /回复|答复|回信|已办|已处理|处理完|材料|附件|请查收|查收|结果|反馈|完成情况|已补充|已提交|说明如下|如下:/;
+// 0347:裸「回复/回信」动词不定式不可靠(「请等待对方回复」含回复二字但非回件)——
+// 强形式才算:答复/查收/材料/结果/如下:冒号内容/已办已处理等完成时事务语义。
+const REPLY_EVIDENCE_PATTERN = /答复|回信[了：:]|回复[了：:]|已办|已处理|处理完|材料|附件|请查收|查收|结果|反馈[了：:]|完成情况|已补充|说明如下|如下[:：]|内容如下|办理如下/;
 
 /**
  * 回执文本机械分类(强证据推进):
@@ -90,6 +97,7 @@ export function scanReceiptsWithAttachments(
   // 多单并存、跨日、跨会话(调用方分组隔离)的无单号图一律隔离待核,不靠时间邻近认领。
   const MEDIA_ATTRIBUTE_WINDOW_MS = 10 * 60 * 1000;
   let lastSeen: { orderId: string; at: number } | null = null;
+  const pendingCandidates: { orderId: string; receiptAt: number }[] = [];
   for (const message of ordered) {
     if (!message || typeof message.text !== "string") continue;
     const ids = message.text.match(RECEIPT_ID);
@@ -140,15 +148,30 @@ export function scanReceiptsWithAttachments(
     for (const orderId of uniqueIds) {
       const kind = classifyMailReceiptText(message.text, orderId);
       if (kind === "pending") {
-        if (!pending.includes(orderId)) pending.push(orderId);
+        // 0347:中间态轮内存证不推进;待核转已解决两遍语义——此处仅轮内存证+
+        // 收集候选;扫描结束后按归属轮最终阶段判定(处理瞬时后续回件尚未入账)。
+        const targetOrder = current.orders.find((row) => row.id === orderId);
+        if (targetOrder) {
+          const receiptAt = typeof message.at === "number" ? message.at : now;
+          const recorded = recordMailRoundPending(current, orderId, message.text, now, receiptAt);
+          current = recorded.ledger;
+          if (!pendingCandidates.some((c) => c.orderId === orderId)) {
+            pendingCandidates.push({ orderId, receiptAt });
+          }
+        } else {
+          // 0347:未知编号的中间态同样是回执事实——孤儿存证,不报业务待核(无单可核)
+          const orphaned = recordMailOrphanEvidence(current, orderId, message.text, now);
+          current = orphaned.ledger;
+        }
       } else if (kind === "confirmed") {
         const before = current.orders.find((row) => row.id === orderId);
-        const result = markMailOrderSentConfirmed(current, orderId, message.text, now);
+        // 0347:传消息 at——确认按时间窗归属唯一轮次
+        const result = markMailOrderSentConfirmed(current, orderId, message.text, now, typeof message.at === "number" ? message.at : undefined);
         if (result.outcome === "confirmed" && before?.stage === "sent") confirmed.push(orderId);
         current = result.ledger;
       } else {
         const before = current.orders.find((row) => row.id === orderId);
-        const result = matchMailReceipt(current, orderId, message.text, now);
+        const result = matchMailReceipt(current, orderId, message.text, now, typeof message.at === "number" ? message.at : undefined);
         if (result.outcome === "replied" && before?.stage !== "replied") matched.push(orderId);
         current = result.ledger;
       }
@@ -168,13 +191,45 @@ export function scanReceiptsWithAttachments(
       }
     }
   }
+  // 0347:待核转已解决终态判定——归属轮最终已 replied 的中间态不再报(已被后续回件解决)
+  for (const candidate of pendingCandidates) {
+    const order = current.orders.find((row) => row.id === candidate.orderId);
+    if (!order) continue;
+    const roundInfo = roundForReceiptAt(order, candidate.receiptAt);
+    if (roundInfo.stage !== "replied" && !pending.includes(candidate.orderId)) {
+      pending.push(candidate.orderId);
+    }
+  }
   return { ledger: current, matched, confirmed, attached, pendingMedia, pending };
+}
+
+/** A00-R4-1224-0347:mailModal 行过滤纯函数——列表/原图/台账归属统一的 UI 真相源。
+ * main.ts 渲染必须调用本函数,不得自行实现过滤——「不要只测 ledger」:
+ * 本函数即产品界面行决定逻辑,直接可测。 */
+export function filterMailModalRows<T extends { content: string; media?: { contentSha256?: string | null; syncBlobSha256?: string | null }[] }>(
+  messages: T[],
+  orderId: string,
+  ownMediaHashes: ReadonlySet<string>,
+): T[] {
+  return messages.filter((m) => {
+    const mediaHashes = (m.media ?? []).map((x) => x.contentSha256 || x.syncBlobSha256).filter((h): h is string => !!h);
+    const hasMedia = mediaHashes.length > 0;
+    const allIds = m.content.match(/PRISM-(?:CHAT|ART)-[A-F0-9]{8}-[A-F0-9]{4}/g) ?? [];
+    const multiOrderMsg = new Set(allIds).size > 1;
+    if (hasMedia) {
+      // 媒体行:全部媒体 hash 归属本单才展示——异单/歧义/未归属一律不渲染,只在待核区
+      return mediaHashes.every((h) => ownMediaHashes.has(h));
+    }
+    if (multiOrderMsg) return false;
+    return m.content.includes(orderId);
+  });
 }
 
 export type MailSubmitResult =
   | { outcome: "submitted"; ledger: MailLedger; snapshot?: unknown }
   | { outcome: "failed"; ledger: MailLedger; reason: string }
-  | { outcome: "unknown"; ledger: MailLedger; reason: string };
+  | { outcome: "unknown"; ledger: MailLedger; reason: string }
+  | { outcome: "conflict"; ledger: MailLedger; reason: string };
 
 /**
  * 提交协作单给 01 的机械化管线:invoke 提交→台账 upsert+sent;
@@ -192,7 +247,9 @@ export async function submitMailOrderTo01(input: {
   now: number;
 }): Promise<MailSubmitResult> {
   const { order, scope } = input;
-  let ledger = upsertMailOrder(input.ledger, {
+  // A00-R4-1224-0347:真冲突不能发送——同轮异内容 upsert 判冲突时必须止于台账,
+  // 此前 outcome 被丢弃照样 invoke,冲突单实际发出,违背「禁静默覆盖」初衷。
+  const upserted = upsertMailOrder(input.ledger, {
     id: order.id,
     muse: order.muse,
     dot: order.dot,
@@ -201,7 +258,11 @@ export async function submitMailOrderTo01(input: {
     stage: "draft",
     createdAt: input.now,
     ...scope,
-  }, input.now).ledger;
+  }, input.now);
+  if (upserted.outcome === "conflict") {
+    return { outcome: "conflict", ledger: upserted.ledger, reason: "同轮异内容真冲突——拒绝发送,防静默覆盖" };
+  }
+  let ledger = upserted.ledger;
   try {
     const result = await input.invoke("send_direct_message", {
       providerId: input.providerId,
