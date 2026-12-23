@@ -84,3 +84,36 @@
   link-xwin/clang-cl shim 实测编译通过；llvm-rc 复用 h54-win/bin（既有，无新装）
 - strip bug：6 个损坏 proc-macro dylib 定点清除后 CARGO_PROFILE_RELEASE_STRIP=false 重建
 - iOS 平台误判澄清：iPhoneOS.platform 完整在位（早前"误检"诊断为 ls 截断假象）
+
+## A00-R3-R2 返修段（2026-12-23 20:20–21:10 +0800）
+
+### R2 修复包（G07-R2/邮件/苏杭汇，行为验证全绿）
+
+- **57427dbc G07-R2**：评审缺陷实证修复——locked:null 未知锁态穿透 run_retry（红测复现 running）→ 锁屏/灭屏实证门禁（未知一律 blocked_observation 明示阻塞）；宿主消费接缝——条件齐备调既有 mirror 执行器一次（executorId 持久领取、跨重启/跨进程去重、人工收回优先、失败恢复）；生产观测升级 scan→g07-observe 真实锁屏灭屏通道。测试 20/20，电池 247/247·1922
+- **3097ad16 邮件台账**：多单持久化（替代最后一单覆盖）、迟到回复跨重启补匹配去重、两独立进程共享台账回放、回执扫描接线 main.ts 渲染链路。台账测试 8/8
+- **6e8fb4a4 苏杭汇动作环**：模拟授权→执行→回读→复盘全链；拒绝未授权/跨店授权禁执行（PARTYKING S5/S6 双分店隔离）/审批后仅一次/未知先查；芝小官店号注册校验；05采集→03复核→01汇报路由。动作环 9/9+注册表一致性锁定
+
+### 版本核对发现与纠正（包1核心）
+
+**R1 产物系「0.9.0 假桌面候选」实证作废**：R76 规约要求桌面构建必须显式 `--config src-tauri/tauri.desktop.conf.json`（4.0.0 交付版+externalBin sidecar），R1 构建脚本漏此参数——产出 0.9.0 文件名、Info.plist 0.9.0、包内无 sing-box。版本分层为有意设计：基线/移动 0.9.0（package.json/tauri.conf.json/Cargo.toml 三源一致），桌面交付叠加 4.0.0 使 NSIS SemverCompare 不对已部署 4.0.0 线产生降级语义。
+
+**迁移证据**（installer.nsi 模板实证）：bundle identifier com.ldjx.accountmanager 跨品牌不变→数据目录保留；DetectLegacyNsisInstall+静默 `/UPDATE /S` 桥接移除 legacy 叠号项且保留数据；升级前停止运行中 sing-box（installer.nsi:773-775）。契约 packaging 87/87、silent-legacy-migration/bundle-id-data-preserved 双 PASS。
+
+**sing-box 置备**：Windows 目标上游 release 摘要只读核验（darwin-arm64 与既有审计交叉一致），哈希门控置备 36,975,104B。
+
+### R2 纠正重建（HEAD=6e8fb4a4，同提交）
+
+| 平台 | 产物 | sha256 | 核验 |
+|---|---|---|---|
+| macOS | 折光_**4.0.0**_aarch64.dmg 34,504,920B | `6924c420fae4ee0904b2d0846f67bc26bc1fec82e5d4e6d9aa3699bbbafcac6b` | Info.plist 双版本字段 4.0.0；identifier 不变；sing-box 入包 Contents/MacOS/sing-box（34,034,098B 与钉版一致）；内嵌资产 index-Czu_MVM0.js 与 dist 精确一致（含 R2 全部修复） |
+| Windows | 折光_**4.0.0**_x64-setup.exe 26,108,523B | `27b3ea8a04fcb4156fdf45e18197940abce7268e084b7a8d7f228bce1b9fc84f` | PE32 Nullsoft 有效；版本资源 4.0.0（UTF-16 双处）；installer.nsi:782 实嵌钉版 sing-box.exe；内嵌 exe 资产哈希同 mac |
+| iOS | 静态库沿用 R1 `6984272e…`（不重构建） | — | 诚实依据：`git diff b259d3e..HEAD -- src-tauri/src Cargo.toml build.rs` 为空（R2 全 TS 层），移动端静态库不内嵌前端资产 |
+
+**作废对照**：R1 0.9.0 假候选 mac `b0223628…`/win `f60f1139…`——文件保留作证据，不得作为交付候选。
+
+**deviation 如实**：mac 契约 ideal 为 universal-apple-darwin，x86_64-apple-darwin rust target 未装（添加工具链组件属授权边界外变更），本轮 aarch64 单架构+正确叠加层，非 universal 偏差不冒充。
+
+### R2 验证汇总
+
+- 全量电池 **249/249 文件、1941/1941 通过、0 失败**（HEAD=6e8fb4a4）；tsc 0 错误；集成门禁 5/5
+- 安装/启动/退出/回退/实机同步/真台账——维持未测/受阻如实记录，未因本轮任何进展冒充
