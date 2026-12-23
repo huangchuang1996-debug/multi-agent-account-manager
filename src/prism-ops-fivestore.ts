@@ -32,7 +32,7 @@ const FORBIDDEN_PROOF_KEYS = new Set([
 const FORBIDDEN_PROOF_KEY_RE = /(?:path|command|cmd|shell|secret|cookie|token|password|api[_-]?key|apikey)/i;
 const ALLOWED_PROOF_KEYS = new Set([
   "schema", "taskId", "seat", "deviceId", "deviceAlias", "machineTransitionId", "storeId", "storeName", "entityName", "platform", "businessDay",
-  "challengeId", "sourceVersion", "accessMethod", "artifactKind", "artifactHash", "artifactCapturedAtMs", "artifactBytes",
+  "challengeId", "sourceVersion", "accessMethod", "artifactKind", "artifactHash", "artifactCapturedAtMs", "artifactBytes", "resource",
   "independentReadback", "metrics", "summary", "failure",
 ]);
 
@@ -98,6 +98,9 @@ export interface OpsFiveStoreProof {
   sourceVersion: string;
   accessMethod?: OpsFiveStoreAccessMethod;
   artifactKind?: OpsFiveStoreArtifactKind;
+  /** A00-R4-1224-0451:采集资源维度载体——05 席端按下发工单资源清单回报实际采集对象。
+   * 无此字段的回执无法证明与动作业务维度关联,核验不得判过(空指标/相同挑战不构成依据)。 */
+  resource?: string;
   artifactHash?: string;
   artifactCapturedAtMs?: number;
   artifactBytes?: number;
@@ -405,6 +408,7 @@ export function normalizeOpsFiveStoreProof(input: unknown): Result<OpsFiveStoreP
     accessMethod: input.accessMethod === "direct-local-original" || input.accessMethod === "forwarded-attachment" || input.accessMethod === "unavailable" ? input.accessMethod : undefined,
     artifactKind: input.artifactKind === "local-original" || input.artifactKind === "forwarded-attachment" ? input.artifactKind : undefined,
     artifactHash: typeof input.artifactHash === "string" && HASH_RE.test(input.artifactHash) ? input.artifactHash.toLowerCase() : undefined,
+    resource: typeof input.resource === "string" && input.resource.trim() ? input.resource.trim() : undefined,
     artifactCapturedAtMs: finiteMs(input.artifactCapturedAtMs),
     artifactBytes: typeof input.artifactBytes === "number" && Number.isSafeInteger(input.artifactBytes) && input.artifactBytes > 0 ? input.artifactBytes : undefined,
     independentReadback: input.independentReadback === true ? true : undefined,

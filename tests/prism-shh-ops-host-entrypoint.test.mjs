@@ -161,7 +161,7 @@ function realArtifactBytes(seed){return Buffer.from(`虚构采集原件字节-${
 // A00-R4-1224-0238:deliver 回执由真实对外工单内容驱动——proof 全字段照搬
 // loop snapshot 中工单 subtask 的 opsExecution spec(生产 05 席端正是按下发工单回报),
 // 不得从 pendingResume 等内部态摘值伪造。artifactBytes/capturedAtMs/subtaskId 为隔离变量。
-function makeDeliverEnvelope({spec,artifactBytes,capturedAtMs,subtaskId}){
+function makeDeliverEnvelope({spec,artifactBytes,capturedAtMs,subtaskId,resource}){
   const hash=createHash("sha256").update(artifactBytes).digest("hex");
   return {
     schema:"h47-envelope-v1",messageId:"m-deliver-1",chatType:"group",chatId:GROUP,threadId:null,seats:[spec.seat],contextKey:CONTEXT,createTime:capturedAtMs,nonSensitive:true,
@@ -176,6 +176,8 @@ function makeDeliverEnvelope({spec,artifactBytes,capturedAtMs,subtaskId}){
         machineTransitionId:spec.profile.machineTransition.transitionId,
         accessMethod:"direct-local-original",artifactKind:"local-original",
         artifactHash:hash,artifactCapturedAtMs:capturedAtMs,artifactBytes:artifactBytes.length,
+        // 0451:回执必须携带采集资源维度载体——05 席端按工单资源清单回报;缺载体的回执不得判过
+        resource:resource??"entry-image-current-local-original",
         metrics:{people:3,newSaves:1,newReviews:2},
       },
     },
@@ -505,7 +507,7 @@ test("核销维度全链:payment_verify 三幕——审批在途、真实核销�
   // 续跑收敛:真实 deliver(嵌套 metrics 协议形状,spec 取工单台账)到达后核验通过
   const spec=workOrderSpecFromLoop(host);
   assert.ok(spec,"核销工单必须含真实签发 spec");
-  addDeliverMessage(state,makeDeliverEnvelope({spec,artifactBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS"}),BASE+5000,artifactBytes);
+  addDeliverMessage(state,makeDeliverEnvelope({spec,artifactBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS",resource:"payment-verify-local-original"}),BASE+5000,artifactBytes);
   clock.now=BASE+10000;
   const third=await host.ingestSnapshot(state);
   const resumed=(third.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??""));

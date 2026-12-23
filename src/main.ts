@@ -7716,7 +7716,8 @@ function prismCtx(): PrismCtx {
       void openBrainModal("workorders");
     },
     openShhCollect: (workOrderId) => {
-      void setModal({ kind: "shh-collect", workOrderId });
+      // 0451:缺省维度初始化——面板显示「评价」与未 onchange 提交值同源,杜绝隐式 undefined
+      void setModal({ kind: "shh-collect", workOrderId, coverageDimension: "评价" });
     },
     saveMethodInjection: async (enabled) => {
       const cur = snapshot?.settings;
@@ -8161,6 +8162,7 @@ async function shhCollectSubmit(state:ManagerSnapshot,workOrderId:string):Promis
       invoke,
       now:Date.now(),
       hasInFlight:(woId,ep)=>host.hasShhPendingInFlight(woId,ep),
+      inFlightEntrypointForSubtask:(woId,stId)=>host.shhPendingEntrypointForSubtask(woId,stId),
     });
     // 结果入账 trace——含拒绝,工单看板行内可溯
     if(outcome.trace&&opsFiveStoreHostOwnerKey){
@@ -8181,7 +8183,9 @@ async function shhCollectSubmit(state:ManagerSnapshot,workOrderId:string):Promis
     if(!outcome.ok){modal={...modal,busy:false,error:outcome.reason};}
     else{
       const t=outcome.trace!;
-      modal={...modal,busy:false,result:`已${t.outcome==="dispatched"?"派发在途——采集回执到达后自动续跑核验":t.outcome==="executed"?"执行并核验通过":"入账:"+t.outcome}${t.reason?`(${t.reason})`:""}——详情见工单行内轨迹`};
+      // 0451:诚实文案——本入口复用既有下发工单的一次性挑战挂接采集核验,并非新派工单;
+      // 在等待期不得描述为「已派发新任务」
+      modal={...modal,busy:false,result:`已${t.outcome==="dispatched"?"登记并挂接既有工单采集核验——05 席端按已下发工单执行,回执到达后自动续跑核验(非新派任务)":t.outcome==="executed"?"执行并核验通过":"入账:"+t.outcome}${t.reason?`(${t.reason})`:""}——详情见工单行内轨迹`};
     }
     render();
   }catch(error){
@@ -8200,10 +8204,10 @@ function shhCollectModal(state:ManagerSnapshot,m:Extract<ModalMode,{kind:"shh-co
     const sel=(m.entrypoint??"exposure_verify")===ep?" selected":"";
     return `<option value="${ep}"${sel}>${escapeHtml(spec.dimension)}(${escapeHtml(ep)})${spec.actionKind==="publish"?"——投放类硬拒,只读范围外":""}</option>`;
   }).join("");
-  const dims=[
-    ["products","商品/套餐"],["reviews","评价"],["exposure","曝光"],["service","服务"],
-    ["violation","违规处罚"],["clearance","许可公示"],["qualification","主体资质"],["payment","核销"],
-  ].map(([v,l])=>`<option value="${v}"${(m.coverageDimension??"reviews")===v?" selected":""}>${l}</option>`).join("");
+  // 0451:补采维度必须用台账真实维度值(中文)——英文键永不匹配 collected 记录,
+  // 缺项判定恒 missing 卡死补采链;显示值即提交值,不存在未 onchange 的隐式错位
+  const dims=["商品","短视频","直播","评价","竞品"]
+    .map((v)=>`<option value="${v}"${(m.coverageDimension??"评价")===v?" selected":""}>${v}</option>`).join("");
   const isCoverage=(m.entrypoint??"")==="coverage_recover";
   return `<div class="${modalOverlayClass()}" role="dialog" aria-modal="true"><div class="modal-card" style="width:min(560px,92vw);display:grid;gap:12px">
     <div class="modal-title">发起经营采集</div>

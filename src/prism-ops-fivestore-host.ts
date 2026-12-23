@@ -1122,9 +1122,29 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
   function adoptShhPending(trace: ShhDispatchTrace): { adopted: boolean; key?: string; reason?: string } {
     if (!trace.pendingResume) return { adopted: false, reason: "轨迹无在途凭据——只有 dispatched 且凭据完整的动作可归并" };
     if (trace.outcome !== "dispatched") return { adopted: false, reason: "非在途轨迹不得归并——已收敛动作无需续跑" };
-    shhPending.set(`${trace.workOrderId ?? ""}:${trace.subtaskId}`, trace.pendingResume);
+    const key = `${trace.workOrderId ?? ""}:${trace.subtaskId}`;
+    // 0451:在途冲突拒绝——同一 subtask 已有在途动作时,不同动作不得覆盖冒领。
+    // 一次性挑战语义:一个挑战一个动作;并行采集须独立合法任务与独立回执,严禁同挑战顶替。
+    const existing = shhPending.get(key);
+    if (existing) {
+      const sameAction = existing.intent?.actionId === trace.pendingResume.intent?.actionId;
+      if (!sameAction) {
+        return {
+          adopted: false,
+          reason: `在途冲突——该工单子任务已有 ${existing.entrypoint ?? "未知入口"} 动作在途(${existing.intent?.actionId ?? "?"}),拒绝以 ${trace.entrypoint} 覆盖;原任务保留在案`,
+        };
+      }
+      // 同动作重复归并——幂等覆盖同键(同凭据重放无害)
+    }
+    shhPending.set(key, trace.pendingResume);
     persistShhPending();
-    return { adopted: true, key: `${trace.workOrderId ?? ""}:${trace.subtaskId}` };
+    return { adopted: true, key };
+  }
+  /** 0451:subtask 级在途查询——返回在途动作入口,无在途为 null。
+   * UI/调度派发前必查:同一 subtask 任何在途(不区分入口)即冲突,不得再派。 */
+  function shhPendingEntrypointForSubtask(workOrderId: string, subtaskId: string): string | null {
+    const pending = shhPending.get(`${workOrderId}:${subtaskId}`);
+    return pending?.entrypoint ?? null;
   }
   /**
    * 0347 项4 重复闸:同工单同入口在途查询——重复发起必须不成功。
@@ -1136,5 +1156,5 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
     }
     return false;
   }
-  return {loop, approval, transport, ingestSnapshot, adoptShhPending, hasShhPendingInFlight};
+  return {loop, approval, transport, ingestSnapshot, adoptShhPending, hasShhPendingInFlight, shhPendingEntrypointForSubtask};
 }

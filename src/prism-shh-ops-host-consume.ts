@@ -57,6 +57,10 @@ export function createShhOpsReadbackExecutor(input: {
   challengeId: string;
   spec: Parameters<typeof validateOpsFiveStoreEventProof>[1];
   now: () => number;
+  /** A00-R4-1224-0451:本动作入口期望的采集资源——由调用方按 entrypoint 从注册表解析传入
+   * (intent 的 kind 不唯一反推资源:多入口共享 entry_image_exposure)。
+   * 回执 resource 缺失或不符即判维度错配——曝光回执不得替核销交差。 */
+  expectedResource?: string;
   /** A00-R4-1224-0347 项5:原件字节独立回读通道——deliver 自述 artifactHash 不得
    * 直接充当核验;经同步层读回原件字节重算 sha256 比对一致才算独立回读。
    * 生产由宿主接线注入同步附件存储实现;未注入即缺接口——fresh_capture 核验必败,
@@ -69,7 +73,7 @@ export function createShhOpsReadbackExecutor(input: {
       return { ok: false, detail: "宿主快照不可用——无法核验经营回执,缺能力明示阻塞" };
     }
     const now = input.now();
-    const receipts: { hash: string; at: number; capturedAtMs?: number }[] = [];
+    const receipts: { hash: string; at: number; capturedAtMs?: number; resource?: string; metrics?: Record<string, number | null> }[] = [];
     const rejections: string[] = [];
     for (const group of snapshot.groupChats ?? []) {
       for (const message of group.messages ?? []) {
@@ -98,7 +102,12 @@ export function createShhOpsReadbackExecutor(input: {
           continue;
         }
         const proof = validated.proof;
-        if (proof?.artifactHash) receipts.push({ hash: proof.artifactHash, at: now, ...(typeof proof.artifactCapturedAtMs === "number" ? { capturedAtMs: proof.artifactCapturedAtMs } : {}) });
+        if (proof?.artifactHash) receipts.push({
+          hash: proof.artifactHash, at: now,
+          ...(typeof proof.artifactCapturedAtMs === "number" ? { capturedAtMs: proof.artifactCapturedAtMs } : {}),
+          ...(proof.resource ? { resource: proof.resource } : {}),
+          ...(proof.metrics ? { metrics: proof.metrics } : {}),
+        });
       }
     }
     if (rejections.length && !receipts.length) {
@@ -113,6 +122,22 @@ export function createShhOpsReadbackExecutor(input: {
     }
     if (receipts.length > 1) {
       return { ok: false, detail: "同一挑战的经营回执不唯一——须人工核销,不得擅自采纳" };
+    }
+    // 0451:业务维度关联核验——回执必须证明采集对象与本动作入口的资源维度一致。
+    // 相同挑战只证明时序绑定,不证明业务归属:曝光回执不得替核销交差,反之亦然。
+    const expectedResource = input.expectedResource;
+    const actualResource = receipts[0].resource;
+    if (!actualResource) {
+      return { ok: false, detail: `回执缺采集资源维度载体——无法证明与本动作(${clean(intent.actionId)})业务关联,相同挑战不构成采纳依据` };
+    }
+    if (expectedResource && actualResource !== expectedResource) {
+      return { ok: false, detail: `回执业务维度不符——本动作期望采集 ${expectedResource},回执实为 ${actualResource};维度错配按失败入账,不得跨入口冒领` };
+    }
+    // 0451:空指标不构成采集证据——metrics 缺失/全空/全 null 不得判过
+    const metrics = receipts[0].metrics;
+    const metricValues = metrics ? Object.values(metrics).filter((v) => typeof v === "number" && Number.isFinite(v)) : [];
+    if (!metrics || !metricValues.length) {
+      return { ok: false, detail: "回执空指标——无任何有效采集数值不构成经营证据,按失败入账不冒充核验通过" };
     }
     // 0347 项5:独立回读——deliver 自述哈希必须经原件字节重算复核。
     // 字节通道缺失时如实标记未核验(fresh_capture 将由 loop 判失败),绝不用自述冒充核验。
@@ -278,6 +303,7 @@ export async function consumeShhActionIntents(input: {
       getSnapshot: () => activeSnapshot,
       challengeId,
       spec,
+      expectedResource: SHH_ENTRYPOINT_REGISTRY[entrypoint as ShhEntrypoint]?.resource,
       now: () => input.now,
       readArtifactBytes: createSnapshotArtifactReader({ getSnapshot: () => activeSnapshot, invoke: input.invoke }),
     });
@@ -409,6 +435,7 @@ export async function resumePendingShhDispatch(input: {
     getSnapshot: () => input.snapshot,
     challengeId: input.pending.challengeId,
     spec: input.pending.spec,
+    expectedResource: SHH_ENTRYPOINT_REGISTRY[input.pending.entrypoint as ShhEntrypoint]?.resource,
     now: () => input.now,
     // 0347 项5:生产字节回读——同步媒体 cacheFile 官方通道,缺媒体/缺字节如实 null
     readArtifactBytes: createSnapshotArtifactReader({ getSnapshot: () => input.snapshot, invoke: input.invoke }),

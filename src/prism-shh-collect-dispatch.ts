@@ -9,9 +9,10 @@
 import type { ManagerSnapshot } from "./types";
 import type { H48ApprovalContract } from "./prism-h48-loop";
 import { createShhActionIntent } from "./prism-shh-ops-create";
+import { validateOpsFiveStoreExecutionSpec } from "./prism-ops-fivestore";
 import { buildShhPendingResume, createShhOpsReadbackExecutor, createSnapshotArtifactReader, type ShhDispatchTrace } from "./prism-shh-ops-host-consume";
 import { triggerShhDispatchFromRegisteredUpstream } from "./prism-shh-ops-registry";
-import type { ShhEntrypoint } from "./prism-shh-ops-dispatch";
+import { SHH_ENTRYPOINT_REGISTRY, type ShhEntrypoint } from "./prism-shh-ops-dispatch";
 
 export type ShhCollectDispatchInput = {
   snapshot: ManagerSnapshot;
@@ -25,6 +26,9 @@ export type ShhCollectDispatchInput = {
   now: number;
   /** 0347 项4 重复闸:同工单同入口在途查询——宿主 hasShhPendingInFlight 真实通道,必传 */
   hasInFlight: (workOrderId: string, entrypoint: string) => boolean;
+  /** 0451:subtask 级在途查询——同一 subtask 任何入口在途即冲突(不区分入口),
+   * 宿主 shhPendingEntrypointForSubtask 真实通道,必传。 */
+  inFlightEntrypointForSubtask: (workOrderId: string, subtaskId: string) => string | null;
 };
 
 export type ShhCollectDispatchOutcome =
@@ -47,6 +51,11 @@ export async function shhCollectDispatchCore(input: ShhCollectDispatchInput): Pr
       reason: "该工单无已下发的一次性挑战(loop 台账无绑定执行规格)——采集必须依附已下发工单,不得平行签发;请先经调度宿主下发该工单",
     };
   }
+  // 0451:spec 同源校验与 consume 同纪律——畸形/伪造执行规格不得进入派发链
+  const validatedSpec = validateOpsFiveStoreExecutionSpec(task.opsExecution);
+  if (!validatedSpec.ok) {
+    return { ok: false, reason: `工单挑战畸形不可信:${validatedSpec.reason ?? "schema 不符"}——不得派发,已阻塞` };
+  }
   // 2. 真实创建入口构造意图
   const created = await createShhActionIntent({
     storeId: order.storeId ?? "",
@@ -57,10 +66,16 @@ export async function shhCollectDispatchCore(input: ShhCollectDispatchInput): Pr
   });
   if (!created.ok) return { ok: false, reason: `创建入口拒绝:${created.reason}` };
   const intent = created.intent;
-  // 2.5 重复闸:同工单同入口已有在途——重复发起必须不成功(派单实证矩阵要件)
-  if (input.hasInFlight(input.workOrderId, intent.entrypoint)) {
-    const reason = `工单 ${input.workOrderId} 的 ${intent.entrypoint} 采集已在途——重复发起被拒绝,待在途核验收敛后再发起`;
-    return { ok: false, reason, trace: { subtaskId: task.subtaskId ?? input.workOrderId, entrypoint: intent.entrypoint, outcome: "rejected", reason, workOrderId: input.workOrderId, at: input.now } };
+  // 2.5 在途冲突闸(0451 升级):同一 subtask 任何在途动作即冲突——一次性挑战语义,
+  // 一个挑战一个动作;同入口为重复发起,异入口为串项冒领,均拒绝并保留原任务。
+  // 并行采集须独立合法任务(独立 subtask/挑战),本入口不伪造。
+  const subtaskId = task.subtaskId ?? input.workOrderId;
+  const inFlightEp = input.inFlightEntrypointForSubtask(input.workOrderId, subtaskId);
+  if (inFlightEp) {
+    const reason = inFlightEp === intent.entrypoint
+      ? `工单 ${input.workOrderId} 的 ${intent.entrypoint} 采集已在途——重复发起被拒绝,待在途核验收敛后再发起`
+      : `在途冲突——该工单子任务已有 ${inFlightEp} 动作在途,${intent.entrypoint} 不得共用同一挑战冒领;原任务保留在案,待其收敛或经独立任务发起`;
+    return { ok: false, reason, trace: { subtaskId, entrypoint: intent.entrypoint, outcome: "rejected", reason, workOrderId: input.workOrderId, at: input.now } };
   }
   // 3. executor 与 consume 同构造——真实只读回执+独立字节回读通道
   const spec = task.opsExecution as { challengeId: string };
@@ -68,6 +83,7 @@ export async function shhCollectDispatchCore(input: ShhCollectDispatchInput): Pr
     getSnapshot: () => input.snapshot,
     challengeId: spec.challengeId,
     spec: task.opsExecution as never,
+    expectedResource: SHH_ENTRYPOINT_REGISTRY[intent.entrypoint as ShhEntrypoint]?.resource,
     now: () => input.now,
     readArtifactBytes: createSnapshotArtifactReader({ getSnapshot: () => input.snapshot, invoke: input.invoke }),
   });
@@ -110,6 +126,9 @@ export async function shhCollectDispatchCore(input: ShhCollectDispatchInput): Pr
     reason: "reason" in dispatch ? dispatch.reason : undefined,
     approvalId: "approvalId" in dispatch ? dispatch.approvalId : undefined,
   };
+  // 0451:阻断/拒绝/失败不得冒充成功——ok 只反映动作层面可接受结果(在执行或已收敛),
+  // blocked/denied/failed/recollect_required 一律 ok:false,UI 红色明示不得绿色报完成
+  const actionOk = dispatch.outcome === "executed" || dispatch.outcome === "dispatched";
   // 在途凭据——与 consume 同一构造器(不分叉):宿主归并后下轮补扫续跑收敛
   if (dispatch.outcome === "dispatched") {
     trace.pendingResume = buildShhPendingResume({
@@ -125,6 +144,9 @@ export async function shhCollectDispatchCore(input: ShhCollectDispatchInput): Pr
       subtaskId: task.subtaskId ?? input.workOrderId,
       now: input.now,
     });
+  }
+  if (!actionOk) {
+    return { ok: false, reason: trace.reason ?? `动作${dispatch.outcome}——未完成核验`, trace };
   }
   return { ok: true, trace };
 }
