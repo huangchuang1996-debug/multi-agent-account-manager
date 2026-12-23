@@ -1101,7 +1101,7 @@ pub fn evaluate_review_reply_batch(
                 result.items.push(ReviewReplyItemOutcome::Held {
                     dedupe_key,
                     review_id: review.review_id.clone(),
-                    code: "empty_template".into(),
+                    code: "template_missing".into(),
                     reason,
                 });
                 continue;
@@ -1121,7 +1121,7 @@ pub fn evaluate_review_reply_batch(
             result.items.push(ReviewReplyItemOutcome::Held {
                 dedupe_key,
                 review_id: review.review_id.clone(),
-                code: "empty_template".into(),
+                code: "template_missing".into(),
                 reason: "没有命中平台原模板或本店已核准兜底话术".into(),
             });
             continue;

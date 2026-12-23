@@ -419,10 +419,25 @@ impl SessionManager {
     member_key: &AccountKey,
   ) -> Option<String> {
     let root_pos = group.messages.iter().position(|m| m.id == user_msg_id && m.role == "user")?;
-    let targeted: Vec<&GroupChatMessage> = group.messages[..root_pos]
+    let targeted_owned: Vec<&GroupChatMessage> = group.messages[..root_pos]
       .iter()
       .filter(|m| m.role == "user" && Self::group_user_message_targets_member(m, member_key))
       .collect();
+    // A member newly pulled into the discussion has no previously targeted
+    // user message; continuation words still refer to the recent discussion.
+    // Fall back to all prior user chains with the same active/most-recent
+    // disambiguation instead of dropping the context silently.
+    let fallback: Vec<&GroupChatMessage>;
+    let cross_fallback = group.cross_member_context;
+    let targeted: &[&GroupChatMessage] = if targeted_owned.is_empty() && cross_fallback {
+      fallback = group.messages[..root_pos]
+        .iter()
+        .filter(|m| m.role == "user")
+        .collect();
+      &fallback
+    } else {
+      &targeted_owned
+    };
     if targeted.is_empty() {
       return None;
     }
@@ -5478,11 +5493,7 @@ impl SessionManager {
           .unwrap_or_else(|| qm.sender_name.clone());
         Self::format_safe_speaker_label(&raw_speaker, qm.sender.as_ref())
       };
-      Some(if is_hark {
-        format!("引用内容（{speaker}）：\n{text}")
-      } else {
-        format!("[引用消息（{speaker}）]\n{text}")
-      })
+      Some(format!("引用内容（{speaker}）：\n{text}"))
     });
 
     let mut mentioned_blocks: Vec<String> = Vec::new();
@@ -5553,6 +5564,13 @@ impl SessionManager {
       continuation_root
         .as_deref()
         .filter(|root_id| *root_id != user_msg_id)
+        .filter(|root_id| {
+          group
+            .messages
+            .iter()
+            .find(|m| &m.id == *root_id)
+            .is_none_or(|m| !was_delivered(m))
+        })
         .and_then(|root_id| {
           group
             .messages
