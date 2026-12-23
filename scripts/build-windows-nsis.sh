@@ -40,6 +40,12 @@ NSIS_OUT=$(ls src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe 
 if [ -z "$NSIS_OUT" ] && [ -f "$NSIS_WORK/installer.nsi" ]; then
   echo "tauri pipeline incomplete — direct makensis finish"
   (cd "$NSIS_WORK" && "$MAKENSIS" -V2 installer.nsi 2>&1 | tail -8 || true)
+  # makensis 输出在 NSIS_WORK/nsis-output.exe——落位到 bundle/nsis/ 正式命名
+  if [ -f "$NSIS_WORK/nsis-output.exe" ]; then
+    mkdir -p src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis
+    cp "$NSIS_WORK/nsis-output.exe" "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/折光_4.0.0_x64-setup.exe"
+    echo "manual finish landed: bundle/nsis/折光_4.0.0_x64-setup.exe"
+  fi
 fi
 FINAL=$(ls src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe 2>/dev/null | head -1 || true)
 if [ -z "$FINAL" ]; then echo "error: no nsis exe produced — build incomplete" >&2; exit 6; fi
