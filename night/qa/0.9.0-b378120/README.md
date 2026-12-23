@@ -206,7 +206,7 @@ deviation 延续:tauri spawn makensis.exe ENOENT 上游未定性(脚本化手动
 | 平台 | sha256 | 核验 |
 |---|---|---|
 | macOS dmg | `94256dc4e7831b44487543536885e33977f9054d875eb899eea7c87307d9ab5d` | codesign --verify --deep --strict PASS(adhoc 无凭据);资产名嵌入二进制;dist 含「在途冲突/无摘要媒体不放行」0451 修复特征串;spctl rejected 如实 |
-| Windows setup 26.1MB | `40d4f932860f7505a48cffbdbbe3841da4f060c5b0fbdb59b5071a5741d7c87d` | makensis 手动落尾接管(tauri spawn ENOENT 上游未定性延续);7z 终验 sing-box.exe 36,975,104 字节**与钉版源 BYTE-MATCH**;主 exe 69,740,544 实嵌 |
+| Windows setup 24.9MB | `40d4f932860f7505a48cffbdbbe3841da4f060c5b0fbdb59b5071a5741d7c87d` | makensis 手动落尾接管(tauri spawn ENOENT 上游未定性延续);7z 终验 sing-box.exe 36,975,104 字节**与钉版源 BYTE-MATCH**;主 exe 69,740,544 实嵌 |
 | iOS ipa 27.1MB | `d7a924fe55c0943c4f237f99e5582c257cf29c7fef260e6f48c2d3cc3a4bfac1` | BUILD SUCCEEDED;index.html/资产 index-SHcc4tba.js 与 dist **byte-match**;0347 旧资产零残留;0.9.0 移动线 |
 
 ## 脚本固化
@@ -242,8 +242,8 @@ deviation 延续:tauri spawn makensis.exe ENOENT 上游未定性(脚本化手动
 
 | 平台 | sha256 | 核验 |
 |---|---|---|
-| macOS dmg 39.1MB | `666f0dc47b2524d67731f9933cd62fc32ee25281f588db7d706c6fd5f83ba6ab` | codesign --verify --deep --strict PASS(adhoc);资产名嵌入二进制;dist 0553 特征串(采集资源唯一许可目标/必需字段/requireAttribution)全 FOUND;spctl rejected 如实 |
-| Windows setup 26.1MB | `13331b01866c65e06deb3248af7b1f1357c89c285d6c14c497be9c20b566184e` | sing-box.exe 36,975,104 字节与钉版源 BYTE-MATCH;主 exe 资产名 index-BVehZm1a 一致 |
+| macOS dmg 37.3MB | `666f0dc47b2524d67731f9933cd62fc32ee25281f588db7d706c6fd5f83ba6ab` | codesign --verify --deep --strict PASS(adhoc);资产名嵌入二进制;dist 0553 特征串(采集资源唯一许可目标/必需字段/requireAttribution)全 FOUND;spctl rejected 如实 |
+| Windows setup 24.9MB | `13331b01866c65e06deb3248af7b1f1357c89c285d6c14c497be9c20b566184e` | sing-box.exe 36,975,104 字节与钉版源 BYTE-MATCH;主 exe 资产名 index-BVehZm1a 一致 |
 | iOS ipa 28.4MB | `739495da4685cd9b08918854f127858147ed155a34c169e2e07387b61a29a58a` | BUILD SUCCEEDED(rc=0);index.html/资产与 dist **BYTE-MATCH**;index-*.js 唯一零旧残留;env 发现注入实证 |
 
 
@@ -277,6 +277,6 @@ deviation 延续:tauri spawn makensis.exe ENOENT 上游未定性(脚本化手动
 - 关联套件:entrypoint 29/29、UI 17/17、dispatch 24/24、action-loop 10/10、ops-host 30/30、ledger 10/10;tsc 0 错
 - 全量电池 **2150 pass+1 skip+0 fail**;tsc 0 错
 - 三端终建(vite 资产 index-DARyuoE0.js 三端一致):
-  - macOS dmg 39.1MB sha256 1a230610c7ac…(dmg-signed)codesign strict PASS(adhoc),spctl rejected 如实
-  - Windows setup 26.1MB sha256 6f4b2711bebe…sing-box 36,975,104 字节钉版 BYTE-MATCH(7zz 终验)
-  - iOS ipa 27M sha256 9c4bb4594238…BUILD SUCCEEDED,index.html/资产 dist BYTE-MATCH 零旧残留
+  - macOS dmg 37.3MB sha256 1a230610c7ac…(dmg-signed)codesign strict PASS(adhoc),spctl rejected 如实
+  - Windows setup 24.9MB sha256 6f4b2711bebe…sing-box 36,975,104 字节钉版 BYTE-MATCH(7zz 终验)
+  - iOS ipa 27.1MB sha256 9c4bb4594238…BUILD SUCCEEDED,index.html/资产 dist BYTE-MATCH 零旧残留
