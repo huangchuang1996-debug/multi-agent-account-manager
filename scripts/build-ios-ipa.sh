@@ -4,30 +4,44 @@ set -euo pipefail
 unset HOMEBREW_ASK
 export IPHONEOS_DEPLOYMENT_TARGET="16.0"
 
-# mobile sing-box 依赖 go 编译——本机 go 工具链在 ios-tools 钉版路径,幂等注入;
-# 系统 PATH 已有 go 时不覆盖,缺失时补钉版路径,均无则明示失败而非静默 panic
+# mobile sing-box 依赖 go 编译。工具链发现(项目无关,不携带任何个人路径):
+#   1) 环境变量 PRISM_GO_BIN 显式指定(最高优先,可配置的钉版覆盖)
+#   2) 系统 PATH 已有 go
+#   3) 通用候选:$HOME/bin、$HOME/.local/bin、/opt/homebrew/bin、/usr/local/bin
+# 均无则明确报缺并提示配置方式,中止而非静默 panic
 if ! command -v go >/dev/null 2>&1; then
-  GO_PINNED="/Users/huangchuang/Documents/Codex/2026-12-17/codex-2026-12-17-mac-multi/work/ios-tools/go/bin"
-  if [ -x "$GO_PINNED/go" ]; then
-    export PATH="$GO_PINNED:$PATH"
-    echo "[ios] go 工具链钉版路径注入: $GO_PINNED"
-  else
-    echo "[ios] 缺 go 工具链且钉版路径不可用——mobile sing-box 无法编译,中止" >&2
+  GO_CANDIDATES=()
+  if [ -n "${PRISM_GO_BIN:-}" ]; then GO_CANDIDATES+=("$PRISM_GO_BIN"); fi
+  GO_CANDIDATES+=("$HOME/bin" "$HOME/.local/bin" "/opt/homebrew/bin" "/usr/local/bin")
+  for GOBIN in "${GO_CANDIDATES[@]}"; do
+    if [ -x "$GOBIN/go" ]; then
+      export PATH="$GOBIN:$PATH"
+      echo "[ios] go 工具链发现注入: $GOBIN"
+      break
+    fi
+  done
+  if ! command -v go >/dev/null 2>&1; then
+    echo "[ios] 缺 go 工具链——mobile sing-box 无法编译,中止。" >&2
+    echo "[ios] 配置方式:安装 go 入 PATH,或 export PRISM_GO_BIN=<go 的 bin 目录> 后重跑" >&2
     exit 1
   fi
 fi
 
-# xcodegen 同理——工程生成依赖,钉版路径幂等注入(用户 ~/bin 与 ios-tools 双候选)
+# xcodegen 同理——工程生成依赖。发现序:PRISM_XCODEGEN_BIN → PATH → 通用候选
 if ! command -v xcodegen >/dev/null 2>&1; then
-  for XCG in "$HOME/bin" "/Users/huangchuang/Documents/Codex/2026-12-17/codex-2026-12-17-mac-multi/work/ios-tools/xcodegen/bin"; do
+  XCG_CANDIDATES=()
+  if [ -n "${PRISM_XCODEGEN_BIN:-}" ]; then XCG_CANDIDATES+=("$PRISM_XCODEGEN_BIN"); fi
+  XCG_CANDIDATES+=("$HOME/bin" "$HOME/.local/bin" "/opt/homebrew/bin" "/usr/local/bin")
+  for XCG in "${XCG_CANDIDATES[@]}"; do
     if [ -x "$XCG/xcodegen" ]; then
       export PATH="$XCG:$PATH"
-      echo "[ios] xcodegen 钉版路径注入: $XCG"
+      echo "[ios] xcodegen 发现注入: $XCG"
       break
     fi
   done
   if ! command -v xcodegen >/dev/null 2>&1; then
-    echo "[ios] 缺 xcodegen 且钉版路径不可用——工程无法生成,中止" >&2
+    echo "[ios] 缺 xcodegen——工程无法生成,中止。" >&2
+    echo "[ios] 配置方式:brew install xcodegen,或 export PRISM_XCODEGEN_BIN=<xcodegen 的 bin 目录> 后重跑" >&2
     exit 1
   fi
 fi

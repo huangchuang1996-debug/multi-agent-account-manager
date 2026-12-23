@@ -8,13 +8,45 @@
 #   - 无 Authenticode 签名能力(无证书且交叉环境)——结构核验代替,不冒充已签
 set -euo pipefail
 cd "$(dirname "$0")/.."
-SHIM=/tmp/cross-shim
-WINRES=/Users/huangchuang/Documents/Codex/2026-12-17/codex-2026-12-17-mac-multi/work/h54-win/bin
-MAKENSIS=/private/tmp/nsis-3.10-src/build/urelease/makensis/makensis
 
-if [ ! -x "$SHIM/link-xwin" ]; then echo "error: cross shim missing at $SHIM" >&2; exit 2; fi
-if [ ! -x "$MAKENSIS" ]; then echo "error: makensis missing at $MAKENSIS" >&2; exit 2; fi
-if [ ! -f "$WINRES/llvm-rc" ]; then echo "error: llvm-rc shim missing at $WINRES" >&2; exit 2; fi
+# 交叉工具链发现(项目无关,不携带任何个人路径)——环境变量显式覆盖优先:
+#   PRISM_CROSS_SHIM   xwin 交叉 shim 目录(含 link-xwin/clang-cl/llvm-lib)
+#   PRISM_WINRES_BIN   llvm-rc shim 目录(tauri-winres 版本资源编译)
+#   PRISM_MAKENSIS     makensis 可执行文件路径
+# 缺省发现序:环境变量 → PATH 已可执行 → 通用候选目录;均无则明确报缺并提示配置方式。
+SHIM="${PRISM_CROSS_SHIM:-/tmp/cross-shim}"
+WINRES="${PRISM_WINRES_BIN:-}"
+if [ -z "$WINRES" ]; then
+  for CAND in "$HOME/bin" "$HOME/.local/bin" "/opt/homebrew/bin" "/usr/local/bin"; do
+    if [ -f "$CAND/llvm-rc" ]; then WINRES="$CAND"; break; fi
+  done
+fi
+MAKENSIS="${PRISM_MAKENSIS:-}"
+if [ -z "$MAKENSIS" ]; then
+  if command -v makensis >/dev/null 2>&1; then
+    MAKENSIS="$(command -v makensis)"
+  else
+    for CAND in "$HOME/bin/makensis" "$HOME/.local/bin/makensis" "/opt/homebrew/bin/makensis" "/usr/local/bin/makensis"; do
+      if [ -x "$CAND" ]; then MAKENSIS="$CAND"; break; fi
+    done
+  fi
+fi
+
+if [ ! -x "$SHIM/link-xwin" ]; then
+  echo "error: cross shim missing at $SHIM" >&2
+  echo "  配置方式:export PRISM_CROSS_SHIM=<xwin shim 目录>(需含 link-xwin/clang-cl/llvm-lib)" >&2
+  exit 2
+fi
+if [ -z "$MAKENSIS" ] || [ ! -x "$MAKENSIS" ]; then
+  echo "error: makensis 未发现" >&2
+  echo "  配置方式:安装 nsis 入 PATH,或 export PRISM_MAKENSIS=<makensis 可执行文件路径>" >&2
+  exit 2
+fi
+if [ -z "$WINRES" ] || [ ! -f "$WINRES/llvm-rc" ]; then
+  echo "error: llvm-rc shim 未发现" >&2
+  echo "  配置方式:export PRISM_WINRES_BIN=<含 llvm-rc 的目录>" >&2
+  exit 2
+fi
 
 echo "[1/3] vite frontend build"
 npx vite build
