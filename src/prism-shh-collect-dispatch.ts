@@ -56,6 +56,22 @@ export async function shhCollectDispatchCore(input: ShhCollectDispatchInput): Pr
   if (!validatedSpec.ok) {
     return { ok: false, reason: `工单挑战畸形不可信:${validatedSpec.reason ?? "schema 不符"}——不得派发,已阻塞` };
   }
+  // 0553 项1:既有任务未含目标时不能挂接冒领——下发指令的目标来自 subtask 的
+  // shhAction 意图;任务无意图或意图与发起入口不符,席端实际收到的指令根本
+  // 没有本动作目标,挂接即冒领。拒绝并提示创建正确的独立待审批任务。
+  const taskIntent = (task as { shhAction?: { entrypoint?: string } }).shhAction;
+  const rejectTrace = (reason: string): ShhDispatchTrace => ({
+    subtaskId: task.subtaskId ?? input.workOrderId, entrypoint: input.entrypoint,
+    outcome: "rejected", reason, workOrderId: input.workOrderId, at: input.now,
+  });
+  if (!taskIntent?.entrypoint) {
+    const reason = `该工单下发指令不含采集目标(subtask 无 shhAction 意图)——席端无据可依,挂接即冒领;请创建携带 ${input.entrypoint} 目标的独立待审批任务`;
+    return { ok: false, reason, trace: rejectTrace(reason) };
+  }
+  if (taskIntent.entrypoint !== input.entrypoint) {
+    const reason = `该工单下发目标为 ${taskIntent.entrypoint},与发起入口 ${input.entrypoint} 不符——不得跨目标挂接冒领;请创建正确的独立待审批任务`;
+    return { ok: false, reason, trace: rejectTrace(reason) };
+  }
   // 2. 真实创建入口构造意图
   const created = await createShhActionIntent({
     storeId: order.storeId ?? "",

@@ -22,6 +22,7 @@ import {
   validateOpsMachineExecutionTiming,
 } from "./prism-ops-machine-handoff";
 import { createOpsFiveStoreBusinessSink } from "./prism-ops-fivestore-business";
+import { SHH_ENTRYPOINT_REGISTRY, type ShhEntrypoint } from "./prism-shh-ops-dispatch";
 import { consumeShhActionIntents, resumePendingShhDispatch, type ShhDispatchTrace } from "./prism-shh-ops-host-consume";
 import type {
   AccountKey,
@@ -382,10 +383,50 @@ function safeSpecForMessage(spec: OpsFiveStoreExecutionSpec) {
 
 type OpsDispatchContentRequest = Pick<H48ApprovalRequest, "decisionId" | "version" | "ruleVersion"> & {
   opsExecution?: OpsFiveStoreExecutionSpec;
+  /** 0553 项1:采集资源与动作意图——指令必须如实写明,席端据实收到的指令行动 */
+  resource?: string;
+  shhAction?: unknown;
+};
+
+const SHH_ENTRYPOINT_DIMENSION_LABEL: Record<string, string> = {
+  exposure_verify: "曝光核验",
+  conversion: "转化",
+  product: "商品",
+  payment_verify: "支付核销",
+  review: "评价",
+  live: "直播",
+  video: "短视频",
+  competitor: "竞品",
+  coverage_recover: "缺项补采",
+  ad_placement: "投放",
 };
 
 export function buildOpsFiveStoreDispatchContent(req: OpsDispatchContentRequest, order: WorkOrder) {
   const spec = req.opsExecution!;
+  // 0553 项1:采集动作/资源/维度必须写进下发指令——席端只能凭实际收到的已授权
+  // 只读指令确定采什么、怎么回;指令无目标等于让席端猜,测试不得代为补答案。
+  const shh = req.shhAction as { entrypoint?: string; coverageDimension?: string } | undefined;
+  const entrypoint = clean(shh?.entrypoint);
+  // 0553:资源真值源为入口注册表(动作唯一许可目标)——subtask 泛化占位
+  // (current-store-local-original)不得充当采集目标;注册表未收录时兜底请求资源
+  const registryResource = entrypoint && entrypoint in SHH_ENTRYPOINT_REGISTRY
+    ? SHH_ENTRYPOINT_REGISTRY[entrypoint as ShhEntrypoint].resource
+    : "";
+  const resource = registryResource || clean(req.resource);
+  const dimensionLabel = SHH_ENTRYPOINT_DIMENSION_LABEL[entrypoint] ?? "";
+  const objectiveLines: string[] = [];
+  if (entrypoint) {
+    objectiveLines.push(`采集动作:${entrypoint}${dimensionLabel ? `(${dimensionLabel})` : ""}`);
+  }
+  if (resource) {
+    objectiveLines.push(`采集资源(唯一许可目标):${resource}——只采集该资源对应的本店本地原件,其他资源一律不得触碰`);
+  }
+  if (entrypoint === "coverage_recover" && clean(shh?.coverageDimension)) {
+    objectiveLines.push(`补采维度:${clean(shh?.coverageDimension)}`);
+  }
+  if (!objectiveLines.length) {
+    objectiveLines.push("采集动作:未随工单下达——本指令不含采集目标,席端不得凭猜测行动,应回报缺目标阻塞");
+  }
   return [
     `${OPS_FIVESTORE_DISPATCH_MARKER} task=${spec.taskId}`,
     "五店机经营执行（只读，本人实调）",
@@ -396,11 +437,13 @@ export function buildOpsFiveStoreDispatchContent(req: OpsDispatchContentRequest,
     `门店/分店：${spec.profile.storeId} ${spec.profile.storeName} / ${spec.profile.entityName}`,
     `平台/业务日/来源版本：${spec.profile.platform} / ${spec.profile.businessDay} / ${spec.profile.sourceVersion}`,
     `一次性挑战：${spec.challengeId}；有效至：${new Date(spec.expiresAtMs).toISOString()}`,
+    ...objectiveLines,
     `只允许只读工具：${spec.readOnlyTools.join(" / ")}；只能读取当前店本地经营原件；禁止任意路径、任意命令。`,
     "转发附件、他人代调、旧挑战、错店/错分店、超 10 分钟或缺独立回读一律不得作为本人实调。",
     `回执必须回到本群并保持 contextKey；首行格式：${OPS_H47_ENVELOPE_MARKER}<单行 JSON>。`,
     "loop.action 依次使用 claim / deliver；ops 必须是 ops-fivestore-proof-v2，artifactHash 为原件字节的小写 SHA-256 十六进制，artifactRef 必须为 ops-original:<原件哈希>。",
-    "只回报脱敏指标 people/newSaves/newReviews 与原件哈希，不得回报 cookie/token/密码/验证码/金额/结算/流水。",
+    `回执 ops.resource 必须原样填写本指令的采集资源${resource ? `(${resource})` : ""}——缺失或与指令不符的回执不得作为核验证据。`,
+    "脱敏指标按采集动作必需字段回报(见指令动作;曝光类 people/newSaves/newReviews,核销类 verified/pending 计数,评价类 reviewCount 等),一律计数不报名称金额;不得回报 cookie/token/密码/验证码/金额/结算/流水等敏感原件内容。",
     `${OPS_FIVESTORE_WORKORDER_MARKER}${JSON.stringify(safeSpecForMessage(spec))}`,
   ].join("\n");
 }

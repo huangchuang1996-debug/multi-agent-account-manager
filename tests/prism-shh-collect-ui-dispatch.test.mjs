@@ -102,12 +102,15 @@ function profile(platform = "抖音来客", over = {}) {
 }
 
 /** loop 台账视图——工单已下发挑战(一次性 opsExecution,宿主真实签发全形状) */
-function makeLoopDecisions(over = {}) {
+function makeLoopDecisions(over = {}, intentEntrypoint = "exposure_verify") {
   const prof = profile();
   return [{
     decisionId: DECISION,
     subtasks: [{
       subtaskId: "ST-OPS", workOrderId: ORDER_ID, seat: "02", tool: "desktop_ui_tree",
+      // 0553:真实工单形状——subtask 携带采集目标意图,下发指令据此写明目标;
+      // 无意图的工单不得被挂接冒领(派单:测试不得替指令补答案)
+      shhAction: { entrypoint: intentEntrypoint, actionId: `shh-act-${intentEntrypoint}`, payloadFingerprint: `fp-${intentEntrypoint}`, analysisRef: "analysis-1" },
       opsExecution: {
         schema: "ops-fivestore-execution-v2",
         taskId: "ST-OPS", ruleVersion: "1", seat: "02", challengeId: `ops-challenge-${BASE}`,
@@ -389,7 +392,7 @@ test("0451反例:串项冒领——曝光在途时核销发起必拒,原任务�
   const second = await p.mod.shhCollectDispatchCore(input("payment_verify"));
   assert.equal(second.ok, false, "异入口在途冲突必须 ok:false——不得绿显");
   assert.equal(second.trace.outcome, "rejected");
-  assert.match(second.reason, /在途冲突|冒领|保留在案/);
+  assert.match(second.reason, /在途冲突|冒领|保留在案|跨目标/, "异入口挂接必须被拒——目标闸或在途闸任一拦截即正确");
   assert.equal(host.hasShhPendingInFlight("wo-ops-1", "exposure_verify"), true, "曝光在途不得被顶替");
   assert.equal(host.hasShhPendingInFlight("wo-ops-1", "payment_verify"), false, "核销不得登记");
   // 曝光回执(曝光资源+曝光指标)到达——归曝光收敛,核销不存在不冒充
@@ -406,7 +409,7 @@ test("0451反例:串项冒领——曝光在途时核销发起必拒,原任务�
 test("0451反例:维度错配——核销动作收到曝光回执,不得判支付核销通过", async () => {
   const artifactBytes = realArtifactBytes("wrong-dimension-proof");
   const state = makeSnapshot({ approvalGrants: [grant({ resources: ["current-store-local-original", "entry-image-current-local-original", "payment-verify-local-original"] })] });
-  const decisions = makeLoopDecisions();
+  const decisions = makeLoopDecisions({}, "payment_verify");
   const spec = decisions[0].subtasks[0].opsExecution;
   const clock = { now: BASE + 10000 };
   const host = p.approval.createOpsFiveStoreH48Host({ invoke: makeInvoke(state), getSnapshot: () => state, ownerKey: "owner-dimerr", now: () => clock.now });
@@ -434,7 +437,7 @@ test("0451反例:维度错配——核销动作收到曝光回执,不得判支�
 
 test("0451反例:授权缺资源被 blocked——core 必须 ok:false 不得绿显已完成", async () => {
   const state = makeSnapshot(); // grant 缺省不含 payment-verify-local-original
-  const decisions = makeLoopDecisions();
+  const decisions = makeLoopDecisions({}, "payment_verify");
   p.registry.registerShhOpsDispatchUpstream(p.registry.shhOpsHostUpstreamHandler, "owner-test", BASE);
   const outcome = await p.mod.shhCollectDispatchCore({
     snapshot: state, workOrderId: "wo-ops-1", entrypoint: "payment_verify",

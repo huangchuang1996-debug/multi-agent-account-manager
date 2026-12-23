@@ -1563,6 +1563,9 @@ export function createH48ExecutionLoop(deps: H48Deps = {}, restoredSnapshot?: H4
         subtaskId: task.subtaskId,
         seat: task.seat,
         action: task.action,
+        // 0553 项1:shhAction 必须随派发透传——下发指令需如实写明采集动作/资源/维度,
+        // 席端从实际收到的指令确定采什么怎么回;缺失则指令无目标,席端无从下手
+        shhAction: task.shhAction ? clone(task.shhAction) : undefined,
         knowledgeRefs: clone(task.knowledgeRefs ?? []),
         tool: task.tool,
         resource: task.resource,
