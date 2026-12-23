@@ -43,11 +43,21 @@ export async function shhCollectDispatchCore(input: ShhCollectDispatchInput): Pr
   const order = (input.snapshot.workOrders ?? []).find((o) => o.id === input.workOrderId);
   if (!order) return { ok: false, reason: "工单不存在或已移除" };
   // 1. 工单挑战自 loop 台账真实提取
-  let task: { opsExecution?: unknown; seat?: string; tool?: string; subtaskId?: string } | null = null;
+  // 0653 项2a:同工单多子任务按真实目标选中——不得总取首项。
+  // 优先本入口目标精确匹配的 subtask;无精确匹配时取首个本工单任务交目标闸判定,
+  // 闸会给出「目标不符/无意图」诚实拒绝——绝不错峰挂接到其他目标的任务上冒领
+  type LoopTask = { opsExecution?: unknown; seat?: string; tool?: string; subtaskId?: string; workOrderId?: string };
+  let task: LoopTask | null = null;
+  let firstHit: LoopTask | null = null;
   for (const decision of input.loopDecisions ?? []) {
-    const hit = (decision.subtasks ?? []).find((t) => t.workOrderId === input.workOrderId && t.opsExecution);
-    if (hit) { task = hit; break; }
+    for (const t of (decision.subtasks ?? []).filter((x) => x.workOrderId === input.workOrderId && x.opsExecution)) {
+      if (!firstHit) firstHit = t;
+      const ep = (t as { shhAction?: { entrypoint?: string } }).shhAction?.entrypoint;
+      if (ep === input.entrypoint) { task = t; break; }
+    }
+    if (task) break;
   }
+  if (!task) task = firstHit;
   if (!task?.opsExecution) {
     return {
       ok: false,
@@ -129,12 +139,24 @@ export async function shhCollectDispatchCore(input: ShhCollectDispatchInput): Pr
       now: input.now,
       coverageDimension: intent.coverageDimension,
       coverageCollected: input.coverageCollected ?? [],
+      // 0653 项2a:评估上下文——签发 spec 真值源,跨店跨日串用防护与 consume 同源
+      platform: (validatedSpec.value as { profile?: { platform?: string } }).profile?.platform,
+      businessDay: (validatedSpec.value as { profile?: { businessDay?: string } }).profile?.businessDay,
     } as never,
   });
   // 5. 结果转 trace——含拒绝,成功与失败同链;补采维度随入账(采集事实闭环)
+  // 0653 项2a:UI 路径维度+上下文物化与 consume 同源——explicit 维度优先,
+  // 缺省注册表映射;上下文自签发 spec 真值源,入账 trace 跨店串用防护完整
+  const uiDim = (typeof intent.coverageDimension === "string" && intent.coverageDimension.trim())
+    ? intent.coverageDimension.trim()
+    : SHH_ENTRYPOINT_REGISTRY[intent.entrypoint as ShhEntrypoint]?.coverageDimension;
+  const uiProfile = (validatedSpec.value as { profile?: { storeId?: string; platform?: string; businessDay?: string } }).profile ?? {};
   const traceBase = {
     subtaskId: task.subtaskId ?? input.workOrderId, entrypoint: intent.entrypoint, workOrderId: input.workOrderId, at: input.now,
-    ...(typeof intent.coverageDimension === "string" && intent.coverageDimension.trim() ? { coverageDimension: intent.coverageDimension.trim() } : {}),
+    ...(uiDim ? { coverageDimension: uiDim } : {}),
+    ...(uiProfile.storeId ? { storeId: uiProfile.storeId } : {}),
+    ...(uiProfile.platform ? { platform: uiProfile.platform } : {}),
+    ...(uiProfile.businessDay ? { businessDay: uiProfile.businessDay } : {}),
   };
   if (result.outcome === "rejected") {
     return { ok: false, reason: result.detail, trace: { ...traceBase, outcome: "rejected", reason: result.detail } };
@@ -168,6 +190,11 @@ export async function shhCollectDispatchCore(input: ShhCollectDispatchInput): Pr
       now: input.now,
       // 0653:维度贯穿与 consume 同源——explicit 优先,缺省注册表映射
       coverageDimension: input.coverageDimension ?? SHH_ENTRYPOINT_REGISTRY[intent.entrypoint as ShhEntrypoint]?.coverageDimension,
+      collectCtx: {
+        ...(uiProfile.storeId ? { storeId: uiProfile.storeId } : {}),
+        ...(uiProfile.platform ? { platform: uiProfile.platform } : {}),
+        ...(uiProfile.businessDay ? { businessDay: uiProfile.businessDay } : {}),
+      },
     });
   }
   if (!actionOk) {

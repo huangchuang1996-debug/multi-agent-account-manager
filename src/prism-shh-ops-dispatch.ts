@@ -49,10 +49,13 @@ export type ShhEntrypointSpec = {
 
 /** 入口集中映射表——可审计、禁止调用方自造语义。 */
 export const SHH_ENTRYPOINT_REGISTRY: Record<ShhEntrypoint, ShhEntrypointSpec> = {
-  exposure_verify: { entrypoint: "exposure_verify", kind: "entry_image_exposure", actionKind: "read", resource: "entry-image-current-local-original", dimension: "曝光核验", coverageDimension: "商品" },
-  conversion: { entrypoint: "conversion", kind: "payment_verify", actionKind: "read", resource: "conversion-metrics-local-original", dimension: "转化", coverageDimension: "商品" },
+  // 0653 项2a:核验类动作(曝光核验/转化/核销)不充当覆盖采集——它们核验的是交易与
+  // 曝光指标,不证明商品货架覆盖;coverageDimension 缺省即不参与采集事实派生。
+  // 覆盖五维只认直采入口:product(商品)/review(评价)/live(直播)/video(短视频)/competitor(竞品)
+  exposure_verify: { entrypoint: "exposure_verify", kind: "entry_image_exposure", actionKind: "read", resource: "entry-image-current-local-original", dimension: "曝光核验" },
+  conversion: { entrypoint: "conversion", kind: "payment_verify", actionKind: "read", resource: "conversion-metrics-local-original", dimension: "转化" },
   product: { entrypoint: "product", kind: "entry_image_exposure", actionKind: "read", resource: "product-shelf-local-original", dimension: "商品", coverageDimension: "商品" },
-  payment_verify: { entrypoint: "payment_verify", kind: "payment_verify", actionKind: "read", resource: "payment-verify-local-original", dimension: "支付核销", coverageDimension: "商品" },
+  payment_verify: { entrypoint: "payment_verify", kind: "payment_verify", actionKind: "read", resource: "payment-verify-local-original", dimension: "支付核销" },
   review: { entrypoint: "review", kind: "entry_image_exposure", actionKind: "read", resource: "review-list-local-original", dimension: "评价", coverageDimension: "评价" },
   ad_placement: { entrypoint: "ad_placement", kind: "ad_placement", actionKind: "publish", resource: "ad-placement-write", dimension: "投放" },
   live: { entrypoint: "live", kind: "entry_image_exposure", actionKind: "read", resource: "live-metrics-local-original", dimension: "直播", coverageDimension: "直播" },
@@ -99,6 +102,10 @@ export type ShhDispatchRequest = {
   coverageCollected?: { ref: string; at: number; dimension?: string }[];
   /** 补采目标维度:商品/短视频/直播/评价/竞品——按门店真实缺项维度给出,不得缺省 */
   coverageDimension?: string;
+  /** 0653 项2a:评估上下文——签发 spec 的平台/业务日真值源,
+   * coverage 比对采集事实必须同平台同业务日;缺失评估即无法核验上下文,按缺项诚实处理 */
+  platform?: string;
+  businessDay?: string;
 };
 
 export type ShhDispatchResult =
@@ -132,6 +139,8 @@ export async function dispatchShhAction(req: ShhDispatchRequest): Promise<ShhDis
       dimension,
       collected: req.coverageCollected ?? [],
       now: req.now,
+      platform: req.platform,
+      businessDay: req.businessDay,
     });
     if (coverage.status === "missing") {
       return {

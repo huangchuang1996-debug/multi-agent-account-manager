@@ -821,3 +821,85 @@ test("默认宿主配置反例:工单 spec 未签发时苏杭汇动作诚实阻�
   // 零执行是底线:无真实挑战绑定的动作宁可整批阻塞
   assert.equal(traces.some(t=>t.outcome==="executed"),false);
 });
+test("0653项2a:跨日跨店串用禁止——30天前S2异平台评价不得补当前S1缺项",async()=>{
+  // 派单精确输入:seeded 评价行 at 30天前+storeId S2+businessDay 2026-11-22+异平台
+  // 修前 assessShhCoverage 仅比维度——串用成功 dispatched;修复后上下文不符仍 missing
+  const ledgerKey="prism:shh-traces:default";
+  const empty=p.ledger.emptyShhTraceLedger("default",BASE);
+  const seeded=p.ledger.appendShhTraces(empty,[{
+    subtaskId:"ST-OLD",entrypoint:"review",outcome:"executed",reason:"核验通过",
+    workOrderId:"wo-old",at:BASE-86400000*30,coverageDimension:"评价",
+    storeId:"S2",businessDay:"2026-11-22",platform:"其他平台",
+  }],BASE-86400000*30).ledger;
+  memory.set(ledgerKey,JSON.stringify(seeded));
+  const state=makeSnapshot();
+  state.approvalGrants=[grant({resources:["current-store-local-original","entry-image-current-local-original","coverage-recollect-local-original"]})];
+  addUserEnvelope(state,"m-approve",approvalEnvelope(await freshIntent("coverage_recover","shh-cov-cross",{coverageDimension:"评价"})),BASE);
+  const scanReply={notice:"scan ok",factEvidence:{fingerprint:"fp-payload-1"}};
+  const {host}=makeHost(state,{scanReply,clearStorage:false});
+  registerHostUpstream();
+  const result=await host.ingestSnapshot(state);
+  const t=(result.shhDispatches??[])[0];
+  assert.equal(t?.outcome,"recollect_required",`跨店跨日异平台采集不得补当前缺项——串用禁止:${t?.outcome}:${t?.reason??""}`);
+});
+
+test("0653项2a:同店同平台同业务日同维度——上下文全对齐才补齐(正例守恒)",async()=>{
+  // 真实续跑收敛闭环已在 consume 套件实证;此例核验同上下文 seed 行(店/平台/业务日
+  // 与工单 spec profile 一致)可以补齐——上下文比对不是一刀切拒绝
+  const ledgerKey="prism:shh-traces:default";
+  const empty=p.ledger.emptyShhTraceLedger("default",BASE);
+  // 工单 spec profile:storeId S1/platform 抖音来客/businessDay 取 spec 实际值——seatResource 同域
+  const probe=makeSnapshot();
+  const scanReply={notice:"scan ok",factEvidence:{fingerprint:"fp-payload-1"}};
+  const hp=makeHost(probe,{scanReply});
+  registerHostUpstream();
+  addUserEnvelope(probe,"m-approve",approvalEnvelope(await freshIntent("review","shh-probe-ctx")),BASE);
+  await hp.host.ingestSnapshot(probe);
+  const specP=workOrderSpecFromLoop(hp.host);
+  const seeded=p.ledger.appendShhTraces(empty,[{
+    subtaskId:"ST-CTX",entrypoint:"review",outcome:"executed",reason:"核验通过",
+    workOrderId:"wo-ctx",at:BASE-100,coverageDimension:"评价",
+    storeId:specP.profile.storeId,platform:specP.profile.platform,businessDay:specP.profile.businessDay,
+  }],BASE-100).ledger;
+  memory.set(ledgerKey,JSON.stringify(seeded));
+  const state=makeSnapshot();
+  state.approvalGrants=[grant({resources:["current-store-local-original","entry-image-current-local-original","coverage-recollect-local-original"]})];
+  addUserEnvelope(state,"m-approve",approvalEnvelope(await freshIntent("coverage_recover","shh-cov-same",{coverageDimension:"评价"})),BASE);
+  const {host}=makeHost(state,{scanReply,clearStorage:false});
+  registerHostUpstream();
+  const result=await host.ingestSnapshot(state);
+  const t=(result.shhDispatches??[])[0];
+  assert.notEqual(t?.outcome,"recollect_required",`同店同平台同业务日同维度必须补齐:${t?.outcome}:${t?.reason??""}`);
+});
+
+test("0653项2a:核验类动作不充当覆盖采集——exposure 真实三幕 trace 不物化商品维度",async()=>{
+  // 真实机制验证(非假想残留):exposure_verify 收敛 trace 的 coverageDimension 必须为空——
+  // 注册表核验类无映射,物化层不写,派生层自然不出商品事实
+  const artifactBytes=realArtifactBytes("0653-exposure-not-coverage");
+  const state=makeSnapshot();
+  state.approvalGrants=[grant({resources:["current-store-local-original","entry-image-current-local-original"]})];
+  addUserEnvelope(state,"m-approve",approvalEnvelope(await freshIntent("exposure_verify","shh-exp-nc")),BASE);
+  const scanReply={notice:"scan ok",factEvidence:{fingerprint:"fp-payload-1"}};
+  const {host,clock}=makeHost(state,{scanReply});
+  registerHostUpstream();
+  const first=await host.ingestSnapshot(state);
+  assert.equal(first.accepted,1);
+  const spec=workOrderSpecFromLoop(host);
+  const t1=(first.shhDispatches??[])[0];
+  assert.equal(t1?.outcome,"dispatched");
+  assert.ok(!t1.coverageDimension,`exposure 在途 trace 不得物化覆盖维度——实际:${t1.coverageDimension??"(空)"}`);
+  const envelope=makeDeliverEnvelope({spec,artifactBytes,capturedAtMs:BASE+5000,subtaskId:"ST-OPS",resource:seatResource(state,spec),metricsOver:seatMetrics(state,spec)});
+  addDeliverMessage(state,envelope,BASE+5000,artifactBytes);
+  clock.now=BASE+10000;
+  const third=await host.ingestSnapshot(state);
+  const resumed=(third.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??""));
+  assert.equal(resumed.length,1);
+  assert.equal(resumed[0].outcome,"executed",`曝光核验收敛:${resumed[0].reason??""}`);
+  assert.ok(!resumed[0].coverageDimension,"exposure 收敛 trace 不得物化覆盖维度——核验类不充当采集");
+  // 全链派生实证:曝光入账后 derive 不出任何覆盖维度
+  const empty=p.ledger.emptyShhTraceLedger("default",BASE);
+  const seeded=p.ledger.appendShhTraces(empty,[t1,...resumed],clock.now).ledger;
+  const derived=p.ledger.deriveShhCoverageCollected(seeded);
+  assert.equal(derived.length,0,`曝光核验不得产生覆盖采集事实——实际派生:${JSON.stringify(derived)}`);
+});
+

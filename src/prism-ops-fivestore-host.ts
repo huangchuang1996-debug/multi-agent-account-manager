@@ -1088,6 +1088,10 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
             // 0653 项1:维度贯穿——在途凭据物化维度随续跑 trace 入账,
             // 采集事实派生赖此收敛;凭据缺维度(旧持久化残留)即断链如实缺失
             ...(pending.intent.coverageDimension ? { coverageDimension: pending.intent.coverageDimension } : {}),
+            // 0653 项2a:上下文贯穿——跨店跨日串用防护依赖续跑 trace 上下文完整
+            ...(pending.storeId ? { storeId: pending.storeId } : {}),
+            ...(pending.platform ? { platform: pending.platform } : {}),
+            ...(pending.businessDay ? { businessDay: pending.businessDay } : {}),
           }];
         } catch (error) {
           // 续跑异常不得静默丢失在途——保留登记下轮再试,轨迹明示

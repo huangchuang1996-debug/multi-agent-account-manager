@@ -270,11 +270,23 @@ function withReview(loop: ShhLoopRecord, outcome: "completed" | "failed", now: n
 export function assessShhCoverage(input: {
   storeId: string;
   dimension: ShhCoverageDimension | string;
-  collected: { ref: string; at: number; dimension?: string }[];
+  collected: { ref: string; at: number; dimension?: string; storeId?: string; platform?: string; businessDay?: string }[];
   now: number;
+  /** 0653 项2a:评估上下文——平台/业务日。采集事实必须同店+同平台+同业务日+同维度
+   * 才构成当前缺项的补齐依据;跨店跨日异平台串用禁止,PARTYKING 两店隔离 */
+  platform?: string;
+  businessDay?: string;
 }): { status: "present" | "missing"; reCollect: boolean; dimension: string } {
-  // 维度化过滤:无维度标记的旧记录只算入明确匹配;评价缺只由评价台账判定
-  const dimensionCollected = input.collected.filter((row) => row.dimension === input.dimension);
+  // 0653:上下文四维比对——维度之外,店/平台/业务日必须同当前工单;
+  // 行缺上下文字段(旧持久化残留/断链)即「历史缺上下文」,不得补齐当前缺项
+  const dimensionCollected = input.collected.filter((row) => {
+    if (row.dimension !== input.dimension) return false;
+    if (!row.storeId || row.storeId !== input.storeId) return false;
+    // 行缺上下文(undefined)天然不等于当前值——「历史缺上下文不能补齐」由不等式自然承担
+    if (input.platform && row.platform !== input.platform) return false;
+    if (input.businessDay && row.businessDay !== input.businessDay) return false;
+    return true;
+  });
   const missing = dimensionCollected.length === 0;
   return {
     status: missing ? "missing" : "present",

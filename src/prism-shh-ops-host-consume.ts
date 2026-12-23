@@ -271,6 +271,11 @@ export type ShhDispatchTrace = {
   /** 0553 项2:补采目标维度——coverage_recover 动作的采集事实归属维度,
    * 补采闭环评估的唯一诚实来源(同维度补齐后再次评估须能结束) */
   coverageDimension?: string;
+  /** 0653 项2a:采集上下文——店/平台/业务日入账物化(签发 spec 真值源)。
+   * 跨店跨日异平台采集不得补当前缺项;历史缺上下文不能补齐当前缺项 */
+  storeId?: string;
+  platform?: string;
+  businessDay?: string;
   /** 在途续跑凭据:dispatched 时携带——宿主每轮补扫重投,回执到位后核验收敛 */
   pendingResume?: {
     loopRecord: import("./prism-shh-action-loop").ShhLoopRecord;
@@ -283,6 +288,10 @@ export type ShhDispatchTrace = {
     precondition: import("./prism-shh-action-loop").ShhPrecondition;
     entrypoint: string;
     workOrderId: string;
+    /** 0653 项2a:采集上下文随凭据——跨重启续跑 trace 物化守恒 */
+    storeId?: string;
+    platform?: string;
+    businessDay?: string;
   };
 };
 
@@ -359,6 +368,13 @@ export async function consumeShhActionIntents(input: {
     }
     const spec = validatedSpec.value;
     const challengeId = spec.challengeId;
+    // 0653 项2a:采集上下文物化——店/平台/业务日取自签发 spec 真值源,
+    // 跨店跨日异平台串用防护依赖入账上下文的完整性;缺失如实空,不伪造
+    const collectCtx = {
+      ...(clean(spec.profile?.storeId) ? { storeId: clean(spec.profile.storeId) } : {}),
+      ...(clean(spec.profile?.platform) ? { platform: clean(spec.profile.platform) } : {}),
+      ...(clean(spec.profile?.businessDay) ? { businessDay: clean(spec.profile.businessDay) } : {}),
+    };
     // 真实经营只读回执适配——快照即最外层平台 I/O 载体,隔离测试替换快照即全链隔离
     const activeSnapshot = input.snapshot;
     const executor = createShhOpsReadbackExecutor({
@@ -394,6 +410,9 @@ export async function consumeShhActionIntents(input: {
         // 0553:采集事实只认宿主派生——intent 自称已采不构成事实(上游无从知道,自称即伪造面)
         coverageCollected: input.coverageCollected,
         coverageDimension: clean(intent.coverageDimension) || undefined,
+        // 0653 项2a:评估上下文同源——签发 spec 平台/业务日,跨店跨日串用防护
+        platform: collectCtx.platform,
+        businessDay: collectCtx.businessDay,
       } as Parameters<typeof triggerShhDispatchFromRegisteredUpstream>[0]["request"],
     });
     if (result.outcome === "rejected") {
@@ -408,6 +427,7 @@ export async function consumeShhActionIntents(input: {
     const dispatch = inner.result;
     const trace: ShhDispatchTrace = {
       ...base,
+      ...collectCtx,
       outcome: dispatch.outcome === "executed" ? "executed"
         : dispatch.outcome === "dispatched" ? "dispatched"
         : dispatch.outcome === "failed" ? "failed"
@@ -428,6 +448,7 @@ export async function consumeShhActionIntents(input: {
         dispatch, intent, spec, challengeId, entrypoint, workOrderId,
         namespace, ruleVersion, decisionId: input.decisionId, subtaskId, now: input.now,
         coverageDimension: materializedDim || undefined,
+        collectCtx,
       });
     }
     traces.push(trace);
@@ -453,8 +474,10 @@ export function buildShhPendingResume(args: {
   /** 0653 项1:物化采集维度——续跑 trace 维度贯穿的唯一来源;
    *  缺则在途恢复后采集事实断链,coverage 补采永不收敛 */
   coverageDimension?: string;
+  /** 0653 项2a:采集上下文(店/平台/业务日)——续跑 trace 物化同源 */
+  collectCtx?: { storeId?: string; platform?: string; businessDay?: string };
 }): NonNullable<ShhDispatchTrace["pendingResume"]> {
-  const { dispatch, intent, spec, challengeId, entrypoint, workOrderId, namespace, ruleVersion, decisionId, subtaskId, now, coverageDimension } = args;
+  const { dispatch, intent, spec, challengeId, entrypoint, workOrderId, namespace, ruleVersion, decisionId, subtaskId, now, coverageDimension, collectCtx } = args;
   const storeKey = `ops-fivestore-exec:${encodeURIComponent(`${namespace}:${ruleVersion}:${decisionId}:${subtaskId}`)}:1`;
   return {
     loopRecord: dispatch.loop.loop,
@@ -487,6 +510,10 @@ export function buildShhPendingResume(args: {
     precondition: { status: "verified", facts: { source: "host-work-order-binding", workOrderId } },
     entrypoint,
     workOrderId,
+    // 0653 项2a:上下文随凭据——跨重启续跑 trace 物化守恒
+    ...(collectCtx?.storeId ? { storeId: collectCtx.storeId } : {}),
+    ...(collectCtx?.platform ? { platform: collectCtx.platform } : {}),
+    ...(collectCtx?.businessDay ? { businessDay: collectCtx.businessDay } : {}),
   };
 }
 

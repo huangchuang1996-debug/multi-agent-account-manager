@@ -21,6 +21,11 @@ export type ShhTraceRow = {
   workOrderId?: string;
   /** 0553 项2:补采目标维度——采集事实归属,补采闭环评估依据 */
   coverageDimension?: string;
+  /** 0653 项2a:采集上下文——店/平台/业务日入账物化。
+   * 跨店跨日异平台采集不得补当前缺项;缺上下文的旧行不构成任何补齐依据 */
+  storeId?: string;
+  platform?: string;
+  businessDay?: string;
   at: number;
 };
 
@@ -59,6 +64,9 @@ export function validShhTraceLedger(raw: unknown): ShhTraceLedger | null {
       approvalId: typeof r.approvalId === "string" ? r.approvalId : undefined,
       workOrderId: typeof r.workOrderId === "string" ? r.workOrderId : undefined,
       coverageDimension: typeof r.coverageDimension === "string" && r.coverageDimension.trim() ? r.coverageDimension.trim() : undefined,
+      storeId: typeof r.storeId === "string" && r.storeId.trim() ? r.storeId.trim() : undefined,
+      platform: typeof r.platform === "string" && r.platform.trim() ? r.platform.trim() : undefined,
+      businessDay: typeof r.businessDay === "string" && r.businessDay.trim() ? r.businessDay.trim() : undefined,
       at: r.at,
     });
   }
@@ -82,6 +90,9 @@ export function appendShhTraces(ledger: ShhTraceLedger, traces: ShhDispatchTrace
       approvalId: trace.approvalId,
       workOrderId: trace.workOrderId,
       coverageDimension: typeof trace.coverageDimension === "string" && trace.coverageDimension.trim() ? trace.coverageDimension.trim() : undefined,
+      storeId: typeof trace.storeId === "string" && trace.storeId.trim() ? trace.storeId.trim() : undefined,
+      platform: typeof trace.platform === "string" && trace.platform.trim() ? trace.platform.trim() : undefined,
+      businessDay: typeof trace.businessDay === "string" && trace.businessDay.trim() ? trace.businessDay.trim() : undefined,
       at: trace.at,
     });
   }
@@ -131,14 +142,27 @@ export function readShhTraceLedgerFromStorage(ownerKey: string, storage?: KeyVal
   }
 }
 
-export function deriveShhCoverageCollected(ledger: ShhTraceLedger | null): { ref: string; at: number; dimension?: string }[] {
+export type ShhCoverageCollectedRow = {
+  ref: string; at: number; dimension?: string;
+  entrypoint?: string; storeId?: string; platform?: string; businessDay?: string;
+};
+
+export function deriveShhCoverageCollected(ledger: ShhTraceLedger | null): ShhCoverageCollectedRow[] {
   if (!ledger) return [];
-  const out: { ref: string; at: number; dimension?: string }[] = [];
+  const out: ShhCoverageCollectedRow[] = [];
   for (const row of ledger.rows) {
     if (row.outcome !== "executed" && row.outcome !== "reviewed") continue;
     // 维度入账时已物化(consume 注册表映射+explicit 优先)——读取零查表零漂移
     if (!row.coverageDimension) continue;
-    out.push({ ref: row.key, at: row.at, dimension: row.coverageDimension });
+    // 0653 项2a:上下文随事实保留——店/平台/业务日缺失(旧行/断链)如实保留空值,
+    // 评估侧按「缺上下文不得补齐」判定,此处不伪造
+    out.push({
+      ref: row.key, at: row.at, dimension: row.coverageDimension,
+      entrypoint: row.entrypoint,
+      ...(row.storeId ? { storeId: row.storeId } : {}),
+      ...(row.platform ? { platform: row.platform } : {}),
+      ...(row.businessDay ? { businessDay: row.businessDay } : {}),
+    });
   }
   return out;
 }

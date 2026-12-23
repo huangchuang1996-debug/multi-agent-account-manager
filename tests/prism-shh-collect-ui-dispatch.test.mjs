@@ -590,9 +590,9 @@ test("0451持久化重开:冲突闸跨重启有效——重建宿主后在途仍
     assert.equal(resumed.length, 1, "重建宿主必须续跑恢复的在途");
     assert.equal(resumed[0].outcome, "executed", `恢复续跑必须收敛:${resumed[0].reason ?? ""}`);
     assert.equal(resumed[0].entrypoint, "exposure_verify", "收敛必须归原曝光动作");
-    // 0653 项1 重启复验:跨重启恢复续跑的 trace 必须维度贯穿——凭据持久化含物化维度,
-    // 采集事实跨重启可派生不失真(exposure_verify 注册表映射物化入凭据)
-    assert.ok(resumed[0].coverageDimension, `重启恢复续跑 trace 维度必须贯穿——缺失即跨重启断链,实际 trace:${JSON.stringify({entrypoint:resumed[0].entrypoint,outcome:resumed[0].outcome})}`);
+    // 0653 语义修正:exposure_verify 是核验类——注册表无 coverageDimension 映射,
+    // 收敛 trace 不物化维度是正确行为(核验不充当覆盖采集);维度贯穿由下方 review 正例验证
+    assert.ok(!resumed[0].coverageDimension, "核验类 trace 不得物化覆盖维度——0653 注册表修正实证");
     p.registry.unregisterShhOpsDispatchUpstream("owner-restart");
   } finally {
     globalThis.localStorage = prevLS;
@@ -699,5 +699,51 @@ test("0553补采闭环:异维度补齐不算数——评价补齐后商品维度
   });
   assert.equal(outcome.trace?.outcome, "recollect_required", "异维度不得顶数——维度化评估纪律");
   p.registry.unregisterShhOpsDispatchUpstream("owner-covx");
+});
+
+test("0653持久化贯穿:直采类(review)跨重启恢复续跑——维度+上下文随凭据守恒", async () => {
+  const artifactBytes = realArtifactBytes("restart-review-dim");
+  const state = makeSnapshot({ approvalGrants: [grant({ resources: ["current-store-local-original", "entry-image-current-local-original", "review-list-local-original"] })] });
+  const decisions = makeLoopDecisions({}, "review");
+  const spec = decisions[0].subtasks[0].opsExecution;
+  const clock = { now: BASE + 10000 };
+  const memory = new Map();
+  const sharedStorage = { getItem: (k) => memory.get(k) ?? null, setItem: (k, v) => memory.set(k, String(v)) };
+  const prevLS = globalThis.localStorage;
+  globalThis.localStorage = sharedStorage;
+  try {
+    const storeKey = `ops-fivestore-exec:${encodeURIComponent(`oc_ops_original:1:D-F02-HOST:ST-OPS`)}:1`;
+    sharedStorage.setItem(`prism:f02:ops-execution:v1:${storeKey}`, JSON.stringify(spec));
+    const host1 = p.approval.createOpsFiveStoreH48Host({ invoke: makeInvoke(state), getSnapshot: () => state, ownerKey: "owner-rev-dim", now: () => clock.now, pendingStorage: sharedStorage });
+    p.registry.registerShhOpsDispatchUpstream(p.registry.shhOpsHostUpstreamHandler, "owner-rev-dim", BASE);
+    const input = {
+      snapshot: state, workOrderId: "wo-ops-1", entrypoint: "review",
+      loopDecisions: decisions, approvalContract: makeContract(state, clock.now),
+      invoke: makeInvoke(state), now: clock.now,
+      hasInFlight: (wo, e) => host1.hasShhPendingInFlight(wo, e),
+      inFlightEntrypointForSubtask: (wo, st) => host1.shhPendingEntrypointForSubtask(wo, st),
+    };
+    const first = await p.mod.shhCollectDispatchCore(input);
+    assert.equal(first.trace.outcome, "dispatched");
+    assert.equal(first.trace.coverageDimension, "评价", "UI 挂接 trace 物化评价维度——注册表映射");
+    host1.adoptShhPending(first.trace);
+    // 宿主重建——跨重启恢复
+    const host2 = p.approval.createOpsFiveStoreH48Host({ invoke: makeInvoke(state), getSnapshot: () => state, ownerKey: "owner-rev-dim", now: () => clock.now, pendingStorage: sharedStorage });
+    addDeliverProof(state, { spec, artifactBytes, capturedAtMs: BASE + 15000, entrypoint: "review" });
+    clock.now = BASE + 20000;
+    const ing = await host2.ingestSnapshot(state);
+    const resumed = (ing.shhDispatches ?? []).filter((t) => /续跑/.test(t.reason ?? ""));
+    assert.equal(resumed.length, 1, "重建宿主续跑恢复的在途");
+    assert.equal(resumed[0].outcome, "executed", `恢复续跑收敛:${resumed[0].reason ?? ""}`);
+    // 0653 项1+2a 跨重启核心实证:维度与上下文(店/平台/业务日)随凭据守恒——
+    // 采集事实跨重启可派生且上下文完整,串用防护不失效
+    assert.equal(resumed[0].coverageDimension, "评价", `重启后续跑维度贯穿——缺失即跨重启断链`);
+    assert.equal(resumed[0].storeId, spec.profile.storeId, "上下文店号贯穿");
+    assert.equal(resumed[0].platform, spec.profile.platform, "上下文平台贯穿");
+    assert.equal(resumed[0].businessDay, spec.profile.businessDay, "上下文业务日贯穿");
+    p.registry.unregisterShhOpsDispatchUpstream("owner-rev-dim");
+  } finally {
+    globalThis.localStorage = prevLS;
+  }
 });
 
