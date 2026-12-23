@@ -134,3 +134,13 @@ R4 全部修复（项1 构建可复现 `1dde64f9`/项2 苏杭汇真链 `5e36c6a0
 3. ios xcode build phase 的 node-tauri shim 与 rust 编译跳过为 gen/ 本地调整（gitignored 目录，不污染仓库）；模拟器 runtime 未安装（下载属系统组件变更，未越权）
 
 安装/启动/退出/回退/实机同步/真台账——维持未测/受阻如实记录。
+
+## A00-R4-1224-0142 终码三端重建记录(构建码 e1e38d87,2026-12-24 02:3x +0800)
+
+| 平台 | 产物 | sha256 | 终码核验 |
+|---|---|---|---|
+| macOS | `src-tauri/target/release/bundle/dmg-signed/折光_4.0.0_aarch64.dmg` 39,081,585B | `e8b1d1f8801a5aad24a899aca6bfcfe7979987d2678f815471f97e6a8431c674` | 内嵌资产 index-CckfOUIH.js=dist 终码;codesign --verify --deep --strict PASS(Apple Development 证书);spctl rejected(origin 非 Developer ID,如实卡点) |
+| Windows | `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/折光_4.0.0_x64-setup.exe` 26,075,544B | `cb0a36a10608251d963846fb31efdafe15e764f0fcf9b8765fc81c7188cad219` | makensis 零 error(仅 5050/6040 无害 warning);installer.nsi:782 实嵌钉版 sing-box(37MB sha 262572a3);tauri spawn makensis.exe ENOENT 环节由手动落尾接管 |
+| iOS | `src-tauri/target/aarch64-apple-ios/release/bundle/ios/折光_0.9.0_ios-unsigned.ipa` 26,934,975B | `11b5f276fd174cfe15a166f7d3fa2ba87475a17dd30f15fc5e56430148c2cddf` | xcodebuild **BUILD SUCCEEDED**(CODE_SIGNING_ALLOWED=NO+OTHER_LDFLAGS=-lresolv);.app index.html 与 dist **逐字节一致**、资产 index-CckfOUIH.js 三端同码;CFBundleShortVersionString 0.9.0;无签名不可装机;ld 警告 ios27.3 库链 16.0 部署目标(运行时兼容性未实测) |
+
+退修修复进包实证:苏杭汇真实回执适配/在途续跑/trace 台账展示、邮件强证据终态、dist-teamv2 出库——终码 e1e38d87 全部在内。安装/启动/实机验收原编号保留未测。
