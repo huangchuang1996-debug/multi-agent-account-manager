@@ -990,4 +990,28 @@ test("0653项2b:无意义字节原件不支持解析——待核不报已验证"
   assert.notEqual(resumed[0].outcome,"executed","无意义字节不支持解析——待核不报已验证");
   assert.match(resumed[0].reason??"",/解析|待核|不支持|报表/,`必须明示待核:${resumed[0].reason??""}`);
 });
+test("0653复验:迟到回执——挑战窗外到达拒绝且不入已采(重启/迟到/重复/缺项/失败矩阵)",async()=>{
+  // 派单矩阵:迟到——回执在挑战有效期(10分钟)外才被处理,续跑时钟超窗即拒,
+  // 失败 trace 不派生采集事实(derive 仅取 executed/reviewed),再次评估仍缺项
+  const state=makeSnapshot();
+  state.approvalGrants=[grant({resources:["current-store-local-original","entry-image-current-local-original","review-list-local-original"]})];
+  addUserEnvelope(state,"m-approve",approvalEnvelope(await freshIntent("review","shh-late-1")),BASE);
+  const {host,clock}=makeHost(state);
+  registerHostUpstream();
+  const first=await host.ingestSnapshot(state);
+  const spec=workOrderSpecFromLoop(host);
+  assert.ok(spec);
+  // 席端在窗内采集,但宿主停摆——回执到达后时钟已超挑战窗(10分钟+)
+  addDeliverMessage(state,makeDeliverEnvelope({spec,capturedAtMs:BASE+5000,subtaskId:"ST-OPS",resource:seatResource(state,spec),metricsOver:seatMetrics(state,spec)}),BASE+5000);
+  clock.now=BASE+700000; // 超过 expiresAtMs(BASE+600000)
+  const third=await host.ingestSnapshot(state);
+  const resumed=(third.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??""));
+  assert.equal(resumed.length,1,"迟到续跑必须入账");
+  assert.notEqual(resumed[0].outcome,"executed","迟到回执不得核验通过——超窗采集非本人实调");
+  assert.match(resumed[0].reason??"",/过期|超|失效|窗/,"必须明示挑战窗过期:"+resumed[0].reason);
+  // 不入已采:ledger 派生空——失败 trace 绝不充当采集事实
+  const ledger=p.ledger.appendShhTraces(p.ledger.emptyShhTraceLedger("owner-late",BASE),[...first.shhDispatches,...resumed],clock.now).ledger;
+  const collected=p.ledger.deriveShhCoverageCollected(JSON.parse(JSON.stringify(ledger)));
+  assert.equal(collected.length,0,"迟到失败 trace 不得入已采——再次评估仍 recollect_required 诚实缺项");
+});
 

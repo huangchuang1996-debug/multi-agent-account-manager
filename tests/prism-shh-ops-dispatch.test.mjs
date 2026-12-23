@@ -112,6 +112,8 @@ function dispatchReq(entrypoint, over = {}) {
     actionId: `act-${entrypoint}-1`,
     storeId,
     brand: over.brand ?? "苏杭汇",
+    platform: over.platform ?? "抖音来客",
+    businessDay: over.businessDay ?? "2026-12-22",
     payloadFingerprint: "fp-1",
     analysisRef: "analysis-r4",
     approvalContract: over.contract ?? realContract(makeSnapshot(storeId)),
@@ -143,7 +145,7 @@ test("正例·缺项补采:所评维度台账有采集记录时经审批执行",
   const res = await p.dispatch.dispatchShhAction(dispatchReq("coverage_recover", {
     executor,
     coverageDimension: "商品",
-    coverageCollected: [{ ref: "collected-1", at: BASE - 60000, dimension: "商品" }],
+    coverageCollected: [{ ref: "collected-1", at: BASE - 60000, dimension: "商品", storeId: "S1", platform: "抖音来客", businessDay: "2026-12-22" }],
   }));
   assert.equal(res.outcome, "executed");
   assert.equal(calls.length, 1);
@@ -156,8 +158,8 @@ test("维度精确·商品齐而评价缺:评价维度补采要求只补评价,�
     executor,
     coverageDimension: "评价",
     coverageCollected: [
-      { ref: "product-1", at: BASE - 60000, dimension: "商品" },
-      { ref: "product-2", at: BASE - 50000, dimension: "商品" },
+      { ref: "product-1", at: BASE - 60000, dimension: "商品", storeId: "S1", platform: "抖音来客", businessDay: "2026-12-22" },
+      { ref: "product-2", at: BASE - 50000, dimension: "商品", storeId: "S1", platform: "抖音来客", businessDay: "2026-12-22" },
     ],
   }));
   assert.equal(res.outcome, "recollect_required");
@@ -171,17 +173,33 @@ test("维度精确·评价齐商品不缺:评价维度评估通过不误判缺�
   const res = await p.dispatch.dispatchShhAction(dispatchReq("coverage_recover", {
     executor,
     coverageDimension: "评价",
-    coverageCollected: [{ ref: "review-1", at: BASE - 60000, dimension: "评价" }],
+    coverageCollected: [{ ref: "review-1", at: BASE - 60000, dimension: "评价", storeId: "S1", platform: "抖音来客", businessDay: "2026-12-22" }],
   }));
   assert.equal(res.outcome, "executed", "评价维度有台账即通过——不重复补采");
   assert.equal(calls.length, 1);
+});
+
+test("0653反例·跨日跨店缺上下文不得补齐:异店/异平台/30天前/缺上下文行一律无效", async () => {
+  const { executor, calls } = executorSpy();
+  for (const [label, row] of [
+    ["异店S2", { ref: "x1", at: BASE - 60000, dimension: "商品", storeId: "S2", platform: "抖音来客", businessDay: "2026-12-22" }],
+    ["异平台", { ref: "x2", at: BASE - 60000, dimension: "商品", storeId: "S1", platform: "其他平台", businessDay: "2026-12-22" }],
+    ["30天前", { ref: "x3", at: BASE - 86400000 * 30, dimension: "商品", storeId: "S1", platform: "抖音来客", businessDay: "2026-11-22" }],
+    ["缺上下文", { ref: "x4", at: BASE - 60000, dimension: "商品" }],
+  ]) {
+    const res = await p.dispatch.dispatchShhAction(dispatchReq("coverage_recover", {
+      executor, coverageDimension: "商品", coverageCollected: [row],
+    }));
+    assert.equal(res.outcome, "recollect_required", `${label}行不得补齐当前缺项——${label}串用禁止`);
+  }
+  assert.equal(calls.length, 0, "executor 零调用");
 });
 
 test("维度纪律·缺维度声明:诚实拒绝不兜底商品", async () => {
   const { executor, calls } = executorSpy();
   const res = await p.dispatch.dispatchShhAction(dispatchReq("coverage_recover", {
     executor,
-    coverageCollected: [{ ref: "c1", at: BASE - 60000, dimension: "商品" }],
+    coverageCollected: [{ ref: "c1", at: BASE - 60000, dimension: "商品", storeId: "S1", platform: "抖音来客", businessDay: "2026-12-22" }],
   }));
   assert.equal(res.outcome, "rejected");
   assert.match(res.reason, /真实缺项维度/);
