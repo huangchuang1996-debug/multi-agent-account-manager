@@ -38,7 +38,7 @@ type G07ProjectionView = {
   panelOffMethod?: string;
   startedAtMs?: number;
   controlRunning?: boolean;
-  viewOnlyRunning?: boolean;
+  viewOnlyRunning?: boolean | null;
   viewerControl?: boolean;
   viewOnlyParameters?: string[];
 };

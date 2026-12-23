@@ -106,7 +106,9 @@ pub(crate) struct G07ProjectionView {
   panel_off_method: Option<&'static str>,
   started_at_ms: Option<u64>,
   control_running: bool,
-  view_only_running: bool,
+  // 只看（Lenovo）投映运行在远端主机，本机没有其进程观测通道；
+  // 硬编码 true/false 都是伪造，None 显式表示未知。帧级观测在会话层处理。
+  view_only_running: Option<bool>,
   viewer_control: bool,
   view_only_parameters: Vec<&'static str>,
 }
@@ -430,7 +432,7 @@ fn g07_projection_model(device_id: &str, running: bool, started_at_ms: Option<u6
     panel_off_method: running.then_some("scrcpy-turn-screen-off"),
     started_at_ms,
     control_running: running,
-    view_only_running: false,
+    view_only_running: None,
     viewer_control: false,
     view_only_parameters: G07_SCRCPY_VIEW_ONLY.to_vec(),
   }

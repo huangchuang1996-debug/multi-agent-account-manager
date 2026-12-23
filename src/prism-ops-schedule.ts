@@ -196,6 +196,36 @@ export function productionScheduleButtonsEnabled(){
   return PRODUCTION_SCHEDULE_BUTTONS_ENABLED;
 }
 
+// G07 缺连接补采的持久宿主：台账在 localStorage 按 nextDueAt 持久化，
+// 页面加载/导入之外的到期执行由本宿主驱动——离开页面仍运行（应用级单例），
+// 重启后首个绑定即按持久 nextDueAt 补偿；tick 内部自带去重与 30 分钟门控。
+const G07_RETRY_HOST_MS=60_000;
+let g07RetryHostTimer:number|null=null;
+let g07RetryHostCtx:PrismUiCtx|null=null;
+
+function tickG07RetryHost(){
+  const ctx=g07RetryHostCtx;
+  if(!ctx)return;
+  try{
+    const state=ctx.getState();
+    if(!state)return;
+    if(teamGate(state).teamMode||!teamGate(state).canAdmin)return;
+    const storage=typeof localStorage==="undefined"?null:localStorage;
+    if(!storage)return;
+    const key=ledgerKey(state);
+    tickPersistedG07Retries(storage,g07RetryStorageKey(key),resolveG07ExecutorHost(state));
+  }catch{
+    // host 不得因单轮异常崩溃应用；持久台账未损，下一轮继续
+  }
+}
+
+export function startG07RetryHost(ctx:PrismUiCtx){
+  g07RetryHostCtx=ctx;
+  if(g07RetryHostTimer!==null)return;
+  if(typeof window==="undefined"||typeof window.setInterval!=="function")return;
+  g07RetryHostTimer=window.setInterval(tickG07RetryHost,G07_RETRY_HOST_MS);
+}
+
 export function bindOpsSchedule(ctx:PrismUiCtx) {
   const node=document.querySelector<HTMLElement>("[data-ops-schedule]");
   const state=ctx.getState();
@@ -218,6 +248,7 @@ export function bindOpsSchedule(ctx:PrismUiCtx) {
     return result;
   };
   refreshG07Retry();
+  startG07RetryHost(ctx);
   const importButton=node.querySelector<HTMLButtonElement>("[data-g07-import]");
   const importStatus=node.querySelector<HTMLElement>("[data-g07-import-status]");
   if(importButton)importButton.onclick=()=>{
