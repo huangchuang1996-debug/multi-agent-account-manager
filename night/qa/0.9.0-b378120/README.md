@@ -117,3 +117,20 @@
 
 - 全量电池 **249/249 文件、1941/1941 通过、0 失败**（HEAD=6e8fb4a4）；tsc 0 错误；集成门禁 5/5
 - 安装/启动/退出/回退/实机同步/真台账——维持未测/受阻如实记录，未因本轮任何进展冒充
+
+### R4 终版重建（HEAD=9f0dcd5b，三端同码）
+
+R4 全部修复（项1 构建可复现 `1dde64f9`/项2 苏杭汇真链 `5e36c6a0`+`0c9e85a7`/项3 邮件附件 `0c9e85a7`/项4 华为核验 `9f0dcd5b`）经 git diff 实证**纯 TS**——rust 层零改动。全部产物以最终提交重建，6e8fb4a4 旧包未复用。
+
+| 平台 | 产物 | sha256 | 核验 |
+|---|---|---|---|
+| macOS | 折光_4.0.0_aarch64.dmg 34,540,989B | `4e83c7c1c9e8e499f911122a5dd57f3c2f45c06b3d806d2364f56cc5e2c74a28` | 内嵌终码资产 index-C3WEnnlv.js 与 dist 精确一致；sing-box 入包；双版本字段 4.0.0；rc=0 |
+| Windows | 折光_4.0.0_x64-setup.exe 25,968,248B | `975b745f7cda972f83cf566b12f43ab321efa1afe125d8825c0e719823e12f65` | installer.nsi:782 实嵌钉版 sing-box；makensis 0 错误完成（缺失文件必 fatal，成功即嵌入证明）；与 21:03 结构对照一致（utf-16 产品名同位 45768）；主 exe 00:03 终码重嵌 |
+| iOS | aarch64 静态库 153,093,752B + xcode 组装 | 组装结果见 A00-R4.md | rust 零改动；tauri ios build 受上游 bug #16563 阻断（device 构建误查模拟器 runtime）——手动等效组装：libapp.a 落位 Externals+xcodebuild release/iphoneos/CODE_SIGNING_ALLOWED=NO |
+
+**deviation 如实**：
+1. proc-macro dylib LINKEDIT 错位（rustc strip+Xcode27.3 ld 27200 组合缺陷）——`strip=none` 注入后仍有同 crate 坏件复编。决胜措施：同 crate 健康变体（符号表逐一比对一致，同 disambiguator）顶替坏文件名——**此为务实绕过非上游根治**，后续重建仍可能复发，需 rust/xcode 工具链升级或 ld_prime 经典链接器根治
+2. makensis 经 tauri 管道调用挂起（0 CPU 疑似 pipe 阻塞）——手动前台执行成功，产物字节级核验
+3. ios xcode build phase 的 node-tauri shim 与 rust 编译跳过为 gen/ 本地调整（gitignored 目录，不污染仓库）；模拟器 runtime 未安装（下载属系统组件变更，未越权）
+
+安装/启动/退出/回退/实机同步/真台账——维持未测/受阻如实记录。
