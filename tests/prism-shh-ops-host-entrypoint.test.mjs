@@ -262,6 +262,14 @@ test("真实调度输入正例:approve→在途→真实deliver回执到达→�
   const capturedAtMs=BASE+5000;
   const spec=workOrderSpecFromLoop(host);
   assert.ok(spec,"工单台账必须含真实签发的 opsExecution——生产下发凭证");
+  // 0451:隔离席端接到正确请求的直接证据——群消息中下发指令含一次性挑战/任务号/只读约束,
+  // 且 target 指向 02 席端点;席端可见 spec 与后续回读动作同源
+  const dispatchMsgs=state.groupChats[0].messages.filter(m=>m.role==="user"&&typeof m.content==="string"&&m.content.includes(spec.challengeId));
+  assert.ok(dispatchMsgs.length>=1,"席端必须接到含一次性挑战的下发指令——隔离内存群消息实证");
+  const dm=dispatchMsgs[0];
+  assert.ok(dm.content.includes(spec.taskId),"下发指令含正确任务号");
+  assert.match(dm.content,/只读|readOnlyTools|只回报脱敏指标/,"下发指令含只读与脱敏约束——席端接到的是受限请求");
+  assert.ok(dm.content.includes("ops-fivestore-proof-v2"),"下发指令声明回执协议——席端按 ops-fivestore-proof-v2 回报");
   const envelope=makeDeliverEnvelope({spec,artifactBytes,capturedAtMs,subtaskId:"ST-OPS"});
   addDeliverMessage(state,envelope,capturedAtMs,artifactBytes);
 
