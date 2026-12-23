@@ -52,29 +52,11 @@ export function validateShhActionIntent(raw: unknown): { ok: true; value: ShhAct
  * artifactHash 为原件字节 SHA-256——效果指纹唯一诚实来源。
  * 纪律:回执未达/畸形/校验阻断一律 ok:false 明确原因,缺接口明示,绝不伪造。
  */
-/** 0553 项2:每类业务必需指标字段——计数类脱敏,允许合法零。
- * 回执必需字段全缺/无关指标顶数一律「未验证」——核销不得凭评价数冒充。 */
-const SHH_REQUIRED_METRICS: Record<string, string[]> = {
-  exposure_verify: ["people", "newSaves"],
-  conversion: ["conversionCount", "clickCount"],
-  product: ["productCount", "onShelfCount"],
-  payment_verify: ["verifiedCount", "pendingCount"],
-  review: ["reviewCount", "newReviews"],
-  live: ["viewerCount", "liveMinutes"],
-  video: ["videoCount", "playCount"],
-  competitor: ["observationCount"],
-  ad_placement: [],
-  coverage_recover: [], // 按 coverageDimension 动态解析——空表即走维度映射
-};
-
-/** 补采维度→业务域映射——coverage_recover 按目标维度套用同域必需字段 */
-const COVERAGE_DIMENSION_METRICS: Record<string, string[]> = {
-  "商品": ["productCount", "onShelfCount"],
-  "短视频": ["videoCount", "playCount"],
-  "直播": ["viewerCount", "liveMinutes"],
-  "评价": ["reviewCount", "newReviews"],
-  "竞品": ["observationCount"],
-};
+// 0553/0653:必需指标字段单一真值源在 prism-ops-fivestore——consume 核验与下发指令同源,
+// 核销指令 verifiedCount/pendingCount 与代码完全一致;曝光 exposureCount/visitorCount 独立口径
+import { OPS_FIVESTORE_REQUIRED_METRICS, OPS_FIVESTORE_COVERAGE_METRICS, parseOpsOriginalReport } from "./prism-ops-fivestore";
+const SHH_REQUIRED_METRICS: Record<string, string[]> = OPS_FIVESTORE_REQUIRED_METRICS;
+const COVERAGE_DIMENSION_METRICS: Record<string, string[]> = OPS_FIVESTORE_COVERAGE_METRICS;
 
 export function createShhOpsReadbackExecutor(input: {
   getSnapshot: () => ManagerSnapshot | null;
@@ -175,11 +157,20 @@ export function createShhOpsReadbackExecutor(input: {
       : (SHH_REQUIRED_METRICS[ep] ?? []);
     if (ep && required.length) {
       const hits = required.filter((key) => typeof metrics[key] === "number" && Number.isFinite(metrics[key] as number));
+      const reportedKeys = Object.keys(metrics).filter((key) => typeof metrics[key] === "number" && Number.isFinite(metrics[key] as number));
       if (!hits.length) {
-        const reportedKeys = Object.keys(metrics).filter((key) => typeof metrics[key] === "number" && Number.isFinite(metrics[key] as number));
         return {
           ok: false,
           detail: `回执指标与本动作(${ep})业务必需字段无关——需 ${required.join("/")} 至少其一(合法零有效),实报仅 [${reportedKeys.join(",")}] 属无关指标;证据未验证,不得冒充核验通过`,
+        };
+      }
+      // 0653 项2c:必需字段全命中——缺任一即「缺数据报告缺项」,不得部分命中冒充通过。
+      // 合法的零仍是有效值(已核销 0 属真实经营事实);缺项与零严格区分。
+      const missing = required.filter((key) => !(typeof metrics[key] === "number" && Number.isFinite(metrics[key] as number)));
+      if (missing.length) {
+        return {
+          ok: false,
+          detail: `回执缺本动作(${ep})必需字段 ${missing.join("/")}——缺数据即报告缺项,证据未验证不得冒充核验通过(已报 [${reportedKeys.join(",")}])`,
         };
       }
     } else if (ep && !required.length && ep !== "coverage_recover" && !(ep in SHH_REQUIRED_METRICS)) {
@@ -200,6 +191,37 @@ export function createShhOpsReadbackExecutor(input: {
       }
       bytesVerified = true;
       byteNote = ";原件字节独立回读重算一致";
+      // 0653 项2b:业务事实核验——附件完整(字节一致)不等于业务事实一致。
+      // 本地只读解析真实报表:核对实际目标(店/平台)、日(业务日)与申报指标;
+      // 矛盾即失败,不支持解析则待核——绝不只凭附件完整报已验证。
+      const parsed = parseOpsOriginalReport(bytes);
+      if (!parsed.ok) {
+        return { ok: false, detail: `原件不支持解析(${parsed.reason})——待核不报已验证;附件完整不构成业务事实证据` };
+      }
+      const report = parsed.report;
+      const profile = (input.spec as { profile?: { storeId?: string; platform?: string; businessDay?: string } }).profile ?? {};
+      const contextMismatch: string[] = [];
+      if (profile.storeId && report.storeId !== profile.storeId) contextMismatch.push("门店");
+      if (profile.platform && report.platform !== profile.platform) contextMismatch.push("平台");
+      if (profile.businessDay && report.businessDay !== profile.businessDay) contextMismatch.push("业务日");
+      if (contextMismatch.length) {
+        return { ok: false, detail: `原件业务事实与工单目标矛盾——${contextMismatch.join("/")}不符:跨店跨日或异平台原件不得充当本工单证据,按失败入账` };
+      }
+      // 申报指标核对:必需字段命中项——原件值与申报值必须一致(零也是值,同源一致性不含糊);
+      // 原件缺该必需字段即无法核对申报——待核不报已验证
+      if (required.length) {
+        const hits = required; // 0653:全命中口径——必需字段逐项核对,无一豁免
+        for (const key of hits) {
+          const original = report.metrics[key];
+          if (typeof original !== "number" || !Number.isFinite(original)) {
+            return { ok: false, detail: `原件缺申报必需字段(${key})——无法核对申报指标,待核不报已验证` };
+          }
+          if (original !== (metrics[key] as number)) {
+            return { ok: false, detail: `原件业务事实与申报矛盾——指标 ${key} 申报与原件不一致(附件完整但内容相反),按失败入账不得核验通过` };
+          }
+        }
+      }
+      byteNote += ";业务事实同源核对一致";
     } else {
       byteNote = ";缺字节回读接口——独立核验未完成";
     }

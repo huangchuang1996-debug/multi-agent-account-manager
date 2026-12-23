@@ -37,7 +37,97 @@ const OPS_FIVESTORE_METRIC_KEYS = new Set([
   "videoCount", "playCount",
   "observationCount",
   "conversionCount", "clickCount",
+  // 0653 项2c:访问量独立口径——曝光核验不再凭收藏数冒充;
+  // 曝光量对齐既有报表数据源字段 people(曝光人数,单位:人);visitorCount 访问人数(单位:人);
+  // 转化分母 clickCount(点击次数),分子 conversionCount(成交计数)——一律计数不报名称金额
+  "visitorCount",
 ]);
+
+/** 0653 项2b/2c:每类业务必需指标字段——单一真值源(consume 核验与下发指令同源)。
+ * 计数类脱敏,允许合法零;缺数据即报告缺项(必需字段全缺/无关指标一律未验证)。 */
+export const OPS_FIVESTORE_REQUIRED_METRICS: Record<string, string[]> = {
+  exposure_verify: ["people", "visitorCount"],
+  conversion: ["conversionCount", "clickCount"],
+  product: ["productCount", "onShelfCount"],
+  payment_verify: ["verifiedCount", "pendingCount"],
+  review: ["reviewCount", "newReviews"],
+  live: ["viewerCount", "liveMinutes"],
+  video: ["videoCount", "playCount"],
+  competitor: ["observationCount"],
+  ad_placement: [],
+  coverage_recover: [],
+};
+
+/** 0653 项2b:本地经营原件报表解析——真实结构形状。
+ * 席端采集的本地只读原件为 JSON 报表:上下文(店/平台/业务日)+计数指标。
+ * 解析仅本地只读核验用途——原件内容不进群不外发;失败原因不带原件值,防敏感泄露入账。 */
+export type OpsOriginalReport = {
+  storeId: string;
+  platform: string;
+  businessDay: string;
+  metrics: Record<string, number>;
+};
+
+/** 0653 项2b:同源原件构造——席端交付的经营报表与申报指标天然同源:
+ * 采集即报表,报表即原件。生产席端与本仓库测试隔离替身共用此规范形状。 */
+export function buildOpsOriginalReport(input: {
+  storeId: string; platform: string; businessDay: string;
+  metrics: Record<string, number>;
+}): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify({
+    schema: "ops-original-report-v1",
+    storeId: input.storeId,
+    platform: input.platform,
+    businessDay: input.businessDay,
+    metrics: input.metrics,
+  }));
+}
+
+export function parseOpsOriginalReport(bytes: Uint8Array): { ok: true; report: OpsOriginalReport } | { ok: false; reason: string } {
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return { ok: false, reason: "原件非 UTF-8 文本——不支持解析" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, reason: "原件非 JSON 报表——不支持解析" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, reason: "原件非报表对象——不支持解析" };
+  }
+  const obj = parsed as Record<string, unknown>;
+  const metrics = obj.metrics;
+  if (!metrics || typeof metrics !== "object" || Array.isArray(metrics)) {
+    return { ok: false, reason: "原件缺计数指标层——不支持解析" };
+  }
+  const cleanMetrics: Record<string, number> = {};
+  for (const [key, value] of Object.entries(metrics as Record<string, unknown>)) {
+    if (typeof value === "number" && Number.isFinite(value)) cleanMetrics[key] = value;
+  }
+  if (!Object.keys(cleanMetrics).length) {
+    return { ok: false, reason: "原件无任何有效计数指标——不支持解析" };
+  }
+  const storeId = typeof obj.storeId === "string" ? obj.storeId.trim() : "";
+  const platform = typeof obj.platform === "string" ? obj.platform.trim() : "";
+  const businessDay = typeof obj.businessDay === "string" ? obj.businessDay.trim() : "";
+  if (!storeId || !platform || !businessDay) {
+    return { ok: false, reason: "原件缺店/平台/业务日上下文——无法核对实际目标与日" };
+  }
+  return { ok: true, report: { storeId, platform, businessDay, metrics: cleanMetrics } };
+}
+
+/** 补采维度→业务域必需字段映射——coverage_recover 按目标维度套用同域口径 */
+export const OPS_FIVESTORE_COVERAGE_METRICS: Record<string, string[]> = {
+  "商品": ["productCount", "onShelfCount"],
+  "短视频": ["videoCount", "playCount"],
+  "直播": ["viewerCount", "liveMinutes"],
+  "评价": ["reviewCount", "newReviews"],
+  "竞品": ["observationCount"],
+};
 const FORBIDDEN_PROOF_KEYS = new Set([
   "path", "localpath", "filepath", "command", "cmd", "shell", "secret", "cookie", "token", "password", "apikey", "api_key",
 ]);

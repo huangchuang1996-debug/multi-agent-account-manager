@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { build } from "esbuild";
 
 // 单 bundle 聚合入口——registry 等单例全链共享同一实例(宿主套件同纪律)
-const entry = 'export * as mod from "./src/prism-shh-collect-dispatch";export * as registry from "./src/prism-shh-ops-registry";export * as ledger from "./src/prism-shh-trace-ledger";export * as approval from "./src/prism-ops-fivestore-host";';
+const entry = 'export * as mod from "./src/prism-shh-collect-dispatch";export * as registry from "./src/prism-shh-ops-registry";export * as ledger from "./src/prism-shh-trace-ledger";export * as approval from "./src/prism-ops-fivestore-host";export * as ops from "./src/prism-ops-fivestore";';
 const bundleResult = await build({ stdin: { contents: entry, resolveDir: process.cwd() }, bundle: true, write: false, platform: "node", format: "esm", logLevel: "silent" });
 const p = await import("data:text/javascript;base64," + Buffer.from(bundleResult.outputFiles[0].contents).toString("base64"));
 
@@ -149,10 +149,14 @@ function seatParseDispatchObjective(state, challengeId) {
   if (!resourceLine) return { ok: false, reason: "指令缺采集资源行——席端不得凭猜测行动" };
   const resource = resourceLine.replace("采集资源(唯一许可目标):", "").split("——")[0].trim();
   const entrypoint = (actionLine ?? "").replace("采集动作:", "").split("(")[0].trim();
-  return { ok: true, resource, entrypoint };
+  // 0653 项2c:必需字段名从指令「回执必需字段」行解析——席端按指令字段名回报,
+  // 指令与核验代码字段名一旦错位测试立即红(单一真值源纪律实证闭环)
+  const requiredLine = content.split("\n").find((l) => l.startsWith("回执必需字段:"));
+  const requiredKeys = requiredLine ? requiredLine.replace("回执必需字段:", "").split("——")[0].trim().split("/").filter(Boolean) : [];
+  return { ok: true, resource, entrypoint, requiredKeys };
 }
 const SEAT_METRICS_BY_ACTION = {
-  exposure_verify: { people: 3, newSaves: 1, newReviews: 2 },
+  exposure_verify: { people: 300, visitorCount: 45 },
   payment_verify: { verifiedCount: 2, pendingCount: 1 },
   review: { reviewCount: 5, newReviews: 2 },
   product: { productCount: 8, onShelfCount: 6 },
@@ -186,7 +190,18 @@ function addDeliverProof(state, { spec, artifactBytes, capturedAtMs, entrypoint,
   const parsed = seatParseDispatchObjective(state, spec.challengeId);
   if (!parsed.ok) throw new Error("席端指令解析失败:" + parsed.reason + "——测试不得绕过指令补答案");
   const resource = resourceOver ?? parsed.resource;
-  const metrics = SEAT_METRICS_BY_ACTION[parsed.entrypoint] ?? { people: 3, newSaves: 1, newReviews: 2 };
+  const table = SEAT_METRICS_BY_ACTION[parsed.entrypoint] ?? { reviewCount: 5, newReviews: 2 };
+  // 0653:按指令必需字段名回报——字段名错位则回报缺项核验必败,无所遁形
+  const metrics = parsed.requiredKeys?.length
+    ? Object.fromEntries(parsed.requiredKeys.map((k) => [k, table[k] ?? 0]))
+    : table;
+  // 0653 项2b:同源原件自动派生——席端采集即报表;显式传入仅用于反例(矛盾/错值/无意义)
+  if (artifactBytes === undefined || artifactBytes === null) {
+    artifactBytes = p.ops.buildOpsOriginalReport({
+      storeId: spec.profile.storeId, platform: spec.profile.platform,
+      businessDay: spec.profile.businessDay, metrics,
+    });
+  }
   const hash = sha256hex(artifactBytes);
   const cacheFile = `cache-${hash.slice(0, 16)}`;
   const msgId = `m-deliver-${capturedAtMs}`;
@@ -221,7 +236,6 @@ function addDeliverProof(state, { spec, artifactBytes, capturedAtMs, entrypoint,
 }
 
 test("UI真实输入三幕正例:UI触发在途→归并宿主→deliver到达→宿主续跑核验收敛", async () => {
-  const artifactBytes = realArtifactBytes("ui-collect-proof");
   const state = makeSnapshot();
   const decisions = makeLoopDecisions();
   const spec = decisions[0].subtasks[0].opsExecution;
@@ -248,7 +262,7 @@ test("UI真实输入三幕正例:UI触发在途→归并宿主→deliver到达�
   const adopt = host.adoptShhPending(first.trace);
   assert.equal(adopt.adopted, true, `归并必须成功:${adopt.reason ?? ""}`);
   // deliver 回执异步到达(采集时间晚于批准——新鲜采集时序)
-  addDeliverProof(state, { spec, artifactBytes, capturedAtMs: BASE + 15000, entrypoint: "exposure_verify" });
+  addDeliverProof(state, { spec, capturedAtMs: BASE + 15000, entrypoint: "exposure_verify" });
   clock.now = BASE + 20000;
   // 第三幕:宿主 ingest 补扫——续跑核验收敛,独立字节回读重算
   const ingestResult = await host.ingestSnapshot(state);
@@ -343,7 +357,6 @@ test("UI反例:原件错误——自述哈希与字节重算不符,核验失败�
 });
 
 test("UI反例:重复发起——同工单同入口在途必须拒绝,收敛后才可再发", async () => {
-  const artifactBytes = realArtifactBytes("dupe-collect");
   const state = makeSnapshot();
   const decisions = makeLoopDecisions();
   const spec = decisions[0].subtasks[0].opsExecution;
@@ -370,7 +383,7 @@ test("UI反例:重复发起——同工单同入口在途必须拒绝,收敛后�
   assert.match(dupe.reason, /已在途|重复发起/);
   assert.equal(dupe.trace.outcome, "rejected", "拒绝必须转 trace 可入账");
   // 收敛后:deliver 到达+续跑核验收敛——再发应允许
-  addDeliverProof(state, { spec, artifactBytes, capturedAtMs: BASE + 15000, entrypoint: "exposure_verify" });
+  addDeliverProof(state, { spec, capturedAtMs: BASE + 15000, entrypoint: "exposure_verify" });
   clock.now = BASE + 20000;
   const ing = await host.ingestSnapshot(state);
   assert.equal((ing.shhDispatches ?? []).filter((t) => /续跑/.test(t.reason ?? ""))[0]?.outcome, "executed", "续跑必须收敛");
@@ -385,7 +398,7 @@ test("UI反例:授权过期——expired grant 不得派发任何动作", async 
   const state = makeSnapshot({ approvalGrants: [grant({ expiresAtMs: BASE - 1000 })] });
   const decisions = makeLoopDecisions();
   const spec = decisions[0].subtasks[0].opsExecution;
-  addDeliverProof(state, { spec, artifactBytes, capturedAtMs: BASE + 5000, entrypoint: "exposure_verify" });
+  addDeliverProof(state, { spec, capturedAtMs: BASE + 5000, entrypoint: "exposure_verify" });
   p.registry.registerShhOpsDispatchUpstream(p.registry.shhOpsHostUpstreamHandler, "owner-test", BASE);
   const outcome = await p.mod.shhCollectDispatchCore({
     snapshot: state, workOrderId: "wo-ops-1", entrypoint: "exposure_verify",
@@ -418,7 +431,6 @@ test("UI反例:非在途工单——已结工单不得派发", async () => {
   p.registry.unregisterShhOpsDispatchUpstream("owner-test");
 });
 test("0451反例:串项冒领——曝光在途时核销发起必拒,原任务保留,回执归曝光不误判", async () => {
-  const artifactBytes = realArtifactBytes("cross-entry-guard");
   const state = makeSnapshot({ approvalGrants: [grant({ resources: ["current-store-local-original", "entry-image-current-local-original", "payment-verify-local-original"] })] });
   const decisions = makeLoopDecisions();
   const spec = decisions[0].subtasks[0].opsExecution;
@@ -444,7 +456,7 @@ test("0451反例:串项冒领——曝光在途时核销发起必拒,原任务�
   assert.equal(host.hasShhPendingInFlight("wo-ops-1", "exposure_verify"), true, "曝光在途不得被顶替");
   assert.equal(host.hasShhPendingInFlight("wo-ops-1", "payment_verify"), false, "核销不得登记");
   // 曝光回执(曝光资源+曝光指标)到达——归曝光收敛,核销不存在不冒充
-  addDeliverProof(state, { spec, artifactBytes, capturedAtMs: BASE + 15000, entrypoint: "exposure_verify" });
+  addDeliverProof(state, { spec, capturedAtMs: BASE + 15000, entrypoint: "exposure_verify" });
   clock.now = BASE + 20000;
   const ing = await host.ingestSnapshot(state);
   const resumed = (ing.shhDispatches ?? []).filter((t) => /续跑/.test(t.reason ?? ""));
@@ -455,7 +467,6 @@ test("0451反例:串项冒领——曝光在途时核销发起必拒,原任务�
 });
 
 test("0451反例:维度错配——核销动作收到曝光回执,不得判支付核销通过", async () => {
-  const artifactBytes = realArtifactBytes("wrong-dimension-proof");
   const state = makeSnapshot({ approvalGrants: [grant({ resources: ["current-store-local-original", "entry-image-current-local-original", "payment-verify-local-original"] })] });
   const decisions = makeLoopDecisions({}, "payment_verify");
   const spec = decisions[0].subtasks[0].opsExecution;
@@ -473,7 +484,7 @@ test("0451反例:维度错配——核销动作收到曝光回执,不得判支�
   assert.equal(first.trace.outcome, "dispatched");
   host.adoptShhPending(first.trace);
   // 回执 resource=曝光(addDeliverProof 缺省)——核销动作不得采纳
-  addDeliverProof(state, { spec, artifactBytes, capturedAtMs: BASE + 15000, entrypoint: "payment_verify", resourceOver: "entry-image-current-local-original" });
+  addDeliverProof(state, { spec, capturedAtMs: BASE + 15000, entrypoint: "payment_verify", resourceOver: "entry-image-current-local-original" });
   clock.now = BASE + 20000;
   const ing = await host.ingestSnapshot(state);
   const resumed = (ing.shhDispatches ?? []).filter((t) => /续跑/.test(t.reason ?? ""));
@@ -501,7 +512,6 @@ test("0451反例:授权缺资源被 blocked——core 必须 ok:false 不得绿�
 });
 
 test("0451反例:空指标回执——metrics 全 null 不得判过", async () => {
-  const artifactBytes = realArtifactBytes("empty-metrics");
   const state = makeSnapshot();
   const decisions = makeLoopDecisions();
   const spec = decisions[0].subtasks[0].opsExecution;
@@ -516,7 +526,9 @@ test("0451反例:空指标回执——metrics 全 null 不得判过", async () =
     inFlightEntrypointForSubtask: (wo, st) => host.shhPendingEntrypointForSubtask(wo, st),
   });
   host.adoptShhPending(first.trace);
-  // 手工构造空指标回执——metrics 全 null
+  // 手工构造空指标回执——metrics 全 null;空指标核验在字节解析之前,
+  // 字节内容无关紧要(反例语义聚焦于指标层)
+  const artifactBytes = realArtifactBytes("empty-metrics");
   const hash = sha256hex(artifactBytes);
   const cacheFile = `cache-${hash.slice(0, 16)}`;
   const msgId = "m-deliver-empty";
@@ -546,7 +558,6 @@ test("0451反例:空指标回执——metrics 全 null 不得判过", async () =
 });
 
 test("0451持久化重开:冲突闸跨重启有效——重建宿主后在途仍阻串项", async () => {
-  const artifactBytes = realArtifactBytes("restart-conflict");
   const state = makeSnapshot({ approvalGrants: [grant({ resources: ["current-store-local-original", "entry-image-current-local-original", "payment-verify-local-original"] })] });
   const decisions = makeLoopDecisions();
   const spec = decisions[0].subtasks[0].opsExecution;
@@ -583,7 +594,7 @@ test("0451持久化重开:冲突闸跨重启有效——重建宿主后在途仍
     assert.equal(second.ok, false, "重启后冲突闸必须仍有效");
     assert.match(second.reason ?? "", /在途冲突|冒领|重复/);
     // 深一层:恢复的在途可续跑收敛——deliver 到达后重建宿主完成核验
-    addDeliverProof(state, { spec, artifactBytes, capturedAtMs: BASE + 15000, entrypoint: "exposure_verify" });
+    addDeliverProof(state, { spec, capturedAtMs: BASE + 15000, entrypoint: "exposure_verify" });
     clock.now = BASE + 20000;
     const ing = await host2.ingestSnapshot(state);
     const resumed = (ing.shhDispatches ?? []).filter((t) => /续跑/.test(t.reason ?? ""));
@@ -604,7 +615,7 @@ test("0451乱序:回执先于批准到达——采集早于批准诚实失败,�
   const decisions = makeLoopDecisions();
   const spec = decisions[0].subtasks[0].opsExecution;
   // 回执先于 UI 触发已在快照(采集时间 BASE+5000 早于未来批准 BASE+10000)
-  addDeliverProof(state, { spec, artifactBytes, capturedAtMs: BASE + 5000, entrypoint: "exposure_verify" });
+  addDeliverProof(state, { spec, capturedAtMs: BASE + 5000, entrypoint: "exposure_verify" });
   const clock = { now: BASE + 10000 };
   const host = p.approval.createOpsFiveStoreH48Host({ invoke: makeInvoke(state), getSnapshot: () => state, ownerKey: "owner-ooo", now: () => clock.now });
   p.registry.registerShhOpsDispatchUpstream(p.registry.shhOpsHostUpstreamHandler, "owner-ooo", BASE);
@@ -621,7 +632,6 @@ test("0451乱序:回执先于批准到达——采集早于批准诚实失败,�
   p.registry.unregisterShhOpsDispatchUpstream("owner-ooo");
 });
 test("0553补采闭环:同维度补齐后再次评估能结束——recollect_required→采集收敛→评估通过", async () => {
-  const artifactBytes = realArtifactBytes("coverage-close-loop");
   const state = makeSnapshot({ approvalGrants: [grant({ resources: ["current-store-local-original", "entry-image-current-local-original", "review-list-local-original", "coverage-recollect-local-original"] })] });
   const clock = { now: BASE + 10000 };
   const host = p.approval.createOpsFiveStoreH48Host({ invoke: makeInvoke(state), getSnapshot: () => state, ownerKey: "owner-covloop", now: () => clock.now });
@@ -654,7 +664,7 @@ test("0553补采闭环:同维度补齐后再次评估能结束——recollect_re
   });
   assert.equal(reviewRun.trace.outcome, "dispatched");
   host.adoptShhPending(reviewRun.trace);
-  addDeliverProof(state, { spec, artifactBytes, capturedAtMs: BASE + 15000, entrypoint: "review" });
+  addDeliverProof(state, { spec, capturedAtMs: BASE + 15000, entrypoint: "review" });
   clock.now = BASE + 20000;
   const ing = await host.ingestSnapshot(state);
   const resumed = (ing.shhDispatches ?? []).filter((t) => /续跑/.test(t.reason ?? ""));
@@ -702,7 +712,6 @@ test("0553补采闭环:异维度补齐不算数——评价补齐后商品维度
 });
 
 test("0653持久化贯穿:直采类(review)跨重启恢复续跑——维度+上下文随凭据守恒", async () => {
-  const artifactBytes = realArtifactBytes("restart-review-dim");
   const state = makeSnapshot({ approvalGrants: [grant({ resources: ["current-store-local-original", "entry-image-current-local-original", "review-list-local-original"] })] });
   const decisions = makeLoopDecisions({}, "review");
   const spec = decisions[0].subtasks[0].opsExecution;
@@ -729,7 +738,7 @@ test("0653持久化贯穿:直采类(review)跨重启恢复续跑——维度+上
     host1.adoptShhPending(first.trace);
     // 宿主重建——跨重启恢复
     const host2 = p.approval.createOpsFiveStoreH48Host({ invoke: makeInvoke(state), getSnapshot: () => state, ownerKey: "owner-rev-dim", now: () => clock.now, pendingStorage: sharedStorage });
-    addDeliverProof(state, { spec, artifactBytes, capturedAtMs: BASE + 15000, entrypoint: "review" });
+    addDeliverProof(state, { spec, capturedAtMs: BASE + 15000, entrypoint: "review" });
     clock.now = BASE + 20000;
     const ing = await host2.ingestSnapshot(state);
     const resumed = (ing.shhDispatches ?? []).filter((t) => /续跑/.test(t.reason ?? ""));

@@ -12,7 +12,7 @@ import {
   type H48LoopPayload,
   type H48SeatTransport,
 } from "./prism-h48-loop";
-import { normalizeOpsFiveStoreProfile, opsFiveStoreLogicalKey, opsFiveStoreSharedLoginGroup, validateOpsFiveStoreExecutionSpec, validateOpsFiveStoreWorkOrder, type OpsFiveStoreExecutionSpec, type OpsFiveStoreExecutionSpecStore, type OpsFiveStoreProfile } from "./prism-ops-fivestore";
+import { normalizeOpsFiveStoreProfile, opsFiveStoreLogicalKey, opsFiveStoreSharedLoginGroup, validateOpsFiveStoreExecutionSpec, validateOpsFiveStoreWorkOrder, OPS_FIVESTORE_REQUIRED_METRICS, OPS_FIVESTORE_COVERAGE_METRICS, type OpsFiveStoreExecutionSpec, type OpsFiveStoreExecutionSpecStore, type OpsFiveStoreProfile } from "./prism-ops-fivestore";
 import {
   canonicalOpsMachineId,
   opsMachineEndpointForSide,
@@ -425,6 +425,14 @@ export function buildOpsFiveStoreDispatchContent(req: OpsDispatchContentRequest,
   if (entrypoint === "coverage_recover" && clean(shh?.coverageDimension)) {
     objectiveLines.push(`补采维度:${clean(shh?.coverageDimension)}`);
   }
+  // 0653 项2c:必需指标字段名按动作精确写入指令——与核验代码单一真值源同名,
+  // 核销 verifiedCount/pendingCount、曝光 exposureCount/visitorCount,杜绝 verified/pending 泛称错位
+  const requiredKeys = entrypoint === "coverage_recover"
+    ? (OPS_FIVESTORE_COVERAGE_METRICS[clean(shh?.coverageDimension)] ?? [])
+    : (entrypoint ? (OPS_FIVESTORE_REQUIRED_METRICS[entrypoint] ?? []) : []);
+  if (requiredKeys.length) {
+    objectiveLines.push(`回执必需字段:${requiredKeys.join("/")}——ops.metrics 按此字段名回报,合法的零有效,缺项即未验证不得冒报`);
+  }
   if (!objectiveLines.length) {
     objectiveLines.push("采集动作:未随工单下达——本指令不含采集目标,席端不得凭猜测行动,应回报缺目标阻塞");
   }
@@ -444,7 +452,8 @@ export function buildOpsFiveStoreDispatchContent(req: OpsDispatchContentRequest,
     `回执必须回到本群并保持 contextKey；首行格式：${OPS_H47_ENVELOPE_MARKER}<单行 JSON>。`,
     "loop.action 依次使用 claim / deliver；ops 必须是 ops-fivestore-proof-v2，artifactHash 为原件字节的小写 SHA-256 十六进制，artifactRef 必须为 ops-original:<原件哈希>。",
     `回执 ops.resource 必须原样填写本指令的采集资源${resource ? `(${resource})` : ""}——缺失或与指令不符的回执不得作为核验证据。`,
-    "脱敏指标按采集动作必需字段回报(见指令动作;曝光类 people/newSaves/newReviews,核销类 verified/pending 计数,评价类 reviewCount 等),一律计数不报名称金额;不得回报 cookie/token/密码/验证码/金额/结算/流水等敏感原件内容。",
+    "脱敏指标按指令「回执必需字段」精确字段名回报,一律计数不报名称金额;不得回报 cookie/token/密码/验证码/金额/结算/流水等敏感原件内容。",
+    "原件必须是本店本地 JSON 报表(含 storeId/platform/businessDay/metrics 计数层)——门店/平台/业务日与本工单一致;报表与回执申报同源,内容相反或无法解析一律不得充当证据。",
     `${OPS_FIVESTORE_WORKORDER_MARKER}${JSON.stringify(safeSpecForMessage(spec))}`,
   ].join("\n");
 }
