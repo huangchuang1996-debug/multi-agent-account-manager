@@ -1,3 +1,4 @@
+import { newOrder, mailCommand, type MailOrder } from "./prism-mail-order";
 import { sideState } from "./prism-side";
 import { pairedContacts, nextVisible } from "./prism-contacts";
 import { loadLibrary } from "./prism-library";
@@ -738,6 +739,7 @@ type ModalMode =
       error?: string;
     }
   | { kind: "update" }
+  | { kind: "dot-mail"; uuid: string }
   | { kind: "community" }
   | { kind: "sponsor" }
   | { kind: "cue-auth"; providerId?: ProviderId; uuid: string }
@@ -5780,6 +5782,7 @@ function renderDesktopStageArea(
                 ? `<button class="wx-hdr-btn icon-only danger" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-remove-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("移除该账号")}">${ICON_TRASH}</button>`
                 : ""
             }
+            ${mailButton(state,activeAcc)}
             ${activeAcc.providerId === "muse" ? `<span class="wx-delivery" role="status" data-muse-delivery="${escapeHtml(activeAcc.uuid)}" title="等待连接恢复。若持续异常，先保存草稿，确认消息是否送达，再决定是否刷新。">${escapeHtml(deliveryLabel(activeAcc.uuid))}</span>` : ""}
             <button class="wx-hdr-btn icon-only" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-reload-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("刷新网页")}">${ICON_REFRESH}</button>
             <button id="desktop-drawer-toggle-btn" class="wx-hdr-btn icon-only ${drawerOpen ? "active" : ""}" type="button" title="${drawerOpen ? t("收起详情面板") : t("展开详情面板")}">${ICON_MORE_DOTS}</button>
@@ -7826,7 +7829,126 @@ function renderRealLinkProbePanel(
   `;
 }
 
+const mailOrders = new Map<string, MailOrder>();
+const mailPending = new Set<string>();
+const mailKey = (s:ManagerSnapshot, uuid:string) => 'prism:mail:1:'+JSON.stringify([prismOwnerKey(s),s.localDeviceId,uuid]);
+function orderFor(key:string):MailOrder {
+  let j=mailOrders.get(key);
+  if(!j){
+    let m='',d='';
+    try {const p=JSON.parse(localStorage.getItem(key)||'{}');m=String(p.muse||'');d=String(p.dot||'');} catch { /* optional preferences */ }
+    j=newOrder(m,d);
+    try {
+      const last=JSON.parse(localStorage.getItem(key+':last')||'null');
+      if(last?.stage==='sent' && /^PRISM-(CHAT|ART)-[A-F0-9]{8}-[A-F0-9]{4}$/.test(last.id) && last.muse===m && last.dot===d){
+        j.id=last.id;j.stage='sent';
+      }
+    }catch { /* No old order to display */ }
+    mailOrders.set(key,j);
+  }
+  return j;
+}
+function mailSeat(s:ManagerSnapshot,uuid:string){
+  return teamPerms(s).canWrite && s.accounts.some(a=>a.providerId==='muse'&&a.uuid===uuid&&/^01(?:\D|$)/.test(a.alias.trim()));
+}
+function mailButton(s:ManagerSnapshot,a:AccountRecord){
+  return a.providerId==='muse' && mailSeat(s,a.uuid) ? `<button class="btn" type="button" data-mail-seat="${escapeHtml(a.uuid)}">邮件协作</button>` : '';
+}
+function mailModal(s:ManagerSnapshot,uuid:string){
+  const key=mailKey(s,uuid), j=orderFor(key), busy=mailPending.has(key);
+  const lock=j.stage!=='draft'||busy?'disabled':'';
+  const art=j.id.startsWith('PRISM-ART-');
+  const rows=(s.cueDirectChats??[]).filter(c=>c.providerId==='muse'&&c.accountUuid===uuid)
+    .flatMap(c=>{
+      const idx=c.messages.map(m=>m.role==='user'&&m.content.startsWith('01 总控，邮件协作单 '+j.id+'。')).lastIndexOf(true);
+      if(idx<0)return [];
+      const block=c.messages.slice(idx+1);
+      const next=block.findIndex(m=>m.role==='user');
+      return block.slice(0,next<0?undefined:next).filter(m=>m.role==='assistant' && (m.content.includes(j.id)||m.media?.length));
+    });
+  const hint=j.stage==='sent'?'已提交给 01。请在 Muse 核对发信审批和收件回执。':j.follow?'沿用原主题，跟进文字或查询进度。再次出图请新开创作单。':art?'每个新单号生成一张原图和中文文案。':'通过 01 发送问题，接收小鲸的文字回复。';
+  const field='style="box-sizing:border-box;width:100%;padding:10px;border:1px solid #92929270;border-radius:8px;color:inherit;background:transparent;font:inherit"';
+  return `<div class="${modalOverlayClass()}" role="dialog" aria-modal="true"><div class="modal-card" style="width:min(600px,92vw);max-height:86vh;overflow:auto;display:grid;gap:14px">
+    <div class="modal-title">01 总控 · 小鲸邮件协作</div>
+    <div class="modal-desc">${escapeHtml(j.id)}　·　${art?'图文创作':'邮件对话'}${j.follow?' · 跟进':''}</div>
+    <div style="display:flex;gap:8px">
+      <button type="button" class="btn ${!art?'primary':''}" id="mail-chat" ${busy?'disabled':''}>新对话</button>
+      <button type="button" class="btn ${art?'primary':''}" id="mail-art" ${busy?'disabled':''}>新创作单</button>
+      <button type="button" class="btn" id="mail-follow" ${busy||j.stage!=='sent'?'disabled':''}>跟进本单</button>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+      <label>01 发件邮箱<input ${field} id="mail-muse" type="email" placeholder="账号@muse.ai" value="${escapeHtml(j.muse)}" ${lock}></label>
+      <label>小鲸收件邮箱<input ${field} id="mail-dot" type="email" placeholder="账号@dotmail.com" value="${escapeHtml(j.dot)}" ${lock}></label>
+    </div>
+    <label>${art&&!j.follow?'创作简报':'邮件正文'}<textarea id="mail-brief" ${field} rows="4" maxlength="1800" placeholder="只发送这里填写的内容，不附带其他聊天记录。" ${lock}>${escapeHtml(j.brief)}</textarea></label>
+    <div class="modal-desc" role="status">${hint}</div>
+    <div style="display:flex;flex-wrap:wrap;gap:8px"><button class="btn" id="mail-save" ${lock}>保存邮箱</button>
+    <button class="btn" id="mail-copy-brief" ${lock}>复制给 01</button>
+    <button class="btn primary" id="mail-dispatch" ${lock}>交给 01 发信</button></div>
+    ${rows.map(m=>`<div class="modal-desc">${escapeHtml(m.content)}${renderMessageMediaHtml(m.media||[])}</div>`).join('')}
+    <div class="modal-desc">本机记录邮箱和最近派单编号。请在 01 对话中核对发信审批及原图，未确认时不要重复派单。</div>
+    <div class="modal-footer"><button class="btn" id="modal-cancel-btn">关闭</button></div>
+  </div></div>`;
+}
+function bindMail(s:ManagerSnapshot){
+  document.querySelectorAll<HTMLElement>('[data-mail-seat]').forEach(b=>b.onclick=()=>{
+    const uuid=b.dataset.mailSeat!;
+    if(mailSeat(s,uuid))void setModal({kind:'dot-mail',uuid});
+  });
+  if(modal.kind!=='dot-mail')return;
+  const uuid=modal.uuid, key=mailKey(s,uuid), j=orderFor(key);
+  const valid=()=>snapshot && modal.kind==='dot-mail' && modal.uuid===uuid && mailSeat(snapshot,uuid) && key===mailKey(snapshot,uuid) && orderFor(key)===j;
+  for(const k of ['muse','dot','brief'] as const){
+    const el=document.querySelector<HTMLInputElement|HTMLTextAreaElement>('#mail-'+k);
+    if(el)el.oninput=()=>{if(valid()&&j.stage==='draft')j[k]=k==='brief'?el.value:el.value.trim().toLowerCase();};
+  }
+  const on=(id:string,fn:()=>void)=>{const b=document.getElementById('mail-'+id);if(b)b.onclick=()=>{if(valid())fn();};};
+  function save(){
+    mailCommand({...j,brief:'check'});
+    localStorage.setItem(key,JSON.stringify({muse:j.muse,dot:j.dot}));
+  }
+  on('save',()=>{try{save();const el=document.getElementById('mail-save');if(el)el.textContent='已保存';}catch(e){showInlineNotice(String(e));}});
+  for(const type of ['chat','art','follow'] as const){
+    on(type,()=>{
+      if(mailPending.has(key))return;
+      if(type==='follow' && j.stage!=='sent')return;
+      if(j.stage==='draft'&&j.brief.trim()&&type!=='follow'){
+        j.id=newOrder('','',type==='art'?'ART':'CHAT').id;j.follow=false;
+      }else{
+        const next=newOrder(j.muse,j.dot,type==='art'?'ART':'CHAT');
+        if(type==='follow'){next.id=j.id;next.follow=true;}
+        mailOrders.set(key,next);
+      }
+      render();
+    });
+  }
+  on('copy-brief',async()=>{
+    try{
+      await navigator.clipboard.writeText(mailCommand(j));
+      if(valid()){const el=document.getElementById('mail-copy-brief');if(el)el.textContent='已复制，尚未发送';}
+    }catch(e){showInlineNotice(String(e));}
+  });
+  on('dispatch',async()=>{
+    if(mailPending.has(key)||!valid()||j.stage!=='draft'||!snapshot)return;
+    if(cueDirectSending)return showInlineNotice('请等待在途消息结束');
+    let content:string;
+    try{content=mailCommand(j);save();}catch(e){return showInlineNotice(String(e));}
+    mailPending.add(key);
+    const btn=document.getElementById('mail-dispatch') as HTMLButtonElement|null;
+    if(btn){btn.disabled=true;btn.textContent='正在提交…';}
+    try {
+      const result=await invoke<ManagerSnapshot>('send_direct_message',{providerId:'muse',uuid,content});
+      if(mailKey(result,uuid)!==key)return;
+      j.stage='sent';
+      localStorage.setItem(key+':last',JSON.stringify({id:j.id,muse:j.muse,dot:j.dot,stage:'sent'}));
+      if(valid())snapshot=result;
+    }catch(e){if(valid())showInlineNotice('提交未确认，请核对 01 原会话。'+String(e));}
+    finally {mailPending.delete(key);if(valid())render();}
+  });
+}
+
 function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
+  if(modal.kind==="dot-mail")return mailSeat(state,modal.uuid)?mailModal(state,modal.uuid):"";
   const platform = state.platform;
   if (modal.kind === "none") {
     if (!isMobilePlatform(platform)) {
@@ -13563,7 +13685,7 @@ function renderNativeDirectStageCard(
       .join("");
     const isDesktopBar = !isMobilePlatform(state.platform) && !isModal;
     const desktopDesktopExtraActions = `
-      ${dotWebActions}
+      ${mailButton(state,acc)}${dotWebActions}
       <button id="cue-refresh-status-btn" class="btn" type="button" title="${cueStageBusy ? t("校验中...") : t("刷新额度与连接状态")}" ${cueStageBusy ? "disabled" : ""}>${ICON_REFRESH}</button>
     `;
     const extraActions = isDesktopBar
@@ -16731,6 +16853,7 @@ async function openIsolatedMuse(state: ManagerSnapshot, uuid: string) {
 }
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
+  bindMail(state);
   bindPrismEvents(prismCtx());
   document.querySelectorAll<HTMLButtonElement>("[data-muse-side]").forEach(btn => {
     btn.onclick = () => void openIsolatedMuse(state, btn.dataset.museSide!);
