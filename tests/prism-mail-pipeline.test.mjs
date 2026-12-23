@@ -104,25 +104,32 @@ test("无 hash 证据的媒体不入账——不伪造附件事实",async()=>{
   assert.equal((scan.ledger.orders[0].attachments??[]).length,0,"无 hash 证据不得伪造附件");
 });
 
-test("失败重试机械化:submit 异常入册失败事实,重试成功后失败历史保留",async()=>{
+test("超时先查证纪律:异常按未知入册,扫描查证未送达后人工决定重发,事实保留",async()=>{
   const calls=[];
   let ledger=p.ledger.emptyMailLedger(BASE);
   const failInvoke=async()=>{throw new Error("网络超时");};
-  const failed=await p.pipe.submitMailOrderTo01({
+  const timedOut=await p.pipe.submitMailOrderTo01({
     ledger,order:makeOrder(),scope:SCOPE,content:"x",
     invoke:failInvoke,providerId:"muse",uuid:"u-01",now:BASE,
   });
-  assert.equal(failed.outcome,"failed");
-  assert.equal(failed.ledger.orders[0].sendFailures.length,1);
-  assert.match(failed.ledger.orders[0].sendFailures[0].reason,/超时/);
-  // 重试成功——失败历史保留不抹
+  // A00-R4-1224-0142:超时=未知非确定失败——01 可能已收到,禁止自动重发
+  assert.equal(timedOut.outcome,"unknown");
+  assert.equal(timedOut.ledger.orders[0].sendFailures.length,1);
+  assert.match(timedOut.ledger.orders[0].sendFailures[0].reason,/先查证禁止自动重发/);
+  assert.notEqual(timedOut.ledger.orders[0].stage,"sent","未知不得冒充已提交");
+  // 先查证:扫描 01 会话无该单任何回执——得证未送达,方可人工决定重发
+  const probe=p.pipe.scanReceiptsWithAttachments(timedOut.ledger,[
+    {text:"01 在线,有什么可以帮你?",at:BASE+2000},
+  ],BASE+2000);
+  assert.deepEqual(probe.matched,[],"查证:无该单回执证据");
+  // 人工决定重发成功——超时事实保留不抹
   const retried=await p.pipe.submitMailOrderTo01({
-    ledger:failed.ledger,order:makeOrder(),scope:SCOPE,content:"x",
+    ledger:probe.ledger,order:makeOrder(),scope:SCOPE,content:"x",
     invoke:successInvoke(calls),providerId:"muse",uuid:"u-01",now:BASE+5000,
   });
   assert.equal(retried.outcome,"submitted");
   assert.equal(retried.ledger.orders[0].stage,"sent");
-  assert.equal(retried.ledger.orders[0].sendFailures.length,1,"失败事实保留不抹");
+  assert.equal(retried.ledger.orders[0].sendFailures.length,1,"超时事实保留不抹");
 });
 
 test("异常形状返回按未知入账,不冒充已提交",async()=>{

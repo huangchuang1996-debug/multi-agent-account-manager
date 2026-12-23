@@ -22,7 +22,7 @@ import {
   validateOpsMachineExecutionTiming,
 } from "./prism-ops-machine-handoff";
 import { createOpsFiveStoreBusinessSink } from "./prism-ops-fivestore-business";
-import { consumeShhActionIntents, type ShhDispatchTrace } from "./prism-shh-ops-host-consume";
+import { consumeShhActionIntents, resumePendingShhDispatch, type ShhDispatchTrace } from "./prism-shh-ops-host-consume";
 import type {
   AccountKey,
   ApprovalGrant,
@@ -999,6 +999,12 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
             now: now(),
           });
           result.shhDispatches = [...(result.shhDispatches ?? []), ...traces];
+          // 在途登记:dispatched 轨迹的续跑凭据入宿主实例记忆——后续每轮补扫重投
+          for (const trace of traces) {
+            if (trace.outcome === "dispatched" && trace.pendingResume) {
+              shhPending.set(`${trace.workOrderId ?? ""}:${trace.subtaskId}`, trace.pendingResume);
+            }
+          }
         } catch (error) {
           result.shhDispatches = [...(result.shhDispatches ?? []), {
             subtaskId: "",
@@ -1011,12 +1017,46 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
       }
     }
 
+    // A00-R4-1224-0142 在途续跑:经营回执异步到达——每轮对在途动作重投动作环核验。
+    // 幂等安全:priorLoop 传入,已收敛动作绝不二次执行;回执未达保持在途,到位即收敛出列。
+    if (shhPending.size) {
+      for (const [key, pending] of [...shhPending.entries()]) {
+        try {
+          const resumed = await resumePendingShhDispatch({ pending, snapshot: currentSnapshot() ?? snapshot, now: now() });
+          if (resumed.outcome === "dispatched") {
+            shhPending.set(key, { ...pending, loopRecord: resumed.loopRecord });
+            continue;
+          }
+          shhPending.delete(key);
+          result.shhDispatches = [...(result.shhDispatches ?? []), {
+            subtaskId: pending.intent.actionId,
+            entrypoint: pending.entrypoint,
+            outcome: resumed.outcome === "reviewed" ? "executed" : resumed.outcome === "rejected" ? "rejected" : "rejected",
+            reason: `在途续跑收敛:${resumed.reason}`,
+            workOrderId: pending.workOrderId,
+            at: now(),
+          }];
+        } catch (error) {
+          // 续跑异常不得静默丢失在途——保留登记下轮再试,轨迹明示
+          result.shhDispatches = [...(result.shhDispatches ?? []), {
+            subtaskId: pending.intent.actionId,
+            entrypoint: pending.entrypoint,
+            outcome: "rejected",
+            reason: `在途续跑异常:${errorText(error)}——保留登记下轮重试,不静默`,
+            workOrderId: pending.workOrderId,
+            at: now(),
+          }];
+        }
+      }
+    }
+
     if (shouldRetry) await retryPendingOpsTasks();
     lastFingerprint = fingerprint;
     return result;
   }
 
   let lastFingerprint = "";
+  const shhPending = new Map<string, NonNullable<ShhDispatchTrace["pendingResume"]>>();
   let chain: Promise<void> = Promise.resolve();
   function ingestSnapshot(inputSnapshot?: ManagerSnapshot): Promise<OpsFiveStoreHostIngestResult> {
     const run = chain.then(() => ingestSnapshotInternal(inputSnapshot));

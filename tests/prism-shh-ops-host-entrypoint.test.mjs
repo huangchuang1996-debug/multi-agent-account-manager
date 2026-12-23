@@ -137,6 +137,34 @@ function shhIntent(over={}){
 function addUserEnvelope(state,id,envelope,atMs){
   state.groupChats[0].messages.push({id,role:"user",sender:null,senderName:"我",content:MARKER+JSON.stringify(envelope),createdAtMs:atMs,status:"done",targets:[],error:null});
 }
+// A00-R4-1224-0142:真实经营回执构造——deliver 信封 ops proof v2 形状,
+// 全字段与宿主签发 spec 对齐(taskId/seat/deviceId/challenge 等),artifactHash 为真实字节 sha256。
+// 这不是捏造字段:生产 05 席端回报即为同形状;隔离边界仅在最外层快照。
+import {createHash} from "node:crypto";
+function realArtifactBytes(seed){return Buffer.from(`虚构采集原件字节-${seed}`,"utf8");}
+function makeDeliverEnvelope({challengeId,artifactBytes,capturedAtMs,seat="02",deviceId="Lenovo",storeId="S1",storeName="苏杭汇",entityName="昆山首创奥特莱斯店",platform="抖音来客",businessDay=DAY,sourceVersion="laike-2026-12-22-r1",subtaskId="shh-ST-OPS"}){
+  const hash=createHash("sha256").update(artifactBytes).digest("hex");
+  return {
+    schema:"h47-envelope-v1",messageId:"m-deliver-1",chatType:"group",chatId:GROUP,threadId:null,seats:[seat],contextKey:CONTEXT,createTime:capturedAtMs,nonSensitive:true,
+    text:"02席交付:虚构经营采集",
+    loop:{
+      action:"deliver",decisionId:DECISION,version:"v1",subtaskId,
+      artifactRef:`ops-original:${hash}`,
+      ops:{
+        schema:"ops-fivestore-proof-v2",taskId:subtaskId,seat,deviceId,deviceAlias:"Lenovo五店机",
+        storeId,storeName,entityName,platform,businessDay,challengeId,sourceVersion,
+        machineTransitionId:"h02-host-handoff",
+        accessMethod:"direct-local-original",artifactKind:"local-original",
+        artifactHash:hash,artifactCapturedAtMs:capturedAtMs,artifactBytes:artifactBytes.length,
+        metrics:{people:3,newSaves:1,newReviews:2},
+      },
+    },
+  };
+}
+function addDeliverMessage(state,envelope,atMs){
+  state.groupChats[0].messages.push({id:envelope.messageId??"m-deliver-1",role:"assistant",sender:SEAT02,senderName:"02席",content:MARKER+JSON.stringify(envelope),createdAtMs:atMs,status:"done",targets:[],error:null});
+}
+
 function makeHost(state,{scanReply,clearStorage=true,orderStoreName}={}){
   if(clearStorage)memory.clear();
   const calls=[];
@@ -155,24 +183,79 @@ function registerHostUpstream(){
   p.registry.registerShhOpsDispatchUpstream(p.registry.shhOpsHostUpstreamHandler,"mac-main",BASE);
 }
 
-test("真实调度输入正例:approve 信封携带 shhAction 经宿主 ingest 全链派发——审批/执行/回读轨迹齐备",async()=>{
+test("真实调度输入正例:approve→在途→真实deliver回执到达→续跑核验收敛(真实桥协议三幕)",async()=>{
+  // A00-R4-1224-0142:效果指纹唯一诚实来源是05席端 deliver 回执的原件哈希(ops-fivestore-proof-v2)。
+  // 载荷指纹=预期原件哈希——回读核验两者一致。异步本质:approve 当场回执必然未达,续跑方收敛。
+  const artifactBytes=realArtifactBytes("曝光核验-1");
+  const artifactHash=createHash("sha256").update(artifactBytes).digest("hex");
   const state=makeSnapshot();
-  addUserEnvelope(state,"m-approve",approvalEnvelope(shhIntent()),BASE);
-  const scanReply={notice:"scan ok",factEvidence:{fingerprint:"fp-payload-1",observedAt:BASE+50}};
-  const {host,calls}=makeHost(state,{scanReply});
+  addUserEnvelope(state,"m-approve",approvalEnvelope(shhIntent({payloadFingerprint:artifactHash})),BASE);
+  const {host,clock}=makeHost(state);
   registerHostUpstream();
-  const result=await host.ingestSnapshot(state);
-  assert.equal(result.accepted,1,`工单应被宿主接受:${result.errors.join(";")}`);
-  // 消费点轨迹:shhDispatches 必须入账且含审批/执行证据
-  const traces=result.shhDispatches??[];
-  assert.equal(traces.length,1,"苏杭汇派发轨迹必须随 ingest 结果入账");
-  assert.equal(traces[0].entrypoint,"exposure_verify");
-  assert.equal(traces[0].outcome,"executed",`应执行成功:${traces[0].reason??""}`);
-  assert.ok(traces[0].approvalId,"轨迹必须含真实审批许可号");
-  assert.ok(traces[0].workOrderId,"轨迹必须含可信工单绑定");
-  // 执行器经最外层 invoke 只读通道被调恰好一次
-  const deviceCalls=calls.filter(c=>c.cmd==="prism_devices");
-  assert.equal(deviceCalls.length,1,"执行器必须经宿主 invoke 只读通道恰好一次");
+
+  // 幕一:approve 当刻——回执未达,诚实入账在途,绝不伪造执行成功
+  const first=await host.ingestSnapshot(state);
+  assert.equal(first.accepted,1,`工单应被宿主接受:${first.errors.join(";")}`);
+  const traces1=first.shhDispatches??[];
+  assert.equal(traces1.length,1,"派发轨迹必须随 ingest 入账");
+  assert.equal(traces1[0].outcome,"dispatched",`回执未达必须在途而非伪造成功:${traces1[0].reason??""}`);
+  assert.match(traces1[0].reason??"",/未达|在途/);
+  assert.ok(traces1[0].approvalId,"在途轨迹仍含真实审批许可号");
+  assert.ok(traces1[0].pendingResume,"在途必须携带续跑凭据");
+
+  // 幕二:05席端执行后 deliver 回执到达原群——挑战号取宿主真实签发(不猜序号),proof 全字段对齐 spec
+  const capturedAtMs=BASE+5000;
+  const realChallenge=traces1[0].pendingResume.challengeId;
+  const envelope=makeDeliverEnvelope({challengeId:realChallenge,artifactBytes,capturedAtMs});
+  addDeliverMessage(state,envelope,capturedAtMs);
+
+  // 幕三:时钟推进再扫——续跑重投,回执核验通过,reviewed 收敛出列
+  clock.now=BASE+10000;
+  const third=await host.ingestSnapshot(state);
+  const traces3=(third.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??""));
+  assert.equal(traces3.length,1,"续跑收敛轨迹必须入账");
+  assert.equal(traces3[0].outcome,"executed",`回执到位必须核验收敛:${traces3[0].reason??""}`);
+  // 幂等:再扫不重复收敛——在途已出列
+  clock.now=BASE+20000;
+  const fourth=await host.ingestSnapshot(state);
+  assert.equal((fourth.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??"")).length,0,"收敛后不得重复续跑");
+});
+
+test("在途不伪造:回执始终未达时多轮扫描保持诚实在途,绝不翻为成功",async()=>{
+  const artifactBytes=realArtifactBytes("曝光核验-无回执");
+  const artifactHash=createHash("sha256").update(artifactBytes).digest("hex");
+  const state=makeSnapshot();
+  addUserEnvelope(state,"m-approve",approvalEnvelope(shhIntent({payloadFingerprint:artifactHash})),BASE);
+  const {host,clock}=makeHost(state);
+  registerHostUpstream();
+  const first=await host.ingestSnapshot(state);
+  assert.equal((first.shhDispatches??[])[0]?.outcome,"dispatched");
+  // 多轮推进不回补回执——在途保持,无任何 executed
+  for(const t of [BASE+10000,BASE+20000,BASE+30000]){
+    clock.now=t;
+    const round=await host.ingestSnapshot(state);
+    assert.equal((round.shhDispatches??[]).some(tr=>tr.outcome==="executed"),false,`t=${t} 无回执不得出现执行成功`);
+  }
+});
+
+test("指纹不一致判失败:deliver 原件哈希与申报载荷不符,续跑核验失败不翻案",async()=>{
+  const artifactBytes=realArtifactBytes("被替换的原件");
+  const state=makeSnapshot();
+  // 申报载荷指纹≠实际采集原件哈希——执行偏差必须如实失败
+  addUserEnvelope(state,"m-approve",approvalEnvelope(shhIntent({payloadFingerprint:"fp-申报载荷"})),BASE);
+  const {host,clock}=makeHost(state);
+  registerHostUpstream();
+  const pre=await host.ingestSnapshot(state);
+  const dynChallenge=(pre.shhDispatches??[])[0]?.pendingResume?.challengeId;
+  assert.ok(dynChallenge,"在途凭据必须含真实挑战号");
+  const envelope=makeDeliverEnvelope({challengeId:dynChallenge,artifactBytes,capturedAtMs:BASE+5000});
+  addDeliverMessage(state,envelope,BASE+5000);
+  clock.now=BASE+10000;
+  const round=await host.ingestSnapshot(state);
+  const resumeTraces=(round.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??""));
+  assert.equal(resumeTraces.length,1);
+  assert.equal(resumeTraces[0].outcome,"rejected","指纹不一致必须失败入账");
+  assert.match(resumeTraces[0].reason??"",/不一致|失败/);
 });
 
 test("拒绝零调用:无有效授权 grant 时 executor 零调用且轨迹明示 needs_human",async()=>{
@@ -191,17 +274,30 @@ test("拒绝零调用:无有效授权 grant 时 executor 零调用且轨迹明�
   assert.equal(calls.filter(c=>c.cmd==="prism_devices").length,0,"无授权执行器零调用");
 });
 
-test("授权一次重复不执行:同一信封重复 ingest deduped,executor 不二次调用",async()=>{
+test("授权一次重复不执行:同一信封重复 ingest deduped——在途登记唯一、续跑收敛恰好一次",async()=>{
+  const artifactBytes=realArtifactBytes("幂等核验");
+  const artifactHash=createHash("sha256").update(artifactBytes).digest("hex");
   const state=makeSnapshot();
-  addUserEnvelope(state,"m-approve",approvalEnvelope(shhIntent()),BASE);
-  const scanReply={notice:"scan ok",factEvidence:{fingerprint:"fp-payload-1"}};
-  const {host,calls}=makeHost(state,{scanReply});
+  addUserEnvelope(state,"m-approve",approvalEnvelope(shhIntent({payloadFingerprint:artifactHash})),BASE);
+  const {host,clock}=makeHost(state);
   registerHostUpstream();
   const first=await host.ingestSnapshot(state);
   assert.equal(first.accepted,1);
+  const dispatched1=(first.shhDispatches??[]).filter(t=>t.outcome==="dispatched");
+  assert.equal(dispatched1.length,1,"首次派发登记在途恰好一次");
+  // 重复信封 deduped——不得二次派发登记
   const second=await host.ingestSnapshot(state);
   assert.equal(second.deduped>=1||second.accepted===0,true,"重复信封必须 deduped");
-  assert.equal(calls.filter(c=>c.cmd==="prism_devices").length,1,"重复 ingest 不得二次执行");
+  assert.equal((second.shhDispatches??[]).filter(t=>t.outcome==="dispatched").length,0,"deduped 轮不得二次派发");
+  // 回执到达后续跑收敛恰好一次;再扫零续跑——动作环幂等不二次执行
+  const realChallenge=dispatched1[0].pendingResume.challengeId;
+  addDeliverMessage(state,makeDeliverEnvelope({challengeId:realChallenge,artifactBytes,capturedAtMs:BASE+5000}),BASE+5000);
+  clock.now=BASE+10000;
+  const third=await host.ingestSnapshot(state);
+  assert.equal((third.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??"")).length,1,"续跑收敛恰好一次");
+  clock.now=BASE+20000;
+  const fourth=await host.ingestSnapshot(state);
+  assert.equal((fourth.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??"")).length,0,"收敛后零续跑——绝不二次执行");
 });
 
 test("投放入口硬拒:ad_placement 经真实合同 deny,executor 零调用",async()=>{
@@ -268,20 +364,28 @@ test("宿主换主注册作废:unregister 后 ingest 不再派发,阻塞明示",
 });
 
 // A00-R4-1224 退修项1补强:核销/入口图/各维度与五品牌六实体矩阵
-test("核销维度全链:payment_verify 经宿主 ingest 审批后执行,轨迹含真实合同证据",async()=>{
+test("核销维度全链:payment_verify 三幕——审批在途、真实核销回执续跑收敛、合同证据齐备",async()=>{
+  const artifactBytes=realArtifactBytes("核销核验");
+  const artifactHash=createHash("sha256").update(artifactBytes).digest("hex");
   const state=makeSnapshot();
   // payment_verify 资源为 payment-verify-local-original——grant 必须显式涵盖,否则 blocked 是正确安全语义
   state.approvalGrants=[grant({resources:["current-store-local-original","entry-image-current-local-original","payment-verify-local-original"]})];
-  addUserEnvelope(state,"m-approve",approvalEnvelope(shhIntent({entrypoint:"payment_verify",actionId:"shh-pay-1",payloadFingerprint:"fp-pay-1"})),BASE);
-  const scanReply={notice:"scan ok",factEvidence:{fingerprint:"fp-pay-1",observedAt:BASE+50}};
-  const {host,calls}=makeHost(state,{scanReply});
+  addUserEnvelope(state,"m-approve",approvalEnvelope(shhIntent({entrypoint:"payment_verify",actionId:"shh-pay-1",payloadFingerprint:artifactHash})),BASE);
+  const {host,clock}=makeHost(state);
   registerHostUpstream();
-  const result=await host.ingestSnapshot(state);
-  const traces=result.shhDispatches??[];
+  const first=await host.ingestSnapshot(state);
+  const traces=first.shhDispatches??[];
   assert.equal(traces.length,1);
   assert.equal(traces[0].entrypoint,"payment_verify");
-  assert.ok(["executed","recollect_required","needs_human"].includes(traces[0].outcome),`核销轨迹须入账:${traces[0].outcome}:${traces[0].reason??""}`);
+  assert.equal(traces[0].outcome,"dispatched",`核销首态诚实在途:${traces[0].reason??""}`);
   assert.ok(traces[0].approvalId,"核销必须经真实审批合同");
+  // 续跑收敛:真实 deliver(嵌套 metrics 协议形状)到达后核验通过
+  addDeliverMessage(state,makeDeliverEnvelope({challengeId:traces[0].pendingResume.challengeId,artifactBytes,capturedAtMs:BASE+5000}),BASE+5000);
+  clock.now=BASE+10000;
+  const third=await host.ingestSnapshot(state);
+  const resumed=(third.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??""));
+  assert.equal(resumed.length,1,"核销续跑必须收敛入账");
+  assert.equal(resumed[0].outcome,"executed",`核销回执到位必须核验通过:${resumed[0].reason??""}`);
 });
 
 test("五品牌六实体矩阵:六店各经宿主派发,店号/品牌/实体严格对齐注册表",async()=>{

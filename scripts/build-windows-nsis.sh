@@ -9,10 +9,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SHIM=/tmp/cross-shim
+WINRES=/Users/huangchuang/Documents/Codex/2026-12-17/codex-2026-12-17-mac-multi/work/h54-win/bin
 MAKENSIS=/private/tmp/nsis-3.10-src/build/urelease/makensis/makensis
 
 if [ ! -x "$SHIM/link-xwin" ]; then echo "error: cross shim missing at $SHIM" >&2; exit 2; fi
 if [ ! -x "$MAKENSIS" ]; then echo "error: makensis missing at $MAKENSIS" >&2; exit 2; fi
+if [ ! -f "$WINRES/llvm-rc" ]; then echo "error: llvm-rc shim missing at $WINRES" >&2; exit 2; fi
 
 echo "[1/3] vite frontend build"
 npx vite build
@@ -21,14 +23,15 @@ echo "[2/3] cargo cross build x86_64-pc-windows-msvc"
 # 防旧件冒充:构建前移除既有产物,失败即无文件可误认
 rm -f src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe 2>/dev/null || true
 export RUSTFLAGS="-C strip=none"
-export PATH="$SHIM:$PATH"
+export PATH="$SHIM:$WINRES:$PATH"  # WINRES:llvm-rc shim(tauri-winres 版本资源编译)
 # cc-rs 三变量:sqlite3 等 C 依赖必须经 clang-cl 交叉,缺一则退回系统 cc 必败
 export CC_x86_64_pc_windows_msvc="$SHIM/clang-cl"
 export AR_x86_64_pc_windows_msvc="$SHIM/llvm-lib"
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="$SHIM/link-xwin"
-if ! npx tauri build --config src-tauri/tauri.desktop.conf.json --target x86_64-pc-windows-msvc --bundles nsis --ci -- --locked 2>&1 | tail -6; then
-  echo "error: tauri cross build pipeline failed" >&2
-  exit 5
+TAURI_RC=0
+npx tauri build --config src-tauri/tauri.desktop.conf.json --target x86_64-pc-windows-msvc --bundles nsis --ci -- --locked 2>&1 | tail -6 || TAURI_RC=$?
+if [ "$TAURI_RC" != "0" ]; then
+  echo "warn: tauri pipeline rc=$TAURI_RC — 若仅 makensis 环节缺失则由下方手动落尾接管"
 fi
 
 echo "[3/3] verify or finish makensis manually if pipe stalled"

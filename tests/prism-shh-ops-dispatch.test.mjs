@@ -333,7 +333,8 @@ test("回读不一致按失败处理不假成功", async () => {
     return { ok: true, effectFingerprint: "fp-WRONG", detail: "效果不符" };
   };
   const res = await p.dispatch.dispatchShhAction(dispatchReq("product", { executor: badExecutor }));
-  assert.equal(res.outcome, "executed");
+  // A00-R4-1224-0142:failed 独立 outcome——审批通过但回读失败不得冒充 executed
+  assert.equal(res.outcome, "failed");
   assert.equal(res.loop.stage, "failed");
   assert.match(res.loop.reason, /回读不一致/);
   assert.equal(res.loop.loop.review.outcome, "failed", "复盘诚实记失败");

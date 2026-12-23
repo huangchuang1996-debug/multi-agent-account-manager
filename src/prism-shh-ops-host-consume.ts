@@ -12,12 +12,13 @@ import type { ManagerSnapshot } from "./types";
 import type { H48ApprovalRequest, H48LoopPayload } from "./prism-h48-loop";
 import {
   issueOpsFiveStoreExecutionSpec,
+  validateOpsFiveStoreEventProof,
   type OpsFiveStoreProfile,
 } from "./prism-ops-fivestore";
 import {
   triggerShhDispatchFromRegisteredUpstream,
 } from "./prism-shh-ops-registry";
-import type { ShhExecutor, ShhExecutionReceipt, ShhActionIntent } from "./prism-shh-action-loop";
+import { runShhActionLoop, type ShhExecutor, type ShhExecutionReceipt, type ShhActionIntent } from "./prism-shh-action-loop";
 import { SHH_ENTRYPOINT_REGISTRY, type ShhEntrypoint } from "./prism-shh-ops-dispatch";
 
 function clean(value: unknown): string {
@@ -44,38 +45,74 @@ export function validateShhActionIntent(raw: unknown): { ok: true; value: ShhAct
 }
 
 /**
- * 宿主生产执行器:经 invoke 设备只读通道采集业务事实。
- * 诚实纪律:通道拒绝/事实不足时 ok:false 入账失败——绝不伪造效果指纹冒充成功;
- * 指纹证据必须来自通道回执的 factEvidence,宿主不自行编造。
+ * 宿主生产执行器:真实经营只读回执适配(A00-R4-1224-0142 重构)。
+ * 旧实现经 prism_devices(action=scan) 读 factEvidence.fingerprint——该字段在生产
+ * DeviceStatus 不存在(scan 为安卓设备枚举,与经营采集无关),属从模拟数据制造成功指纹,已废除。
+ * 真实桥协议:05 席端执行采集后,经 H47 deliver 信封回报 ops-fivestore-proof-v2 证明,
+ * artifactHash 为原件字节 SHA-256——效果指纹唯一诚实来源。
+ * 纪律:回执未达/畸形/校验阻断一律 ok:false 明确原因,缺接口明示,绝不伪造。
  */
-export function createShhHostInvokeExecutor(
-  invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
-  resolveDeviceId: () => string,
-): ShhExecutor {
+export function createShhOpsReadbackExecutor(input: {
+  getSnapshot: () => ManagerSnapshot | null;
+  challengeId: string;
+  spec: Parameters<typeof validateOpsFiveStoreEventProof>[1];
+  now: () => number;
+}): ShhExecutor {
   return async (intent: ShhActionIntent): Promise<ShhExecutionReceipt> => {
-    const deviceId = resolveDeviceId();
-    if (!deviceId) {
-      return { ok: false, detail: "执行席设备身份不可核验——缺能力明示阻塞,禁止误执行" };
+    const snapshot = input.getSnapshot();
+    if (!snapshot) {
+      return { ok: false, detail: "宿主快照不可用——无法核验经营回执,缺能力明示阻塞" };
     }
-    let reply: { notice?: string; factEvidence?: { fingerprint?: string; observedAt?: number } } | null = null;
-    try {
-      reply = await invoke<{ notice?: string; factEvidence?: { fingerprint?: string; observedAt?: number } }>("prism_devices", {
-        action: "scan",
-        id: deviceId,
-        holder: "05",
-        shhProbe: { entrypoint: intent.kind, storeId: intent.storeId, actionId: intent.actionId },
-      });
-    } catch (error) {
-      return { ok: false, detail: `只读采集通道调用失败:${error instanceof Error ? error.message : String(error)}——按失败入账不冒充` };
+    const now = input.now();
+    const receipts: { hash: string; at: number }[] = [];
+    const rejections: string[] = [];
+    for (const group of snapshot.groupChats ?? []) {
+      for (const message of group.messages ?? []) {
+        const content = typeof message.content === "string" ? message.content : "";
+        if (!content) continue;
+        // 解析群内 H47 信封(结构化回执行)——与宿主同一解析纪律
+        const jsonStart = content.indexOf("{");
+        if (jsonStart < 0) continue;
+        type EnvelopeShape = { loop?: { action?: string; ops?: unknown; subtaskId?: string } };
+        let envelope: EnvelopeShape | null = null;
+        try {
+          envelope = JSON.parse(content.slice(jsonStart)) as EnvelopeShape;
+        } catch {
+          continue;
+        }
+        if (!envelope || typeof envelope !== "object" || !envelope.loop) continue;
+        if (envelope.loop.action !== "deliver") continue;
+        const ops = envelope.loop.ops;
+        if (!ops || typeof ops !== "object") continue;
+        const proofInput = ops as Record<string, unknown>;
+        // 挑战绑定:只采纳本动作一次性挑战的回执——他单回执不得挪用
+        if (proofInput.challengeId !== input.challengeId) continue;
+        const validated = validateOpsFiveStoreEventProof("deliver", input.spec, ops, now);
+        if (!validated.ok) {
+          rejections.push(validated.reason ?? "回执校验失败");
+          continue;
+        }
+        const proof = validated.proof;
+        if (proof?.artifactHash) receipts.push({ hash: proof.artifactHash, at: proof.artifactCapturedAtMs ?? now });
+      }
     }
-    const fingerprint = reply?.factEvidence?.fingerprint;
-    if (!fingerprint) {
-      return { ok: false, detail: "采集回执缺业务事实指纹证据——缺能力明示,不得伪造核验依据" };
+    if (rejections.length && !receipts.length) {
+      return { ok: false, detail: `经营只读回执校验阻断:${rejections[0]}——按失败入账不冒充` };
+    }
+    if (!receipts.length) {
+      return {
+        ok: false,
+        pending: true,
+        detail: `经营只读回执未达——05 席端 deliver 为异步在途,本动作(${clean(intent.actionId)})暂不可核验;接口真实存在但证据未到位,绝不伪造指纹`,
+      };
+    }
+    if (receipts.length > 1) {
+      return { ok: false, detail: "同一挑战的经营回执不唯一——须人工核销,不得擅自采纳" };
     }
     return {
       ok: true,
-      effectFingerprint: fingerprint,
-      detail: `经宿主设备只读通道采集:${reply?.notice ?? "回执在案"}(observedAt ${reply?.factEvidence?.observedAt ?? "未知"})`,
+      effectFingerprint: receipts[0].hash,
+      detail: `经营只读回执核验:挑战 ${input.challengeId} 绑定原件哈希在案(采集于 ${receipts[0].at})`,
     };
   };
 }
@@ -83,11 +120,22 @@ export function createShhHostInvokeExecutor(
 export type ShhDispatchTrace = {
   subtaskId: string;
   entrypoint: string;
-  outcome: "executed" | "blocked" | "denied" | "blocked_unknown" | "rejected" | "recollect_required";
+  outcome: "executed" | "dispatched" | "failed" | "blocked" | "denied" | "blocked_unknown" | "rejected" | "recollect_required";
   reason?: string;
   approvalId?: string;
   workOrderId?: string;
   at: number;
+  /** 在途续跑凭据:dispatched 时携带——宿主每轮补扫重投,回执到位后核验收敛 */
+  pendingResume?: {
+    loopRecord: import("./prism-shh-action-loop").ShhLoopRecord;
+    challengeId: string;
+    spec: import("./prism-ops-fivestore").OpsFiveStoreExecutionSpec;
+    intent: import("./prism-shh-action-loop").ShhActionIntent;
+    approval: import("./prism-shh-action-loop").ShhApproval;
+    precondition: import("./prism-shh-action-loop").ShhPrecondition;
+    entrypoint: string;
+    workOrderId: string;
+  };
 };
 
 type HostInvoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -151,7 +199,14 @@ export async function consumeShhActionIntents(input: {
       traces.push({ ...base, outcome: "rejected", reason: `一次性挑战签发失败:${issued.reason}` });
       continue;
     }
-    const executor = createShhHostInvokeExecutor(input.invoke, () => clean(profile.deviceId));
+    // 真实经营只读回执适配——快照即最外层平台 I/O 载体,隔离测试替换快照即全链隔离
+    const activeSnapshot = input.snapshot;
+    const executor = createShhOpsReadbackExecutor({
+      getSnapshot: () => activeSnapshot,
+      challengeId,
+      spec: issued.value,
+      now: () => input.now,
+    });
     const result = await triggerShhDispatchFromRegisteredUpstream({
       snapshot: input.snapshot,
       approvalContract: input.approvalContract,
@@ -185,18 +240,81 @@ export async function consumeShhActionIntents(input: {
       continue;
     }
     const dispatch = inner.result;
-    traces.push({
+    const trace: ShhDispatchTrace = {
       ...base,
       outcome: dispatch.outcome === "executed" ? "executed"
+        : dispatch.outcome === "dispatched" ? "dispatched"
+        : dispatch.outcome === "failed" ? "failed"
         : dispatch.outcome === "denied" ? "denied"
         : dispatch.outcome === "blocked" ? "blocked"
         : dispatch.outcome === "blocked_unknown" ? "blocked_unknown"
         : dispatch.outcome === "recollect_required" ? "recollect_required"
         : "rejected",
       reason: "reason" in dispatch ? dispatch.reason : undefined,
-      approvalId: dispatch.outcome === "executed" ? dispatch.approvalId : undefined,
+      approvalId: dispatch.outcome === "executed" || dispatch.outcome === "dispatched" ? dispatch.approvalId : undefined,
       workOrderId,
-    });
+    };
+    // 在途登记:续跑所需的全部凭据随轨迹携带——宿主实例持久记忆,下轮补扫重投
+    if (dispatch.outcome === "dispatched") {
+      trace.pendingResume = {
+        loopRecord: dispatch.loop.loop,
+        challengeId,
+        spec: issued.value,
+        // 与 dispatch 内部同规则重建——续跑时 runShhActionLoop 直接复用
+        intent: {
+          actionId: clean(intent.actionId),
+          storeId: dispatch.loop.loop.storeId,
+          // brand 复盘元数据——取自 dispatch 真实台账(溯源工单推导链),绝不虚构
+          brand: dispatch.loop.loop.brand ?? dispatch.loop.loop.storeId,
+          kind: SHH_ENTRYPOINT_REGISTRY[entrypoint as ShhEntrypoint]?.kind ?? "entry_image_exposure",
+          dimension: SHH_ENTRYPOINT_REGISTRY[entrypoint as ShhEntrypoint]?.dimension ?? "",
+          payloadFingerprint: clean(intent.payloadFingerprint),
+          analysisRef: clean(intent.analysisRef),
+          createdAt: input.now,
+          storeNumber: clean(intent.storeNumber) || undefined,
+        },
+        approval: {
+          approvalId: dispatch.approvalId,
+          actionId: clean(intent.actionId),
+          storeId: dispatch.loop.loop.storeId,
+          payloadFingerprint: clean(intent.payloadFingerprint),
+          grantedBy: "ops-fivestore-approval",
+          grantedAt: input.now,
+          expiresAt: input.now + 10 * 60 * 1000,
+        },
+        precondition: { status: "verified", facts: { source: "host-work-order-binding", workOrderId } },
+        entrypoint,
+        workOrderId,
+      };
+    }
+    traces.push(trace);
   }
   return traces;
+}
+
+/**
+ * 在途续跑:宿主每轮补扫入口——对历史 dispatched 在途动作重投动作环。
+ * 幂等纪律:priorLoop 传入,已核验收敛的动作绝不二次执行;回执未达保持在途,到位即核验。
+ * 快照取当轮最新——回执是异步到达的,续跑的唯一新输入就是时间与新快照。
+ */
+export async function resumePendingShhDispatch(input: {
+  pending: NonNullable<ShhDispatchTrace["pendingResume"]>;
+  snapshot: ManagerSnapshot;
+  now: number;
+}): Promise<{ outcome: "reviewed" | "failed" | "dispatched" | "rejected"; reason: string; loopRecord: import("./prism-shh-action-loop").ShhLoopRecord }> {
+  const executor = createShhOpsReadbackExecutor({
+    getSnapshot: () => input.snapshot,
+    challengeId: input.pending.challengeId,
+    spec: input.pending.spec,
+    now: () => input.now,
+  });
+  const result = await runShhActionLoop({
+    intent: input.pending.intent,
+    approval: input.pending.approval,
+    precondition: input.pending.precondition,
+    executor,
+    now: input.now,
+    priorLoop: input.pending.loopRecord,
+  });
+  return { outcome: result.stage as "reviewed" | "failed" | "dispatched" | "rejected", reason: result.reason, loopRecord: result.loop };
 }

@@ -22,15 +22,23 @@ function clean(value: unknown): string {
 
 /** 发送确认语义关键词——01 回执明确邮件已发出。 */
 const CONFIRM_PATTERN = /已发送|已寄出|发信完成|发送成功|已投递|已发出|邮件已发/;
+/** A00-R4-1224-0142:否定/疑问/中间态标记——出现即不得按强证据推进。
+ * 「尚未发送」含确认词但语义为未发;「是否已发送?」为疑问非确认;
+ * 「没有证据证明已发送」为否定;「暂未收到回复」为中间态——全部不推进。 */
+const NEGATION_PATTERN = /尚未|暂未|还没有|仍未|未能|没有|无证据|未发|未收到|不确定|不清楚|不知道/;
+const QUESTION_PATTERN = /[?？]|吗\b|是否|能否|有没有/;
+const PENDING_PATTERN = /等待确认|正在核实|核实中|处理中|排队|稍后|待确认|暂未|尚未/;
 
 /**
- * 回执文本机械分类:
- * - confirmed:含订单号且含发送确认语义——邮件确认已发出
- * - reply:含订单号但无确认语义——按回件处理
+ * 回执文本机械分类(强证据推进):
+ * - confirmed:含订单号+确认语义+无否定/疑问/中间态标记——邮件确认已发出
+ * - reply:含订单号+实质回件+无否定/疑问/中间态——对方事务性回复
+ * - pending:中间态/否定/疑问——不推进,存证待核,绝不冒充进展
  * - none:不含订单号
  */
-export function classifyMailReceiptText(text: string, orderId: string): "confirmed" | "reply" | "none" {
+export function classifyMailReceiptText(text: string, orderId: string): "confirmed" | "reply" | "pending" | "none" {
   if (!text || !orderId || !text.includes(orderId)) return "none";
+  if (NEGATION_PATTERN.test(text) || QUESTION_PATTERN.test(text) || PENDING_PATTERN.test(text)) return "pending";
   return CONFIRM_PATTERN.test(text) ? "confirmed" : "reply";
 }
 
@@ -46,6 +54,10 @@ export type MailScanResult = {
   matched: string[];
   confirmed: string[];
   attached: { orderId: string; hash: string }[];
+  /** 无唯一指向的媒体——隔离待核,不入账不静默。 */
+  pendingMedia: { hash: string; at: number; reason: string }[];
+  /** 中间态回执(尚未/核实中/疑问/否定)——不推进但存证。 */
+  pending: string[];
 };
 
 const RECEIPT_ID = /PRISM-(?:CHAT|ART)-[A-F0-9]{8}-[A-F0-9]{4}/g;
@@ -64,33 +76,50 @@ export function scanReceiptsWithAttachments(
   const matched: string[] = [];
   const confirmed: string[] = [];
   const attached: { orderId: string; hash: string }[] = [];
+  const pendingMedia: { hash: string; at: number; reason: string }[] = [];
+  const pending: string[] = [];
   const ordered = messages.slice().sort((x, y) => (x.at ?? 0) - (y.at ?? 0));
-  // media-only 归属:01 出图常与确认文本分两条消息——图随文分离时,
-  // 附件保守归属同一时间线最近 preceding 含单号消息的同单;无前置单号不捏造归属。
-  let lastSeenOrderId = "";
+  // A00-R4-1224-0142:media 归属强证据化——唯一指向(同时间线仅一单)+紧随窗口(10分钟)。
+  // 多单并存、跨日、跨会话(调用方分组隔离)的无单号图一律隔离待核,不靠时间邻近认领。
+  const MEDIA_ATTRIBUTE_WINDOW_MS = 10 * 60 * 1000;
+  let lastSeen: { orderId: string; at: number } | null = null;
   for (const message of ordered) {
     if (!message || typeof message.text !== "string") continue;
     const ids = message.text.match(RECEIPT_ID);
     if (!ids) {
-      if (lastSeenOrderId) {
-        for (const media of message.media ?? []) {
-          const hash = clean(media?.contentSha256) || clean(media?.syncBlobSha256);
-          if (!hash) continue;
-          const result = attachMailOrderImage(current, lastSeenOrderId, {
+      const mediaAt = typeof message.at === "number" ? message.at : now;
+      // 唯一指向检查:preceding 单必须在窗口内,且该单是扫描时间线内唯一活跃单
+      const uniqueOrderIds = new Set(
+        ordered.flatMap((m) => (typeof m?.text === "string" ? m.text.match(RECEIPT_ID) ?? [] : [])),
+      );
+      const attributable =
+        lastSeen &&
+        mediaAt - lastSeen.at <= MEDIA_ATTRIBUTE_WINDOW_MS &&
+        uniqueOrderIds.size === 1 &&
+        uniqueOrderIds.has(lastSeen.orderId);
+      for (const media of message.media ?? []) {
+        const hash = clean(media?.contentSha256) || clean(media?.syncBlobSha256);
+        if (!hash) continue;
+        if (attributable && lastSeen) {
+          const result = attachMailOrderImage(current, lastSeen.orderId, {
             direction: "in",
             hash,
             ...(typeof media.sizeBytes === "number" && Number.isFinite(media.sizeBytes) ? { byteSize: media.sizeBytes } : {}),
           }, now);
           current = result.ledger;
-          if (result.outcome === "attached") attached.push({ orderId: lastSeenOrderId, hash });
+          if (result.outcome === "attached") attached.push({ orderId: lastSeen.orderId, hash });
+        } else {
+          pendingMedia.push({ hash, at: mediaAt, reason: "无唯一指向的图——隔离待核,不靠时间邻近认领" });
         }
       }
       continue;
     }
-    lastSeenOrderId = ids[ids.length - 1] ?? lastSeenOrderId;
+    lastSeen = { orderId: ids[ids.length - 1] ?? "", at: typeof message.at === "number" ? message.at : now };
     for (const orderId of new Set(ids)) {
       const kind = classifyMailReceiptText(message.text, orderId);
-      if (kind === "confirmed") {
+      if (kind === "pending") {
+        if (!pending.includes(orderId)) pending.push(orderId);
+      } else if (kind === "confirmed") {
         const before = current.orders.find((row) => row.id === orderId);
         const result = markMailOrderSentConfirmed(current, orderId, message.text, now);
         if (result.outcome === "confirmed" && before?.stage === "sent") confirmed.push(orderId);
@@ -115,7 +144,7 @@ export function scanReceiptsWithAttachments(
       }
     }
   }
-  return { ledger: current, matched, confirmed, attached };
+  return { ledger: current, matched, confirmed, attached, pendingMedia, pending };
 }
 
 export type MailSubmitResult =
@@ -159,11 +188,20 @@ export async function submitMailOrderTo01(input: {
       ledger = markMailOrderSendFailed(ledger, order.id, "提交 01 返回异常形状——按未知入账不冒充已提交", input.now).ledger;
       return { outcome: "unknown", ledger, reason: "提交 01 返回异常形状" };
     }
+    // A00-R4-1224-0142:明确拒绝不得记提交——ok===false 是确定失败事实
+    const record = result as Record<string, unknown>;
+    if (record.ok === false) {
+      const reason = typeof record.error === "string" ? record.error : "01 明确拒绝(ok:false)";
+      ledger = markMailOrderSendFailed(ledger, order.id, reason, input.now).ledger;
+      return { outcome: "failed", ledger, reason };
+    }
     ledger = markMailOrderSent(ledger, order.id, input.now).ledger;
     return { outcome: "submitted", ledger, snapshot: result };
   } catch (error) {
+    // A00-R4-1224-0142:异常(超时/断线)无法区分 01 是否已收——按未知先查证,
+    // 禁止自动重发(重发将重复派单);不得当确定失败。
     const reason = error instanceof Error ? error.message : String(error);
-    ledger = markMailOrderSendFailed(ledger, order.id, reason, input.now).ledger;
-    return { outcome: "failed", ledger, reason };
+    ledger = markMailOrderSendFailed(ledger, order.id, `提交状态未知(先查证禁止自动重发):${reason}`, input.now).ledger;
+    return { outcome: "unknown", ledger, reason };
   }
 }

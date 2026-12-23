@@ -101,6 +101,8 @@ export type ShhDispatchRequest = {
 
 export type ShhDispatchResult =
   | { outcome: "executed"; entrypoint: ShhEntrypoint; loop: ShhLoopResult; approvalId: string; approvalRequest: H48ApprovalRequest }
+  | { outcome: "dispatched"; entrypoint: ShhEntrypoint; reason: string; loop: ShhLoopResult; approvalId: string; approvalRequest: H48ApprovalRequest }
+  | { outcome: "failed"; entrypoint: ShhEntrypoint; reason: string; loop: ShhLoopResult; approvalRequest: H48ApprovalRequest }
   | { outcome: "blocked"; entrypoint: ShhEntrypoint; reason: string; missingScope?: string[]; approvalRequest: H48ApprovalRequest }
   | { outcome: "denied"; entrypoint: ShhEntrypoint; reason: string; approvalRequest: H48ApprovalRequest }
   | { outcome: "blocked_unknown"; entrypoint: ShhEntrypoint; reason: string; loop: ShhLoopResult }
@@ -201,8 +203,15 @@ export async function dispatchShhAction(req: ShhDispatchRequest): Promise<ShhDis
   if (loop.stage === "blocked_unknown") {
     return { outcome: "blocked_unknown", entrypoint: req.entrypoint, reason: loop.reason, loop };
   }
+  if (loop.stage === "dispatched") {
+    return { outcome: "dispatched", entrypoint: req.entrypoint, reason: loop.reason, loop, approvalId: verdict.approvalId, approvalRequest };
+  }
   if (loop.stage === "rejected") {
     return { outcome: "rejected", entrypoint: req.entrypoint, reason: loop.reason, loop, approvalRequest } as ShhDispatchResult;
+  }
+  // 诚实映射:审批通过但执行/回读失败不得冒充 executed——failed 独立入账(A00-R4-1224-0142)
+  if (loop.stage === "failed") {
+    return { outcome: "failed", entrypoint: req.entrypoint, reason: loop.reason, loop, approvalRequest };
   }
   return { outcome: "executed", entrypoint: req.entrypoint, loop, approvalId: verdict.approvalId, approvalRequest };
 }

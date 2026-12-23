@@ -8029,16 +8029,22 @@ function mailLedgerEnsure(key:string,s:ManagerSnapshot,uuid:string):MailLedger{
 // 回执机械化扫描：仅 assistant 来信计入——用户自己的派单原文同样携带编号，
 // 不过滤会自我错配为已回复。迟到回复在每次面板渲染时补匹配并持久化。
 function mailScanReceipts(key:string,s:ManagerSnapshot,uuid:string){
-  const messages=(s.cueDirectChats??[])
-    .filter(c=>c.providerId==='muse'&&c.accountUuid===uuid)
-    .flatMap(c=>c.messages)
-    .filter(m=>m.role==='assistant')
-    .map(m=>({id:m.id,text:String(m.content??''),at:m.createdAtMs,media:m.media??[]}));
-  if(!messages.length)return;
-  const ledger=mailLedgerEnsure(key,s,uuid);
-  // A00-R4-1224:管线扫描——回执机械分类(确认发送/回件)+媒体附件 hash 证据入账
-  const scan=scanReceiptsWithAttachments(ledger,messages,Date.now());
-  if(scan.ledger!==ledger)mailLedgerWrite(key,scan.ledger);
+  // A00-R4-1224-0142:按会话分组扫描——不同对话不得 flatMap 混杂,
+  // 跨会话的 preceding/归属语义不成立,各会话独立扫描后合并台账。
+  const chats=(s.cueDirectChats??[])
+    .filter(c=>c.providerId==='muse'&&c.accountUuid===uuid);
+  if(!chats.length)return;
+  let ledger=mailLedgerEnsure(key,s,uuid);
+  const before=ledger;
+  for(const chat of chats){
+    const messages=(chat.messages??[])
+      .filter(m=>m.role==='assistant')
+      .map(m=>({id:m.id,text:String(m.content??''),at:m.createdAtMs,media:m.media??[]}));
+    if(!messages.length)continue;
+    const scan=scanReceiptsWithAttachments(ledger,messages,Date.now());
+    ledger=scan.ledger;
+  }
+  if(ledger!==before)mailLedgerWrite(key,ledger);
 }
 
 function orderFor(key:string,s?:ManagerSnapshot,uuid?:string):MailOrder {

@@ -45,13 +45,21 @@ export type ShhPrecondition = {
   coverageMissing?: boolean;
 };
 
-export type ShhExecutionReceipt = { ok: boolean; effectFingerprint?: string; detail?: string };
+export type ShhExecutionReceipt = {
+  ok: boolean;
+  effectFingerprint?: string;
+  detail?: string;
+  /** 异步在途:经营回执尚未到达——不是终态失败,不得记 execution 收敛,须留待续跑核验 */
+  pending?: boolean;
+};
 export type ShhExecutor = (intent: ShhActionIntent) => Promise<ShhExecutionReceipt>;
 
 export type ShhLoopRecord = {
   actionId: string;
   storeId: string;
-  stage: "analyzed" | "authorized" | "executed" | "readback" | "reviewed" | "rejected" | "failed";
+  /** 品牌复盘元数据——从意图如实写入,续跑重建的唯一诚实来源 */
+  brand?: string;
+  stage: "analyzed" | "authorized" | "dispatched" | "executed" | "readback" | "reviewed" | "rejected" | "failed";
   execution?: { at: number; receiptDetail?: string };
   readback: { verified: boolean; expectedFingerprint: string; actualFingerprint?: string; at?: number };
   review?: {
@@ -66,7 +74,7 @@ export type ShhLoopRecord = {
 };
 
 export type ShhLoopResult = {
-  stage: "rejected" | "blocked_unknown" | "reviewed" | "failed";
+  stage: "rejected" | "blocked_unknown" | "dispatched" | "reviewed" | "failed";
   reason: string;
   loop: ShhLoopRecord;
   duplicate?: boolean;
@@ -106,6 +114,7 @@ export async function runShhActionLoop(input: {
   const baseLoop: ShhLoopRecord = input.priorLoop ?? {
     actionId: intent.actionId,
     storeId: intent.storeId,
+    brand: intent.brand,
     stage: "analyzed",
     readback: { verified: false, expectedFingerprint: intent.payloadFingerprint },
   };
@@ -149,6 +158,14 @@ export async function runShhActionLoop(input: {
     execError = error instanceof Error ? error.message : String(error);
   }
 
+  // 异步在途:回执未达不等于失败——不记 execution、不写复盘,stage 留 dispatched 待续跑核验
+  if (!execError && receipt && typeof receipt === "object" && receipt.ok !== true && receipt.pending === true) {
+    return {
+      stage: "dispatched",
+      reason: receipt.detail ?? "经营回执在途",
+      loop: { ...loop, stage: "dispatched" },
+    };
+  }
   if (execError || !receipt || typeof receipt !== "object" || receipt.ok !== true) {
     const detail = execError ?? "执行回执无法验证（非 {ok:true} 形状）";
     const failed: ShhLoopRecord = {
