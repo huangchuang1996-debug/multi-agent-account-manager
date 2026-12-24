@@ -6,8 +6,62 @@
 // offline tests, and simulations are explicitly non-pass evidence classes.
 
 import { readFileSync, realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+function expectedVersionForPlatform(platform, contract) {
+  if (!contract) return null;
+  const mobileVersion = contract.mobileVersion ?? contract.mobile ?? null;
+  if (platform === 'ios' || platform === 'iosNative') return mobileVersion;
+  if (platform === 'macos' || platform === 'windows') {
+    return contract.split ? (contract.desktop ?? null) : (contract.desktop ?? mobileVersion ?? null);
+  }
+  return null;
+}
+
+function resolvePlatformVersionContract(doc) {
+  const declared = doc?.versionContract && typeof doc.versionContract === 'object' ? doc.versionContract : null;
+  const desktop = declared?.desktop ?? doc?.delivery?.overlayVersion ?? null;
+  const mobileVersion = declared?.mobileVersion ?? declared?.mobile ?? doc?.delivery?.baseVersion ?? null;
+  return {
+    desktop: desktop || null,
+    mobileVersion: mobileVersion || null,
+    split: Boolean(desktop && mobileVersion && desktop !== mobileVersion),
+    source: declared?.source ?? null,
+  };
+}
+
+function readPlatformVersionContract(root) {
+  const base = JSON.parse(readFileSync(join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
+  const overlay = JSON.parse(readFileSync(join(root, 'src-tauri/tauri.desktop.conf.json'), 'utf8'));
+  return resolvePlatformVersionContract({
+    versionContract: {
+      desktop: overlay.version,
+      mobileVersion: base.version,
+      source: 'src-tauri/tauri.desktop.conf.json+base',
+    },
+  });
+}
+
+export function validateAcceptancePlatformVersions(doc, contract) {
+  const errors = [];
+  const packages = Array.isArray(doc?.platformPackages) ? doc.platformPackages : [];
+  if (!contract?.split || packages.length === 0) return { ok: true, errors, checked: false };
+  const desktop = packages.filter((pkg) => pkg?.platform === 'macos' || pkg?.platform === 'windows');
+  const desktopVersions = [...new Set(desktop.map((pkg) => pkg?.version).filter(Boolean))];
+  if (desktopVersions.length > 1) errors.push(`desktop versions disagree: ${desktopVersions.join(', ')}`);
+  for (const pkg of packages) {
+    const expected = expectedVersionForPlatform(pkg?.platform, contract);
+    const declared = typeof pkg?.version === 'string' ? pkg.version : '';
+    const observed = typeof pkg?.observedVersion === 'string' ? pkg.observedVersion : '';
+    if (!declared) errors.push(`${pkg?.platform ?? 'unknown'}: missing platform package version`);
+    else if (!expected || declared !== expected) errors.push(`${pkg.platform}: version ${declared} != contract ${expected ?? 'missing'}`);
+    if (!observed) errors.push(`${pkg?.platform ?? 'unknown'}: missing observed/plist version; self-reported version is not enough`);
+    else if (expected && observed !== expected) errors.push(`${pkg.platform}: observed version ${observed} != contract ${expected}`);
+    if (declared && observed && declared !== observed) errors.push(`${pkg.platform}: self-reported version ${declared} != observed ${observed}`);
+  }
+  return { ok: errors.length === 0, errors, checked: true };
+}
 
 export const ACCEPTANCE_TOTAL = 187;
 export const STATUSES = Object.freeze(['未测', '通过', '失败', '受阻', '待复验']);
@@ -408,11 +462,15 @@ export function validateAcceptanceEvidenceDocument(doc, map) {
   const complete = missingIds.length === 0 && known.size === ACCEPTANCE_TOTAL;
   const accepted = errors.length === 0 && complete && passCount === ACCEPTANCE_TOTAL;
   const boards = listAcceptanceBoards(map, doc);
-  return { ok: errors.length === 0, errors, warnings, passCount, coverageCount, missingCount: missingIds.length, complete, accepted, boards };
+  const contract = resolvePlatformVersionContract(doc);
+  const platformVersionResult = validateAcceptancePlatformVersions(doc, contract);
+  if (platformVersionResult.checked && !platformVersionResult.ok) errors.push(...platformVersionResult.errors);
+  const acceptedAfterVersions = errors.length === 0 && complete && passCount === ACCEPTANCE_TOTAL;
+  return { ok: errors.length === 0, errors, warnings, passCount, coverageCount, missingCount: missingIds.length, complete, accepted: acceptedAfterVersions, boards, platformVersionResult };
 }
 
 function parseArgs(argv) {
-  const opts = { acceptance: 'night/ACCEPTANCE.md', evidence: null, json: false, map: false, boards: false };
+  const opts = { acceptance: 'night/ACCEPTANCE.md', evidence: null, json: false, map: false, boards: false, sourceRoot: null };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const next = () => {
@@ -422,11 +480,12 @@ function parseArgs(argv) {
     };
     if (arg === '--acceptance') opts.acceptance = resolve(next());
     else if (arg === '--validate-evidence') opts.evidence = resolve(next());
+    else if (arg === '--source-root') opts.sourceRoot = resolve(next());
     else if (arg === '--map') opts.map = true;
     else if (arg === '--boards') opts.boards = true;
     else if (arg === '--json') opts.json = true;
     else if (arg === '--help' || arg === '-h') {
-      console.log('usage: node scripts/prism-acceptance-187.mjs [--acceptance FILE] [--map] [--boards] [--validate-evidence FILE] [--json]');
+      console.log('usage: node scripts/prism-acceptance-187.mjs [--acceptance FILE] [--map] [--boards] [--validate-evidence FILE] [--source-root DIR] [--json]');
       process.exit(0);
     } else throw new Error(`unknown arg: ${arg}`);
   }
@@ -438,7 +497,11 @@ export function main(argv = process.argv.slice(2)) {
   const markdown = readFileSync(opts.acceptance, 'utf8');
   const map = buildAcceptance187Map(markdown);
   let evidenceResult = null;
-  if (opts.evidence) evidenceResult = validateAcceptanceEvidenceDocument(JSON.parse(readFileSync(opts.evidence, 'utf8')), map);
+  if (opts.evidence) {
+    const doc = JSON.parse(readFileSync(opts.evidence, 'utf8'));
+    if (opts.sourceRoot) doc.versionContract = readPlatformVersionContract(opts.sourceRoot);
+    evidenceResult = validateAcceptanceEvidenceDocument(doc, map);
+  }
   const boards = evidenceResult?.boards ?? map.boards;
   const ok = map.errors.length === 0 && (!evidenceResult || evidenceResult.ok);
   if (opts.map) {

@@ -8,6 +8,7 @@ import {
   buildAcceptance187Map,
   listAcceptanceBoards,
   validateAcceptanceEvidenceDocument,
+  validateAcceptancePlatformVersions,
 } from '../scripts/prism-acceptance-187.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -92,6 +93,57 @@ test('missing login prerequisite is listed as an actual blocker without leaving 
   assert.equal(mac5.blockedNow, true);
   assert.equal(result.boards.denominator, 187);
   assert.equal(result.coverageCount, 187);
+});
+
+test('acceptance platform versions follow desktop 4.0.0 and mobile 0.9.0 contract', () => {
+  const contract = { desktop: '4.0.0', mobileVersion: '0.9.0', split: true, source: 'src-tauri/tauri.desktop.conf.json+base' };
+  const ok = validateAcceptancePlatformVersions({
+    platformPackages: [
+      { platform: 'macos', version: '4.0.0', observedVersion: '4.0.0' },
+      { platform: 'windows', version: '4.0.0', observedVersion: '4.0.0' },
+      { platform: 'ios', version: '0.9.0', observedVersion: '0.9.0' },
+    ],
+  }, contract);
+  assert.equal(ok.ok, true);
+
+  const historical = validateAcceptancePlatformVersions({ version: '0.9.0' }, { split: false });
+  assert.equal(historical.checked, false);
+
+  const downgraded = validateAcceptancePlatformVersions({
+    platformPackages: [
+      { platform: 'macos', version: '0.9.0', observedVersion: '0.9.0' },
+      { platform: 'windows', version: '4.0.0', observedVersion: '4.0.0' },
+      { platform: 'ios', version: '0.9.0', observedVersion: '0.9.0' },
+    ],
+  }, contract);
+  assert.equal(downgraded.ok, false);
+
+  const drifted = validateAcceptancePlatformVersions({
+    platformPackages: [
+      { platform: 'macos', version: '4.0.0', observedVersion: '4.0.0' },
+      { platform: 'windows', version: '4.0.0', observedVersion: '4.0.0' },
+      { platform: 'ios', version: '4.0.0', observedVersion: '4.0.0' },
+    ],
+  }, contract);
+  assert.equal(drifted.ok, false);
+
+  const disagreed = validateAcceptancePlatformVersions({
+    platformPackages: [
+      { platform: 'macos', version: '4.0.0', observedVersion: '4.0.0' },
+      { platform: 'windows', version: '4.0.1', observedVersion: '4.0.1' },
+      { platform: 'ios', version: '0.9.0', observedVersion: '0.9.0' },
+    ],
+  }, contract);
+  assert.equal(disagreed.ok, false);
+
+  const selfReportedOnly = validateAcceptancePlatformVersions({
+    platformPackages: [
+      { platform: 'macos', version: '4.0.0' },
+      { platform: 'windows', version: '4.0.0' },
+      { platform: 'ios', version: '0.9.0' },
+    ],
+  }, contract);
+  assert.equal(selfReportedOnly.ok, false);
 });
 
 test('offline or compile evidence never enters the real-device pass board', () => {

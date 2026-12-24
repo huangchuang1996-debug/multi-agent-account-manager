@@ -40,7 +40,8 @@ function buildPositive(root) {
   const clockMac = writeOriginal(root, 'clock/macos.txt', 'clock-macos');
   const attachHash = sha256('attachment-bytes');
   const pkg = (platform, file, sig) => ({
-    platform, commit: COMMIT, tree: TREE, version: '0.9.0', sha256: file.sha256,
+    platform, commit: COMMIT, tree: TREE, version: platform === 'ios' ? '0.9.0' : '4.0.0',
+    observedVersion: platform === 'ios' ? '0.9.0' : '4.0.0', sha256: file.sha256,
     originalRef: file.originalRef, originalPath: file.path, lane: 'real',
     componentHashes: { ...COMP },
     signature: { verified: true, method: platform === 'ios' ? 'ios-codesign' : 'codesign', originalRef: sig.originalRef, originalPath: sig.path, sha256: sig.sha256, lane: 'real' },
@@ -65,6 +66,7 @@ function buildPositive(root) {
     integrationCommit: COMMIT,
     integrationTree: TREE,
     integrationVersion: '0.9.0',
+    versionContract: { desktop: '4.0.0', mobileVersion: '0.9.0', source: 'src-tauri/tauri.desktop.conf.json+base' },
     componentHashes: { ...COMP },
     now: NOW,
     clock: { reliable: true, maxSkewMs: 2000, samples: [{ device: 'macos', skewMs: 12, originalRef: clockMac.originalRef }] },
@@ -101,15 +103,76 @@ function withRoot(fn) {
   }
 }
 
-test('positive: same version/tree/component hashes stay offline-complete and not device-verified', () => {
+test('positive: current desktop 4.0.0 and mobile 0.9.0 split stays offline-complete and not device-verified', () => {
   withRoot((root, input) => {
     const result = audit.auditCrossDevice(input, { originalsRoot: root, now: NOW });
     assert.equal(result.ok, true, JSON.stringify(result.items.filter((i) => i.status !== 'pass')));
     assert.equal(result.deviceVerified, false);
+    assert.equal(result.versionContract.split, true);
     const mac = result.items.find((i) => i.id === 'Mac-1');
+    const ios = result.items.find((i) => i.id === 'iOS-1');
     assert.equal(mac.signatureStatus, 'verified');
-    assert.equal(mac.version, '0.9.0');
+    assert.equal(mac.version, '4.0.0');
+    assert.equal(ios.version, '0.9.0');
     assert.equal(mac.tree, TREE);
+  });
+});
+
+test('historical unified 0.9.0 records remain compatible when no split contract is declared', () => {
+  withRoot((root, input) => {
+    delete input.versionContract;
+    for (const pkg of input.packages) {
+      pkg.version = '0.9.0';
+      delete pkg.observedVersion;
+    }
+    const result = audit.auditCrossDevice(input, { originalsRoot: root, now: NOW });
+    assert.equal(result.ok, true, JSON.stringify(result.items.filter((i) => i.status !== 'pass')));
+    assert.equal(result.versionContract.split, false);
+    assert.equal(result.deviceVerified, false);
+  });
+});
+
+test('negative: desktop downgrade, desktop disagreement and mobile drift fail closed', () => {
+  withRoot((root, input) => {
+    input.packages[0].version = '0.9.0';
+    input.packages[0].observedVersion = '0.9.0';
+    const downgraded = audit.auditCrossDevice(input, { originalsRoot: root, now: NOW });
+    assert.equal(downgraded.ok, false);
+    assert.ok(downgraded.items.find((i) => i.id === 'Mac-1').reasons.includes('version-mismatch'));
+  });
+  withRoot((root, input) => {
+    input.packages[1].version = '4.0.1';
+    input.packages[1].observedVersion = '4.0.1';
+    const disagreed = audit.auditCrossDevice(input, { originalsRoot: root, now: NOW });
+    assert.equal(disagreed.ok, false);
+    const win = disagreed.items.find((i) => i.id === 'Win-1');
+    assert.ok(win.reasons.includes('version-mismatch') || win.reasons.includes('desktop-version-mismatch'));
+  });
+  withRoot((root, input) => {
+    input.packages[2].version = '4.0.0';
+    input.packages[2].observedVersion = '4.0.0';
+    const drifted = audit.auditCrossDevice(input, { originalsRoot: root, now: NOW });
+    assert.equal(drifted.ok, false);
+    assert.ok(drifted.items.find((i) => i.id === 'iOS-1').reasons.includes('version-mismatch'));
+  });
+});
+
+test('negative: self-reported split versions without observed/plist evidence fail closed', () => {
+  withRoot((root, input) => {
+    for (const pkg of input.packages) delete pkg.observedVersion;
+    const result = audit.auditCrossDevice(input, { originalsRoot: root, now: NOW });
+    assert.equal(result.ok, false);
+    assert.ok(result.items.find((i) => i.id === 'Mac-1').reasons.includes('missing-observed-version'));
+    assert.ok(result.items.find((i) => i.id === 'iOS-1').reasons.includes('missing-observed-version'));
+  });
+});
+
+test('negative: missing signature evidence still fails closed on the current split', () => {
+  withRoot((root, input) => {
+    delete input.packages[2].signature;
+    const result = audit.auditCrossDevice(input, { originalsRoot: root, now: NOW });
+    assert.equal(result.ok, false);
+    assert.ok(result.items.find((i) => i.id === 'iOS-1').reasons.includes('missing-signature-evidence'));
   });
 });
 
@@ -117,6 +180,7 @@ test('negative: mixed old package hash, version drift, tree drift, unsigned iOS 
   withRoot((root, input) => {
     input.previousPackages = { windows: { sha256: input.packages[1].sha256, commit: COMMIT } };
     input.packages[0].version = '0.8.0';
+    input.packages[0].observedVersion = '0.8.0';
     input.packages[2].tree = 'cccccccccccccccccccccccccccccccccccccccc';
     input.packages[2].signature.unsigned = true;
     input.packages[2].signature.verified = false;

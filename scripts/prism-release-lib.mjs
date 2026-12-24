@@ -114,6 +114,51 @@ export function deliveryVersionOf(manifest) {
   return manifest?.delivery?.effectiveVersion ?? manifest?.version ?? manifest?.app?.version ?? null;
 }
 
+// Independent platform-version contract. Desktop installers follow the
+// tauri.desktop.conf.json overlay; iOS/mobile stays on the base source line.
+// Callers must not treat a package's self-reported version as the contract.
+export function resolvePlatformVersionContract({ delivery = null, sourceVersions = null, versionContract = null } = {}) {
+  const declared = versionContract && typeof versionContract === 'object' ? versionContract : null;
+  const desktop = declared?.desktop
+    ?? delivery?.overlayVersion
+    ?? delivery?.desktop
+    ?? null;
+  const mobileVersion = declared?.mobileVersion
+    ?? declared?.mobile
+    ?? delivery?.baseVersion
+    ?? delivery?.mobileVersion
+    ?? delivery?.mobile
+    ?? sourceVersions?.['tauri.conf.json']
+    ?? sourceVersions?.['package.json']
+    ?? null;
+  const source = declared?.source
+    ?? (delivery?.configOverlay || delivery?.overlayVersion ? DESKTOP_CONFIG_OVERLAY : null);
+  const split = Boolean(desktop && mobileVersion && desktop !== mobileVersion);
+  return {
+    desktop: desktop || null,
+    mobileVersion: mobileVersion || null,
+    split,
+    source: source || null,
+    historicalUnified: !split,
+  };
+}
+
+export function expectedVersionForPlatform(platform, contract) {
+  if (!contract) return null;
+  const mobileVersion = contract.mobileVersion ?? contract.mobile ?? null;
+  if (platform === 'ios' || platform === 'iosNative') return mobileVersion;
+  if (platform === 'macos' || platform === 'windows') {
+    return contract.split ? (contract.desktop ?? null) : (contract.desktop ?? mobileVersion ?? null);
+  }
+  return null;
+}
+
+export function readPlatformVersionContract(root, sourceVersions = null) {
+  const versions = sourceVersions?.versions ?? sourceVersions;
+  const delivery = readDeliveryVersion(root, versions);
+  return resolvePlatformVersionContract({ delivery, sourceVersions: versions });
+}
+
 export function readDeliveryVersion(root, sourceVersions = null) {
   const base = sourceVersions ?? readSourceVersions(root).versions;
   const baseVersion = base['tauri.conf.json'] ?? null;
@@ -612,7 +657,41 @@ export function validateManifest(manifest, { root = null, sourceVersions = null 
   } else if (declaredTrees.length === 1) {
     check('artifact.same-source.tree', true, `three-end tree ${declaredTrees[0]}`);
   }
-  if (declaredVersions.length > 1) {
+  const liveDelivery = root ? readDeliveryVersion(root, sourceVersions?.versions ?? sourceVersions) : (manifest?.delivery ?? null);
+  const versionContract = resolvePlatformVersionContract({
+    delivery: liveDelivery,
+    sourceVersions: sourceVersions?.versions ?? sourceVersions,
+    versionContract: manifest?.versionContract ?? null,
+  });
+  if (versionContract.split) {
+    const desktopVersions = [...new Set(threeEnd.filter((a) => a?.platform === 'macos' || a?.platform === 'windows').map((a) => a?.version).filter((v) => typeof v === 'string' && v.length > 0))];
+    if (desktopVersions.length > 1) {
+      check('artifact.platform.version.desktop-agree', false, `desktop versions disagree: ${desktopVersions.join(', ')}`);
+    } else if (desktopVersions.length === 1) {
+      check('artifact.platform.version.desktop-agree', true, `desktop versions ${desktopVersions[0]}`);
+    }
+    for (const artifact of threeEnd) {
+      const expected = expectedVersionForPlatform(artifact?.platform, versionContract);
+      const declared = typeof artifact?.version === 'string' ? artifact.version : '';
+      const observed = typeof artifact?.observedVersion === 'string' ? artifact.observedVersion : '';
+      check(`artifact.platform.version.${artifact.platform}`, Boolean(declared) && Boolean(expected) && declared === expected,
+        !declared
+          ? `${artifact.platform} missing declared version`
+          : declared === expected
+            ? `${artifact.platform} version ${declared} matches ${artifact.platform === 'ios' ? 'mobile' : 'desktop'} contract ${expected}`
+            : `${artifact.platform} version ${declared} != contract ${expected ?? 'missing'}`);
+      check(`artifact.platform.observedVersion.${artifact.platform}`, Boolean(observed) && Boolean(expected) && observed === expected,
+        !observed
+          ? `${artifact.platform} missing observed/plist version; self-reported version is not enough`
+          : observed === expected
+            ? `${artifact.platform} observed version ${observed} matches contract`
+            : `${artifact.platform} observed version ${observed} != contract ${expected ?? 'missing'}`);
+      if (declared && observed && declared !== observed) {
+        check(`artifact.platform.version.self-report.${artifact.platform}`, false,
+          `${artifact.platform} self-reported version ${declared} != observed ${observed}`);
+      }
+    }
+  } else if (declaredVersions.length > 1) {
     check('artifact.same-source.version', false, `three-end versions disagree: ${declaredVersions.join(', ')}`);
   } else if (declaredVersions.length === 1 && version) {
     check('artifact.same-source.version', declaredVersions[0] === version,

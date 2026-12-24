@@ -14,6 +14,11 @@ import {createHash} from "node:crypto";
 import {existsSync, readFileSync, realpathSync, statSync} from "node:fs";
 import {isAbsolute, resolve} from "node:path";
 import {fileURLToPath, pathToFileURL} from "node:url";
+import {
+  expectedVersionForPlatform,
+  readPlatformVersionContract,
+  resolvePlatformVersionContract,
+} from "./prism-release-lib.mjs";
 
 export const SCHEMA = "prism-cross-device-audit-v1";
 export const INPUT_SCHEMA = "prism-cross-device-audit-input-v1";
@@ -202,10 +207,18 @@ function auditPackages(input, ctx) {
     if (!sameCommit(pkg.commit, ctx.commit)) reasons.push("cross-version");
     if (clean(pkg.inheritedFrom)) reasons.push("old-package-inheritance");
     if (pkg.inheritedFromCommit && !sameCommit(pkg.inheritedFromCommit, ctx.commit)) reasons.push("old-package-inheritance");
-    const expectedVersion = clean(input.integrationVersion);
+    const contract = ctx.versionContract;
+    const expectedVersion = contract?.split
+      ? clean(expectedVersionForPlatform(platform, contract))
+      : clean(input.integrationVersion);
     const pkgVersion = clean(pkg.version);
+    const observedVersion = clean(pkg.observedVersion || pkg.plistVersion);
     if (!pkgVersion) reasons.push("missing-version");
     else if (expectedVersion && pkgVersion !== expectedVersion) reasons.push("version-mismatch");
+    if (contract?.split && !observedVersion) reasons.push("missing-observed-version");
+    if (observedVersion && expectedVersion && observedVersion !== expectedVersion) reasons.push("observed-version-mismatch");
+    if (pkgVersion && observedVersion && pkgVersion !== observedVersion) reasons.push("self-reported-version-mismatch");
+    if (contract?.split && pkg.selfReportedVersionOnly === true) reasons.push("self-reported-version-only");
     const expectedTree = clean(input.integrationTree);
     const pkgTree = clean(pkg.tree);
     const anyTree = expectedTree || packages.some((item) => clean(item.tree));
@@ -274,11 +287,16 @@ function auditPackages(input, ctx) {
     }));
   }
   const present = items.filter((item) => item.status !== "missing");
+  const desktopVersions = new Set(present.filter((item) => item.platform === "macos" || item.platform === "windows").map((item) => item.version).filter(Boolean));
   const versions = new Set(present.map((item) => item.version).filter(Boolean));
   const trees = new Set(present.map((item) => item.tree).filter(Boolean));
-  if (versions.size > 1 || trees.size > 1) {
+  const split = ctx.versionContract?.split === true;
+  if ((split ? desktopVersions.size > 1 : versions.size > 1) || trees.size > 1) {
     for (const item of present) {
-      if (versions.size > 1 && !item.reasons.includes("version-mismatch-across-platforms")) item.reasons.push("version-mismatch-across-platforms");
+      if (!split && versions.size > 1 && !item.reasons.includes("version-mismatch-across-platforms")) item.reasons.push("version-mismatch-across-platforms");
+      if (split && desktopVersions.size > 1 && (item.platform === "macos" || item.platform === "windows") && !item.reasons.includes("desktop-version-mismatch")) {
+        item.reasons.push("desktop-version-mismatch");
+      }
       if (trees.size > 1 && !item.reasons.includes("tree-mismatch-across-platforms")) item.reasons.push("tree-mismatch-across-platforms");
       if (item.reasons.length) item.status = item.reasons.some((r) => r.startsWith("missing-")) ? "missing" : "fail";
     }
@@ -726,12 +744,33 @@ export function auditCrossDevice(input, options = {}) {
 
   const clockReasons = [];
   const clock = clockState(input, clockReasons);
+  const sourceRoot = options.sourceRoot ? resolve(options.sourceRoot) : "";
+  const liveContract = sourceRoot ? readPlatformVersionContract(sourceRoot) : null;
+  const declaredPlatformVersions = isRecord(input.platformVersions) ? {
+    desktop: input.platformVersions.desktop ?? input.platformVersions.macos ?? input.platformVersions.windows ?? null,
+    mobileVersion: input.platformVersions.mobileVersion ?? input.platformVersions.ios ?? null,
+    source: input.platformVersions.source ?? "declared-platform-versions",
+  } : null;
+  const declaredContract = resolvePlatformVersionContract({
+    delivery: input.delivery ?? null,
+    versionContract: input.versionContract ?? declaredPlatformVersions,
+  });
+  if (liveContract?.split && declaredContract.split) {
+    if (declaredContract.desktop && liveContract.desktop && declaredContract.desktop !== liveContract.desktop) {
+      gaps.push({code: "version-contract-mismatch", message: `申报桌面版本 ${declaredContract.desktop} != 源码契约 ${liveContract.desktop}`});
+    }
+    if (declaredContract.mobileVersion && liveContract.mobileVersion && declaredContract.mobileVersion !== liveContract.mobileVersion) {
+      gaps.push({code: "version-contract-mismatch", message: `申报移动版本 ${declaredContract.mobileVersion} != 源码契约 ${liveContract.mobileVersion}`});
+    }
+  }
+  const versionContract = liveContract?.split ? liveContract : declaredContract;
   const ctx = {
     commit: COMMIT_RE.test(commit) ? commit : "",
     originalsRoot,
     missingOriginals,
     clockReliable: clock.reliable,
     maxSkewMs: clock.maxSkewMs,
+    versionContract,
   };
 
   const packageItems = auditPackages(input, ctx);
@@ -765,6 +804,12 @@ export function auditCrossDevice(input, options = {}) {
     now,
     integrationCommit: COMMIT_RE.test(commit) ? commit : null,
     integrationVersion: publicText(input.integrationVersion) || null,
+    versionContract: versionContract?.split ? {
+      desktop: versionContract.desktop,
+      mobileVersion: versionContract.mobileVersion,
+      split: true,
+      source: versionContract.source,
+    } : { split: false, historicalUnified: true },
     ok,
     deviceVerified: false,
     offlineCannotReplaceDevice: true,
@@ -789,16 +834,17 @@ export function auditCrossDevice(input, options = {}) {
 }
 
 export function parseCliArgs(argv) {
-  const opts = {input: null, originalsRoot: null, now: null, pretty: true};
+  const opts = {input: null, originalsRoot: null, sourceRoot: null, now: null, pretty: true};
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") return {...opts, help: true};
     if (arg === "--compact") { opts.pretty = false; continue; }
-    if (arg === "--input" || arg === "--originals-root" || arg === "--now") {
+    if (arg === "--input" || arg === "--originals-root" || arg === "--source-root" || arg === "--now") {
       const value = argv[++i];
       if (value === undefined || value === "" || value.startsWith("--")) throw new Error(`${arg} 缺少参数值`);
       if (arg === "--input") opts.input = value;
       else if (arg === "--originals-root") opts.originalsRoot = value;
+      else if (arg === "--source-root") opts.sourceRoot = value;
       else opts.now = value;
       continue;
     }
@@ -809,7 +855,7 @@ export function parseCliArgs(argv) {
   return opts;
 }
 
-const HELP = `用法: prism-cross-device-audit.mjs [input.json] [--input file] [--originals-root DIR] [--now ISO|ms] [--compact]
+const HELP = `用法: prism-cross-device-audit.mjs [input.json] [--input file] [--originals-root DIR] [--source-root DIR] [--now ISO|ms] [--compact]
 只读复核同提交 macOS/Windows/iOS 安装包凭据摘要与各端脱敏事件。
 离线通过不等于实机通过。缺原件、错哈希、双写、旧包继承、伪响应、敏感字段均失败。
 退出码: 0 离线证据齐全（仍非实机通过）; 1 未通过; 2 用法或输入错误。`;
@@ -852,7 +898,7 @@ export function runCli(argv, io = {}) {
   }
   let result;
   try {
-    result = auditCrossDevice(data, {originalsRoot: opts.originalsRoot ?? undefined, now});
+    result = auditCrossDevice(data, {originalsRoot: opts.originalsRoot ?? undefined, sourceRoot: opts.sourceRoot ?? undefined, now});
   } catch (e) {
     stderr(`审计输入无效：${e instanceof Error ? e.message : String(e)}\n`);
     return 2;

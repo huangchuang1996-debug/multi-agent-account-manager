@@ -29,6 +29,15 @@ const SOURCE_FILES = {
   'src-tauri/Cargo.toml': '[package]\nversion = "1.2.3"\n',
 };
 
+const SPLIT_SOURCE_FILES = {
+  'package.json': JSON.stringify({ version: '0.9.0' }),
+  'src-tauri/tauri.conf.json': JSON.stringify({
+    productName: '折光', version: '0.9.0', identifier: 'com.ldjx.accountmanager',
+  }),
+  'src-tauri/tauri.desktop.conf.json': JSON.stringify({ version: '4.0.0' }),
+  'src-tauri/Cargo.toml': '[package]\nversion = "0.9.0"\n',
+};
+
 function threeEndManifest(overrides = {}) {
   const manifest = buildManifest({
     version: '1.2.3',
@@ -61,6 +70,63 @@ test('three-end same commit/tree/version/component hashes pass offline precheck 
   const { versions } = readSourceVersions(root);
   const result = validateManifest(threeEndManifest(), { root, sourceVersions: { versions } });
   assert.equal(result.errors.some((e) => e.includes('same-source') || e.includes('component') || e.includes('old-package-mix')), false, result.errors.join('\n'));
+});
+
+test('current split desktop 4.0.0 and mobile 0.9.0 pass when source contract agrees', () => {
+  const root = fixture(SPLIT_SOURCE_FILES);
+  const { versions } = readSourceVersions(root);
+  const manifest = threeEndManifest();
+  manifest.version = '0.9.0';
+  manifest.app = { ...(manifest.app ?? {}), version: '0.9.0', productName: '折光' };
+  manifest.artifacts = manifest.artifacts.map((artifact) => ({
+    ...artifact,
+    version: artifact.platform === 'ios' ? '0.9.0' : '4.0.0',
+    observedVersion: artifact.platform === 'ios' ? '0.9.0' : '4.0.0',
+  }));
+  const result = validateManifest(manifest, { root, sourceVersions: { versions } });
+  assert.equal(result.errors.some((e) => e.includes('platform.version') || e.includes('platform.observedVersion') || e.includes('same-source.version')), false, result.errors.join('\n'));
+});
+
+test('negative: split self-reported versions without observed/plist evidence fail closed', () => {
+  const root = fixture(SPLIT_SOURCE_FILES);
+  const { versions } = readSourceVersions(root);
+  const manifest = threeEndManifest();
+  manifest.version = '0.9.0';
+  manifest.app = { ...(manifest.app ?? {}), version: '0.9.0', productName: '折光' };
+  manifest.artifacts = manifest.artifacts.map((artifact) => ({
+    ...artifact,
+    version: artifact.platform === 'ios' ? '0.9.0' : '4.0.0',
+  }));
+  const result = validateManifest(manifest, { root, sourceVersions: { versions } });
+  assert.ok(result.errors.some((e) => e.includes('missing observed/plist version')));
+});
+
+test('negative: desktop downgrade, desktop disagreement and mobile drift fail closed', () => {
+  const root = fixture(SPLIT_SOURCE_FILES);
+  const { versions } = readSourceVersions(root);
+  const downgraded = threeEndManifest();
+  downgraded.artifacts = downgraded.artifacts.map((artifact) => ({
+    ...artifact,
+    version: artifact.platform === 'macos' ? '0.9.0' : artifact.platform === 'ios' ? '0.9.0' : '4.0.0',
+  }));
+  const down = validateManifest(downgraded, { root, sourceVersions: { versions } });
+  assert.ok(down.errors.some((e) => e.includes('macos') && e.includes('contract')));
+
+  const disagreed = threeEndManifest();
+  disagreed.artifacts = disagreed.artifacts.map((artifact) => ({
+    ...artifact,
+    version: artifact.platform === 'windows' ? '4.0.1' : artifact.platform === 'ios' ? '0.9.0' : '4.0.0',
+  }));
+  const desk = validateManifest(disagreed, { root, sourceVersions: { versions } });
+  assert.ok(desk.errors.some((e) => e.includes('desktop versions disagree') || e.includes('windows')));
+
+  const drifted = threeEndManifest();
+  drifted.artifacts = drifted.artifacts.map((artifact) => ({
+    ...artifact,
+    version: artifact.platform === 'ios' ? '4.0.0' : '4.0.0',
+  }));
+  const mobile = validateManifest(drifted, { root, sourceVersions: { versions } });
+  assert.ok(mobile.errors.some((e) => e.includes('ios') && e.includes('contract')));
 });
 
 test('negative: mixed old package, version drift and unsigned status fail closed', () => {
