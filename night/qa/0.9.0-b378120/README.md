@@ -300,3 +300,11 @@ deviation 延续:tauri spawn makensis.exe ENOENT 上游未定性(脚本化手动
 - 矩阵四幕:dispatched 归属严格→claim+deliver 回执原件核验 executed→readback+03复核 reviewed+经营入账→再开不重派/不重复入账/复盘守恒
 - PARTYKING 双店各自独立收敛入账名严格区分;芝小官核对在案;平台 I/O 边界如实注明
 - 信封形状残缺三处根治:deliver 席位实名载体/evidenceRef+receiptText/营业数据页全量指标同源
+
+## 终验(0754)
+- 关联套件:entrypoint 33/33、UI 21/21、ops-host 30/30、action-loop 10/10、ops-dispatch 24/24;tsc 0 错
+- 全量电池 **2157 pass+1 skip+0 fail**(rc=0)
+- 三端终建(vite 资产 index-CKJqf9DZ.js 三端一致):
+  - macOS dmg 39.1MB sha256 06deb86a1293…(dmg-signed)codesign strict PASS(adhoc),spctl rejected 如实
+  - Windows setup 26.1MB sha256 0bc513cd4d89…sing-box 36,975,104 字节钉版 BYTE-MATCH(7zz 终验),主 exe 资产名三端一致零旧残留
+  - iOS ipa 27.1MB sha256 a0bdcfce234f…BUILD SUCCEEDED,index.html/资产 dist BYTE-MATCH 零旧残留
