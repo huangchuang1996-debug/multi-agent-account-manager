@@ -310,6 +310,9 @@ export type ShhDispatchTrace = {
     precondition: import("./prism-shh-action-loop").ShhPrecondition;
     entrypoint: string;
     workOrderId: string;
+    /** 0754 项一:子任务归属随凭据——续跑 trace 必须归真实派发子任务,
+     * 不得以 actionId 冒充(同工单多子任务时归因断裂即串项) */
+    subtaskId?: string;
     /** 0653 项2a:采集上下文随凭据——跨重启续跑 trace 物化守恒 */
     storeId?: string;
     platform?: string;
@@ -532,6 +535,7 @@ export function buildShhPendingResume(args: {
     precondition: { status: "verified", facts: { source: "host-work-order-binding", workOrderId } },
     entrypoint,
     workOrderId,
+    subtaskId,
     // 0653 项2a:上下文随凭据——跨重启续跑 trace 物化守恒
     ...(collectCtx?.storeId ? { storeId: collectCtx.storeId } : {}),
     ...(collectCtx?.platform ? { platform: collectCtx.platform } : {}),

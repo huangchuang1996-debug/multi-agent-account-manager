@@ -102,15 +102,16 @@ function profile(platform = "抖音来客", over = {}) {
 }
 
 /** loop 台账视图——工单已下发挑战(一次性 opsExecution,宿主真实签发全形状) */
-function makeLoopDecisions(over = {}, intentEntrypoint = "exposure_verify") {
+function makeLoopDecisions(over = {}, intentEntrypoint = "exposure_verify", coverageDimension) {
   const prof = profile();
   return [{
     decisionId: DECISION,
     subtasks: [{
       subtaskId: "ST-OPS", workOrderId: ORDER_ID, seat: "02", tool: "desktop_ui_tree",
       // 0553:真实工单形状——subtask 携带采集目标意图,下发指令据此写明目标;
-      // 无意图的工单不得被挂接冒领(派单:测试不得替指令补答案)
-      shhAction: { entrypoint: intentEntrypoint, actionId: `shh-act-${intentEntrypoint}`, payloadFingerprint: `fp-${intentEntrypoint}`, analysisRef: "analysis-1" },
+      // 无意图的工单不得被挂接冒领(派单:测试不得替指令补答案);
+      // 0754:coverage_recover 工单真实形状必带维度意图——缺维度即目标不明确(生产建单同理)
+      shhAction: { entrypoint: intentEntrypoint, actionId: `shh-act-${intentEntrypoint}`, payloadFingerprint: `fp-${intentEntrypoint}`, analysisRef: "analysis-1", ...(coverageDimension ? { coverageDimension } : {}) },
       opsExecution: {
         schema: "ops-fivestore-execution-v2",
         taskId: "ST-OPS", ruleVersion: "1", seat: "02", challengeId: `ops-challenge-${BASE}`,
@@ -131,6 +132,21 @@ function makeInvoke(state) {
       const bytes = state.cacheRegistry.get(args.cacheFile);
       if (!bytes) throw new Error("媒体缓存不存在");
       return { filename: args.cacheFile, mimeType: "application/octet-stream", sizeBytes: bytes.length, dataBase64: Buffer.from(bytes).toString("base64") };
+    }
+    // 0754 项一:send_group_message 真实化——生产同步层同形状:指令真实写入群消息,
+    // transport 读回核对真实发生;不再依赖 seed 预置绕过——下发目标错位无所遁形
+    if (cmd === "send_group_message") {
+      const group = (state.groupChats ?? []).find((g) => g.id === args.groupId) ?? (state.groupChats ?? [])[0];
+      if (!group) throw new Error("原派单群不存在");
+      const msgId = `m-dispatch-${(group.messages ?? []).length}-${Date.now()}`;
+      group.messages = group.messages ?? [];
+      group.messages.push({
+        id: msgId, groupId: group.id, role: "user", sender: null, senderName: null,
+        content: args.content, createdAtMs: Date.now(), status: "done",
+        targets: (args.targetMembers ?? []).map((t) => ({ ...t })), error: null, media: [],
+      });
+      // full snapshot 形状——transport 据此读回核对(onSnapshot 同步同源)
+      return state;
     }
     return { ok: true };
   };
@@ -153,7 +169,11 @@ function seatParseDispatchObjective(state, challengeId) {
   // 指令与核验代码字段名一旦错位测试立即红(单一真值源纪律实证闭环)
   const requiredLine = content.split("\n").find((l) => l.startsWith("回执必需字段:"));
   const requiredKeys = requiredLine ? requiredLine.replace("回执必需字段:", "").split("——")[0].trim().split("/").filter(Boolean) : [];
-  return { ok: true, resource, entrypoint, requiredKeys };
+  // 0754 项一:补采维度也必须从实际收到的指令解析——指令写商品席端就采商品,
+  // 测试不得按调用参数冒充评价(掩盖下发目标串项)
+  const dimLine = content.split("\n").find((l) => l.startsWith("补采维度:"));
+  const coverageDimension = dimLine ? dimLine.replace("补采维度:", "").trim() : "";
+  return { ok: true, resource, entrypoint, requiredKeys, coverageDimension };
 }
 const SEAT_METRICS_BY_ACTION = {
   exposure_verify: { people: 300, visitorCount: 45 },
@@ -190,6 +210,13 @@ function addDeliverProof(state, { spec, artifactBytes, capturedAtMs, entrypoint,
   const parsed = seatParseDispatchObjective(state, spec.challengeId);
   if (!parsed.ok) throw new Error("席端指令解析失败:" + parsed.reason + "——测试不得绕过指令补答案");
   const resource = resourceOver ?? parsed.resource;
+  // 0754 项一:维度事实源为指令——调用参数与指令不符即测试缺陷暴露,不得掩盖串项
+  if (coverageDimension && parsed.coverageDimension && coverageDimension !== parsed.coverageDimension) {
+    throw new Error(`调用维度(${coverageDimension})与席端实际收到指令维度(${parsed.coverageDimension})不符——下发目标串项暴露,测试不得掩盖`);
+  }
+  if (entrypoint && parsed.entrypoint && entrypoint !== parsed.entrypoint) {
+    throw new Error(`调用入口(${entrypoint})与指令(${parsed.entrypoint})不符——席端只能按实际收到的指令行动`);
+  }
   const table = SEAT_METRICS_BY_ACTION[parsed.entrypoint] ?? { reviewCount: 5, newReviews: 2 };
   // 0653:按指令必需字段名回报——字段名错位则回报缺项核验必败,无所遁形
   const metrics = parsed.requiredKeys?.length
@@ -637,7 +664,7 @@ test("0553补采闭环:同维度补齐后再次评估能结束——recollect_re
   const host = p.approval.createOpsFiveStoreH48Host({ invoke: makeInvoke(state), getSnapshot: () => state, ownerKey: "owner-covloop", now: () => clock.now });
   p.registry.registerShhOpsDispatchUpstream(p.registry.shhOpsHostUpstreamHandler, "owner-covloop", BASE);
   // 第一幕:coverage_recover(评价)发起——采集台账空,必须 recollect_required 诚实提示
-  const covDecisions = makeLoopDecisions({}, "coverage_recover");
+  const covDecisions = makeLoopDecisions({}, "coverage_recover", "评价");
   const collected = { rows: [] };
   const deriveCollected = () => collected.rows;
   const first = await p.mod.shhCollectDispatchCore({
@@ -697,7 +724,7 @@ test("0553补采闭环:异维度补齐不算数——评价补齐后商品维度
   const clock = { now: BASE + 10000 };
   const host = p.approval.createOpsFiveStoreH48Host({ invoke: makeInvoke(state), getSnapshot: () => state, ownerKey: "owner-covx", now: () => clock.now });
   p.registry.registerShhOpsDispatchUpstream(p.registry.shhOpsHostUpstreamHandler, "owner-covx", BASE);
-  const covDecisions = makeLoopDecisions({}, "coverage_recover");
+  const covDecisions = makeLoopDecisions({}, "coverage_recover", "商品");
   // 台账只有评价维度——商品评估仍缺
   const outcome = await p.mod.shhCollectDispatchCore({
     snapshot: state, workOrderId: "wo-ops-1", entrypoint: "coverage_recover", coverageDimension: "商品",
@@ -759,7 +786,7 @@ test("0653持久化贯穿:coverage_recover 跨重启恢复续跑——补采维�
   // coverage_recover 的在途贯穿:维度来自创建参数(非注册表)——凭据链与直采共用但维度源独立,
   // 跨重启守恒必须独立实证,不得借直采类推
   const state = makeSnapshot({ approvalGrants: [grant({ resources: ["current-store-local-original", "entry-image-current-local-original", "coverage-recollect-local-original"] })] });
-  const decisions = makeLoopDecisions({}, "coverage_recover");
+  const decisions = makeLoopDecisions({}, "coverage_recover", "评价");
   const spec = decisions[0].subtasks[0].opsExecution;
   const clock = { now: BASE + 10000 };
   const memory = new Map();
@@ -800,4 +827,101 @@ test("0653持久化贯穿:coverage_recover 跨重启恢复续跑——补采维�
     globalThis.localStorage = prevLS;
   }
 });
+test("0754项一:补采目标串项——工单目标商品而面板选评价,必须阻塞保留原动作(派单精确复现)", async () => {
+  // 派单复现:makeLoopDecisions 后 shhAction.coverageDimension="商品"(工单实际目标),
+  // 面板选择评价——修复前 first dispatched 且按评价执行,串项坐实
+  const state = makeSnapshot({ approvalGrants: [grant({ resources: ["current-store-local-original", "entry-image-current-local-original", "coverage-recollect-local-original"] })] });
+  const decisions = makeLoopDecisions({}, "coverage_recover", "评价");
+  decisions[0].subtasks[0].shhAction.coverageDimension = "商品"; // 工单已审批实际目标=商品补采
+  const clock = { now: BASE + 10000 };
+  const host = p.approval.createOpsFiveStoreH48Host({ invoke: makeInvoke(state), getSnapshot: () => state, ownerKey: "owner-dim-mismatch", now: () => clock.now });
+  p.registry.registerShhOpsDispatchUpstream(p.registry.shhOpsHostUpstreamHandler, "owner-dim-mismatch", BASE);
+  const collectedRows = [{ ref: "seed-1", at: clock.now - 1000, dimension: "评价", storeId: "S1", platform: "抖音来客", businessDay: "2026-12-22" }];
+  const first = await p.mod.shhCollectDispatchCore({
+    snapshot: state, workOrderId: "wo-ops-1", entrypoint: "coverage_recover", coverageDimension: "评价", // 面板选评价
+    loopDecisions: decisions, approvalContract: makeContract(state, clock.now),
+    invoke: makeInvoke(state), now: clock.now,
+    hasInFlight: (wo, e) => host.hasShhPendingInFlight(wo, e),
+    inFlightEntrypointForSubtask: (wo, st) => host.shhPendingEntrypointForSubtask(wo, st),
+    coverageCollected: collectedRows,
+  });
+  assert.equal(first.trace?.outcome, "rejected", `工单目标商品与面板评价不符——必须阻塞,不得串项执行(实际:${first.trace?.outcome})`);
+  assert.match(first.reason ?? "", /目标|维度|不符|商品|评价/, `阻塞必须明示目标不符:${first.reason}`);
+  // 原动作保留——不得消耗挑战/不得派发
+  const msgs = state.groupChats[0].messages.filter((m) => typeof m.content === "string" && m.content.includes("采集动作"));
+  assert.equal(msgs.length, 0, "串项阻塞后零下发——工单商品目标原样保留在案");
+  p.registry.unregisterShhOpsDispatchUpstream("owner-dim-mismatch");
+});
 
+test("0754项一:工单缺维度不得猜测——coverage_recover 无意图维度即阻塞", async () => {
+  const state = makeSnapshot({ approvalGrants: [grant({ resources: ["current-store-local-original", "entry-image-current-local-original", "coverage-recollect-local-original"] })] });
+  const decisions = makeLoopDecisions({}, "coverage_recover"); // 故意无维度——目标不明确
+  // shhAction 无 coverageDimension——工单目标维度不明确
+  const clock = { now: BASE + 10000 };
+  const host = p.approval.createOpsFiveStoreH48Host({ invoke: makeInvoke(state), getSnapshot: () => state, ownerKey: "owner-dim-missing", now: () => clock.now });
+  p.registry.registerShhOpsDispatchUpstream(p.registry.shhOpsHostUpstreamHandler, "owner-cov-dim-x" in {} ? "" : "owner-dim-missing", BASE);
+  const collectedRows = [{ ref: "seed-1", at: clock.now - 1000, dimension: "评价", storeId: "S1", platform: "抖音来客", businessDay: "2026-12-22" }];
+  const first = await p.mod.shhCollectDispatchCore({
+    snapshot: state, workOrderId: "wo-ops-1", entrypoint: "coverage_recover", coverageDimension: "评价",
+    loopDecisions: decisions, approvalContract: makeContract(state, clock.now),
+    invoke: makeInvoke(state), now: clock.now,
+    hasInFlight: (wo, e) => host.hasShhPendingInFlight(wo, e),
+    inFlightEntrypointForSubtask: (wo, st) => host.shhPendingEntrypointForSubtask(wo, st),
+    coverageCollected: collectedRows,
+  });
+  assert.equal(first.trace?.outcome, "rejected", `工单缺维度不得猜测——必须阻塞(实际:${first.trace?.outcome})`);
+  assert.match(first.reason ?? "", /维度|不明确|缺/, `阻塞明示缺维度:${first.reason}`);
+  p.registry.unregisterShhOpsDispatchUpstream("owner-dim-missing");
+});
+
+test("0754项一:同工单商品+评价双任务——无论排序均按真实目标选对子任务", async () => {
+  for (const order of ["商品优先", "评价优先"]) {
+    const state = makeSnapshot({ approvalGrants: [grant({ resources: ["current-store-local-original", "entry-image-current-local-original", "coverage-recollect-local-original"] })] });
+    const decisions = makeLoopDecisions({}, "coverage_recover", "评价");
+    const product = JSON.parse(JSON.stringify(decisions[0].subtasks[0]));
+    product.subtaskId = "ST-PRODUCT";
+    product.shhAction = { ...product.shhAction, coverageDimension: "商品", actionId: "shh-cov-product" };
+    product.opsExecution = { ...product.opsExecution, taskId: "ST-PRODUCT", challengeId: `ops-challenge-prod-${BASE}` };
+    const review = JSON.parse(JSON.stringify(decisions[0].subtasks[0]));
+    review.subtaskId = "ST-REVIEW";
+    review.shhAction = { ...review.shhAction, coverageDimension: "评价", actionId: "shh-cov-review" };
+    review.opsExecution = { ...review.opsExecution, taskId: "ST-REVIEW", challengeId: `ops-challenge-rev-${BASE}` };
+    decisions[0].subtasks = order === "商品优先" ? [product, review] : [review, product];
+    const clock = { now: BASE + 10000 };
+    const host = p.approval.createOpsFiveStoreH48Host({ invoke: makeInvoke(state), getSnapshot: () => state, ownerKey: `owner-dual-${order}`, now: () => clock.now });
+    p.registry.registerShhOpsDispatchUpstream(p.registry.shhOpsHostUpstreamHandler, `owner-dual-${order}`, BASE);
+    // 真实生产时序:宿主 approve consume 时已把两个子任务各自派发——双指令均在群里,
+    // 各自绑定各自挑战与各自维度(种子走真实 buildOpsFiveStoreDispatchContent 构造,
+    // 与生产传输同一内容生成器——绑定正确性由真实代码路径构成,非手写 JSON)
+    seedDispatchInstruction(state, { spec: product.opsExecution, entrypoint: "coverage_recover", coverageDimension: "商品" });
+    seedDispatchInstruction(state, { spec: review.opsExecution, entrypoint: "coverage_recover", coverageDimension: "评价" });
+    // 指令绑定实证——评价子任务指令必须绑评价挑战+评价维度,商品挑战不得串入
+    const dm = state.groupChats[0].messages.filter((m) => typeof m.content === "string" && m.content.includes("ops-challenge-rev-") && m.content.includes("采集动作"));
+    assert.ok(dm.length >= 1, `${order}:评价子任务指令必须下发并绑定评价挑战`);
+    assert.ok(dm[dm.length - 1].content.includes("补采维度:评价"), `${order}:评价指令补采维度=评价`);
+    assert.ok(!dm[dm.length - 1].content.includes("ops-challenge-prod-"), `${order}:评价指令不得串入商品挑战`);
+    const collectedRows = [{ ref: "seed-1", at: clock.now - 1000, dimension: "评价", storeId: "S1", platform: "抖音来客", businessDay: "2026-12-22" }];
+    const first = await p.mod.shhCollectDispatchCore({
+      snapshot: state, workOrderId: "wo-ops-1", entrypoint: "coverage_recover", coverageDimension: "评价",
+      loopDecisions: decisions, approvalContract: makeContract(state, clock.now),
+      invoke: makeInvoke(state), now: clock.now,
+      hasInFlight: (wo, e) => host.hasShhPendingInFlight(wo, e),
+      inFlightEntrypointForSubtask: (wo, st) => host.shhPendingEntrypointForSubtask(wo, st),
+      coverageCollected: collectedRows,
+    });
+    assert.equal(first.trace?.outcome, "dispatched", `${order}:评价目标必须选中评价子任务派发(实际:${first.trace?.outcome} ${first.reason ?? ""})`);
+    assert.equal(first.trace?.subtaskId, "ST-REVIEW", `${order}:无论排序均选对评价子任务——不得总取首项`);
+    // 全环绑定实证:席端按实际收到的评价指令回报——续跑收敛必须归评价维度/评价子任务;
+    // 挂接若错选商品子任务,回执挑战不匹配即无法收敛——端到端防串
+    host.adoptShhPending(first.trace);
+    addDeliverProof(state, { spec: review.opsExecution, capturedAtMs: clock.now + 5000, entrypoint: "coverage_recover", coverageDimension: "评价" });
+    clock.now = BASE + 20000;
+    const ing = await host.ingestSnapshot(state);
+    const resumed = (ing.shhDispatches ?? []).filter((t) => /续跑/.test(t.reason ?? ""));
+    assert.equal(resumed.length, 1, `${order}:续跑必须发生`);
+    assert.equal(resumed[0].outcome, "executed", `${order}:续跑收敛:${resumed[0].reason ?? ""}`);
+    assert.equal(resumed[0].coverageDimension, "评价", `${order}:续跑归评价维度——商品维度不得冒领`);
+    assert.equal(resumed[0].subtaskId, "ST-REVIEW", `${order}:续跑归评价子任务`);
+    p.registry.unregisterShhOpsDispatchUpstream(`owner-dual-${order}`);
+  }
+});

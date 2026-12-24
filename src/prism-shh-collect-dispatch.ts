@@ -14,6 +14,10 @@ import { buildShhPendingResume, createShhOpsReadbackExecutor, createSnapshotArti
 import { triggerShhDispatchFromRegisteredUpstream } from "./prism-shh-ops-registry";
 import { SHH_ENTRYPOINT_REGISTRY, type ShhEntrypoint } from "./prism-shh-ops-dispatch";
 
+function clean(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
 export type ShhCollectDispatchInput = {
   snapshot: ManagerSnapshot;
   workOrderId: string;
@@ -49,11 +53,16 @@ export async function shhCollectDispatchCore(input: ShhCollectDispatchInput): Pr
   type LoopTask = { opsExecution?: unknown; seat?: string; tool?: string; subtaskId?: string; workOrderId?: string };
   let task: LoopTask | null = null;
   let firstHit: LoopTask | null = null;
+  // 0754 项一:coverage_recover 双维匹配——同 entrypoint 下各 subtask 目标维度不同,
+  // 必须按真实目标维度选中;无论排序均选对,不得总取首项
+  const wantDimension = input.entrypoint === "coverage_recover" ? clean(input.coverageDimension) : "";
   for (const decision of input.loopDecisions ?? []) {
     for (const t of (decision.subtasks ?? []).filter((x) => x.workOrderId === input.workOrderId && x.opsExecution)) {
       if (!firstHit) firstHit = t;
-      const ep = (t as { shhAction?: { entrypoint?: string } }).shhAction?.entrypoint;
-      if (ep === input.entrypoint) { task = t; break; }
+      const shh = (t as { shhAction?: { entrypoint?: string; coverageDimension?: string } }).shhAction;
+      if (shh?.entrypoint !== input.entrypoint) continue;
+      if (wantDimension && clean(shh?.coverageDimension) !== wantDimension) continue;
+      task = t; break;
     }
     if (task) break;
   }
@@ -84,6 +93,20 @@ export async function shhCollectDispatchCore(input: ShhCollectDispatchInput): Pr
   if (taskIntent.entrypoint !== input.entrypoint) {
     const reason = `该工单下发目标为 ${taskIntent.entrypoint},与发起入口 ${input.entrypoint} 不符——不得跨目标挂接冒领;请创建正确的独立待审批任务`;
     return { ok: false, reason, trace: rejectTrace(reason) };
+  }
+  // 0754 项一:补采维度绑定——工单已审批实际目标维度必须与面板选择一致;
+  // 缺维度即目标不明确,不得猜测;不符即串项,阻塞并保留原动作在案
+  if (input.entrypoint === "coverage_recover") {
+    const taskDim = clean((taskIntent as { coverageDimension?: string }).coverageDimension);
+    if (!taskDim) {
+      const reason = `该工单补采目标维度不明确(subtask 意图缺 coverageDimension)——缺维度不得猜测,已阻塞;请创建携带明确维度目标的独立待审批任务`;
+      return { ok: false, reason, trace: rejectTrace(reason) };
+    }
+    const wantDim = clean(input.coverageDimension);
+    if (wantDim && taskDim !== wantDim) {
+      const reason = `该工单已审批补采目标为「${taskDim}」,与面板选择「${wantDim}」不符——不得串项执行;原动作保留在案,如需补采${wantDim}请创建对应目标的独立待审批任务`;
+      return { ok: false, reason, trace: rejectTrace(reason) };
+    }
   }
   // 2. 真实创建入口构造意图
   const created = await createShhActionIntent({

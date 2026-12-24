@@ -1088,7 +1088,9 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
           shhPending.delete(key);
           persistShhPending();
           result.shhDispatches = [...(result.shhDispatches ?? []), {
-            subtaskId: pending.intent.actionId,
+            // 0754 项一:子任务归因——凭据携带真实 subtaskId 优先;
+            // 旧持久化残留无此字段时回退 actionId(如实标注,不冒充新凭据)
+            subtaskId: pending.subtaskId ?? pending.intent.actionId,
             entrypoint: pending.entrypoint,
             outcome: resumed.outcome === "reviewed" ? "executed" : resumed.outcome === "rejected" ? "rejected" : "rejected",
             reason: `在途续跑收敛:${resumed.reason}`,
@@ -1105,7 +1107,7 @@ export function createOpsFiveStoreH48Host(options: OpsFiveStoreHostOptions) {
         } catch (error) {
           // 续跑异常不得静默丢失在途——保留登记下轮再试,轨迹明示
           result.shhDispatches = [...(result.shhDispatches ?? []), {
-            subtaskId: pending.intent.actionId,
+            subtaskId: pending.subtaskId ?? pending.intent.actionId,
             entrypoint: pending.entrypoint,
             outcome: "rejected",
             reason: `在途续跑异常:${errorText(error)}——保留登记下轮重试,不静默`,
