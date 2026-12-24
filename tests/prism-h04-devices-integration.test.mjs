@@ -79,7 +79,9 @@ test("H04 设备台真实调用链：观测领取后启动；观测失败立即�
     panelOffMethod: "scrcpy-turn-screen-off",
     startedAtMs: Date.now(),
     controlRunning: true,
-    viewOnlyRunning: false,
+    // C24-G06 整合跟进:G01 新约——只看端运行态本机不可证,布尔即伪造;
+    // 夹具建模新现实 null=未知(严格闸由 c24-g01 套件独立验证,非削弱)
+    viewOnlyRunning: null,
     viewerControl: false,
   });
   globalThis.mockDevice = async (cmd, args) => {
@@ -178,7 +180,7 @@ test("H04 设备台真实调用链：观测领取后启动；观测失败立即�
     click(clickButton({ g07Start: mate.id }));
     await tick();
     assert.deepEqual(calls.at(-1), ["mirror", mate.id, "05"], `output=${nodes.get("output").textContent}; g07=${nodes.get("[data-g07-status]")?.textContent}`);
-    assert.match(nodes.get("output").textContent, /G07 单控黑屏投映已请求启动/);
+    assert.match(nodes.get("output").textContent, /G07 单控黑屏投映已启动；只看端保持未知/);
 
     clock += 21_000;
     envelope.projection.ownerAttestation.at = clock - 100;

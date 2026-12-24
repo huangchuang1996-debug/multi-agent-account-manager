@@ -179,7 +179,9 @@ export function operationsVisualModel(d:Ledger,people:PeopleReport[]=[],now=Date
     ranking:rankStores(rows,today.day),rankingTotal:rankStores(rows,today.day).reduce((sum,row)=>sum+row.value,0),
     composition:segments,postPerformance:postPerformance(latest(d.metrics)),attention:incomplete,
     filters:{stores:[...stores],platforms:["抖音来客","美团经营宝","抖音","小红书"],metrics:visualMetricDefs.map(({key,label,unit})=>({key,label:label+" · "+unit}))},
-    funnelTrace:traceFunnelRecords(currentRecords(d.records??[])),
+    // 1337:漏斗按所选业务日窗口含端点过滤后再构造——越窗行不得挤入有效视图;
+    // 四个月投放日度网格走独立窗口语义(opsDaily),不受本过滤影响
+    funnelTrace:traceFunnelRecords(currentRecords(d.records??[]).filter((row)=>row.day>=(days[0]??today.day)&&row.day<=today.day)),
     perf:{metricRows:d.metrics.length,peopleRows:people.length,stores:stores.size},opsDaily:buildOpsDailySeries(d.records??[],today.day),opsRecords:currentRecords(d.records??[]),
   };
 }

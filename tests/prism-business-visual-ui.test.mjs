@@ -300,7 +300,22 @@ test("P0-1 行动草稿从现有绑定取执行人和独立主审，不写死 01
   seed(s,[metric("苏杭汇",800),metric("江南公社",600)]);
   const before=JSON.stringify({members:s.prismMembers,accounts:s.accounts});
   const html=p.renderBusiness(s,"overview");
-  assert.doesNotMatch(html,/01 总控/);
+  // C24 整合精确化:原全域扫射被 G03 邮件协作单说明文案(「01 总控,邮件协作单 编号。」
+  // 派单关联规则)误伤——该文案与角色绑定无关。原意守恒:角色行不写死 01 总控。
+  // 1337 复验补强:actionLine 匹配不到返回空串会假性通过——必须先核非空再核内容;
+  // 分店执行行以店名开头(无统一标签前缀),按店名提取并核实际席位绑定
+  for(const label of ["执行人候选","独立复核人候选","汇总接收人"]){
+    const line=actionLine(html,label);
+    assert.ok(line.length>0,label+" 行必须渲染存在——空行视同缺失不得假过");
+    assert.doesNotMatch(line,/01 总控/,label+" 不得写死 01 总控");
+  }
+  // 分店执行多店联排共用一个 span——提取联排行再断店级片段
+  const execRow=(html.match(/<span[^>]*>[^<]*江南公社 执行[^<]*<\/span>/)||[""])[0];
+  assert.ok(execRow.length>0,"分店执行联排行必须渲染存在——空行视同缺失不得假过");
+  const jnSeg=(execRow.split("；").find(seg=>seg.includes("江南公社 执行")))??"";
+  assert.ok(jnSeg.length>0,"江南公社店级执行段必须在联排行内");
+  assert.match(jnSeg,/07 江南公社经营/,"江南公社执行必须实名绑定 07 席位");
+  assert.doesNotMatch(execRow,/01 总控/,"分店执行不得写死 01 总控");
   assert.match(actionLine(html,"执行人候选"),/02 · 商家经营/);
   const reviewer=actionLine(html,"独立复核人候选");
   assert.match(reviewer,/沈砚 · 独立主审/);
