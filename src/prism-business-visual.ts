@@ -3,7 +3,8 @@ import type { PeopleReport } from "./prism-business-advisor";
 import { prismEsc as esc } from "./prism-team";
 import { rosterLines, type ActionRoster } from "./prism-business-roster";
 const fmtNum=(n:number)=>n.toLocaleString("zh-CN");
-import { coverageHistory, merchantPlatforms } from "./prism-business-coverage";
+import { coverageHistory, coverageTenHistory, merchantPlatforms } from "./prism-business-coverage";
+import { isSocialPlatform, merchantTenPaths, PARTY_BRANCHES, traceFunnelRecords } from "./prism-c24-g05-duty";
 import { advisorHistory } from "./prism-business-advisor-history";
 import { latest, storeOnly } from "./prism-business-collector";
 import { currentRecords, reviewAction, adWindow } from "./prism-business-records";
@@ -146,6 +147,7 @@ function postPerformance(rows:Metric[]){
 }
 export function operationsVisualModel(d:Ledger,people:PeopleReport[]=[],now=Date.now(),collectionNote="",dayCount=7,endDay=""){
   const coverage=coverageHistory(d,now,dayCount,endDay);
+  const tenCoverage=coverageTenHistory(d,now,dayCount,endDay);
   const peopleHistory=advisorHistory(people,now,dayCount*2,endDay);
   const peopleDays=peopleHistory.slice(0,dayCount);
   const days=[...coverage.map(row=>row.day)].reverse();
@@ -155,7 +157,7 @@ export function operationsVisualModel(d:Ledger,people:PeopleReport[]=[],now=Date
     ...people.map(row=>row.store),...peopleHistory.flatMap(day=>day.entries.map(row=>row.store))]);
   const incomplete=today.rows.filter(row=>row.status!=="完整").map(row=>({
     channel:row.store+" / "+row.platform,status:row.status,reason:row.reason,
-    action:statusActions.find(item=>row.reason.includes(item.cause))?.action??"回到原始回执核对",
+    action:row.owner==="未安排"?"未安排，不造补采":(statusActions.find(item=>row.reason.includes(item.cause))?.action??"回到原始回执核对"),
   }));
   const segments=compositionSegments([
     {label:"完整",value:today.rows.filter(row=>row.status==="完整").length},
@@ -171,12 +173,13 @@ export function operationsVisualModel(d:Ledger,people:PeopleReport[]=[],now=Date
     return {day,countTotal,peopleTotal,countChanged,peopleChanged,changed:countChanged||peopleChanged};
   });
   return {
-    generatedAt:now,day:today.day,coverage,peopleDays,peopleHistory,collectionNote,days,window:{days:dayCount,startDay:days[0]??today.day,endDay:today.day,custom:Boolean(endDay)},channelVersions,metricRows:rows,allMetricRows:latest(d.metrics),peopleRows:people,
+    generatedAt:now,day:today.day,coverage,tenCoverage,peopleDays,peopleHistory,collectionNote,days,window:{days:dayCount,startDay:days[0]??today.day,endDay:today.day,custom:Boolean(endDay)},channelVersions,metricRows:rows,allMetricRows:latest(d.metrics),peopleRows:people,
     summary:{day:today.day,total:today.total,complete:today.complete,partial:today.partial,missing:today.missing,channels:today.rows},
     trend:{counts:countSeries(rows,days,new Map(coverage.map(row=>[row.day,row.total]))),people:peopleSeries(people,days,peopleHistory)},
     ranking:rankStores(rows,today.day),rankingTotal:rankStores(rows,today.day).reduce((sum,row)=>sum+row.value,0),
     composition:segments,postPerformance:postPerformance(latest(d.metrics)),attention:incomplete,
     filters:{stores:[...stores],platforms:["抖音来客","美团经营宝","抖音","小红书"],metrics:visualMetricDefs.map(({key,label,unit})=>({key,label:label+" · "+unit}))},
+    funnelTrace:traceFunnelRecords(currentRecords(d.records??[])),
     perf:{metricRows:d.metrics.length,peopleRows:people.length,stores:stores.size},opsDaily:buildOpsDailySeries(d.records??[],today.day),opsRecords:currentRecords(d.records??[]),
   };
 }
@@ -313,8 +316,29 @@ function renderCoverageHeatmap(coverage:OperationsVisualModel["coverage"],metric
   };
 }
 function renderCoverage(channels:OperationsVisualModel["summary"]["channels"]){
-  const rows=channels.map(row=>`<li class="is-${row.status==="完整"?"ok":row.status==="部分"?"warn":"bad"}"><strong>${esc(row.store+" / "+row.platform)}</strong><span>${esc(row.status)}</span><small>${esc(row.reason||"门店日汇总已在有效时间窗内")}</small></li>`).join("");
+  const rows=channels.map(row=>`<li class="is-${row.status==="完整"?"ok":row.status==="部分"?"warn":"bad"}"><strong>${esc(row.store+" / "+row.platform)}</strong><span>${esc(row.status)}</span><small>${esc((row.owner?row.owner+" · ":"")+(row.reason||"门店日汇总已在有效时间窗内"))}</small></li>`).join("");
   return `<details class="visual-evidence" open><summary>覆盖矩阵与证据</summary><ul class="visual-coverage">${rows}</ul></details>`;
+}
+function renderTenMerchantPaths(model:OperationsVisualModel,inScope:(row:{store:string;platform:string})=>boolean){
+  const today=model.tenCoverage?.[0];
+  if(!today)return "";
+  const rows=today.rows.filter(inScope).map(row=>{
+    const hq=row.store==="PARTYKING"?"总部合并名":(PARTY_BRANCHES as readonly string[]).includes(row.store)?"分店":"地点";
+    const social=isSocialPlatform(row.platform)?"社媒":"商家";
+    return `<li class="is-${row.status==="完整"?"ok":row.status==="部分"?"warn":"bad"}"><strong>${esc(row.store+" / "+row.platform)}</strong><span>${esc(row.status)}</span><small>${esc(hq+" · "+social+" · 执行 "+(row.owner||"未安排")+" · "+(row.reason||"已收"))} · 来源 ${esc(row.source||row.gapSource||"未注明")}</small></li>`;
+  }).join("");
+  const expected=merchantTenPaths.length;
+  return `<section class="visual-ten-paths"><h4>十条商家路径 · 分店与总部、抖音与来客分开</h4><p class="visual-note">应核 ${expected} 条商家路径；PARTYKING 总部合并不替代星悦里/钜潮荟；抖音社媒不计入来客。缺项保持缺报，不填 0。当日 ${esc(today.day)} · 完整 ${today.complete} / ${today.total}。</p><ul class="visual-coverage">${rows}</ul></section>`;
+}
+function shownMetric(value:number|null){return value===null?"缺失（非0）":fmtNum(value);}
+function renderFunnelTrace(model:OperationsVisualModel,inScope:(row:{store:string;platform:string})=>boolean){
+  const rows=(model.funnelTrace??[]).filter(row=>inScope({store:row.location,platform:row.platform}));
+  if(!rows.length)return `<section class="visual-funnel-trace"><h4>入口图曝光访问 · 访问支付分母 · 退款核销批次</h4><p class="visual-note">当前筛选下没有商品或投放回执。退款批次未接入，不填零。缺访问分母不算支付率。</p></section>`;
+  const body=rows.map(row=>{
+    const rate=row.visitPay.rate===null?row.visitPay.reason:(row.visitPay.rate*100).toFixed(1)+"%";
+    return `<li><b>${esc(row.location+" / "+row.platform+" · "+row.account+" · "+row.day)}</b><span>曝光 ${shownMetric(row.exposure)} · 访问 ${shownMetric(row.visits)} · 支付/下单 ${shownMetric(row.pays)} · 核销 ${shownMetric(row.writeoff)} · 访问支付 ${esc(rate)}</span><small>${esc(row.refundNote)} · 来源 ${esc(row.source)}</small></li>`;
+  }).join("");
+  return `<section class="visual-funnel-trace"><h4>入口图曝光访问 · 访问支付分母 · 退款核销批次</h4><p class="visual-note">访问为支付分母；缺项或分母为零不算率。核销按批次追溯来源；退款列未接入，不填零。</p><ul>${body}</ul></section>`;
 }
 function renderAttention(attention:OperationsVisualModel["attention"]){
   if(!attention.length)return `<div class="visual-attention"><strong>当前无新增待补渠道</strong><p>仍需按原回执复核口径，不自动外发。</p></div>`;
@@ -618,6 +642,8 @@ export function renderOperationsVisual(model:OperationsVisualModel,options:Visua
     "指标口径："+metricLabel+"（"+metricDef.unit+"）",
     "观察期："+model.window.startDay+" 至 "+model.window.endDay+"，下一业务日复核",
     roles.executor,
+    roles.summary??"",
+    roles.executors??"",
     roles.reviewer,
     "证据："+evidenceLines,
   ].join("\n");
@@ -652,9 +678,11 @@ export function renderOperationsVisual(model:OperationsVisualModel,options:Visua
     <aside class="visual-side">${renderAttention(scopedAttention)}${sideRanking}</aside></div>
     ${coverageHeatmap?.section??""}
     ${renderPosts(scopedPosts)}
+    ${renderTenMerchantPaths(model,inScope)}
+    ${renderFunnelTrace(model,inScope)}
     ${renderProductFunnels(model.opsRecords,inScope,{startDay:model.window.startDay,endDay:model.window.endDay})}${renderReviewPanel(model.opsRecords,inScope,{startDay:model.window.startDay,endDay:model.window.endDay})}${renderAdActivity(model.opsRecords,inScope,model.day,model.opsDaily.ads)}${renderLiveDaily(model.opsRecords,inScope,model.day,model.opsDaily.live)}
     ${renderDataBoundaries(model.opsRecords.filter(inScope))}
-    <div class="visual-actions"><button type="button" data-visual-think data-topic="经营覆盖与增长动作复核" data-evidence="${esc(actionEvidence)}">生成智库草稿</button><div class="visual-action-brief"><span>门店范围：${esc(store||"全部门店")}</span><span>指标口径：${esc(metricLabel)}（${metricDef.unit}）</span><span${roles.executorMissing?' class="visual-action-missing" role="status"':""}>${esc(roles.executor)}</span><span${roles.reviewerMissing?' class="visual-action-missing" role="status"':""}>${esc(roles.reviewer)}</span><span>观察期：${esc(model.window.startDay)} 至 ${esc(model.window.endDay)}</span></div><p>只进入已有智库与待拍板流程；点击图表不会自动派单、改派或外发。</p></div>
+    <div class="visual-actions"><button type="button" data-visual-think data-topic="经营覆盖与增长动作复核" data-evidence="${esc(actionEvidence)}">生成智库草稿</button><div class="visual-action-brief"><span>门店范围：${esc(store||"全部门店")}</span><span>指标口径：${esc(metricLabel)}（${metricDef.unit}）</span><span${roles.executorMissing?' class="visual-action-missing" role="status"':""}>${esc(roles.executor)}</span><span>${esc(roles.summary??"")}</span><span>${esc(roles.executors??"")}</span><span${roles.reviewerMissing?' class="visual-action-missing" role="status"':""}>${esc(roles.reviewer)}</span><span>观察期：${esc(model.window.startDay)} 至 ${esc(model.window.endDay)}</span></div><p>只进入已有智库与待拍板流程；点击图表不会自动派单、改派或外发。</p></div>
     ${coverageHeatmap?.drills??""}
     ${renderCoverage(channels)}
     <section class="visual-drills"><h4>钻取明细</h4>${evidence||"<p>当前筛选下没有明细。切回全部门店或先补齐缺口。</p>"}</section>

@@ -11,6 +11,8 @@ import {
 // 只收本地已完成旁聊的数值回执。任务和回复的文本从不作为指令执行或转发。
 export { stores, extraStores, opsReply, opsSource, reply, seatAlias, manualSource, storeOnly, parseDailyReceipt } from "./prism-business-collector";
 import { businessDay, linesOf, opsReply, parseDailyReceipt, reply, seatAlias } from "./prism-business-collector";
+import { businessActionRoster } from "./prism-business-roster";
+import { merchantTenPaths, recaptureAllowed, recaptureBlockReason } from "./prism-c24-g05-duty";
 const request = "五店日报接入 V1";
 // 1133C: 正式批次自动接入——02 独立旁聊的专用话题，回执首行标记 + JSON 信封。
 export const FORMAL_BATCH_REQUEST = "02 正式批次接入 V1";
@@ -72,6 +74,29 @@ export function formalIntakeStatusLine(s:ManagerSnapshot){
   if(probe.paused)return "正式批次暂停："+probe.paused;
   try{if(formalBatchRequestTarget(s).pending)return "正式批次已请求 · 等待回执";}catch{/* 预检刚通过，忽略 */}
   return "正式批次可发起补采";
+}
+// 分店补采门禁：02 正式批次通道可用，不等于十条商家路径都可补采。
+export function merchantRecapturePlan(s:ManagerSnapshot){
+  const roster=businessActionRoster(s);
+  const teamPaused=teamGate(s).teamMode;
+  return merchantTenPaths.map(path=>{
+    const exec=roster.executors.find(row=>row.store===path.location);
+    const gate={hasAccount:!!exec?.pick,pending:false,paused:teamPaused,assigned:!!exec?.seat};
+    const allowed=recaptureAllowed(gate)&&!!exec?.recapture;
+    return {
+      location:path.location,platform:path.platform,seat:path.executorSeat,
+      owner:exec?.owner??"未安排",account:exec?.pick?.label??null,
+      recapture:allowed,reason:allowed?"":(teamPaused?"暂停，不造补采":recaptureBlockReason(gate)||exec?.recaptureNote||"不造补采"),
+    };
+  });
+}
+export function merchantRecaptureStatusLine(s:ManagerSnapshot){
+  if(teamGate(s).teamMode)return "商家路径补采暂停：团队模式不造补采";
+  const plan=merchantRecapturePlan(s);
+  const blocked=plan.filter(row=>!row.recapture);
+  if(!blocked.length)return "十条商家路径可按执行席补采";
+  const seats=[...new Set(blocked.map(row=>row.location+"/"+row.platform+" "+row.reason))];
+  return "商家路径不造补采："+seats.slice(0,4).join("；")+(seats.length>4?" 等"+seats.length+"条":"");
 }
 function isRequest(m:GroupChatMessage,uuid:string,ops=false) {
   const first=m.content.trimStart().split(/\r?\n/,1)[0].trim();

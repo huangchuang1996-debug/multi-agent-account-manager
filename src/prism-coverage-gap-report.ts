@@ -74,6 +74,7 @@ export interface GapRow {
   rawStatus: string;
   reason: string;
   gapSource: string;
+  owner: string;
   value: ClassifiedValue;
 }
 
@@ -107,6 +108,7 @@ export function flattenCoverage(coverage: CoverageInputEntry[] | null | undefine
         rawStatus: textOrEmpty(r.status),
         reason: textOrEmpty(r.reason),
         gapSource: textOrEmpty(r.gapSource),
+        owner: textOrEmpty(r.owner),
         value: classifyValue(status, r.value),
       });
     }
@@ -197,7 +199,7 @@ function renderRow(r: GapRow, index: number): string {
   }
   return (
     `<tr tabindex="${index === 0 ? "0" : "-1"}" data-row-index="${index}" data-status="${r.status}"` +
-    ` data-day="${escapeHtml(r.day)}" data-store="${escapeHtml(r.store)}" data-platform="${escapeHtml(r.platform)}">` +
+    ` data-day="${escapeHtml(r.day)}" data-store="${escapeHtml(r.store)}" data-platform="${escapeHtml(r.platform)}" data-owner="${escapeHtml(r.owner)}">` +
     `<th scope="row">${escapeHtml(r.day || "未注明")}</th>` +
     `<td>${escapeHtml(r.store || "未注明")}</td>` +
     `<td>${escapeHtml(r.platform || "未注明")}</td>` +
@@ -438,6 +440,7 @@ export function coverageInputFromHistory(
       status: r.status,
       reason: r.reason,
       gapSource: r.gapSource ?? r.source,
+      owner: r.owner,
     })),
   }));
 }
