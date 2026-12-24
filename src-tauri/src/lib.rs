@@ -3596,6 +3596,20 @@ async fn load_chat_history(
 }
 
 #[tauri::command]
+async fn find_group_messages_by_content(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  needle: String,
+) -> Result<Vec<(String, usize)>, String> {
+  mgr.require_team_command("find_group_messages_by_content").await?;
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查询群聊消息".to_string());
+  }
+  mgr.find_group_messages_by_content(&group_id, needle).await
+}
+
+#[tauri::command]
 async fn load_cached_media(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -5189,6 +5203,7 @@ pub fn run() {
       resolve_group_approval,
       load_cached_media,
       load_chat_history,
+      find_group_messages_by_content,
       save_cached_media_to_downloads,
       sync_group_message_reply,
       clear_group_messages,

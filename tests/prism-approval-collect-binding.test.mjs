@@ -57,6 +57,15 @@ function makeInvoke(state, calls) {
     if (cmd === "get_manager_state") {
       return state;
     }
+    if (cmd === "find_group_messages_by_content") {
+      const group = state.groupChats.find((g) => g.id === args.groupId);
+      if (!group) return [];
+      return group.messages
+        .map((m, i) => [m, i])
+        .filter(([m]) => typeof m.content === "string" && m.content.includes(args.needle))
+        .slice(0, 8)
+        .map(([m, i]) => [m.id, i]);
+    }
     if (cmd === "create_work_order") {
       let order = state.workOrders.find((o) => o.sourceKind === "group" && o.groupId === args.groupId && o.content === args.content && ["pending", "in_progress", "paused"].includes(o.status));
       if (!order) {

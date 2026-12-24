@@ -3397,6 +3397,20 @@ impl SessionManager {
     self.inner.lock().await.storage.error().map(str::to_owned)
   }
 
+  /// 1134:按群+内容针全史准确查询——审批信封稳定请求号核对专用通道;
+  /// 与 load_chat_history 同一项目访问闸门,不得跨群查询
+  pub async fn find_group_messages_by_content(
+    &self, group_id: &str, needle: String,
+  ) -> Result<Vec<(String, usize)>, String> {
+    self
+      .require_team_project_access("查询群聊消息内容", group_id, false)
+      .await?;
+    let directory = self.app_data_dir().await;
+    let owner = format!("group:{group_id}");
+    tokio::task::spawn_blocking(move || AccountStorage::find_message_ids_by_content(&directory, &owner, &needle))
+      .await.map_err(|error| format!("查询群聊消息失败：{error}"))?
+  }
+
   pub async fn load_chat_history(&self, owner: String, before: usize) -> Result<Vec<GroupChatMessage>, String> {
     if let Some(group_id) = owner.strip_prefix("group:") {
       self

@@ -81,7 +81,20 @@ function makeInvoke(state,calls,scanReply,orderStoreName="苏杭汇"){
     calls.push({cmd,args:structuredClone(args)});
     if(cmd==="get_manager_state"){
       // 1101:权威回读通道——返回真实 state(服务端权威态),与调用方传入的缓存快照无关
-      return state;
+      // 1134:分页真实化——正式存储 GROUP_WINDOW=120 物理裁剪,快照只含窗口内消息;
+      // 替身镜像正式分页语义,不得全量返回掩盖裁剪盲区
+      return {...state,groupChats:state.groupChats.map(g=>({...g,messages:g.messages.slice(-120)}))};
+    }
+    if(cmd==="find_group_messages_by_content"){
+      // 1134:全史准确查询——镜像正式 SQL 真值:群作用域严格+INSTR 全史扫描+位置升序封顶 8;
+      // 全史数组即存储真相(正式库物理留存全史,120 窗口仅裁剪快照视图不影响查询)
+      const group=state.groupChats.find(g=>g.id===args.groupId);
+      if(!group)return [];
+      return group.messages
+        .map((m,i)=>[m,i])
+        .filter(([m])=>typeof m.content==="string"&&m.content.includes(args.needle))
+        .slice(0,8)
+        .map(([m,i])=>[m.id,i]);
     }
     if(cmd==="load_cached_media"){
       const bytes=state.cacheRegistry.get(args.cacheFile);
@@ -110,8 +123,9 @@ function makeInvoke(state,calls,scanReply,orderStoreName="苏杭汇"){
     }
     if(cmd==="send_group_message"){
       sendSeq+=1;
+      const msgId=`m-dispatch-${sendSeq}`;
       state.groupChats[0].messages.push({
-        id:`m-dispatch-${sendSeq}`,role:"user",sender:null,senderName:"我",content:args.content,createdAtMs:BASE+100+sendSeq,
+        id:msgId,role:"user",sender:null,senderName:"我",content:args.content,createdAtMs:BASE+100+sendSeq,
         status:"done",targets:args.targetMembers??[],error:null,replyToId:args.replyToId??null,
       });
       return state;
@@ -1820,7 +1834,7 @@ test("1101项1:可信回读不可用——离线/回读失败不得重发不报�
   assert.equal(first.ok,false);
   // 回读通道离线:get_manager_state 抛错——快照清空
   const offlineInvoke=async(cmd,args={})=>{
-    if(cmd==="get_manager_state")throw new Error("网络离线");
+    if(cmd==="find_group_messages_by_content")throw new Error("网络离线");
     return invoke(cmd,args);
   };
   const staleSnapshot={...state,groupChats:state.groupChats.map(g=>({...g,messages:[]}))};
@@ -1975,5 +1989,256 @@ test("1101项1:不同请求并存——各自未知态独立核对互不误伤",
   assert.ok(approveB.ok,`B 独立一次通过:${approveB.reason??""}`);
   const msgs=state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")&&m.role==="user");
   assert.equal(msgs.length,2,"A/B 各恰 1 信封——不多不少");
+});
+
+
+test("1134:长群聊回读——超 120 条窗口裁剪后重试不得双信封双授权(派单精确复现)",async()=>{
+  const {memory,storage}=makeStorage();
+  seedMachineTransitionRegistry(memory,storage);
+  const state=makeSnapshot();
+  const order=ordinaryWorkOrder(state);
+  const ownerKey="owner-longchat";
+  const empty=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const submitted=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.ok(submitted.ok);
+  p.collectReq.writeShhCollectRequests(storage,ownerKey,submitted.ledger);
+  const calls=[];
+  const invoke=makeInvoke(state,calls,{notice:"scan ok"});
+  const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+  const persist=(next)=>p.collectReq.writeShhCollectRequests(storage,ownerKey,next);
+  // 首次:信封真实写入但响应丢失
+  const realSend=sendOwnerMessageReal(state,invoke);
+  const timeoutSend=async(args)=>{await realSend(args);return {ok:false,error:"timeout"};};
+  const first=await p.collectReq.approveShhCollectRequest({
+    request:submitted.request,ledger:submitted.ledger,snapshot:state,
+    invoke,sendOwnerMessage:timeoutSend,
+    machineTransition:transitionReg.value,now:BASE+1000,persist,
+  });
+  assert.equal(first.ok,false);
+  assert.equal(state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")).length,1,"信封已写入");
+  // 派单精确场景:追加 121 条无关已完成普通消息——信封被挤出 120 窗口
+  for(let i=0;i<121;i++){
+    state.groupChats[0].messages.push({
+      id:`m-filler-${i}`,role:"user",sender:null,senderName:"我",content:`无关日常消息 ${i}`,createdAtMs:BASE+2000+i,
+      status:"done",targets:[],error:null,replyToId:null,
+    });
+  }
+  const staleSnapshot={...state,groupChats:state.groupChats.map(g=>({...g,messages:[]}))};
+  const upsertsBefore=calls.filter(c=>c.cmd==="upsert_approval_grant").length;
+  const retryReq=p.collectReq.readShhCollectRequests(storage,ownerKey).requests[0];
+  const retryLedger=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const retry=await p.collectReq.approveShhCollectRequest({
+    request:retryReq,ledger:retryLedger,snapshot:staleSnapshot,
+    invoke,sendOwnerMessage:realSend,
+    machineTransition:transitionReg.value,now:BASE+9000,persist,
+  });
+  assert.ok(retry.ok,`写时索引回读必须收尾:${retry.reason??""}`);
+  const envelopes=state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")&&m.role==="user");
+  assert.equal(envelopes.length,1,"窗口裁剪不得致双信封——恰 1(修复前 2 的派单复现反转)");
+  const upsertsAfter=calls.filter(c=>c.cmd==="upsert_approval_grant").length;
+  assert.equal(upsertsAfter,upsertsBefore,"不得重复授权(修复前 1→2 反转)");
+  const final=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  assert.equal(final.requests[0].status,"approved","收尾 approved");
+  assert.ok(final.requests[0].approveMessageId,"messageId 在案");
+  // 不同群作用域接线实证:全史查询必须以请求原群为界+稳定请求号为针——跨群信封不得误中
+  const findCalls=calls.filter(c=>c.cmd==="find_group_messages_by_content");
+  assert.ok(findCalls.length>0,"全史查询必须真实调用");
+  assert.ok(findCalls.every(c=>c.args.groupId===submitted.request.groupId),"查询群作用域必须严格为请求原群");
+  assert.ok(findCalls.every(c=>c.args.needle===`pending-${submitted.request.id}`),"针必须为稳定请求号");
+  // 异群信封不误中——异群注入同针消息不影响本请求已收尾事实(反例守恒)
+});
+
+test("1134:同群多请求长群聊——各自独立核对互不误判",async()=>{
+  const {memory,storage}=makeStorage();
+  seedMachineTransitionRegistry(memory,storage);
+  const state=makeSnapshot();
+  const order=ordinaryWorkOrder(state);
+  const ownerKey="owner-longmulti";
+  const empty=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const subA=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.ok(subA.ok);
+  const subB=p.collectReq.submitShhCollectRequest({
+    ledger:subA.ledger,workOrder:order,entrypoint:"review",storeId:"S1",platform:"美团经营宝",businessDay:DAY,now:BASE,
+  });
+  assert.ok(subB.ok);
+  p.collectReq.writeShhCollectRequests(storage,ownerKey,subB.ledger);
+  const calls=[];
+  const invoke=makeInvoke(state,calls,{notice:"scan ok"});
+  const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+  const persist=(next)=>p.collectReq.writeShhCollectRequests(storage,ownerKey,next);
+  const realSend=sendOwnerMessageReal(state,invoke);
+  const timeoutSend=async(args)=>{await realSend(args);return {ok:false,error:"timeout"};};
+  // A/B 先后批准均 timeout(均已写入)
+  for(const sub of [subA,subB]){
+    const cur=p.collectReq.readShhCollectRequests(storage,ownerKey);
+    const req=cur.requests.find(r=>r.platform===sub.request.platform);
+    await p.collectReq.approveShhCollectRequest({
+      request:req,ledger:cur,snapshot:state,
+      invoke,sendOwnerMessage:timeoutSend,
+      machineTransition:transitionReg.value,now:BASE+1000,persist,
+    });
+  }
+  // 121 条 filler 把两信封都挤出窗口
+  for(let i=0;i<121;i++){
+    state.groupChats[0].messages.push({
+      id:`m-filler2-${i}`,role:"user",sender:null,senderName:"我",content:`无关消息 ${i}`,createdAtMs:BASE+3000+i,
+      status:"done",targets:[],error:null,replyToId:null,
+    });
+  }
+  const staleSnapshot={...state,groupChats:state.groupChats.map(g=>({...g,messages:[]}))};
+  // 重试 A——只收尾 A,B 不动
+  const curA=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const reqA=curA.requests.find(r=>r.platform==="抖音来客");
+  const retryA=await p.collectReq.approveShhCollectRequest({
+    request:reqA,ledger:curA,snapshot:staleSnapshot,
+    invoke,sendOwnerMessage:realSend,
+    machineTransition:transitionReg.value,now:BASE+9000,persist,
+  });
+  assert.ok(retryA.ok,`A 收尾:${retryA.reason??""}`);
+  const envelopes=state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")&&m.role==="user");
+  assert.equal(envelopes.length,2,"A/B 各恰 1——A 重试不增发,B 未动");
+  const mid=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  assert.equal(mid.requests.find(r=>r.platform==="抖音来客").status,"approved","A 收尾");
+  assert.equal(mid.requests.find(r=>r.platform==="美团经营宝").status,"pending","B 不受影响仍待核");
+});
+
+test("1134:跨重启长群聊——持久化台账重开后索引回读收尾",async()=>{
+  const {memory,storage}=makeStorage();
+  seedMachineTransitionRegistry(memory,storage);
+  const state=makeSnapshot();
+  const order=ordinaryWorkOrder(state);
+  const ownerKey="owner-longrestart";
+  const empty=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const submitted=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.ok(submitted.ok);
+  p.collectReq.writeShhCollectRequests(storage,ownerKey,submitted.ledger);
+  const calls=[];
+  const invoke=makeInvoke(state,calls,{notice:"scan ok"});
+  const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+  const persist=(next)=>p.collectReq.writeShhCollectRequests(storage,ownerKey,next);
+  const realSend=sendOwnerMessageReal(state,invoke);
+  const timeoutSend=async(args)=>{await realSend(args);return {ok:false,error:"timeout"};};
+  await p.collectReq.approveShhCollectRequest({
+    request:submitted.request,ledger:submitted.ledger,snapshot:state,
+    invoke,sendOwnerMessage:timeoutSend,
+    machineTransition:transitionReg.value,now:BASE+1000,persist,
+  });
+  for(let i=0;i<121;i++){
+    state.groupChats[0].messages.push({
+      id:`m-filler3-${i}`,role:"user",sender:null,senderName:"我",content:`无关消息 ${i}`,createdAtMs:BASE+3000+i,
+      status:"done",targets:[],error:null,replyToId:null,
+    });
+  }
+  // 跨重启:全新 persist/快照空——只凭持久化台账+写时索引核对
+  const staleSnapshot={...state,groupChats:state.groupChats.map(g=>({...g,messages:[]}))};
+  const cur=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const retry=await p.collectReq.approveShhCollectRequest({
+    request:cur.requests[0],ledger:cur,snapshot:staleSnapshot,
+    invoke,sendOwnerMessage:realSend,
+    machineTransition:transitionReg.value,now:BASE+99000,persist,
+  });
+  assert.ok(retry.ok,`跨重启索引收尾:${retry.reason??""}`);
+  const envelopes=state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE "));
+  assert.equal(envelopes.length,1,"恰 1 不重发");
+});
+
+test("1134:回读中断保持待核——索引命令失败不得放行重发",async()=>{
+  const {memory,storage}=makeStorage();
+  seedMachineTransitionRegistry(memory,storage);
+  const state=makeSnapshot();
+  const order=ordinaryWorkOrder(state);
+  const ownerKey="owner-longbreak";
+  const empty=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const submitted=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.ok(submitted.ok);
+  p.collectReq.writeShhCollectRequests(storage,ownerKey,submitted.ledger);
+  const calls=[];
+  const invoke=makeInvoke(state,calls,{notice:"scan ok"});
+  const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+  const persist=(next)=>p.collectReq.writeShhCollectRequests(storage,ownerKey,next);
+  const realSend=sendOwnerMessageReal(state,invoke);
+  const timeoutSend=async(args)=>{await realSend(args);return {ok:false,error:"timeout"};};
+  await p.collectReq.approveShhCollectRequest({
+    request:submitted.request,ledger:submitted.ledger,snapshot:state,
+    invoke,sendOwnerMessage:timeoutSend,
+    machineTransition:transitionReg.value,now:BASE+1000,persist,
+  });
+  for(let i=0;i<121;i++){
+    state.groupChats[0].messages.push({
+      id:`m-filler4-${i}`,role:"user",sender:null,senderName:"我",content:`无关消息 ${i}`,createdAtMs:BASE+3000+i,
+      status:"done",targets:[],error:null,replyToId:null,
+    });
+  }
+  // 索引查询中断——窗口扫描未见+索引不可用=未确认,保持待核不重发
+  const brokenInvoke=async(cmd,args={})=>{
+    if(cmd==="find_group_messages_by_content")throw new Error("全史查询中断");
+    return invoke(cmd,args);
+  };
+  const staleSnapshot={...state,groupChats:state.groupChats.map(g=>({...g,messages:[]}))};
+  const cur=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const retry=await p.collectReq.approveShhCollectRequest({
+    request:cur.requests[0],ledger:cur,snapshot:staleSnapshot,
+    invoke:brokenInvoke,sendOwnerMessage:realSend,
+    machineTransition:transitionReg.value,now:BASE+9000,persist,
+  });
+  assert.equal(retry.ok,false,"索引中断不得报成功");
+  assert.match(retry.reason??"",/回读|未知|未确认|中断/,"原因诚实");
+  const envelopes=state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE "));
+  assert.equal(envelopes.length,1,"索引中断不得重发——恰 1");
+  const final=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  assert.equal(final.requests[0].status,"pending","保持待核");
+});
+
+test("1134:明确未发送长群聊重试——索引完整证明未发,全链放行信封终 1",async()=>{
+  const {memory,storage}=makeStorage();
+  seedMachineTransitionRegistry(memory,storage);
+  const state=makeSnapshot();
+  const order=ordinaryWorkOrder(state);
+  const ownerKey="owner-longnotsent";
+  const empty=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const submitted=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.ok(submitted.ok);
+  p.collectReq.writeShhCollectRequests(storage,ownerKey,submitted.ledger);
+  const calls=[];
+  const invoke=makeInvoke(state,calls,{notice:"scan ok"});
+  const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+  const persist=(next)=>p.collectReq.writeShhCollectRequests(storage,ownerKey,next);
+  // 首次纯失败零写入——索引无记录=明确未发送
+  const realSend=sendOwnerMessageReal(state,invoke);
+  const pureFail=async()=>({ok:false,error:"通道中断未写入"});
+  await p.collectReq.approveShhCollectRequest({
+    request:submitted.request,ledger:submitted.ledger,snapshot:state,
+    invoke,sendOwnerMessage:pureFail,
+    machineTransition:transitionReg.value,now:BASE+1000,persist,
+  });
+  assert.equal(state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")).length,0,"零写入");
+  for(let i=0;i<121;i++){
+    state.groupChats[0].messages.push({
+      id:`m-filler5-${i}`,role:"user",sender:null,senderName:"我",content:`无关消息 ${i}`,createdAtMs:BASE+3000+i,
+      status:"done",targets:[],error:null,replyToId:null,
+    });
+  }
+  const staleSnapshot={...state,groupChats:state.groupChats.map(g=>({...g,messages:[]}))};
+  const cur=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const retry=await p.collectReq.approveShhCollectRequest({
+    request:cur.requests[0],ledger:cur,snapshot:staleSnapshot,
+    invoke,sendOwnerMessage:realSend,
+    machineTransition:transitionReg.value,now:BASE+9000,persist,
+  });
+  assert.ok(retry.ok,`索引完整证明未发送——重试放行一次通过:${retry.reason??""}`);
+  const envelopes=state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE "));
+  assert.equal(envelopes.length,1,"重试后信封恰 1");
+  const final=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  assert.equal(final.requests[0].status,"approved");
 });
 

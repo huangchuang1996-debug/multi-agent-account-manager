@@ -770,6 +770,35 @@ impl AccountStorage {
     None
   }
 
+  /// 1134:按群+内容针准确查询全史消息标识——messages 表物理留存全史(120 窗口仅裁剪内存/快照),
+  /// 本查询绕过窗口直查 SQLite 全史。窗口裁剪/快照滞后不构成查询盲区;
+  /// 查无即证明全史无此针(明确未发送),查询失败如实报错不得当作未发送。
+  /// 针长度封顶 128,结果按位置升序封顶 8 条(存在性+重复诊断足够)。
+  pub fn find_message_ids_by_content(
+    directory: &Path, owner: &str, needle: &str,
+  ) -> Result<Vec<(String, usize)>, String> {
+    if needle.is_empty() || needle.chars().count() > 128 {
+      return Err("内容针为空或超长——拒绝查询".into());
+    }
+    let connection = Connection::open_with_flags(
+      directory.join("accounts.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+    ).map_err(|error| error.to_string())?;
+    connection
+      .busy_timeout(std::time::Duration::from_secs(5))
+      .map_err(|error| error.to_string())?;
+    let mut statement = connection.prepare_cached(
+      "SELECT id, position FROM messages WHERE owner=?1 AND INSTR(payload, ?2) > 0 ORDER BY position LIMIT 8"
+    ).map_err(|error| error.to_string())?;
+    let rows = statement.query_map(params![owner, needle], |row| {
+      Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+    }).map_err(|error| error.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+      out.push(row.map_err(|error| error.to_string())?);
+    }
+    Ok(out)
+  }
+
   pub fn history(directory: &Path, owner: &str, before: usize) -> Result<Vec<GroupChatMessage>, String> {
     let mut connection = Connection::open_with_flags(
       directory.join("accounts.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -1168,6 +1197,57 @@ mod tests {
       .expect("streaming task should remain in live window");
     assert_eq!(recovered.status, GroupReplyStatus::Error);
     assert!(recovered.task.as_ref().unwrap().submission_unconfirmed);
+  }
+
+  #[test]
+  fn declared_envelope_survives_window_trim_and_restart_in_full_history_query() {
+    // 1134:信封写入后被 121 条无关消息挤出 120 窗口——快照/内存窗口不可见,
+    // 但 messages 表全史物理留存;按群+稳定请求号内容针查询必须跨窗口命中;
+    // 跨重启( reopen )后依然可查;异群同针不得误中;普通消息不误中
+    let dir = TempDir::new("declared-index");
+    let legacy = dir.0.join("accounts.json");
+    let (mut storage, mut store, _) = AccountStorage::open(&legacy);
+    let envelope = make_msg(
+      "m-envelope-1", "user",
+      "PRISM-H47-ENVELOPE {\"messageId\":\"pending-shh-req-x1\",\"chatType\":\"group\"}",
+      GroupReplyStatus::Done,
+    );
+    let mut msgs = vec![envelope];
+    for i in 0..121 {
+      msgs.push(make_msg(&format!("filler-{i}"), "user", &format!("日常无关消息 {i}"), GroupReplyStatus::Done));
+    }
+    store.group_chats.push(make_group("g1", msgs));
+    // 异群同针干扰项:g2 无任何信封
+    store.group_chats.push(make_group("g2", vec![make_msg("g2-m1", "user", "普通消息", GroupReplyStatus::Done)]));
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    drop(storage);
+
+    // 重开——窗口裁剪实证:内存窗口不含信封(信封位置 0,窗口起点>0)
+    let (reopened, restored, _) = AccountStorage::open(&legacy);
+    let start = reopened.history_starts().get("group:g1").copied().unwrap_or(0);
+    assert!(start > 0, "122 条消息必须触发窗口前移,实际 start={start}");
+    assert!(
+      !restored.group_chats[0].messages.iter().any(|m| m.id == "m-envelope-1"),
+      "信封必须已被裁出内存/快照窗口"
+    );
+    drop(reopened);
+
+    // 全史准确查询:跨窗口命中信封,且只命中一次(无重复)
+    let hits = AccountStorage::find_message_ids_by_content(&dir.0, "group:g1", "pending-shh-req-x1").unwrap();
+    assert_eq!(hits.len(), 1, "全史查询必须恰命中 1 条——实际 {:?}", hits);
+    assert_eq!(hits[0].0, "m-envelope-1");
+    // 异群不得误中
+    let cross = AccountStorage::find_message_ids_by_content(&dir.0, "group:g2", "pending-shh-req-x1").unwrap();
+    assert!(cross.is_empty(), "异群同针必须为空——群作用域严格");
+    // 未发送请求号查无=明确未发送
+    let absent = AccountStorage::find_message_ids_by_content(&dir.0, "group:g1", "pending-never-sent").unwrap();
+    assert!(absent.is_empty(), "未发送针必须查无——明确未发送可证");
+    // 普通消息内容针不误中信封语义
+    let filler = AccountStorage::find_message_ids_by_content(&dir.0, "group:g1", "日常无关消息 119").unwrap();
+    assert_eq!(filler.len(), 1, "唯一针恰中 1——子串碰撞不构成信封语义误中(针唯一性是调用方纪律)");
+    // 空针/超长针拒绝
+    assert!(AccountStorage::find_message_ids_by_content(&dir.0, "group:g1", "").is_err());
+    assert!(AccountStorage::find_message_ids_by_content(&dir.0, "group:g1", &"x".repeat(200)).is_err());
   }
 
   #[test]

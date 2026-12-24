@@ -321,23 +321,23 @@ async function trustedEnvelopeReadback(
   invoke: Invoke,
   groupId: string,
   reqId: string,
-): Promise<{ kind: "found"; messageId: string; snapshot: ManagerSnapshot } | { kind: "absent"; snapshot: ManagerSnapshot } | { kind: "unavailable"; reason: string }> {
-  let snap: ManagerSnapshot | undefined;
+): Promise<{ kind: "found"; messageId: string } | { kind: "absent" } | { kind: "unavailable"; reason: string }> {
+  // 1134:全史准确查询——messages 表物理留存全史(120 窗口仅裁剪内存/快照视图),
+  // find_group_messages_by_content 直查 SQLite 绕过窗口,群作用域严格;
+  // 查无即明确未发送(完整可证),查询失败/形状残缺即不可信——不得据此做任何派发决定
+  let rows: unknown;
   try {
-    snap = await invoke<ManagerSnapshot>("get_manager_state", {});
+    rows = await invoke<[string, number][]>("find_group_messages_by_content", { groupId, needle: `pending-${reqId}` });
   } catch (e) {
-    return { kind: "unavailable", reason: `权威回读不可用:${e instanceof Error ? e.message : String(e)}——不得据缓存快照重发` };
+    return { kind: "unavailable", reason: `权威全史回读不可用:${e instanceof Error ? e.message : String(e)}——不得据缓存快照重发` };
   }
-  const group = (snap?.groupChats ?? []).find((g) => g.id === groupId);
-  if (!group || !Array.isArray(group.messages)) {
-    return { kind: "unavailable", reason: "权威回读群数据残缺——回读不可信,不得据此决定派发" };
+  if (!Array.isArray(rows) || rows.some((r) => !Array.isArray(r) || typeof r[0] !== "string")) {
+    return { kind: "unavailable", reason: "权威全史回读形状残缺——回读不可信,不得据此决定派发" };
   }
-  const hits = group.messages.filter((m) =>
-    m.role === "user" && !m.sender && typeof m.content === "string" &&
-    m.content.startsWith(OPS_H47_ENVELOPE_MARKER) && m.content.includes(`"messageId":"pending-${reqId}"`));
-  const hit = hits[hits.length - 1];
-  if (hit) return { kind: "found", messageId: hit.id, snapshot: snap as ManagerSnapshot };
-  return { kind: "absent", snapshot: snap as ManagerSnapshot };
+  if (rows.length === 0) return { kind: "absent" };
+  // 多条命中=历史遗留重复证据——取位置最先的原始信封收尾,重复事实如实留痕由调用方记录
+  const first = rows[0] as [string, number];
+  return { kind: "found", messageId: first[0] };
 }
 
 export async function approveShhCollectRequest(input: {
@@ -398,9 +398,9 @@ export async function approveShhCollectRequest(input: {
   if (req.processing) {
     const readback = await trustedEnvelopeReadback(input.invoke, req.groupId ?? "", req.id);
     if (readback.kind === "found") {
-      const authSnap = readback.snapshot;
-      const execOrder0 = (authSnap.workOrders ?? []).find((o) => o.rootMsgId === `shh-req-${req.id}`);
-      const grant0 = (authSnap.approvalGrants ?? []).find((g) => g.id === `grant-${req.id}`);
+      // 记账依据传入快照——工单/授权不受消息窗口裁剪影响,快照缺失时容错不记而非阻塞
+      const execOrder0 = (snapshot.workOrders ?? []).find((o) => o.rootMsgId === `shh-req-${req.id}`);
+      const grant0 = (snapshot.approvalGrants ?? []).find((g) => g.id === `grant-${req.id}`);
       const settled: ShhCollectRequest = {
         ...req,
         status: "approved",
@@ -409,7 +409,7 @@ export async function approveShhCollectRequest(input: {
         approveMessageId: readback.messageId,
         ...(execOrder0 ? { execWorkOrderId: execOrder0.id } : {}),
         ...(grant0 ? { grantId: grant0.id } : {}),
-        history: [...req.history, { atMs: now, action: "approve", note: `可信回读收尾:信封 ${readback.messageId} 经权威通道核实在原群——缓存快照滞后未误重发` }],
+        history: [...req.history, { atMs: now, action: "approve", note: `全史回读收尾:信封 ${readback.messageId} 经准确查询核实在原群——窗口裁剪/快照滞后未误重发` }],
       };
       const settledLedger: ShhCollectRequestLedger = {
         schema: "shh-collect-request-ledger-v1",
