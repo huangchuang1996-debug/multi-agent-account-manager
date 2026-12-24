@@ -428,7 +428,7 @@ a.visual-cell{display:inline-flex;align-items:center;justify-content:center;text
 .m3-flowtable h3 small, .m3-flowvisual h3 small { font-weight: 400; font-size: 10.5px; color: var(--m3-muted); }
 .m3-flowvisual { min-width: 0; overflow: visible; }
 .m3-flowsteps { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
-.m3-gfunnel { width: min(240px, 42vw); flex: none; filter: drop-shadow(0 10px 14px #3043d220); }
+.m3-gfunnel { width: min(100%, 420px); max-width: 100%; flex: 1 1 260px; filter: drop-shadow(0 10px 14px #3043d220); }
 .m3-band { animation: m3bandfloat 5.2s ease-in-out infinite alternate; }
 @keyframes m3bandfloat { from { transform: translateY(0); } to { transform: translateY(-3px); } }
 .m3-shell.m3-still .m3-band { animation-play-state: paused; }
@@ -438,20 +438,21 @@ a.visual-cell{display:inline-flex;align-items:center;justify-content:center;text
 .m3-stage.caption { color: var(--m3-muted); font-size: 10.5px; border-bottom: 1px dashed var(--m3-line); padding-bottom: 5px; margin-bottom: 2px; }
 .m3-stage span { display: flex; align-items: center; gap: 7px; }
 .m3-stage b { font-variant-numeric: tabular-nums; text-align: right; }
-.m3-stage strong { font-weight: 500; color: var(--m3-muted); font-variant-numeric: tabular-nums; text-align: right; min-width: 48px; }
+.m3-stage strong { font-weight: 500; color: var(--m3-muted); font-variant-numeric: tabular-nums; text-align: right; min-width: 4.8em; white-space: nowrap; }
 .m3-sdot { width: 8px; height: 8px; border-radius: 999px; flex: none; box-shadow: 0 1px 3px #1e3a8a33; }
 /* 窄屏:表在上漏斗在下(派单:手机表下——即表先漏斗后,纵向堆叠) */
 @media (max-width: 1050px) {
   .m3-flowpair { grid-template-columns: minmax(0, 1fr); }
   .m3-flowvisual { order: -1; }
-  .m3-gfunnel { width: min(100%, 320px); }
-  .m3-gfbar { width: max(var(--w, 100%), min(100%, 188px)); }
+  .m3-gfunnel { width: min(100%, 420px); }
+  .m3-gfbar { width: max(var(--w, 100%), max-content); max-width: 100%; }
 }
 
 /* R3 实拍版漏斗条:圆角立体玻璃,按层递减,转化 pill */
 .m3-gfwrap { display: flex; flex-direction: column; gap: 7px; align-items: center; padding: 6px 0; min-width: 0; width: 100%; overflow: visible; }
 .m3-gfbar {
-  position: relative; width: var(--w, 100%); min-width: min(100%, 188px); display: flex; align-items: center; gap: 9px;
+  position: relative; width: max(var(--w, 100%), max-content); max-width: 100%; min-width: 0; box-sizing: border-box;
+  display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px 9px;
   padding: 10px 14px; border-radius: 14px; color: #fff;
   background: linear-gradient(135deg, var(--gb), var(--gm) 45%, var(--gd));
   box-shadow: 0 8px 18px #3043d22e, inset 0 1.5px 0 #ffffff61, inset 0 -6px 12px #0002;
@@ -460,13 +461,17 @@ a.visual-cell{display:inline-flex;align-items:center;justify-content:center;text
 .m3-gfbar::before { content: ""; position: absolute; inset: 0 0 55% 0; background: linear-gradient(180deg, #ffffff38, transparent); border-radius: inherit; pointer-events: none; }
 .m3-gfbar.missing { background: linear-gradient(135deg, #8fa3c826, #8fa3c812); color: var(--m3-muted); box-shadow: none; border: 1.5px dashed var(--m3-line); }
 .m3-gfbar.missing::before { display: none; }
-.m3-gflabel { position: relative; font-size: 12px; font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-shadow: 0 1px 2px #0003; }
+.m3-gflabel { position: relative; font-size: 12px; font-weight: 600; flex: 1 1 auto; min-width: 4em; overflow: visible; white-space: nowrap; text-shadow: 0 1px 2px #0003; }
 .m3-gfbar.missing .m3-gflabel { text-shadow: none; }
 .m3-gfval { position: relative; flex: none; font-size: 15px; font-variant-numeric: tabular-nums; text-shadow: 0 1px 2px #0003; }
 .m3-gfval em { font-style: normal; font-size: 10px; margin-left: 1px; opacity: .85; }
 .m3-gfbar.missing .m3-gfval { text-shadow: none; font-weight: 500; }
 .m3-gfpill { position: relative; flex: none; font-style: normal; font-size: 10px; padding: 2px 8px; border-radius: 999px; background: #ffffff2e; backdrop-filter: blur(3px); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .m3-gfbar.missing .m3-gfpill { background: none; color: var(--m3-muted); }
+.m3-shell.m3-night .m3-gfpill { background: #ffffff2a; color: #f4f7ff; }
+.m3-shell.m3-night .m3-stage strong { color: #c5d4f5; }
+.m3-shell.m3-night .m3-gfbar.missing { color: #d5e2ff; }
+.m3-flowtable .m3-table td:not(:first-child) { white-space: nowrap; }
 .m3-otherdims { margin-top: 10px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .m3-otherdims small { width: 100%; color: var(--m3-muted); font-size: 10.5px; }
 /* 漏斗区双列改响应式:宽屏漏斗+阶段表并排,窄屏纵向 */

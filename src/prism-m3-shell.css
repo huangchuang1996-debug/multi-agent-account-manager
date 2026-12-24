@@ -297,8 +297,8 @@
   --m3-ink:#121f39; --m3-muted:#53637e; color:#121f39;
 }
 @media (max-width:1050px) {
-  .wx-desktop.m3-ops-focus .m3-nav-toggle {display:none}
-  .wx-desktop.m3-ops-focus.m3-nav-open .pr-sidebar {display:flex}
+  .wx-desktop.m3-ops-focus .m3-nav-toggle {display:inline-flex}
+  .wx-desktop.m3-ops-focus.m3-nav-open .pr-sidebar {display:flex;z-index:8}
 }
 .wx-desktop .pr-nav-section {letter-spacing:.04em}
 .wx-desktop .pr-subtabs {

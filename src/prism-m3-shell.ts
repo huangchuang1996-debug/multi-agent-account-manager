@@ -80,8 +80,7 @@ export function mountM3Shell(doc: Document = document): void {
     shade.className = "m3-shade";
     shade.setAttribute("aria-label", "关闭导航");
     shade.addEventListener("click", () => {
-      shell.classList.remove("m3-nav-open");
-      shell.querySelector("[data-m3-nav]")?.setAttribute("aria-expanded", "false");
+      closeM3Overlays(doc);
     });
     shell.append(shade);
   }
@@ -99,6 +98,8 @@ export function mountM3Shell(doc: Document = document): void {
     btn.addEventListener("click", () => {
       const open = shell.classList.toggle("m3-nav-open");
       btn.setAttribute("aria-expanded", open ? "true" : "false");
+      if (open) shell.querySelector(".m3-shell.m3-open")?.classList.remove("m3-open");
+      else btn.focus();
     });
     topLeft.prepend(btn);
   }
@@ -125,10 +126,7 @@ export function mountM3Shell(doc: Document = document): void {
     shell.dataset.m3Keys = "1";
     doc.addEventListener("keydown", (ev) => {
       if (ev.key !== "Escape") return;
-      const current = doc.querySelector<HTMLElement>(".desktop-shell.wx-desktop");
-      current?.classList.remove("m3-nav-open");
-      current?.querySelector("[data-m3-nav]")?.setAttribute("aria-expanded", "false");
-      current?.querySelector(".m3-shell.m3-open")?.classList.remove("m3-open");
+      closeM3Overlays(doc);
     });
     doc.addEventListener("click", (ev) => {
       const biz = doc.querySelector<HTMLElement>(".m3-shell.m3-open");
@@ -137,6 +135,7 @@ export function mountM3Shell(doc: Document = document): void {
       if (!target) return;
       if (target.closest(".m3-aside") || target.closest("[data-m3-menu]")) return;
       biz.classList.remove("m3-open");
+      biz.querySelector<HTMLElement>("[data-m3-menu]")?.focus();
     });
   }
 
@@ -162,6 +161,18 @@ export function mountM3Shell(doc: Document = document): void {
 
   bindAvatarFallback(doc);
   syncMotion(doc);
+}
+
+export function closeM3Overlays(doc: Document = document): void {
+  const current = doc.querySelector<HTMLElement>(".desktop-shell.wx-desktop");
+  if (!current) return;
+  const navOpen = current.classList.contains("m3-nav-open");
+  const biz = current.querySelector<HTMLElement>(".m3-shell.m3-open");
+  current.classList.remove("m3-nav-open");
+  current.querySelector("[data-m3-nav]")?.setAttribute("aria-expanded", "false");
+  biz?.classList.remove("m3-open");
+  if (navOpen) current.querySelector<HTMLElement>("[data-m3-nav]")?.focus();
+  else if (biz) (biz.querySelector<HTMLElement>(".m3-mobile-only[data-m3-menu]") ?? biz.querySelector<HTMLElement>("[data-m3-menu]"))?.focus();
 }
 
 export function releaseM3ShellColumnBubble(doc: Document = document): void {

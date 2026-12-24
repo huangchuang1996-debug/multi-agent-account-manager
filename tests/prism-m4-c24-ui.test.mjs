@@ -22,7 +22,7 @@ test("M4-C24 直播末层转化 pill 不被 overflow 裁切", () => {
   assert.doesNotMatch(bar, /overflow: hidden;/);
   assert.match(css, /\.m3-gfpill \{[^}]*flex: none;[^}]*white-space: nowrap;/);
   assert.match(css, /\.m3-gfval \{[^}]*flex: none;/);
-  assert.match(css, /\.m3-gfunnel \{ width: min\(100%, 320px\); \}/);
+  assert.match(css, /\.m3-gfunnel \{ width: min\(100%, 420px\); \}/);
 });
 
 test("M4-C24 11 栏横排并给末栏滚动余量", () => {
