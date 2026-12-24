@@ -35,7 +35,7 @@ struct Model {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Answer {
-  text: String,
+  pub(crate) text: String,
   model: String,
   elapsed_ms: u64,
   input_tokens: Option<u64>,
@@ -205,7 +205,7 @@ pub(crate) async fn model_center_ask(
   Ok(answer)
 }
 
-async fn consult(
+pub(crate) async fn consult(
   agent: ExternalAgentRecord,
   role: &str,
   question: &str,

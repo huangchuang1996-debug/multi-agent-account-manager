@@ -3269,6 +3269,11 @@ impl SessionManager {
             .await
           } else if key.provider_id.is_muse() {
             let prompt_to_send = context_prompt.as_deref().unwrap_or(&content);
+            super::muse_own_api_takeover::note_muse_submit_attempt(
+              &assistant_msg_id,
+              &key.uuid,
+              &orig_content,
+            );
             mgr
               .send_muse_side_chat_with_tracking(
                 &key,
@@ -3619,6 +3624,11 @@ impl SessionManager {
           if key.provider_id.is_cue() {
             mgr.stop_cue_realtime_listener(&key.uuid);
           }
+          let prompt = if key.provider_id.is_muse() {
+            super::muse_own_api_takeover::prompt_after_muse_failure(&assistant_msg_id, &msg)
+          } else {
+            msg
+          };
           mgr
             .update_direct_reply(
               &app_handle,
@@ -3627,7 +3637,7 @@ impl SessionManager {
               &assistant_msg_id,
               GroupReplyStatus::NeedsAuth,
               None,
-              Some(Some(msg)),
+              Some(Some(prompt)),
               None,
               None,
               Some(None),
@@ -3662,6 +3672,9 @@ impl SessionManager {
             .await;
         }
         crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => {
+          if key.provider_id.is_muse() {
+            super::muse_own_api_takeover::mark_unconfirmed(&assistant_msg_id);
+          }
           mgr
             .update_direct_reply(
               &app_handle,
@@ -3775,6 +3788,9 @@ impl SessionManager {
       if let Some(tx) = map.remove(&(provider_id.clone(), uuid.clone(), msg_id.to_string())) {
         let _ = tx.send(());
       }
+    }
+    if provider_id.is_muse() {
+      super::muse_own_api_takeover::cancel_request(msg_id);
     }
     if provider_id.is_external() {
       let remote_cancel = {

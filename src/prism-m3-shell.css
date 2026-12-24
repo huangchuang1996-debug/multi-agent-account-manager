@@ -358,3 +358,29 @@
   bottom: 0;
   z-index: 22;
 }
+.dr-optin {
+  margin: 8px 12px;
+  padding: 10px 12px;
+  border: 1px solid #d7deea;
+  border-radius: 12px;
+  background: #fff;
+}
+.dr-optin textarea {
+  width: 100%;
+  min-height: 72px;
+  margin: 8px 0;
+}
+.dr-optin-preview {
+  margin: 8px 0;
+}
+.dr-optin-preview dt {
+  font-weight: 650;
+}
+.dr-optin-error {
+  color: #9b1c1c;
+  margin-top: 8px;
+}
+.dr-optin-answer {
+  margin-top: 8px;
+  white-space: pre-wrap;
+}

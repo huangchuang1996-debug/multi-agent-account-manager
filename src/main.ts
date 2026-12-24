@@ -93,6 +93,7 @@ import "./prism-devices.css";
 import "./prism-model-center.css";
 import "./prism-m3-shell.css";
 import { bindDesktopComposers, composerExpand, composerIcon, composerKeys, modeLabel } from "./prism-composer";
+import { bindOptInPanel, currentOptInHtml } from "./prism-c24-dr-optin";
 import {
   attachLiquidLens,
   animateModalMorphClose,
@@ -4622,6 +4623,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
         ${remoteCount > 0 ? `<span class="wx-stage-route-pill">💻 ${remoteCount}</span>` : ""}
       </div>
       <div class="glass-topbar-right">
+        ${!state.accounts.some((acc) => acc.providerId === "muse") ? '<button class="lg-topbar-chip" data-open-model-center="1" type="button">模型中心</button>' : ""}
         ${desktopTab==="prism-office"||desktopTab==="prism-connect" ? '<button class="lg-topbar-chip" data-desktop-tab="prism-connect" type="button">智库直连 · 模型设置</button>' : `<button id="topbar-model-btn" class="lg-topbar-chip" title="${tHtml("切换模型来源（Muse 成员 / 自配模型）")}" type="button">${tHtml("模型")} <b>${(() => {
           const a = state.accounts.find((x) => state.activeAccount && x.providerId === state.activeAccount.providerId && x.uuid === state.activeAccount.uuid);
           if (a) return `${escapeHtml(a.alias || agentAccountTag(state, a))}${a.quotaPercent != null ? ` · ${prismQuota(a).label}` : ""}`;
@@ -13215,6 +13217,14 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
+          <button class="me-cell" data-open-model-center="1" type="button">
+            <span class="me-cell-icon">${ICON_DASHBOARD}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("模型中心")}</span>
+              <span class="me-cell-sub">${tHtml("无 Muse 账号时也可进入岗位问答")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
           <button id="open-dashboard-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_DASHBOARD}</span>
             <span class="me-cell-main">
@@ -14035,6 +14045,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       ${cfg.drawerHtml ?? ""}
       ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
       <div class="group-messages" data-chat-topic="${escapeHtml(draftKey)}" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${renderHistory(page)}${msgsHtml}</div>
+      ${cfg.providerId === "muse" ? currentOptInHtml(cfg.providerId, cfg.uuid) : ""}
       <div class="group-composer cue-direct-composer">
         <input id="direct-file-input" type="file" multiple hidden />
         <input id="dot-original-file-input" type="file" accept="image/png,image/jpeg" hidden />
@@ -17741,6 +17752,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", () => {
       mobileWorkbenchOpen = true;
       if (!isPrismPage(desktopTab) && desktopTab !== "contacts") desktopTab = "prism-home";
+      mobileQuickMenuOpen = false;
+      mobileGroupToolsOpen = false;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-open-model-center]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      mobileWorkbenchOpen = true;
+      changeDesktopTab("prism-connect");
       mobileQuickMenuOpen = false;
       mobileGroupToolsOpen = false;
       render();
@@ -23499,6 +23520,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector("#cue-direct-send-btn")?.addEventListener("click", () => {
       void submitCueDirect();
     });
+    if (activeDirectPid === "muse") {
+      bindOptInPanel(document, {
+        invoke,
+        projectId: `direct:${activeDirectPid}:${activeCueUuid}`,
+        providerId: activeDirectPid,
+        uuid: activeCueUuid,
+        rerender: (html) => {
+          const host = document.querySelector("[data-dr-optin]");
+          if (host) host.outerHTML = html;
+        },
+      });
+    }
     document.querySelector("#direct-topics-toggle-btn")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
       directTopicsOpen = !directTopicsOpen;

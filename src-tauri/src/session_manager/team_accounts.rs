@@ -231,7 +231,11 @@ impl SessionManager {
       | "reconcile_review_reply_ledger_2130" => Level::Read,
       // Ordinary member writes. Group-scoped ones additionally pass
       // require_team_project_access in their handlers.
-      "send_direct_message"
+      "muse_own_api_takeover_preview"
+      | "muse_own_api_takeover_grant"
+      | "muse_own_api_takeover_execute"
+      | "muse_own_api_takeover_cancel"
+      | "send_direct_message"
       | "clear_direct_chat"
       | "cancel_direct_message"
       | "retry_direct_message"

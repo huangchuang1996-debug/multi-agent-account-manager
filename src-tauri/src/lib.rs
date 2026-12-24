@@ -6,6 +6,7 @@ mod desktop_tools;
 mod doc_extract;
 mod extensions;
 mod hive_lark;
+mod cloud_lark;
 mod group_orchestrator;
 mod group_transport;
 mod model_diagnostic;
@@ -5093,6 +5094,13 @@ pub fn run() {
       prism_devices::prism_devices,
       hive_lark::hive_lark_write,
       hive_lark::hive_lark_list,
+      cloud_lark::cloud_lark_search,
+      cloud_lark::cloud_lark_tables,
+      cloud_lark::cloud_lark_records,
+      session_manager::muse_own_api_takeover::muse_own_api_takeover_preview,
+      session_manager::muse_own_api_takeover::muse_own_api_takeover_grant,
+      session_manager::muse_own_api_takeover::muse_own_api_takeover_execute,
+      session_manager::muse_own_api_takeover::muse_own_api_takeover_cancel,
       session_manager::model_center::model_center_status,
       session_manager::model_center::model_center_ask,
       prism_library::prism_read_libraries,

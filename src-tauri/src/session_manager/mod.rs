@@ -78,6 +78,7 @@ mod business_report;
 mod ops_report;
 pub(crate) mod ops_schedule;
 pub(crate) mod model_center;
+pub(crate) mod muse_own_api_takeover;
 #[cfg(has_local_extensions)]
 pub(crate) use direct_chat::ResolvedBrainTarget;
 mod enterprise;

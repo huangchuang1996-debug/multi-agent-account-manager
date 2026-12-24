@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-muse-own-api-takeover-execute"
+description = "Enables the muse_own_api_takeover_execute command without any pre-configured scope."
+commands.allow = ["muse_own_api_takeover_execute"]
+
+[[permission]]
+identifier = "deny-muse-own-api-takeover-execute"
+description = "Denies the muse_own_api_takeover_execute command without any pre-configured scope."
+commands.deny = ["muse_own_api_takeover_execute"]
