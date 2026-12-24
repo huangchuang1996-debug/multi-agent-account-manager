@@ -348,3 +348,20 @@ deviation 延续:tauri spawn makensis.exe ENOENT 上游未定性(脚本化手动
   - Windows setup 26,079,907 字节 sha256 `bd1eac8deb6c…` sing-box BYTE-MATCH/主 exe 资产一致零旧残留
   - iOS ipa 28,469,791 字节 sha256 `7f30a0c398b9…` index.html/资产 BYTE-MATCH 零旧残留
 - iOS 构建路径纠正:build-ios-unsigned.sh 缺 cli-options-server.json 供应(xcode-script 重入失败 rc=65)——实走 build-ios-ipa.sh(cargo 手工编译+SKIP 守卫)与历轮一致,unsigned 脚本缺陷如实记录在案未入库修复
+
+
+# A00-R4-1224-1101 验收档案补录
+
+## 回读滞后重复审批根治
+
+- 复现:快照 messages 清空(群已写入客户端未刷新)重试——修复前信封 2/授权 2
+- 层1 可信回读:get_manager_state 权威通道裁决 found/unavailable/absent——快照旧/分页/离线不重发不报成功,明确未发送才放行
+- 层2 原子在途:accepting 写入与快速闸同同步片+先于一切 await——并行双击互斥实证
+- 层3 发送端去重:写入前权威自查,已在即跳过收尾
+- 补强:发送抛错视同未知落账;终态成功同步 persist
+
+## 终验(1101)
+
+- entrypoint 48/48、binding 4/4、关联全绿、tsc 0 错
+- 电池 **2176 pass+1 skip+0 fail** rc=0
+- 三端 vite 资产 `index-CI7ZZ_Cv.js` 一致:mac dmg 38,781,771B `dedf11a7…` / win setup 26,075,647B `acf4ff26…` sing-box BYTE-MATCH / ios ipa 28,469,704B `5f1bd36c…` BYTE-MATCH 零旧残留
