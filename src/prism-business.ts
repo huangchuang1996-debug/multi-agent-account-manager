@@ -13,6 +13,7 @@ import { mergeVerifiedPeople } from "./prism-cloud-ingest";
 import { businessFormalLiveStatus, receiveBusinessFormalBatch, renderBusinessFormalStatus, renderFormalIntakeHistory } from "./prism-business-formal";
 import { parseRecords, recordDelta, type OpsRecord } from "./prism-business-records";
 import { analyzeSocial, parseSocial, socialDelta, socialHeader, enrichedSocialHeader, type Social } from "./prism-business-social";
+import { commentAsset, keywordIntent, parseWorkComments, readWorkComments, readbackXiaojingAttachment, renderWorkOpsPanel, workCommentDelta, type WorkComment } from "./prism-c24-g03-ops";
 import { renderMobileCompetitorPanel } from "./prism-competitor-panel";
 import {
   admitCompetitorSamples,
@@ -236,6 +237,7 @@ let session="";
 let filter={store:"",channel:"",from:"",to:"",limit:25};
 let preview:Metric[]=[];
 let socialPreview:Social[]=[];
+let workCommentPreview:WorkComment[]=[];
 let mobileCompetitorPreview:CompetitorImport|null=null;
 let socialLimit=12;
 let socialFilter="";
@@ -244,7 +246,7 @@ let visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};
 const drafts=new Map<string,Map<string,string>>();
 function resetScope(key:string) {
   if (key===session) return;
-  session=key; backupPending=false; historyScope={store:"",platform:""}; rankPreview=[]; rankBench=""; opsCache={}; recordPreview=[]; moneyPreview=[]; recordStore=""; feedStatus=""; feedCache={}; drafts.clear(); preview=[]; socialPreview=[]; mobileCompetitorPreview=null; socialLimit=12; socialFilter=""; filter={store:"",channel:"",from:"",to:"",limit:25}; visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};
+  session=key; backupPending=false; historyScope={store:"",platform:""}; rankPreview=[]; rankBench=""; opsCache={}; recordPreview=[]; moneyPreview=[]; recordStore=""; feedStatus=""; feedCache={}; drafts.clear(); preview=[]; socialPreview=[]; workCommentPreview=[]; mobileCompetitorPreview=null; socialLimit=12; socialFilter=""; filter={store:"",channel:"",from:"",to:"",limit:25}; visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};
 }
 // The matrix uses the last selected business day, never a running total across platforms.
 // A missing row is unknown even if that same account reported on an earlier day.
@@ -386,6 +388,7 @@ function socialPanel(d:Ledger,write:boolean,admin:boolean) {
   return card("小红书与抖音 · 竞品拆解",`<p>已收录 ${rows.length} 篇作品 · 当前范围 ${visible.length} 篇 · 爆款候选 ${count} 篇</p>
     ${importer}
     ${renderMobileCompetitorPanel(d,write,mobileCompetitorPreview)}
+    ${renderWorkOpsPanel(d,write,workCommentPreview)}
     ${d.assets.some(a=>a.body.startsWith("选题草稿 · "))?`<details open><summary>最近保存的选题草稿</summary>${d.assets.filter(a=>a.body.startsWith("选题草稿 · ")).slice(-3).reverse().map(a=>`<details><summary>${esc(assetTitle(a))}</summary><pre>${esc(a.body)}</pre></details>`).join("")}
       <button type="button" class="pr-btn ghost" data-desktop-tab="prism-marketing" data-biz-target="plan">前往营销策划，锁定草稿版本</button></details>`:""}
     <details><summary>判断依据</summary><p>同平台、类型、主题、采集日及发布时长分组。每篇只取最新一次，点赞、收藏、评论之和与至少三篇其他完整样本的中位数比较，达到两倍列为候选。同一作品按不同采样日计算净增长，重复记录和同日更正只计一次。缺数、基线为零、对照不足或仅一个采样日不把增长当结论。未校正粉丝体量和投放，标题与互动拆解仅供试验。互动不能推断到店或成交。</p></details>
@@ -396,7 +399,7 @@ function socialPanel(d:Ledger,write:boolean,admin:boolean) {
         <p>跨日净增长 · ${esc(entry.growth?.text||"低样本 · 仅 1 个采样日，不计跨日净增长")}</p>
         <p>原作首屏 · ${esc(r.opening||"未核对画面")}<br>评论需求 · ${esc(demandText(r))}</p>
         <p>创意假设 · ${esc(idea)}</p>
-        <small>${esc(r.origin)} · ${esc(r.proof)} · #${esc(r.id)} · 发布 ${esc(r.published)} · 改编按店/平台/账号校验 · 视觉 Dot · 独审 03</small>
+        <small>${esc(r.origin)} · ${esc(r.proof)} · #${esc(r.id)} · 发布 ${esc(r.published)} · 改编按店/平台/账号校验 · 创作由品牌负责人管理 · 独审 03</small>
         ${write&&admin?`<button type="button" class="pr-btn ghost" data-social-think="${index}">带证据进入智库</button>${topicForm(d,r)}`:""}</article>`;
     }).join("")}
     ${visible.length>socialLimit?'<button type="button" class="pr-btn ghost" data-social-more>查看更多作品</button>':""}`);
@@ -539,6 +542,10 @@ export function bindBusiness(ctx:PrismUiCtx) {
       if(name==="social"&&socialPreview.length){
         socialPreview=[];
         root.querySelector<HTMLFormElement>('form[data-biz-form="confirmSocial"]')?.remove();
+      }
+      if(name==="workComments"&&workCommentPreview.length){
+        workCommentPreview=[];
+        root.querySelector<HTMLFormElement>('form[data-biz-form="confirmWorkComments"]')?.remove();
       }
       if(name==="mobileCompetitor"&&mobileCompetitorPreview){
         mobileCompetitorPreview=null;
@@ -704,6 +711,25 @@ export function bindBusiness(ctx:PrismUiCtx) {
           if(!socialPreview.length||!get("confirmed"))throw Error("请重新核对授权和预览");
           const records=data.social??[];
           data.social=records.concat(socialDelta(records,socialPreview));
+        }else if(kind==="workComments"){
+          if(!teamGate(s).canAdmin)throw Error("仅管理员可导入作品评论");
+          if(!file||file.size>500000)throw Error("请选择 500 KB 以内的作品评论 CSV");
+          const rows=parseWorkComments(await file.text());
+          if(file!==el.querySelector<HTMLInputElement>('input[type="file"]')?.files?.[0])throw Error("文件已变化，请重新核对");
+          current();
+          workCommentPreview=workCommentDelta(readWorkComments(data),rows);
+          ctx.notice(workCommentPreview.length?"请核对待新增的作品评论":"已全部导入，无需重复写入");
+          ctx.rerender();return;
+        }else if(kind==="confirmWorkComments"){
+          if(!workCommentPreview.length||!get("confirmed"))throw Error("请重新核对授权和预览");
+          data.assets.push(commentAsset(data,readWorkComments(data).concat(workCommentPreview)));
+        }else if(kind==="keywordIntent"){
+          const note=keywordIntent(get("keyword"),get("title"),get("body"));
+          ctx.notice(note.intent+" · "+note.titleHint+" · "+note.replyHint+" · "+note.stats+" · "+note.deal);
+          drafts.delete(name);return;
+        }else if(kind==="xiaojingReadback"){
+          ctx.notice(readbackXiaojingAttachment(get("orderId"),get("sha256")));
+          drafts.delete(name);return;
         }else if(kind==="mobileCompetitor"){
           if(!teamGate(s).canAdmin)throw Error("仅管理员可接收 05 真机竞品样本");
           if(!file||file.size>500000)throw Error("请选择 500 KB 以内的 05 样本包 JSON");
@@ -782,6 +808,7 @@ export function bindBusiness(ctx:PrismUiCtx) {
           const asset=required("asset"),order=get("order"),publish=date("publish"),review=date("review");
           const locked=d.assets.find(a=>a.id===asset&&a.group===group);
           if (!locked) throw Error("项目与内容版本不一致");
+          if (locked.kind==="评论归类"||locked.body.startsWith("评论归类 · ")) throw Error("评论拟答不是发布稿，授权发布须另走原审批");
           if (order&&(!allowedOrder(s,group,order)||data.plans.some(p=>p.order===order))) throw Error("请核对工单类型、项目和重复关联");
           if (!review || review<=publish) throw Error("复盘时间应晚于计划发布");
           const target=channel();
@@ -817,6 +844,7 @@ export function bindBusiness(ctx:PrismUiCtx) {
         if(kind==="confirmRecords"){recordPreview=[];recordStore="";}
         if(kind==="confirmLiveAdsMoney"){moneyPreview=[];}
         if(kind==="confirmSocial"){socialPreview=[];socialLimit=12;socialFilter="";}
+        if(kind==="confirmWorkComments"){workCommentPreview=[];}
         if(kind==="confirmMobileCompetitor"){mobileCompetitorPreview=null;}
         if(kind==="confirmRankSamples"){rankPreview=[];}
         if (kind==="commit") {preview=[];drafts.delete("preview"); filter={store:"",channel:"",from:"",to:"",limit:25}; visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};}

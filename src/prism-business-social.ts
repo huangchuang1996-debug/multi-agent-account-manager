@@ -173,7 +173,7 @@ export function analyzeSocial(rows:Social[]){
       " · 其他完整作品 "+n+" 篇 · 中位数 "+(median??"—")+" · 倍数 "+(ratio===null?"—":ratio.toFixed(2))+
       " · "+(g?.text??"低样本 · 仅 1 个采样日，不计跨日净增长");
     const idea=hypothesis(r);
-    const evidence=detail+"。"+verdict+"。"+idea+"来源 "+r.origin+" "+r.proof+" · 作品 #"+r.id+" · 发布 "+r.published+"。仅作选题假设，未经平台复核。";
+    const evidence=detail+"。"+verdict+"。"+idea+"来源 "+r.origin+" "+r.proof+" · 作品 #"+r.id+" · 发布 "+r.published+"。仅作选题假设，未经平台复核。统计与成交证据分开，互动不能推断成交。";
     return {r,verdict,ratio,detail,idea,evidence,growth:g};
   }).sort((a,b)=>(b.ratio??-1)-(a.ratio??-1)||b.r.captured.localeCompare(a.r.captured));
 }

@@ -56,12 +56,13 @@ export function topicForm(d:Ledger,r:Social){
   const kind=r.format==="视频"?"脚本":"图文";
   const key=[r.platform,r.id,r.captured].join("/");
   return `<details><summary>转为本机${kind}草稿</summary>
-    <p>先由 03 核对原作出处和脱敏评论，再填自家门店、账号、场景、素材和对照。改编负责人按店/平台/账号校验：苏杭汇社媒归 04（抖音 A、B 独立，C 暂停）；江南公社三平台归 07；海屿季 08、芝小官 09 仅抖音；05 研究号隔离，01 不承担创作，PARTYKING 未指定社媒负责人时禁止默认。视觉原件交 Dot。只保存到内容资产，不自动发送，发布须另走原审批。</p>
+    <p>先由 03 核对原作出处和脱敏评论，再填自家门店、账号、场景、素材和对照。改编负责人按店/平台/账号校验：苏杭汇社媒归 04（抖音 A、B 独立，C 暂停）；江南公社三平台归 07；海屿季 08、芝小官 09 仅抖音；05 研究号隔离，01 不承担创作，PARTYKING 未指定社媒负责人时禁止默认。创作由品牌负责人管理；需小鲸时经 01 现有邮件单交接并回读原附件，不新增 Dot 席或登录。旧稿视觉 Dot 仍可回读。只保存到内容资产，不自动发送，发布须另走原审批。</p>
     <form data-biz-form="topic:${esc(key)}" autocomplete="off">
       <label>目标门店<select name="store" required><option value="">请选择</option>${options(stores.concat(d.extraStores??[]))}</select></label>
       <label>目标账号别名<input name="account" maxlength="60" required placeholder="脱敏账号别名"></label>
       <label>改编负责人<input name="owner" maxlength="8" required placeholder="按店/平台/账号校验"></label>
-      <label>视觉负责人<input name="visual" maxlength="8" required value="${visualSeat}" readonly></label>
+      <label>创作管理<input name="visual" maxlength="8" placeholder="品牌负责人席位，旧稿可留 Dot"></label>
+      <label><input type="checkbox" name="needXiaojing">需要小鲸时仅登记 01 邮件单交接，不外发</label>
       <label>目标人群和场景<input name="audience" maxlength="80" required placeholder="例如周末带孩子聚餐的家庭"></label>
       <label>自有素材或产品凭证编号<input name="proof" maxlength="60" required></label>
       <label>到店意向指标<select name="intent">${options(targets)}</select></label>
@@ -85,7 +86,8 @@ export function draftFromTopic(d:Ledger,item:Candidate,get:Get,now=Date.now()){
   const account=label(get("account"));
   const owner=ownerForSocialRoute(store,r.platform,account);
   if(get("owner")!==owner)throw Error(owner==="04"?"改编负责人与店/平台/账号分工不一致；01 不承担创作":"改编负责人与店/平台/账号分工不一致");
-  if(get("visual")&&get("visual")!==visualSeat)throw Error("视觉原件交 Dot，不改派其他席");
+  const visual=get("visual");
+  if(visual&&visual!==visualSeat&&visual!==owner)throw Error("创作由品牌负责人管理，旧稿视觉 Dot 仅兼容回读");
   const [audience,trial,control]=inputs;
   if(trial.normalize("NFKC").trim()===control.normalize("NFKC").trim())throw Error("试验版和对照版需要不同的首屏");
   const own=label(get("proof"));
@@ -100,7 +102,7 @@ export function draftFromTopic(d:Ledger,item:Candidate,get:Get,now=Date.now()){
     "原作标题摘录 · "+r.title,"首屏观察 · "+(r.opening||"未提供"),"评论需求 · "+demandText(r),
     "选题依据 · "+item.verdict+" · "+item.detail,
     "创意假设 · "+item.idea,
-    "改编任务 · 负责人 "+owner+" · 视觉 "+visualSeat+" · 独审 "+reviewSeat+" · 店 "+store+" · 账号 "+account+" · 观察期 "+period+" · 版本 v"+ver+" · 独审状态 已核出处与"+review,
+    "改编任务 · 负责人 "+owner+" · "+(visual===visualSeat?"视觉 "+visualSeat+" · 旧记录兼容 · ":"")+"创作由品牌负责人 "+owner+" 管理 · "+(get("needXiaojing")?"需小鲸协作 · 经 01 现有邮件单交接 · 原附件回读 · 不新增 Dot 席或登录 · 本页不外发":"本次无需小鲸")+" · 独审 "+reviewSeat+" · 店 "+store+" · 账号 "+account+" · 观察期 "+period+" · 版本 v"+ver+" · 独审状态 已核出处与"+review,
     "跨日净增长 · "+(item.growth?.text??"低样本 · 仅 1 个采样日，不计跨日净增长"),
     kind==="脚本"?"前三秒 · "+trial:"图文首屏 · "+trial,
     (kind==="脚本"?"中段镜头":"正文配图")+" · 用自有素材 "+own+" 回答"+(r.demand?"「"+r.demand.summary+"」":"待核实的顾客问题"),
