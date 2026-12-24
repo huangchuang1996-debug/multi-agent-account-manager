@@ -33,6 +33,13 @@ export function agendaGrid(items:Milestone[],year:number,month:number,day:number
       ${list.length>2?`<small>+${list.length-2}</small>`:""}</button>`;
   }).join("");
 }
+export function splitFocusSignalLines(lines:string[]) {
+  if(!lines.length) return {summary:[] as string[], details:[] as string[]};
+  return {
+    summary: lines[0].split(/\s*｜\s*/).map(v=>v.trim()).filter(Boolean),
+    details: lines.slice(1),
+  };
+}
 export function focusBar(s:ManagerSnapshot,rows:PlanRow[],attention:number,decisions:number,lines:string[]) {
   const n=(metric:string)=>rows.filter(r=>metricMatch(r,metric)).length;
   const button=(key:string,label:string,count:number,warning=false)=>`<button data-p2-focus="${key}" class="${warning&&count?"warn":""}">
@@ -48,7 +55,7 @@ export function focusBar(s:ManagerSnapshot,rows:PlanRow[],attention:number,decis
     </section>
     ${cycles.length?`<button class="p2-issue" data-p2-focus="decisions">${cycles.length} 项执行待核对 · ${esc(cycles[0].brief.title)}</button>`:""}
     ${alerts.length?`<button class="p2-issue" data-desktop-tab="contacts">连接待检查 · ${alerts.map(a=>esc(a.alias)).join("、")}</button>`:""}
-    ${lines.length?`<details class="p2-signals"><summary>${esc(lines[0])}</summary>${lines.slice(1).map(v=>`<p>${esc(v)}</p>`).join("")}<button class="pr-link" data-desktop-tab="prism-ops">查看门店数据</button></details>`:""}`;
+    ${lines.length?(()=>{const split=splitFocusSignalLines(lines);return `<details class="p2-signals"><summary class="p2-signal-summary">${split.summary.map(v=>`<span class="p2-signal-row">${esc(v)}</span>`).join("")}</summary>${split.details.map(v=>`<p>${esc(v)}</p>`).join("")}<button class="pr-link" data-desktop-tab="prism-ops">查看门店数据</button></details>`;})():""}`;
 }
 export function bindFocus(ctx:PrismUiCtx,page:{calendarDay:number;plan:ReturnType<typeof planFilters>}) {
   document.querySelectorAll<HTMLElement>("[data-p2-day]").forEach(el=>el.onclick=()=>{

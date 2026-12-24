@@ -91,6 +91,7 @@ import "./prism-glass.css";
 import "./prism-office.css";
 import "./prism-devices.css";
 import "./prism-model-center.css";
+import "./prism-m3-shell.css";
 import { bindDesktopComposers, composerExpand, composerIcon, composerKeys, modeLabel } from "./prism-composer";
 import {
   attachLiquidLens,

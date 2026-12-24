@@ -91,6 +91,7 @@ export { showUndoToast as showPrismUndoToast };
 
 import { bindOffice, officePage, connectionsPage, acceptTopic } from "./prism-office";
 import { renderTeamV2Panel, buildMissingPersonaMembers, planTeamV2Migration, validateMemberRoundtrip } from "./prism-team-v2";
+import { labelHomeBusinessLines, mountM3Shell, releaseM3ShellColumnBubble } from "./prism-m3-shell";
 
 export const PRISM_PAGE_TABS = [
   "prism-office", "prism-connect",
@@ -584,8 +585,8 @@ function openOrders(state: ManagerSnapshot): WorkOrder[] {
 }
 function avatar(name: string, cls = ""): string {
   const index = PRISM_ROLES.findIndex((role) => role.name === name.trim());
-  if (index >= 0) return `<img class="pr-avatar ${cls}" alt="" draggable="false" src="/prism/portrait-${index + 1}.png" />`;
   const ch = Array.from(name.trim())[0] ?? "主";
+  if (index >= 0) return `<img class="pr-avatar ${cls}" alt="" draggable="false" src="/prism/portrait-${index + 1}.png" data-pr-avatar-fallback="${esc(ch)}" />`;
   return `<span class="pr-avatar ${cls}" aria-hidden="true">${esc(ch)}</span>`;
 }
 function memberPortrait(member: PrismMember, size: string): string {
@@ -1024,17 +1025,11 @@ function renderHome(state: ManagerSnapshot): string {
     <div class="pr-wave" aria-hidden="true"></div>
     <h1 class="pr-greet">${greet}，${esc(perms.session?.displayName || "主理人")}</h1>
     <p class="pr-greet-sub">${now.getMonth() + 1} 月 ${now.getDate()} 日，${week}</p>
-    ${perms.teamMode && !perms.session ? "" : focusBar(state,rows,todoCount,pendingDecisions.length,businessHighlights(state))}
+    ${perms.teamMode && !perms.session ? "" : focusBar(state,rows,todoCount,pendingDecisions.length,labelHomeBusinessLines(businessHighlights(state)))}
     ${perms.teamMode && !perms.session ? `<div class="pr-login-banner">
       <div><h2>团队模式 · 请先登录</h2><p class="pr-muted">登录后按管理员分配的角色与授权项目使用工作台；未登录仅可浏览。</p></div>
       ${renderTeamLoginForm(state)}
     </div>` : ""}
-    ${showOnboarding ? `<div class="pr-onboarding">
-      <div><b>三步开工</b><p class="pr-muted">1. 建团队（发起对话一键拉群或下方直接开团）　2. 登录智能体账号（运营中心「智能体账号」，Muse/Dot 多账号）　3. 开第一团（在下方写一句需求发送）</p></div>
-      <div class="pr-head-actions">
-        <button class="pr-btn ghost" data-pr-onboarding-agents="1" type="button">去登录智能体账号</button>
-        <button class="pr-btn primary" data-pr-onboarding-done="1" type="button">知道了</button>
-      </div></div>` : ""}
     ${perms.canWrite ? `<div class="pr-composer">
       <textarea aria-label="交给总控或指定成员" id="pr-home-input" rows="1" placeholder="把任务交给${esc(lead.name)}，说说你想达成的目标…">${esc(prismPage.homeDraft)}</textarea>
       <div id="pr-home-preview">${homeTeamPreviewHtml(state)}</div>
@@ -1051,6 +1046,44 @@ function renderHome(state: ManagerSnapshot): string {
       </div>
     </div>
     <div class="pr-chips">${perms.canAdmin ? '<button class="pr-chip" data-desktop-tab="prism-office" type="button">进入智库先讨论</button>' : ""}${chips.map((c) => `<button class="pr-chip" data-prism-chip="${esc(c)}" type="button">${esc(c)}</button>`).join("")}</div>` : ""}
+    ${todoForm}
+    ${perms.canWrite && editOrder ? renderWorkOrderEditForm(state,editOrder) : ""}
+    <div class="pr-home-cols" id="p2-inbox">
+      <section>
+        <div class="pr-section-head"><h2>需我处理</h2><span class="pr-count-badge">${todoCount}</span>
+          <span class="pr-spacer"></span><button class="pr-link" data-desktop-tab="prism-tasks" type="button">任务中心 ${I.chev}</button></div>
+        ${pendingDecisions.length ? `<button class="pd-remind" data-jump-decisions>${pendingDecisions.length} 项方案等你拍板 <span>查看建议 ›</span></button>` : ""}
+        ${approvalInboxTodoRows(state, now.getTime())}
+        ${manualTodos.map(todoRow).join("")}
+        ${orders.map(orderRow).join("")}
+        ${!todoCount ? emptyBox("暂无需要你处理的任务") : ""}
+      </section>
+      <section>
+        <div class="pr-section-head"><h2>团队动态</h2><span class="pr-spacer"></span>
+          ${perms.canWrite && activityAll.length ? `<button class="pr-link" data-pr-activity-clear="1" type="button">清空</button>` : ""}
+          <button class="pr-link" data-desktop-tab="prism-tasks" type="button">全部任务 ${I.chev}</button></div>
+        ${activityAll.length ? activityAll.map(({ r, id }) => {
+          const pinned = actPrefs.pinnedIds.includes(id);
+          return `<div class="pr-activity-row pr-hover-row">
+            <button class="pr-activity-open" ${r.project.startsWith("g:") ? `data-prism-open-group="${esc(r.project.slice(2))}"` : 'data-desktop-tab="prism-tasks"'} type="button">
+              <span class="pr-tag">${statusName[r.status]}</span>
+              <span class="pr-activity-text">${pinned ? "置顶 · " : ""}<b>${esc(r.projectName)}</b> · ${esc(r.owner)} · ${esc(r.title)}</span>
+              <small>${relTime(r.updated)}</small></button>
+            ${perms.canWrite ? hoverMenu(`activity:${id}`, [
+              menuItem("pr-activity-pin", id, pinned ? "取消置顶" : "置顶"),
+              menuItem("pr-activity-hide", id, "删除此条", true),
+            ].join(""), "动态操作") : ""}
+          </div>`;
+        }).join("")
+          : emptyBox("暂无项目任务更新")}
+      </section>
+    </div>
+    ${showOnboarding ? `<div class="pr-onboarding">
+      <div><b>三步开工</b></div>
+      <div class="pr-head-actions">
+        <button class="pr-btn ghost" data-pr-onboarding-agents="1" type="button">去登录智能体账号</button>
+        <button class="pr-btn primary" data-pr-onboarding-done="1" type="button">知道了</button>
+      </div></div>` : ""}
     ${lastTeam && lastTeamGroup ? `<div class="pr-team-result">
       <div class="pr-team-result-head"><b>已开团「${esc(lastTeam.name)}」</b>
         <span class="pr-muted">${esc(lastTeam.summary)}</span><span class="pr-spacer"></span>
@@ -1112,38 +1145,6 @@ function renderHome(state: ManagerSnapshot): string {
       : emptyBox(groups.length ? "最近项目已隐藏，可从上方恢复。" : "暂无项目群。")}
 
     ${perms.teamMode && !perms.session ? "" : renderPlan(state, rows, prismPage.plan, now.getTime(), perms.canWrite)}
-    ${todoForm}
-    ${perms.canWrite && editOrder ? renderWorkOrderEditForm(state,editOrder) : ""}
-    <div class="pr-home-cols" id="p2-inbox">
-      <section>
-        <div class="pr-section-head"><h2>需我处理</h2><span class="pr-count-badge">${todoCount}</span>
-          <span class="pr-spacer"></span><button class="pr-link" data-desktop-tab="prism-tasks" type="button">任务中心 ${I.chev}</button></div>
-        ${pendingDecisions.length ? `<button class="pd-remind" data-jump-decisions>${pendingDecisions.length} 项方案等你拍板 <span>查看建议 ›</span></button>` : ""}
-        ${approvalInboxTodoRows(state, now.getTime())}
-        ${manualTodos.map(todoRow).join("")}
-        ${orders.map(orderRow).join("")}
-        ${!todoCount ? emptyBox("暂无需要你处理的任务") : ""}
-      </section>
-      <section>
-        <div class="pr-section-head"><h2>团队动态</h2><span class="pr-spacer"></span>
-          ${perms.canWrite && activityAll.length ? `<button class="pr-link" data-pr-activity-clear="1" type="button">清空</button>` : ""}
-          <button class="pr-link" data-desktop-tab="prism-tasks" type="button">全部任务 ${I.chev}</button></div>
-        ${activityAll.length ? activityAll.map(({ r, id }) => {
-          const pinned = actPrefs.pinnedIds.includes(id);
-          return `<div class="pr-activity-row pr-hover-row">
-            <button class="pr-activity-open" ${r.project.startsWith("g:") ? `data-prism-open-group="${esc(r.project.slice(2))}"` : 'data-desktop-tab="prism-tasks"'} type="button">
-              <span class="pr-tag">${statusName[r.status]}</span>
-              <span class="pr-activity-text">${pinned ? "置顶 · " : ""}<b>${esc(r.projectName)}</b> · ${esc(r.owner)} · ${esc(r.title)}</span>
-              <small>${relTime(r.updated)}</small></button>
-            ${perms.canWrite ? hoverMenu(`activity:${id}`, [
-              menuItem("pr-activity-pin", id, pinned ? "取消置顶" : "置顶"),
-              menuItem("pr-activity-hide", id, "删除此条", true),
-            ].join(""), "动态操作") : ""}
-          </div>`;
-        }).join("")
-          : emptyBox("暂无项目任务更新")}
-      </section>
-    </div>
   </div>`;
 }
 
@@ -1863,6 +1864,21 @@ function renderOps(state: ManagerSnapshot): string {
       : emptyBox("选题库暂无笔记。来自原作、搜索和评论的选题先记到笔记本。", `<button class="pr-btn primary" data-desktop-tab="notes" type="button">打开笔记本</button>`)}`;
   } else {
     body = emptyBox("该运营子页不存在，已回到运营概览。", `<button class="pr-btn primary" data-prism-ops-tab="overview" type="button">运营概览</button>`);
+  }
+  const focused = /class="[^"]*m3-shell/.test(body);
+  if (focused) {
+    const opsTabs: Array<[string, string]> = [["overview","门店经营"],["schedule","内容排期"],["receipt","发布回执"],["review","作品复盘"],["topics","选题与对标"],["inbox","团队消息"],["reviews","顾客评价"],["ads","投放"]];
+    if (hiveLabOpen(state)) opsTabs.push(["hivelab","蜂巢实验室"]);
+    return `<div class="pr-page pr-ops-focus">
+      <div class="m3-ops-bar">
+        <button class="pr-btn ghost" data-desktop-tab="prism-home" data-m3-back-prism="1" type="button">回折光</button>
+        <details class="m3-ops-more">
+          <summary>运营入口</summary>
+          ${subTabs(opsTabs, tab, "prism-ops-tab").replace("</div>", `<button class="pr-subtab ${tab === "connections" ? "active" : ""}" data-prism-ops-tab="connections" type="button">团队与连接</button></div>`)}
+        </details>
+      </div>
+      ${body}
+    </div>`;
   }
   return `<div class="pr-page">${head}${body}</div>`;
 }
@@ -2706,6 +2722,7 @@ function showNotificationPanel(ctx: PrismUiCtx): void {
 
 let officeListeners=false;
 export function bindPrismUiEvents(ctx: PrismUiCtx): void {
+  mountM3Shell();
   bindGlobalPrismListeners(ctx);
   if (!officeListeners) {
     officeListeners=true;
@@ -3064,6 +3081,7 @@ export function bindPrismUiEvents(ctx: PrismUiCtx): void {
     });
   };
   bindBusiness(ctx);
+  releaseM3ShellColumnBubble();
   // H51Z2 接管只读源：prism_ops_takeover_view 为纯读命令（读持久快照、不 tick 不保存）——
   // 注意 prism_ops_report status 会扫描并改写状态，不得作为面板被动数据源。
   // 缺登记/读取失败直通面板「未接入/读取失败」诚实阻断；返回的 takeovers 帧按序喂快照通道。

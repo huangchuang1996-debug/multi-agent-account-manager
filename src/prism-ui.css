@@ -1,20 +1,30 @@
 /* 折光 PRISM 设计令牌与横屏桌面 UI（照 22 页设计稿；浅色定版，暗色令牌预留） */
 :root{
-  --pr-primary:#4f5df5; --pr-primary-hover:#3f4ce0; --pr-primary-soft:#e8ebff;
-  --pr-ink:#171a26; --pr-ink-2:#4a5064; --pr-muted:#717d96;
-  --pr-bg:#ffffff; --pr-sidebar-bg:#f7f8fc; --pr-card:#ffffff; --pr-soft:#f6f7fb;
-  --pr-border:#e2e7f2; --pr-border-strong:#d8dbe8;
-  --pr-radius:12px; --pr-radius-sm:10px; --pr-radius-lg:18px;
-  --pr-shadow:0 8px 28px rgba(35,42,90,.08); --pr-shadow-sm:0 2px 10px rgba(35,42,90,.06);
-  --pr-font:14px; --pr-font-sm:12.5px; --pr-font-lg:17px; --pr-font-xl:30px;
-  --pr-space:16px; --pr-sidebar-w:clamp(200px,16.1vw,238px);
-  --pr-flow:linear-gradient(100deg,#7aa7ff,#6a5cff 45%,#b18cff 70%,#7aa7ff);
+  --m3-ink:#121f39; --m3-muted:#53637e; --m3-blue:#1462ec; --m3-line:#36539122;
+  --m3-glass:linear-gradient(125deg,#fff9,#ffffff52 60%,#ffffffe0 180%);
+  --m3-shadow:0 12px 35px #354b9410,0 3px 5px #38456f05,inset 1px 1px 1px #fffc,inset -1px -1px 2px #ffffff8c;
+  --m3-radius:30px; --m3-space:clamp(16px,1.5vw,27px);
+  --m3-shine:rgba(255,255,255,.8); --m3-frost:#ffffff6b; --m3-strong:#ffffffc2; --m3-tint:#eef5ff;
+  --pr-primary:var(--m3-blue); --pr-primary-hover:#0f52c9; --pr-primary-soft:#e7f0ff;
+  --pr-ink:var(--m3-ink); --pr-ink-2:#31425f; --pr-muted:var(--m3-muted);
+  --pr-bg:var(--m3-tint); --pr-sidebar-bg:transparent; --pr-card:#ffffffc2; --pr-soft:#ffffff6b;
+  --pr-border:var(--m3-line); --pr-border-strong:#36539133;
+  --pr-radius:18px; --pr-radius-sm:12px; --pr-radius-lg:var(--m3-radius);
+  --pr-shadow:var(--m3-shadow); --pr-shadow-sm:0 3px 10px #38456f0d;
+  --pr-font:15px; --pr-font-sm:13px; --pr-font-lg:17px; --pr-font-xl:30px;
+  --pr-space:var(--m3-space); --pr-sidebar-w:clamp(210px,16vw,255px);
+  --pr-flow:linear-gradient(118deg,#198aff,#326ef6 60%,#5f6cff);
   --pr-ease:cubic-bezier(.22,.8,.28,1); --pr-dur:220ms;
 }
 :root[data-theme="dark"]{
-  --pr-ink:#eef0ff; --pr-ink-2:#c3c8de; --pr-muted:#8f96b3;
-  --pr-bg:#12141f; --pr-sidebar-bg:#171a29; --pr-card:#1a1d2e; --pr-soft:#1e2236;
-  --pr-border:#2a2f47; --pr-border-strong:#363d5e; --pr-primary-soft:#262c52;
+  --m3-ink:#f5f8ff; --m3-muted:#b7c4df; --m3-blue:#7fc9ff; --m3-line:#dbecff24;
+  --m3-glass:linear-gradient(135deg,#182d57af,#1424469c 66%,#45458065);
+  --m3-shadow:0 14px 32px #01071b2b,inset 1px 1px 1px #ffffff19,inset -1px -1px 1px #ffffff04;
+  --m3-shine:#d2f6ff3d; --m3-frost:#c5deff18; --m3-strong:#30497dbb; --m3-tint:#0d1730;
+  --pr-ink:var(--m3-ink); --pr-ink-2:#d5def3; --pr-muted:var(--m3-muted);
+  --pr-bg:var(--m3-tint); --pr-sidebar-bg:transparent; --pr-card:#182d57af; --pr-soft:#c5deff18;
+  --pr-border:var(--m3-line); --pr-border-strong:#dbecff33; --pr-primary-soft:#1b3d73;
+  --pr-primary-hover:#a6dbff;
 }
 
 /* 桌面外壳：去掉液态玻璃浮岛，改为稿件的贴边横屏三栏 */

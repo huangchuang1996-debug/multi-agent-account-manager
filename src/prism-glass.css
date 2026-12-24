@@ -1,14 +1,13 @@
 /* PRISM 2 · 透明材质只用于浮在内容上方的导航与操作层。 */
 .desktop-shell.wx-desktop {
-  --glass-prism:color-mix(in srgb,var(--pr-card) 72%,transparent);
-  --prism-edge:rgb(255 255 255/.84);
-  --prism-depth:0 5px 22px -8px rgb(41 56 133/.20),0 1px 2px rgb(41 56 133/.06);
+  --glass-prism:var(--m3-glass);
+  --prism-edge:var(--m3-shine, rgb(255 255 255/.84));
+  --prism-depth:var(--m3-shadow);
   --prism-rim:inset 0 1px 0 var(--prism-edge),inset 0 -1px 1px rgb(72 82 152/.07);
-  --prism-blur:saturate(155%) blur(var(--glass-blur,24px));
+  --prism-blur:saturate(150%) blur(var(--glass-blur,25px));
   --prism-warning:#a84512;
   min-width:0;
-  background:radial-gradient(75% 80% at 16% 5%,#dce7ff88,transparent 80%),
-    radial-gradient(60% 50% at 5% 90%,#ede4ff99,transparent),var(--pr-bg);
+  background:transparent;
 }
 :root:not([data-theme=dark]) .desktop-shell.wx-desktop {--pr-primary:#3f4ce0;--pr-primary-hover:#3340cb}
 :root[data-theme=dark] .desktop-shell.wx-desktop {

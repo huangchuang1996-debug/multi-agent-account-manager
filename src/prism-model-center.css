@@ -1,5 +1,5 @@
 .pr-model {
-  min-width:0; color:var(--pr-ink); font-size:var(--pr-font-sm);
+  min-width:0; color:var(--m3-ink, var(--pr-ink)); font-size:var(--pr-font-sm);
   overflow-wrap:anywhere; line-height:1.6; font-variant-numeric:tabular-nums;
 }
 .pr-model header,.pr-model [data-models]>div,.pr-model label {

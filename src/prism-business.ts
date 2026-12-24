@@ -8,6 +8,8 @@ import { coverageHistory, coverageText, merchantPlatforms } from "./prism-busine
 import { coveragePanel, recordsPanel, allowedKinds } from "./prism-business-panels";
 import { bindVerifiedMoney, moneyDelta, parseLiveAdsMoney, type DiagMoney } from "./prism-live-ads-diagnosis";
 import { operationsVisualModel, renderOperationsVisual, visualCollectionNote } from "./prism-business-visual";
+import { M3_DEFAULT_STATE, m3BusinessShell, type M3Branch, type M3Column, type M3ShellState, type M3Space } from "./prism-m3-business-shell";
+import { m3DigestContent, m3EvidencePop, m3FindTargets, m3PlatformPanel, m3RenderColumn, m3WriteoffDetail, m3PlatformOptions } from "./prism-m3-business-columns";
 import { businessActionRoster } from "./prism-business-roster";
 import { mergeVerifiedPeople } from "./prism-cloud-ingest";
 import { businessFormalLiveStatus, receiveBusinessFormalBatch, renderBusinessFormalStatus, renderFormalIntakeHistory } from "./prism-business-formal";
@@ -234,6 +236,9 @@ let historyScope={store:"",platform:""};
 let rankPreview:RankSample[]=[];
 let rankBench="";
 let session="";
+/** M3-D24:壳状态按 session 隔离记忆——切页/切店/深浅/暂停不丢筛选 */
+let m3State:M3ShellState={...M3_DEFAULT_STATE};
+let m3StateSession="";
 let filter={store:"",channel:"",from:"",to:"",limit:25};
 let preview:Metric[]=[];
 let socialPreview:Social[]=[];
@@ -415,6 +420,27 @@ export function renderBusiness(s:ManagerSnapshot,tab:string) {
     const mailTasks=(s.workOrders??[]).map(order=>({id:order.id,dedupeKey:order.dedupeKey,title:order.title,content:order.content}));
     const body=tab==="reviews"||tab==="ads"?operational():tab==="topics"?socialPanel(d,write,teamGate(s).canAdmin,mailTasks):tab==="assets"?assets(s,d,write):
       (tab==="overview"||tab==="review"?dailyPanel(s,d)+(tab==="overview"&&admin?historyPanel(d,historyScope.store,historyScope.platform,write&&admin,rankPreview,rankBench):"")+renderMetrics(d,write)+(tab==="overview"&&admin?operational():"")+socialPanel(d,write,admin,mailTasks):"")+(tab!=="overview"?renderPlans(s,d,tab,write):"");
+    const m3=(tab==="overview"||tab==="review")&&admin?(()=>{
+      // M3-D24:经营页升级 Muse 双平台壳——概览内嵌既有面板守恒,其余栏目真实接线
+      if(m3StateSession!==key){m3State={...M3_DEFAULT_STATE};m3StateSession=key;}
+      const status=operationStatus(s);
+      const {people}=mergeVerifiedPeople(status.people??[],status.priorPeople??[],d.cloudVerified??[],d.cloudEnvironments??[]);
+      const m3Window=visualWindowArgs(visualScope);
+      const visual=operationsVisualModel(d,people,Date.now(),visualCollectionNote(feedStatus),m3Window.days,m3Window.endDay);
+      const colCtx={ledger:d,visual,people,now:Date.now(),space:m3State.space,branch:m3State.branch,platform:m3State.platform,scope:{store:visualScope.store,platform:visualScope.platform},contentNet:m3State.contentNet,creativeColumn:m3State.creativeColumn,proTab:m3State.proTab};
+      const colBody=m3State.column==="经营概览"
+        ?`<div class="m3-col">${m3RenderColumn("经营概览",colCtx)}<details class="m3-legacy"><summary>本机经营明细与录入</summary>${body}</details></div>`
+        :m3RenderColumn(m3State.column,colCtx);
+      const platforms=m3PlatformOptions({ledger:d,space:m3State.space,branch:m3State.branch});
+      if(!platforms.includes(m3State.platform))m3State.platform=platforms[0]??"双平台";
+      return `<div class="pr-biz" data-biz-rev="${d.revision}" data-biz-tab="${esc(tab)}">`+m3BusinessShell({
+        state:m3State,
+        bodyHtml:colBody,
+        platformOptions:platforms,
+        summaryLine:"仅存本机当前身份 · 不共享、不派发 · 请勿填写凭据或个人信息",
+      })+`</div>`;
+    })():null;
+    if(m3)return m3;
     return `<div class="pr-biz" data-biz-rev="${d.revision}" data-biz-tab="${esc(tab)}"><small>仅存本机当前身份 · 不共享、不派发 · 请勿填写凭据或个人信息</small>${body}</div>`;
   } catch {return card("无法读取本机经营记录","原数据保留，请检查本机存储。");}
 }
@@ -934,6 +960,121 @@ export function bindBusiness(ctx:PrismUiCtx) {
   if(show)show.onclick=()=>{socialLimit+=12;ctx.rerender();};
   const clear=root.querySelector<HTMLButtonElement>("[data-biz-clear]");
   if (clear) clear.onclick=()=>{preview=[];drafts.delete("commit");ctx.rerender();};
+  // M3-D24:壳交互事件——空间/栏目/分店/平台/主题/动效/侧栏,切换后 rerender 且状态守恒
+  root.querySelectorAll<HTMLButtonElement>("button[data-m3-space]").forEach(btn=>btn.onclick=()=>{
+    m3State.space=btn.dataset.m3Space as M3Space;
+    if(m3State.space!=="PARTYKING")m3State.branch="双店概览";
+    // R2:切换品牌先规范化平台再渲染——按新空间真实覆盖重置,不沿用旧平台
+    try{
+      const s=current(),d=readLedger(s);
+      const opts=m3PlatformOptions({ledger:d,space:m3State.space,branch:m3State.branch});
+      m3State.platform=opts.includes("双平台")?"双平台":opts[0]??"";
+    }catch{/* 规范化失败保留默认,渲染层空态兜底 */}
+    ctx.rerender();
+  });
+  root.querySelectorAll<HTMLButtonElement>("button[data-m3-column]").forEach(btn=>btn.onclick=()=>{
+    m3State.column=btn.dataset.m3Column as M3Column;
+    ctx.rerender();
+  });
+  root.querySelectorAll<HTMLButtonElement>("button[data-m3-branch]").forEach(btn=>btn.onclick=()=>{
+    m3State.branch=btn.dataset.m3Branch as M3Branch;
+    ctx.rerender();
+  });
+  root.querySelectorAll<HTMLButtonElement>("button[data-m3-platform]").forEach(btn=>btn.onclick=()=>{
+    m3State.platform=btn.dataset.m3Platform??m3State.platform;
+    ctx.rerender();
+  });
+  root.querySelectorAll<HTMLButtonElement>("button[data-m3-theme]").forEach(btn=>btn.onclick=()=>{
+    m3State.dark=!m3State.dark;
+    ctx.rerender();
+  });
+  root.querySelectorAll<HTMLButtonElement>("button[data-m3-pause]").forEach(btn=>btn.onclick=()=>{
+    m3State.paused=!m3State.paused;
+    ctx.rerender();
+  });
+  root.querySelectorAll<HTMLButtonElement>("button[data-m3-menu]").forEach(btn=>btn.onclick=()=>{
+    root.querySelector(".m3-shell")?.classList.toggle("m3-open");
+  });
+  // R3:窄屏横滚选中项可达——当前选中栏目滚入视野
+  try{
+    root.querySelector<HTMLElement>(".m3-tab.on")?.scrollIntoView?.({block:"nearest",inline:"nearest"});
+  }catch{/* 旧浏览器无平滑滚动配置不影响功能 */}
+
+  // 搜索弹层:输入即过滤,点击跳转空间/栏目/分店
+  const searchPop=root.querySelector<HTMLElement>(".m3-searchpop");
+  const searchBox=root.querySelector<HTMLInputElement>("[data-m3-searchbox]");
+  const searchResults=root.querySelector<HTMLElement>("[data-m3-search-results]");
+  const paintSearch=()=>{
+    if(!searchResults)return;
+    const hits=m3FindTargets(searchBox?.value??"");
+    searchResults.innerHTML=hits.length?hits.map(h=>`<button type="button" data-m3-jump-kind="${h.kind}" data-m3-jump="${h.value}"><span>${h.label}</span><small>${h.kind==="space"?"空间":h.kind==="column"?"栏目":"分店"}</small></button>`).join(""):"<small>未找到匹配项</small>";
+    searchResults.querySelectorAll<HTMLButtonElement>("button[data-m3-jump]").forEach(hit=>hit.onclick=()=>{
+      const kind=hit.dataset.m3JumpKind,val=hit.dataset.m3Jump??"";
+      if(kind==="space"){m3State.space=val as M3Space;if(val!=="PARTYKING")m3State.branch="双店概览";}
+      else if(kind==="column")m3State.column=val as M3Column;
+      else if(kind==="branch"){m3State.space="PARTYKING";m3State.branch=val as M3Branch;}
+      if(searchPop)searchPop.hidden=true;
+      ctx.rerender();
+    });
+  };
+  root.querySelectorAll<HTMLButtonElement>("button[data-m3-search]").forEach(btn=>btn.onclick=()=>{
+    if(!searchPop)return;
+    searchPop.hidden=!searchPop.hidden;
+    if(!searchPop.hidden){paintSearch();searchBox?.focus();}
+  });
+  if(searchBox)searchBox.oninput=()=>paintSearch();
+  // R2 弹层基建
+  const pop=root.querySelector<HTMLElement>("[data-m3-pop]");
+  const popTitle=root.querySelector<HTMLElement>("[data-m3-pop-title]");
+  const popBody=root.querySelector<HTMLElement>("[data-m3-pop-body]");
+  const openPop=(title:string,html:string)=>{
+    if(!pop||!popTitle||!popBody)return;
+    popTitle.textContent=title;popBody.innerHTML=html;pop.hidden=false;
+  };
+  root.querySelectorAll<HTMLButtonElement>("button[data-m3-pop-close]").forEach(btn=>btn.onclick=()=>{if(pop)pop.hidden=true;});
+  if(pop)pop.addEventListener("click",(ev)=>{if(ev.target===pop)pop.hidden=true;});
+  // 内容分析平台子段
+  root.querySelectorAll<HTMLButtonElement>("button[data-m3-contentnet]").forEach(btn=>btn.onclick=()=>{
+    m3State.contentNet=btn.dataset.m3Contentnet??"双平台";ctx.rerender();
+  });
+  // 创作空间栏目
+  root.querySelectorAll<HTMLButtonElement>("button[data-m3-creative]").forEach(btn=>btn.onclick=()=>{
+    m3State.creativeColumn=btn.dataset.m3Creative;ctx.rerender();
+  });
+  // 专业空间子栏目
+  root.querySelectorAll<HTMLButtonElement>("button[data-m3-protab]").forEach(btn=>btn.onclick=()=>{
+    m3State.proTab=btn.dataset.m3Protab;ctx.rerender();
+  });
+  // 证据回看弹层
+  root.querySelectorAll<HTMLButtonElement>("button[data-m3-evidence]").forEach(btn=>btn.onclick=()=>{
+    openPop("证据回看",m3EvidencePop({topic:btn.dataset.evidTopic??"",origin:btn.dataset.evidOrigin??"",proof:btn.dataset.evidProof??""}));
+  });
+  // 01 群聊摘要
+  root.querySelectorAll<HTMLButtonElement>("button[data-m3-digest]").forEach(btn=>btn.onclick=()=>{
+    try{
+      const s=current(),d=readLedger(s);
+      const status=operationStatus(s);
+      const {people}=mergeVerifiedPeople(status.people??[],status.priorPeople??[],d.cloudVerified??[],d.cloudEnvironments??[]);
+      const win=visualWindowArgs(visualScope);
+      const visual=operationsVisualModel(d,people,Date.now(),visualCollectionNote(feedStatus),win.days,win.endDay);
+      openPop("01 · 群聊摘要",m3DigestContent({ledger:d,visual}));
+    }catch{openPop("01 · 群聊摘要","<p class=\"m3-note\">摘要派生失败——回读原始回执。</p>");}
+  });
+  // 平台栏目:R2 可用面板——结构+覆盖定位,不再仅显隐筛选器
+  root.querySelectorAll<HTMLButtonElement>("button[data-m3-columns-panel]").forEach(btn=>btn.onclick=()=>{
+    try{
+      const s=current(),d=readLedger(s);
+      openPop("平台栏目",m3PlatformPanel({ledger:d,space:m3State.space,branch:m3State.branch,platform:m3State.platform}));
+    }catch{openPop("平台栏目","<p class=\"m3-note\">面板派生失败。</p>");}
+  });
+  // 核销明细弹层——只看选中店
+  root.querySelectorAll<HTMLButtonElement>("button[data-m3-writeoff]").forEach(btn=>btn.onclick=()=>{
+    try{
+      const s=current(),d=readLedger(s);
+      openPop(m3State.branch==="双店概览"?"核销明细 · 双店":"核销明细 · "+m3State.branch,m3WriteoffDetail({ledger:d,space:m3State.space,branch:m3State.branch}));
+    }catch{openPop("核销明细","<p class=\"m3-note\">明细派生失败。</p>");}
+  });
+  // (旧显隐逻辑由 R2 面板取代——见上)
   const more=root.querySelector<HTMLButtonElement>("[data-biz-more]");
   if (more) more.onclick=()=>{filter.limit+=25;ctx.rerender();};
 }

@@ -292,6 +292,13 @@
   .wx-desktop .pp .pp-filters select {max-width:46%}
   .wx-desktop .pp .pp-stat {padding:10px 5px}
 }
+#app:has(.wx-desktop) .modal-card {
+  color:var(--m3-ink, var(--pr-ink));
+  background:var(--m3-glass, var(--pr-card));
+  border:1px solid var(--m3-shine, var(--pr-border));
+  box-shadow:var(--m3-shadow, var(--pr-shadow));
+  border-radius:var(--m3-radius, 18px);
+}
 #app:has(.wx-desktop) :is(.modal-card,.pr-notify-body,.pr-notify-item,.account-row,.wx-contact-row) {
   font-family:var(--pr-face);font-size:var(--pr-text);line-height:1.58;
 }
