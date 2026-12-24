@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cloud-lark-search"
+description = "Enables the cloud_lark_search command without any pre-configured scope."
+commands.allow = ["cloud_lark_search"]
+
+[[permission]]
+identifier = "deny-cloud-lark-search"
+description = "Denies the cloud_lark_search command without any pre-configured scope."
+commands.deny = ["cloud_lark_search"]

@@ -105,6 +105,8 @@ type Ctx = {
   platform: string;
   /** 与既有运营可视化同一筛选纪律——筛选只改视图,全栏目一致遵守 */
   scope?: { store?: string; platform?: string; from?: string; to?: string };
+  /** M4-D24 云端事实——店域过滤后入栏;空数组即无云端数据,缺口保留 */
+  cloudFacts?: { store: string; platform: string; day: string; metric: string; value: number; unit: string; source: string; recordId: string; collectedAt: string }[];
   /** 内容分析平台子段 */
   contentNet?: string;
   /** 创作空间栏目 */
@@ -554,4 +556,51 @@ export function m3WriteoffDetail(ctx: { ledger: Ledger; space: M3Space; branch: 
 /** 证据回看弹层内容 */
 export function m3EvidencePop(input: { topic: string; origin: string; proof: string }): string {
   return `<dl class="m3-evid"><div><dt>条目</dt><dd>${esc(input.topic || "未命名")}</dd></div><div><dt>来源</dt><dd>${esc(input.origin || "未注明")}</dd></div><div><dt>凭证</dt><dd>${esc(input.proof || "未注明——按未核验对待")}</dd></div></dl><small class="m3-note">采集/归因/动作分列;凭证缺失不回填不推断。</small>`;
+}
+
+
+/** M4-D24 云端事实店域判定——隔离店/分店先于汇总截断;PARTY 双店概览含两分店与总部口径,不单列分摊 */
+export function m3CloudFactInScope(fact: { store: string }, space: string, branch: string): boolean {
+  if (space === "PARTYKING") {
+    if (branch === "星悦里") return fact.store === "PARTYKING星悦里";
+    if (branch === "钜潮荟") return fact.store === "PARTYKING钜潮荟";
+    return fact.store === "PARTYKING星悦里" || fact.store === "PARTYKING钜潮荟" || fact.store === "PARTYKING";
+  }
+  return fact.store === space;
+}
+
+/** 云端接入面板——单店视图:事实先按店域过滤再截断;品牌全量列表不入单店;读取时刻标注,源采集时刻未接入不冒充 */
+export function m3CloudPanel(input: {
+  refreshing: boolean;
+  lastReadAt: string;
+  lastError: string;
+  truncatedTables: string[];
+  scopeLabel: string;
+  errors: string[];
+  latestFacts: { store: string; platform: string; day: string; metric: string; value: number; unit: string; source: string }[];
+}): string {
+  const status = input.refreshing
+    ? "读取中……"
+    : input.lastError
+      ? `<span class="m3-clouderr">读取失败:${esc(input.lastError)}</span>`
+      : input.lastReadAt
+        ? `读取时刻 ${esc(input.lastReadAt.slice(0, 19).replace("T", " "))}(源采集时刻未接入,不作原采集)`
+        : "尚未读取——点击刷新从云端只读拉取";
+  const errs = input.errors.length
+    ? `<ul class="m3-clouderrs">${input.errors.slice(0, 6).map((e) => `<li>${esc(e)}</li>`).join("")}</ul>`
+    : "";
+  const trunc = input.truncatedTables.length
+    ? `<div class="m3-clouderrs"><small>截断如实:${input.truncatedTables.map((t) => esc(t)).join(";")}</small></div>`
+    : "";
+  const rows = input.latestFacts.length
+    ? `<table class="m3-table m3-cloudtable"><thead><tr><th>平台</th><th>业务日</th><th>指标</th><th>数值</th><th>来源</th></tr></thead><tbody>`
+      + input.latestFacts.map((f) => `<tr><td>${esc(f.platform)}</td><td>${esc(f.day)}</td><td>${esc(f.metric)}</td><td>${f.value.toLocaleString("zh-CN")} ${esc(f.unit)}</td><td><small>${esc(f.source)}</small></td></tr>`).join("")
+      + `</tbody></table>`
+    : `<p class="m3-muted">${esc(input.scopeLabel)}无云端事实——未读取或月库缺源,缺口保留不补零</p>`;
+  return `<section class="m3-glass m3-card wide m3-cloudpanel" data-m3-cloudpanel>
+    <header class="m3-card-head"><h3>云端接入 · ${esc(input.scopeLabel)}</h3><small>飞书只读 · 内存投影不落地</small>
+    <button type="button" class="m3-toolbtn" data-m3-cloud-refresh ${input.refreshing ? "disabled" : ""}>${input.refreshing ? "读取中" : "刷新"}</button></header>
+    <div class="m3-cloudstatus"><small>${status}</small></div>
+    ${trunc}${errs}${rows}
+  </section>`;
 }

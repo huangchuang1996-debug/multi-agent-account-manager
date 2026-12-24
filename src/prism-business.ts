@@ -9,7 +9,9 @@ import { coveragePanel, recordsPanel, allowedKinds } from "./prism-business-pane
 import { bindVerifiedMoney, moneyDelta, parseLiveAdsMoney, type DiagMoney } from "./prism-live-ads-diagnosis";
 import { operationsVisualModel, renderOperationsVisual, visualCollectionNote } from "./prism-business-visual";
 import { M3_DEFAULT_STATE, m3BusinessShell, type M3Branch, type M3Column, type M3ShellState, type M3Space } from "./prism-m3-business-shell";
-import { m3DigestContent, m3EvidencePop, m3FindTargets, m3PlatformPanel, m3RenderColumn, m3WriteoffDetail, m3PlatformOptions } from "./prism-m3-business-columns";
+import { m3CloudFactInScope, m3CloudPanel, m3DigestContent, m3EvidencePop, m3FindTargets, m3PlatformPanel, m3RenderColumn, m3WriteoffDetail, m3PlatformOptions } from "./prism-m3-business-columns";
+import { cloudHostState, invalidateCloudHost, refreshCloudProjection } from "./prism-cloud-host";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { businessActionRoster } from "./prism-business-roster";
 import { mergeVerifiedPeople } from "./prism-cloud-ingest";
 import { businessFormalLiveStatus, receiveBusinessFormalBatch, renderBusinessFormalStatus, renderFormalIntakeHistory } from "./prism-business-formal";
@@ -411,6 +413,7 @@ function socialPanel(d:Ledger,write:boolean,admin:boolean,tasks:XiaojingTask[]=[
 }
 export function renderBusiness(s:ManagerSnapshot,tab:string) {
   const key=ledgerKey(s);
+  if(key!==session)invalidateCloudHost();
   resetScope(key);
   if (!key) return card("本机业务记录","请登录后查看。");
   try {
@@ -431,9 +434,16 @@ export function renderBusiness(s:ManagerSnapshot,tab:string) {
       if(!platforms.includes(m3State.platform))m3State.platform=platforms[0]??"双平台";
       const to=m3Window.endDay||previousDay(businessDay(Date.now()));
       const from=new Date(Date.parse(to)-(m3Window.days-1)*86400000).toISOString().slice(0,10);
-      const colCtx={ledger:d,visual,people,now:Date.now(),space:m3State.space,branch:m3State.branch,platform:m3State.platform,scope:{store:visualScope.store,platform:m3State.platform==="双平台"?"":m3State.platform,from,to},contentNet:m3State.contentNet,creativeColumn:m3State.creativeColumn,proTab:m3State.proTab};
+      const cloudFacts=(cloudHostState().projection?.facts??[]).filter(f=>m3CloudFactInScope(f,m3State.space,m3State.branch));
+      const colCtx={ledger:d,visual,people,now:Date.now(),space:m3State.space,branch:m3State.branch,platform:m3State.platform,scope:{store:visualScope.store,platform:m3State.platform==="双平台"?"":m3State.platform,from,to},contentNet:m3State.contentNet,creativeColumn:m3State.creativeColumn,proTab:m3State.proTab,cloudFacts};
       const colBody=m3State.column==="经营概览"
-        ?`<div class="m3-col">${m3RenderColumn("经营概览",colCtx)}<details class="m3-legacy"><summary>本机经营明细与录入</summary>${body}</details></div>`
+        ?`<div class="m3-col">${m3RenderColumn("经营概览",colCtx)}${(()=>{
+          const cs=cloudHostState();
+          const scoped=(cs.projection?.facts??[]).filter(f=>m3CloudFactInScope(f,m3State.space,m3State.branch));
+          const scopeLabel=m3State.space==="PARTYKING"?(m3State.branch==="双店概览"?"PARTYKING 双店":"PARTYKING"+m3State.branch):m3State.space;
+          const latestFacts=[...scoped].sort((p,q)=>q.day.localeCompare(p.day)).slice(0,8);
+          return m3CloudPanel({refreshing:cs.refreshing,lastReadAt:cs.lastReadAt,lastError:cs.lastError,truncatedTables:cs.truncatedTables,scopeLabel,errors:cs.projection?.errors??[],latestFacts});
+        })()}<details class="m3-legacy"><summary>本机经营明细与录入</summary>${body}</details></div>`
         :m3RenderColumn(m3State.column,colCtx);
       return `<div class="pr-biz" data-biz-rev="${d.revision}" data-biz-tab="${esc(tab)}">`+m3BusinessShell({
         state:m3State,
@@ -997,6 +1007,14 @@ export function bindBusiness(ctx:PrismUiCtx) {
   root.querySelectorAll<HTMLButtonElement>("button[data-m3-menu]").forEach(btn=>btn.onclick=()=>{
     root.querySelector(".m3-shell")?.classList.toggle("m3-open");
   });
+  // M4-D24 云端刷新——真实只读外呼,防重入,完成后重渲染;invoke 缺失诚实回显
+  root.querySelectorAll<HTMLButtonElement>("button[data-m3-cloud-refresh]").forEach(btn=>btn.onclick=()=>{
+    if(btn.disabled)return;
+    btn.disabled=true;
+    void refreshCloudProjection(typeof tauriInvoke==="function"?(tauriInvoke as (cmd:string,args?:Record<string,unknown>)=>Promise<unknown>):undefined)
+      .finally(()=>ctx.rerender());
+  });
+
   // R3:窄屏横滚选中项可达——当前选中栏目滚入视野
   try{
     root.querySelector<HTMLElement>(".m3-tab.on")?.scrollIntoView?.({block:"nearest",inline:"nearest"});

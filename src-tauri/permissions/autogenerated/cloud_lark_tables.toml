@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cloud-lark-tables"
+description = "Enables the cloud_lark_tables command without any pre-configured scope."
+commands.allow = ["cloud_lark_tables"]
+
+[[permission]]
+identifier = "deny-cloud-lark-tables"
+description = "Denies the cloud_lark_tables command without any pre-configured scope."
+commands.deny = ["cloud_lark_tables"]
