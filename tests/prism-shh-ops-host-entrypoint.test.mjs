@@ -1107,10 +1107,14 @@ test("0653复验:迟到回执——挑战窗外到达拒绝且不入已采(重�
 // 纪律:测试驱动真实路径——submit/approve 编排函数即生产页面同一逻辑;
 // 信封由批准编排真实构造并经 send_group_message 真实通道发出,绝不手写预置已批信封。
 
-function seedMachineTransitionRegistry(memory){
-  // 部署事实:H02 经核机器切换登记——机器库存事实而非授权;
-  // 授权(批准/授权记录)必须经批准编排真实产生,与此部署件无关
-  memory.set("prism:ops-machine-transition:v1",JSON.stringify(machineTransition()));
+function seedMachineTransitionRegistry(memory,storage){
+  // 0850 项1a:手工写存储废除——部署登记一律走正式入口 registerOpsMachineTransition;
+  // 操作人实名为隔离虚构主理人,登记件即 machineTransition() 真实形状
+  const registered=p.collectReq.registerOpsMachineTransition(storage??{
+    getItem:k=>memory.get(k)??null,
+    setItem:(k,v)=>memory.set(k,String(v)),
+  },machineTransition(),{now:BASE-2000,attestedBy:"owner-isolated"});
+  if(!registered.ok)throw new Error("部署登记正式入口拒绝:"+registered.reason);
 }
 function makeStorage(){
   const memory=new Map();
@@ -1323,6 +1327,7 @@ test("0754项二:未知结果诚实——席端缺失/机器未登记/拍板未�
   seedMachineTransitionRegistry(memory);
   const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
   const stateNoSeat=makeSnapshot();
+  ordinaryWorkOrder(stateNoSeat); // 0850:审批当刻回读原工单——反例快照必须带工单(生产现实),反例变量仅是席位缺失
   stateNoSeat.teamSeatDirectory=[];
   stateNoSeat.accounts=[];
   const noSeat=await p.collectReq.approveShhCollectRequest({
@@ -1334,6 +1339,7 @@ test("0754项二:未知结果诚实——席端缺失/机器未登记/拍板未�
   assert.match(noSeat.reason??"",/席|端点/,"阻塞原因明示席位");
   // 拍板未采纳——诚实阻塞
   const stateNoAdopt=makeSnapshot();
+  ordinaryWorkOrder(stateNoAdopt); // 同上——反例变量仅是拍板非采纳态
   stateNoAdopt.decisions[0].history=[{result:"reject",by:"owner",atMs:BASE-1000,note:""}];
   const noAdopt=await p.collectReq.approveShhCollectRequest({
     request:submitted.request,ledger:submitted.ledger,snapshot:stateNoAdopt,
@@ -1349,4 +1355,385 @@ test("0754项二:未知结果诚实——席端缺失/机器未登记/拍板未�
   });
   assert.equal(noDim.ok,false,"补采缺维度必须拒绝提交");
   assert.match(noDim.reason??"",/维度/,"缺维度明示");
+});
+
+
+// ============ 0850:部署登记/席位路由/工单绑定/结果未知防重复 ============
+// 纪律同 0754:驱动真实路径,信封由编排真实构造;部署登记走正式入口不手写存储
+
+const SEAT07={providerId:"muse",uuid:"u-07"};
+const SEAT08={providerId:"muse",uuid:"u-08"};
+const SEAT09={providerId:"muse",uuid:"u-09"};
+
+function snapshotAllSeats(){
+  // 全席位快照——07/08/09 入席位目录与群成员,生产多席真实形状
+  const state=makeSnapshot();
+  state.teamSeatDirectory.push(
+    seatView(SEAT07,"07","win-dev-5"),
+    seatView(SEAT08,"08","win-dev-5"),
+    seatView(SEAT09,"09","win-dev-5"),
+  );
+  state.groupChats[0].members.push(SEAT07,SEAT08,SEAT09);
+  return state;
+}
+
+test("0850项1a:部署登记正式入口——真实形状登记可读回,审计留痕",async()=>{
+  const {memory,storage}=makeStorage();
+  // 未登记前读取诚实阻塞
+  const before=p.collectReq.readOpsMachineTransitionRegistry(storage);
+  assert.equal(before.ok,false,"未登记必须诚实阻塞");
+  assert.match(before.reason??"",/登记/,"阻塞明示登记路径");
+  // 正式入口登记
+  const reg=p.collectReq.registerOpsMachineTransition(storage,machineTransition(),{now:BASE-2000,attestedBy:"owner-isolated"});
+  assert.ok(reg.ok,`正式入口登记必须成功:${reg.reason??""}`);
+  const readback=p.collectReq.readOpsMachineTransitionRegistry(storage);
+  assert.ok(readback.ok,"登记后必须可读");
+  assert.equal(readback.value.transitionId,machineTransition().transitionId,"读回切换号一致");
+  // 审计留痕
+  const audit=p.collectReq.readOpsMachineTransitionAudit(storage);
+  assert.equal(audit.length,1,"审计必须留痕");
+  assert.equal(audit[0].attestedBy,"owner-isolated","实名操作人留痕");
+  assert.equal(audit[0].action,"register");
+  // 同号幂等——重复登记不产生新事实
+  const again=p.collectReq.registerOpsMachineTransition(storage,machineTransition(),{now:BASE-1000,attestedBy:"owner-isolated"});
+  assert.ok(again.ok,"同号重复登记幂等");
+  assert.equal(p.collectReq.readOpsMachineTransitionAudit(storage).length,1,"幂等不重复留痕");
+  void memory;
+});
+
+test("0850项1a:登记负例矩阵——空白/泛机/无证据/时序倒置/同机/未确认替换 一律拒绝",async()=>{
+  const {storage}=makeStorage();
+  const base=machineTransition();
+  const cases=[
+    ["空白切换号",{...base,transitionId:""},/切换号/],
+    ["泛机冒充",{...base,next:{...base.next,machineId:"windows"}},/泛称/],
+    ["无证据引用",{...base,evidenceRef:""},/证据/],
+    ["时序倒置",{...base,verifiedAtMs:base.effectiveAtMs-1000},/核验时间早于生效/],
+    ["同机冒充切换",{...base,next:{...base.next,machineId:base.legacy.machineId,hostDeviceIds:base.legacy.hostDeviceIds,hostDeviceNames:base.legacy.hostDeviceNames}},/相异|重叠/],
+    ["匿名登记",null,/实名/],
+  ];
+  for(const [name,input,pat] of cases){
+    const r=input===null
+      ?p.collectReq.registerOpsMachineTransition(storage,base,{now:BASE,attestedBy:""})
+      :p.collectReq.registerOpsMachineTransition(storage,input,{now:BASE,attestedBy:"owner-isolated"});
+    assert.equal(r.ok,false,`${name} 必须拒绝`);
+    assert.match(r.reason??"",pat,`${name} 拒绝原因明示:${r.reason??""}`);
+  }
+  assert.equal(p.collectReq.readOpsMachineTransitionRegistry(storage).ok,false,"负例一律不得入库");
+  // 替换须显式确认
+  p.collectReq.registerOpsMachineTransition(storage,base,{now:BASE,attestedBy:"owner-isolated"});
+  const other=machineTransition({transitionId:"h02-handoff-2"});
+  const noConfirm=p.collectReq.registerOpsMachineTransition(storage,other,{now:BASE+1000,attestedBy:"owner-isolated"});
+  assert.equal(noConfirm.ok,false,"未确认替换必须拒绝");
+  assert.match(noConfirm.reason??"",/显式确认/);
+  const confirmed=p.collectReq.registerOpsMachineTransition(storage,other,{now:BASE+1000,attestedBy:"owner-isolated",confirmReplace:true});
+  assert.ok(confirmed.ok,"显式确认替换必须成功");
+  assert.equal(p.collectReq.readOpsMachineTransitionAudit(storage).filter(a=>a.action==="replace").length,1,"替换留痕");
+});
+
+test("0850项1b:席位按岗位台账路由——六地点有效组合信封席位实证,不得静默转 02",async()=>{
+  // 店→席台账期望:苏杭汇/PARTYKING 双店→02,江南公社→07,海屿季→08,芝小官→09
+  const CASES=[
+    ["S1","抖音来客","02"],["S1","美团经营宝","02"],
+    ["S2","抖音来客","07"],["S2","美团经营宝","07"],
+    ["S3","抖音来客","08"],["S3","美团经营宝","08"],
+    ["S4","抖音来客","09"],["S4","美团经营宝","09"],
+    ["S5","抖音来客","02"],["S6","抖音来客","02"],
+  ];
+  for(const [storeId,platform,expectedSeat] of CASES){
+    const {memory,storage}=makeStorage();
+    seedMachineTransitionRegistry(memory,storage);
+    const state=snapshotAllSeats();
+    const order=ordinaryWorkOrder(state,{id:`wo-${storeId}-${platform}`});
+    const empty=p.collectReq.readShhCollectRequests(storage,`owner-seat-${storeId}-${platform}`);
+    const submitted=p.collectReq.submitShhCollectRequest({
+      ledger:empty,workOrder:order,entrypoint:"review",storeId,platform,businessDay:DAY,now:BASE,
+    });
+    assert.ok(submitted.ok,`${storeId}/${platform} 提交必须成功:${submitted.reason??""}`);
+    const calls=[];
+    const invoke=makeInvoke(state,calls,{notice:"scan ok"});
+    const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+    const approved=await p.collectReq.approveShhCollectRequest({
+      request:submitted.request,ledger:submitted.ledger,snapshot:state,
+      invoke,sendOwnerMessage:sendOwnerMessageReal(state,invoke),
+      machineTransition:transitionReg.value,now:BASE+1000,
+    });
+    assert.ok(approved.ok,`${storeId}/${platform} 批准必须成功:${approved.reason??""}`);
+    // 派单精确核验点:实际发出的 envelope.loop.subtasks[0].seat
+    const envMsg=state.groupChats[0].messages.find(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")&&m.role==="user");
+    assert.ok(envMsg,`${storeId} 信封必须真实入群`);
+    const env=JSON.parse(envMsg.content.slice("PRISM-H47-ENVELOPE ".length));
+    assert.equal(env.loop.subtasks[0].seat,expectedSeat,`${storeId}/${platform} 信封席位必须按台账路由=${expectedSeat},实际=${env.loop.subtasks[0].seat}`);
+    assert.deepEqual(env.seats,[expectedSeat],`${storeId} 信封 seats 与席位一致`);
+    // 授权账号必须为该席端点
+    const grant=(state.approvalGrants??[]).find(g=>g.id===`grant-${submitted.request.id}`);
+    const expectedAccount={S1:"u-02",S2:"u-07",S3:"u-08",S4:"u-09",S5:"u-02",S6:"u-02"}[storeId];
+    assert.equal(grant?.account?.uuid,expectedAccount,`${storeId} 授权账号必须属 ${expectedSeat} 席`);
+  }
+});
+
+test("0850项1b:席位缺失阻塞——江南公社无 07 端点不得静默转 02",async()=>{
+  const {memory,storage}=makeStorage();
+  seedMachineTransitionRegistry(memory,storage);
+  const state=makeSnapshot(); // 默认快照只有 02/03——07 缺失
+  const order=ordinaryWorkOrder(state);
+  const empty=p.collectReq.readShhCollectRequests(storage,"owner-seat-missing");
+  const submitted=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S2",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.ok(submitted.ok,"提交层不验席位(审批层核验)");
+  const invoke=makeInvoke(state,[],{notice:"scan ok"});
+  const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+  const approved=await p.collectReq.approveShhCollectRequest({
+    request:submitted.request,ledger:submitted.ledger,snapshot:state,
+    invoke,sendOwnerMessage:sendOwnerMessageReal(state,invoke),
+    machineTransition:transitionReg.value,now:BASE+1000,
+  });
+  assert.equal(approved.ok,false,"07 席端点缺失必须阻塞");
+  assert.match(approved.reason??"",/席|端点/,"阻塞明示席位");
+  assert.equal(state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")).length,0,"阻塞零信封");
+  assert.equal((state.approvalGrants??[]).filter(g=>g.id.startsWith("grant-shh-req-")).length,0,"阻塞零授权——不得静默转 02 授权");
+});
+
+test("0850项1c:工单绑定一致性——S2 工单提交 S1 拒绝,跨平台拒绝(派单精确复现)",async()=>{
+  const {storage}=makeStorage();
+  const state=makeSnapshot();
+  const order=ordinaryWorkOrder(state,{storeId:"S2",platform:"美团经营宝"});
+  const empty=p.collectReq.readShhCollectRequests(storage,"owner-bind");
+  // 派单精确复现:S2 工单提交 S1 来客——修复前竟成功,修复后必须拒绝
+  const cross=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.equal(cross.ok,false,"S2 工单提交 S1 必须拒绝");
+  assert.match(cross.reason??"",/冲突|绑定/,`拒绝原因明示冲突:${cross.reason??""}`);
+  // 跨平台拒绝
+  const crossPf=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S2",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.equal(crossPf.ok,false,"绑定美团经营宝提交抖音来客必须拒绝");
+  // 一致正例守恒
+  const aligned=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S2",platform:"美团经营宝",businessDay:DAY,now:BASE,
+  });
+  assert.ok(aligned.ok,`同绑定提交必须成功:${aligned.reason??""}`);
+});
+
+test("0850项1c:审批当刻回读——已完成工单/决策漂移/目标漂移 不得派发(派单精确复现)",async()=>{
+  const {memory,storage}=makeStorage();
+  seedMachineTransitionRegistry(memory,storage);
+  const scanReply={notice:"scan ok"};
+  // 场景一:批准后工单已 completed——派单精确复现(修复前仍 true 且产生消息)
+  {
+    const state=makeSnapshot();
+    const order=ordinaryWorkOrder(state);
+    const empty=p.collectReq.readShhCollectRequests(storage,"owner-completed");
+    const submitted=p.collectReq.submitShhCollectRequest({
+      ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+    });
+    assert.ok(submitted.ok);
+    order.status="completed"; // 提交后工单完结
+    const invoke=makeInvoke(state,[],scanReply);
+    const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+    const approved=await p.collectReq.approveShhCollectRequest({
+      request:submitted.request,ledger:submitted.ledger,snapshot:state,
+      invoke,sendOwnerMessage:sendOwnerMessageReal(state,invoke),
+      machineTransition:transitionReg.value,now:BASE+1000,
+    });
+    assert.equal(approved.ok,false,"已完成工单批准必须阻塞");
+    assert.match(approved.reason??"",/状态|完成/,"阻塞明示状态");
+    assert.equal(state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")).length,0,"已完成零信封零消息");
+  }
+  // 场景二:拍板绑定漂移
+  {
+    const state=makeSnapshot();
+    const order=ordinaryWorkOrder(state);
+    const empty=p.collectReq.readShhCollectRequests(storage,"owner-drift-decision");
+    const submitted=p.collectReq.submitShhCollectRequest({
+      ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+    });
+    assert.ok(submitted.ok);
+    order.decisionId="D-OTHER"; // 提交后拍板绑定漂移
+    const invoke=makeInvoke(state,[],scanReply);
+    const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+    const approved=await p.collectReq.approveShhCollectRequest({
+      request:submitted.request,ledger:submitted.ledger,snapshot:state,
+      invoke,sendOwnerMessage:sendOwnerMessageReal(state,invoke),
+      machineTransition:transitionReg.value,now:BASE+1000,
+    });
+    assert.equal(approved.ok,false,"拍板漂移必须阻塞");
+  }
+  // 场景三:目标漂移——工单门店绑定变更
+  {
+    const state=makeSnapshot();
+    const order=ordinaryWorkOrder(state,{storeId:"S1"});
+    const empty=p.collectReq.readShhCollectRequests(storage,"owner-drift-store");
+    const submitted=p.collectReq.submitShhCollectRequest({
+      ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+    });
+    assert.ok(submitted.ok);
+    order.storeId="S2"; // 提交后目标漂移
+    const invoke=makeInvoke(state,[],scanReply);
+    const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+    const approved=await p.collectReq.approveShhCollectRequest({
+      request:submitted.request,ledger:submitted.ledger,snapshot:state,
+      invoke,sendOwnerMessage:sendOwnerMessageReal(state,invoke),
+      machineTransition:transitionReg.value,now:BASE+1000,
+    });
+    assert.equal(approved.ok,false,"目标漂移必须阻塞");
+    assert.match(approved.reason??"",/漂移|冲突/);
+  }
+});
+
+test("0850项2:结果未知不得重复派单——响应丢失重试消息仍 1 授权仍 1(派单精确复现)",async()=>{
+  const {memory,storage}=makeStorage();
+  seedMachineTransitionRegistry(memory,storage);
+  const state=makeSnapshot();
+  const order=ordinaryWorkOrder(state);
+  const ownerKey="owner-unknown-result";
+  const empty=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const submitted=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.ok(submitted.ok);
+  p.collectReq.writeShhCollectRequests(storage,ownerKey,submitted.ledger);
+  const calls=[];
+  const invoke=makeInvoke(state,calls,{notice:"scan ok"});
+  const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+  const persist=(next)=>p.collectReq.writeShhCollectRequests(storage,ownerKey,next);
+  // 派单精确复现:本地记录已到而响应丢失——真实发送后回报 timeout
+  const realSend=sendOwnerMessageReal(state,invoke);
+  const timeoutSend=async(args)=>{await realSend(args);return {ok:false,error:"timeout"};};
+  const first=await p.collectReq.approveShhCollectRequest({
+    request:submitted.request,ledger:submitted.ledger,snapshot:state,
+    invoke,sendOwnerMessage:timeoutSend,
+    machineTransition:transitionReg.value,now:BASE+1000,persist,
+  });
+  assert.equal(first.ok,false,"响应丢失必须如实失败");
+  assert.match(first.reason??"",/结果未知|未确认/,"失败原因明示结果未知");
+  // 修复前现状坐实点反转:消息 1/授权 active/请求仍 pending+processing 落账
+  const msgs1=state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")&&m.role==="user");
+  assert.equal(msgs1.length,1,"本地记录已到——消息已 1 条");
+  const persisted=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  assert.equal(persisted.requests[0].status,"pending","请求保持待审批不得冒充已批准");
+  assert.equal(persisted.requests[0].processing?.step,"send-result-unknown","结果未知态必须持久化");
+  // 8 秒后用原发送替身重新批准——reconcile 收尾:消息仍 1,授权不再重复
+  const upsertsBefore=calls.filter(c=>c.cmd==="upsert_approval_grant").length;
+  const retryReq=p.collectReq.readShhCollectRequests(storage,ownerKey).requests[0];
+  const retryLedger=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const retry=await p.collectReq.approveShhCollectRequest({
+    request:retryReq,ledger:retryLedger,snapshot:state,
+    invoke,sendOwnerMessage:realSend,
+    machineTransition:transitionReg.value,now:BASE+9000,persist,
+  });
+  assert.ok(retry.ok,`重试必须 reconcile 成功:${retry.reason??""}`);
+  const msgs2=state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")&&m.role==="user");
+  assert.equal(msgs2.length,1,"重试不得重发——消息仍 1(修复前变 2 的复现反转)");
+  const upsertsAfter=calls.filter(c=>c.cmd==="upsert_approval_grant").length;
+  assert.equal(upsertsAfter,upsertsBefore,"reconcile 不得重复授权 upsert");
+  // 收尾状态守恒—— approved+messageId 与群回读同源
+  const final=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  assert.equal(final.requests[0].status,"approved","reconcile 收尾 approved");
+  assert.equal(final.requests[0].approveMessageId,msgs2[0].id,"messageId 与群回读同源");
+  assert.equal(final.requests[0].processing,undefined,"收尾清除处理中");
+});
+
+test("0850项2:快速重复拒绝——处理中新鲜记录拒绝并发批准",async()=>{
+  const {memory,storage}=makeStorage();
+  seedMachineTransitionRegistry(memory,storage);
+  const state=makeSnapshot();
+  const order=ordinaryWorkOrder(state);
+  const ownerKey="owner-rapid";
+  const empty=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const submitted=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.ok(submitted.ok);
+  // 伪造在途处理中(另一进程/点击进行中)——新鲜记录
+  const inFlight={
+    ...submitted.request,
+    processing:{atMs:BASE+500,step:"envelope-sending"},
+  };
+  const ledger={schema:"shh-collect-request-ledger-v1",requests:[inFlight],updatedAtMs:BASE+500};
+  const invoke=makeInvoke(state,[],{notice:"scan ok"});
+  const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+  const dup=await p.collectReq.approveShhCollectRequest({
+    request:inFlight,ledger,snapshot:state,
+    invoke,sendOwnerMessage:sendOwnerMessageReal(state,invoke),
+    machineTransition:transitionReg.value,now:BASE+1000,
+  });
+  assert.equal(dup.ok,false,"处理中快速重复必须拒绝");
+  assert.match(dup.reason??"",/处理中/,"拒绝明示处理中");
+  assert.equal(state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")).length,0,"并发拒绝零发送");
+});
+
+test("0850项2:进程重开 reconcile——持久化台账读回,稳定请求号核对收尾",async()=>{
+  const {memory,storage}=makeStorage();
+  seedMachineTransitionRegistry(memory,storage);
+  const state=makeSnapshot();
+  const order=ordinaryWorkOrder(state);
+  const ownerKey="owner-restart";
+  const empty=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const submitted=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.ok(submitted.ok);
+  p.collectReq.writeShhCollectRequests(storage,ownerKey,submitted.ledger);
+  const invoke=makeInvoke(state,[],{notice:"scan ok"});
+  const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+  const persist=(next)=>p.collectReq.writeShhCollectRequests(storage,ownerKey,next);
+  // 第一次:响应丢失
+  const realSend=sendOwnerMessageReal(state,invoke);
+  const timeoutSend=async(args)=>{await realSend(args);return {ok:false,error:"timeout"};};
+  await p.collectReq.approveShhCollectRequest({
+    request:submitted.request,ledger:submitted.ledger,snapshot:state,
+    invoke,sendOwnerMessage:timeoutSend,machineTransition:transitionReg.value,now:BASE+1000,persist,
+  });
+  // 进程重开模拟:全新调用方从持久化台账读回(无存内存态),久后重试
+  const restored=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  assert.equal(restored.requests[0].processing?.step,"send-result-unknown","重开后结果未知态可恢复");
+  const afterRestart=await p.collectReq.approveShhCollectRequest({
+    request:restored.requests[0],ledger:restored,snapshot:state,
+    invoke,sendOwnerMessage:realSend,machineTransition:transitionReg.value,now:BASE+120000,persist,
+  });
+  assert.ok(afterRestart.ok,"重开后 reconcile 必须收尾");
+  const msgs=state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")&&m.role==="user");
+  assert.equal(msgs.length,1,"重开 reconcile 不重发");
+});
+
+test("0850项2:明确失败可重试——发送真实失败(无记录)重试走全链一次通过",async()=>{
+  const {memory,storage}=makeStorage();
+  seedMachineTransitionRegistry(memory,storage);
+  const state=makeSnapshot();
+  const order=ordinaryWorkOrder(state);
+  const ownerKey="owner-explicit-fail";
+  const empty=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const submitted=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.ok(submitted.ok);
+  p.collectReq.writeShhCollectRequests(storage,ownerKey,submitted.ledger);
+  const calls=[];
+  const invoke=makeInvoke(state,calls,{notice:"scan ok"});
+  const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+  const persist=(next)=>p.collectReq.writeShhCollectRequests(storage,ownerKey,next);
+  // 明确失败:发送直接拒绝且本地无记录(与响应丢失相异——无消息落地)
+  const failSend=async()=>({ok:false,error:"通道断开"});
+  const first=await p.collectReq.approveShhCollectRequest({
+    request:submitted.request,ledger:submitted.ledger,snapshot:state,
+    invoke,sendOwnerMessage:failSend,machineTransition:transitionReg.value,now:BASE+1000,persist,
+  });
+  assert.equal(first.ok,false,"明确失败如实入账");
+  assert.equal(state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")).length,0,"明确失败零消息落地");
+  // 重试——无信封可 reconcile,全链重跑幂等:工单复用/授权同号 upsert/信封发一次
+  const restored=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const retry=await p.collectReq.approveShhCollectRequest({
+    request:restored.requests[0],ledger:restored,snapshot:state,
+    invoke,sendOwnerMessage:sendOwnerMessageReal(state,invoke),
+    machineTransition:transitionReg.value,now:BASE+9000,persist,
+  });
+  assert.ok(retry.ok,`明确失败重试必须成功:${retry.reason??""}`);
+  const msgs=state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")&&m.role==="user");
+  assert.equal(msgs.length,1,"重试全链发送恰一次");
+  const execOrders=state.workOrders.filter(o=>o.rootMsgId===`shh-req-${submitted.request.id}`);
+  assert.equal(execOrders.length,1,"执行工单幂等复用——不得重复建单");
 });

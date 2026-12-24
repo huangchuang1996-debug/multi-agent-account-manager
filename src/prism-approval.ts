@@ -18,6 +18,9 @@ import {
   rejectShhCollectRequest,
   reopenShhCollectRequest,
   type ShhCollectRequest,
+  opsExecutorSeatForStore,
+  readOpsMachineTransitionAudit,
+  registerOpsMachineTransition,
 } from "./prism-shh-collect-request";
 import { createH48ApprovalContract } from "./h48-approval-contract";
 import {
@@ -166,7 +169,15 @@ const collectReqStatus: Record<string, string> = { pending: "待审批", approve
 
 function collectRequestCard(req: ShhCollectRequest, admin: boolean) {
   const dim = req.coverageDimension ? ` · 维度 ${esc(req.coverageDimension)}` : "";
-  const facts = `${esc(req.entrypoint)}${dim} · ${esc(req.storeName)} ${esc(req.entityName)} · ${esc(req.platform)} · 业务日 ${esc(req.businessDay)}`;
+  // 0850 项1b:审批页显示实际目标席(岗位台账路由)与执行设备(部署注册表新机)——批准前可核对归属
+  const routedSeat = opsExecutorSeatForStore(req.storeName);
+  const registry = readOpsMachineTransitionRegistry(typeof localStorage !== "undefined" ? localStorage : { getItem: () => null, setItem: () => {} });
+  const deviceLine = registry.ok ? `${esc(registry.value.next.label)}(${esc(registry.value.next.machineId)})` : "部署未登记——批准将阻塞";
+  const seatLine = routedSeat ? `${routedSeat} 席` : "台账无路由——批准将阻塞";
+  const processingLine = req.processing
+    ? `<p class="pc-warning">处理中:${esc(req.processing.step)}(${time(req.processing.atMs)})${req.processing.step === "send-result-unknown" ? "——发送结果未知,重试将先核对原群回读,未确认不重发" : ""}</p>`
+    : "";
+  const facts = `${esc(req.entrypoint)}${dim} · ${esc(req.storeName)} ${esc(req.entityName)} · ${esc(req.platform)} · 业务日 ${esc(req.businessDay)} · 目标席 ${seatLine} · 执行设备 ${deviceLine}`;
   const trace = req.status === "approved"
     ? `<p class="pr-muted">批准事实:信封 ${esc(req.approveMessageId ?? "-")} · 执行工单 ${esc(req.execWorkOrderId ?? "-")} · 授权 ${esc(req.grantId ?? "-")}——宿主消费链只派一次,回执核验见工单行内轨迹</p>`
     : req.status === "rejected"
@@ -183,8 +194,45 @@ function collectRequestCard(req: ShhCollectRequest, admin: boolean) {
   return `<article class="pd-item pa-grant" data-collect-req-id="${esc(req.id)}">
     <div class="pd-info"><span class="pr-tag">${collectReqStatus[req.status] ?? req.status}</span>采集请求 ${esc(req.id)} · 工单 ${esc(req.workOrderId)}</div>
     <div class="pc-path">${facts}</div>
-    ${trace}${hist}${ops}
+    ${processingLine}${trace}${hist}${ops}
   </article>`;
+}
+
+/** 0850 项1a:部署登记区——H02 经核机器切换的查看/核对/受控登记路径。
+ *  诚实语义:本界面登记「线下已完成核验」的机器切换事实,须实名+证据引用;
+ *  系统核验形状/时序/双机相异/泛称,不冒充核验物理切换本身。 */
+function machineRegistrySection(admin: boolean) {
+  // 存储缺防——非浏览器上下文(隔离渲染测试)localStorage 可能不存在,诚实按未登记渲染不得抛错
+  const store = typeof localStorage !== "undefined" ? localStorage : { getItem: () => null, setItem: () => {} };
+  const registry = readOpsMachineTransitionRegistry(store);
+  const audit = readOpsMachineTransitionAudit(store);
+  const view = registry.ok
+    ? `<div class="pc-path">现行登记:${esc(registry.value.transitionId)} · 证据 ${esc(registry.value.evidenceRef)}<br>
+       原机 ${esc(registry.value.legacy.label)}(${esc(registry.value.legacy.machineId)}) → 新机 ${esc(registry.value.next.label)}(${esc(registry.value.next.machineId)})<br>
+       生效 ${time(registry.value.effectiveAtMs)} · 核验 ${time(registry.value.verifiedAtMs)}</div>`
+    : `<p class="pc-warning">${esc(registry.reason)}</p>`;
+  const auditLines = audit.length
+    ? `<details><summary>登记留痕(${audit.length})</summary>${audit.map((a) => `<p class="pr-muted">${time(a.atMs)} · ${esc(a.action)} · ${esc(a.transitionId)} · 证据 ${esc(a.evidenceRef)} · 操作 ${esc(a.attestedBy)}</p>`).join("")}</details>`
+    : "";
+  const form = admin ? `<details ${registry.ok ? "" : "open"}><summary>受控登记${registry.ok ? "(替换须显式确认)" : ""}</summary>
+    <div style="display:grid;gap:6px;margin-top:6px">
+      <input class="pr-input" data-mach-reg="transitionId" placeholder="切换号(如 h02-handoff-20261223)">
+      <input class="pr-input" data-mach-reg="evidenceRef" placeholder="证据引用(线下核验证据编号/链接,必填)">
+      <label class="pr-muted">生效时间 <input type="datetime-local" data-mach-reg="effectiveAt"></label>
+      <label class="pr-muted">核验时间 <input type="datetime-local" data-mach-reg="verifiedAt"></label>
+      <input class="pr-input" data-mach-reg="legacyId" placeholder="原机显式身份(不得泛称)">
+      <input class="pr-input" data-mach-reg="legacyLabel" placeholder="原机显示名">
+      <input class="pr-input" data-mach-reg="nextId" placeholder="新机显式身份(不得泛称)">
+      <input class="pr-input" data-mach-reg="nextLabel" placeholder="新机显示名">
+      <input class="pr-input" data-mach-reg="nextHostIds" placeholder="新机主机匹配凭据(逗号分隔,如 lenovo,win-dev-5)">
+      <input class="pr-input" data-mach-reg="nextHostNames" placeholder="新机主机显示名(逗号分隔)">
+      <input class="pr-input" data-mach-reg="attestedBy" placeholder="操作人实名(必填)">
+      ${registry.ok ? `<label class="pr-muted"><input type="checkbox" data-mach-reg="confirmReplace"> 显式确认替换现行登记 ${esc(registry.value.transitionId)}</label>` : ""}
+      <div><button class="pr-btn ghost" data-mach-reg-submit type="button">登记</button></div>
+      <p class="pr-muted" style="font-size:11px">登记即实名 attest 线下核验已完成;空白/泛称/无证据/时序倒置/同机 一律拒绝入库。</p>
+    </div></details>` : "";
+  return `<div class="pa" style="margin-top:12px"><div class="pd-head pc-head"><h2>部署 · 机器切换登记</h2></div>
+    ${view}${auditLines}${form}</div>`;
 }
 
 function collectRequestSection(state: ManagerSnapshot, admin: boolean) {
@@ -208,11 +256,12 @@ export function approvalCenter(state: ManagerSnapshot, groupId?: string) {
   const shown = [...active, ...grants.filter((g) => g.status !== "active").slice(0, 4)];
   const form = gate.canAdmin ? createForm(state, groupId) : "";
   const collectSection = collectRequestSection(state, gate.canAdmin);
-  if (!shown.length && !form && !collectSection) return "";
+  const machineSection = machineRegistrySection(gate.canAdmin); // 恒渲染——部署登记入口不得因他区空而消失
+  if (!shown.length && !form && !collectSection && !machineSection) return "";
   return `<div class="pa"><div class="pd-head pc-head"><h2>工单范围授权</h2><span class="pr-count-badge">${active.length}</span></div>
     <p class="pr-muted">自动审批只使用这里登记的拍板范围，并逐步选择单次许可；没有授权或范围不符时保留给本人/补批。</p>
     ${form}
-    ${shown.map((g) => grantCard(state, g, gate.canAdmin)).join("")}</div>${collectSection}`;
+    ${shown.map((g) => grantCard(state, g, gate.canAdmin)).join("")}</div>${machineSection}${collectSection}`;
 }
 
 function listValue(raw: string) {
@@ -303,10 +352,13 @@ export function bindApprovals(root: HTMLElement, ctx: PrismUiCtx) {
         request: req,
         ledger,
         snapshot: state,
+        persist: (next) => writeShhCollectRequests(localStorage, ownerKey, next),
         invoke: <T,>(cmd: string, args?: Record<string, unknown>) => snapshotInvoke(ctx, cmd, args).then((r) => r as T),
         sendOwnerMessage: async ({ groupId, content }) => {
           const before = (ctx.getState()?.groupChats.find((g) => g.id === groupId)?.messages ?? []).length;
-          const ok = await ctx.dispatchToGroup(groupId, content);
+          // 0850 项2:skipWorkOrder——拍板信封是机器审批载体不是人工派活,
+          // 不得触发 dispatchToGroup 的通用派活工单自动追加(执行工单已由编排显式创建)
+          const ok = await ctx.dispatchToGroup(groupId, content, undefined, { skipWorkOrder: true });
           if (!ok) return { ok: false, error: "群发送未确认" };
           const msgs = (ctx.getState()?.groupChats.find((g) => g.id === groupId)?.messages ?? [])
             .filter((m) => m.role === "user" && !m.sender && typeof m.content === "string" && m.content === content);
@@ -324,6 +376,43 @@ export function bindApprovals(root: HTMLElement, ctx: PrismUiCtx) {
     } catch (e) {
       ctx.notice(String(e instanceof Error ? e.message : e));
       ctx.rerender();
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  // 0850 项1a:部署登记提交绑定——受控登记正式入口,校验失败如实提示不得入库
+  root.querySelectorAll<HTMLButtonElement>("[data-mach-reg-submit]").forEach((btn) => btn.onclick = async () => {
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const q = <T extends HTMLElement>(sel: string) => root.querySelector<T>(sel);
+      const val = (name: string) => (q<HTMLInputElement>(`[data-mach-reg="${name}"]`)?.value ?? "").trim();
+      const list = (name: string) => val(name).split(/[，,]/).map((v) => v.trim()).filter(Boolean);
+      const ms = (name: string) => {
+        const raw = val(name);
+        const t = raw ? new Date(raw).getTime() : 0;
+        return Number.isFinite(t) ? t : 0;
+      };
+      const input = {
+        schema: "ops-fivestore-machine-transition-v1",
+        transitionId: val("transitionId"),
+        verificationStatus: "verified",
+        effectiveAtMs: ms("effectiveAt"),
+        verifiedAtMs: ms("verifiedAt"),
+        evidenceRef: val("evidenceRef"),
+        legacy: { machineId: val("legacyId"), label: val("legacyLabel"), hostDeviceIds: list("legacyHostIds"), hostDeviceNames: list("legacyHostNames") },
+        next: { machineId: val("nextId"), label: val("nextLabel"), hostDeviceIds: list("nextHostIds"), hostDeviceNames: list("nextHostNames") },
+      };
+      const registered = registerOpsMachineTransition(localStorage, input, {
+        now: Date.now(),
+        attestedBy: val("attestedBy"),
+        confirmReplace: q<HTMLInputElement>('[data-mach-reg="confirmReplace"]')?.checked === true,
+      });
+      if (!registered.ok) throw new Error(registered.reason);
+      ctx.notice(`已登记经核切换 ${registered.value.transitionId}——采集批准链可读`);
+      ctx.rerender();
+    } catch (e) {
+      ctx.notice(String(e instanceof Error ? e.message : e));
     } finally {
       btn.disabled = false;
     }

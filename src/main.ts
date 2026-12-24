@@ -8233,8 +8233,26 @@ function shhCollectModal(state:ManagerSnapshot,m:Extract<ModalMode,{kind:"shh-co
     <details style="border:1px solid #92929240;border-radius:8px;padding:8px" open>
       <summary style="font-size:12px;cursor:pointer">首次建单——创建待审批采集任务(审批页可见,批准后只派一次)</summary>
       <div style="display:grid;gap:8px;margin-top:8px">
-        <label style="display:grid;gap:4px"><span style="font-size:12px;opacity:.75">门店分店</span><select data-shh-req-store ${m.busy?"disabled":""} style="padding:8px;border:1px solid #92929270;border-radius:8px;color:inherit;background:transparent">${shhCollectRouteOptions().map(r=>`<option value="${escapeHtml(r.storeId)}"${(m.reqStoreId??"S1")===r.storeId?" selected":""}>${escapeHtml(r.storeName)} · ${escapeHtml(r.entityName)}</option>`).join("")}</select></label>
-        <label style="display:grid;gap:4px"><span style="font-size:12px;opacity:.75">平台</span><select data-shh-req-platform ${m.busy?"disabled":""} style="padding:8px;border:1px solid #92929270;border-radius:8px;color:inherit;background:transparent">${(()=>{const route=shhCollectRouteOptions().find(r=>r.storeId===(m.reqStoreId??"S1"))??shhCollectRouteOptions()[0];return route.platforms.map(pf=>`<option value="${escapeHtml(pf)}"${(m.reqPlatform??route.platforms[0])===pf?" selected":""}>${escapeHtml(pf)}</option>`).join("");})()}</select></label>
+        ${(()=>{
+          // 0850 项1c:按工单已绑定店/平台初始化并限定范围——锁定即只读展示;
+          // 未绑定时必须显式选择(占位空项),严禁默认 S1 来客冒充用户意图
+          const boundStore=(order.storeId??"").trim();
+          const boundPlatform=(order.platform??"").trim();
+          const effStore=m.reqStoreId??boundStore;
+          const storeLocked=!!boundStore;
+          const storeOpts=(storeLocked?"":`<option value=""${effStore?"":" selected"}>请选择门店分店</option>`)
+            +shhCollectRouteOptions().map(r=>`<option value="${escapeHtml(r.storeId)}"${effStore===r.storeId?" selected":""}>${escapeHtml(r.storeName)} · ${escapeHtml(r.entityName)}</option>`).join("");
+          const route=shhCollectRouteOptions().find(r=>r.storeId===effStore);
+          const effPlatform=m.reqPlatform??boundPlatform;
+          const platformLocked=!!boundPlatform;
+          const platformOpts=!route?`<option value="" selected>${effStore?"该平台随门店确定":"请先选择门店"}</option>`
+            :(platformLocked?"":`<option value=""${effPlatform?"":" selected"}>请选择平台</option>`)
+              +route.platforms.map(pf=>`<option value="${escapeHtml(pf)}"${effPlatform===pf?" selected":""}>${escapeHtml(pf)}</option>`).join("");
+          const storeNote=storeLocked?`<span style="font-size:11px;opacity:.65">工单已绑定 ${escapeHtml(boundStore)}——采集范围限定工单门店</span>`:"";
+          const platformNote=platformLocked?`<span style="font-size:11px;opacity:.65">工单已绑定 ${escapeHtml(boundPlatform)}——采集范围限定工单平台</span>`:"";
+          return `<label style="display:grid;gap:4px"><span style="font-size:12px;opacity:.75">门店分店</span><select data-shh-req-store ${m.busy||storeLocked?"disabled":""} style="padding:8px;border:1px solid #92929270;border-radius:8px;color:inherit;background:transparent">${storeOpts}</select>${storeNote}</label>
+        <label style="display:grid;gap:4px"><span style="font-size:12px;opacity:.75">平台</span><select data-shh-req-platform ${m.busy||platformLocked?"disabled":""} style="padding:8px;border:1px solid #92929270;border-radius:8px;color:inherit;background:transparent">${platformOpts}</select>${platformNote}</label>`;
+        })()}
         <label style="display:grid;gap:4px"><span style="font-size:12px;opacity:.75">业务日</span><input type="date" data-shh-req-day ${m.busy?"disabled":""} value="${escapeHtml(m.reqBusinessDay??shhCollectDefaultBusinessDay(Date.now()))}" style="padding:8px;border:1px solid #92929270;border-radius:8px;color:inherit;background:transparent"></label>
         <div class="modal-desc" style="font-size:11px;opacity:.75">采集目标用上方「采集入口」选择${isCoverage?";补采维度用上方选择":""}。提交后进审批页,主理人批准才派发;未批不执行。</div>
         <div style="display:flex;justify-content:flex-end"><button class="mini-btn" data-shh-req-submit="${escapeHtml(m.workOrderId)}" type="button" ${m.busy?"disabled":""}>${m.busy?"提交中…":"提交待审批"}</button></div>
@@ -8323,13 +8341,23 @@ async function shhCollectRequestSubmitUI(state:ManagerSnapshot,workOrderId:strin
     const ownerKey=prismOwnerKey(state);
     const ledger=readShhCollectRequests(localStorage,ownerKey);
     const m=modal.kind==="shh-collect"?modal:null;
+    // 0850 项1c:有效值=显式选择优先,工单绑定兜底——均无则显式选择闸,严禁默认 S1 来客
+    const effStore=(m?.reqStoreId??"")||(order?.storeId??"").trim();
+    const effPlatform=(m?.reqPlatform??"")||(order?.platform??"").trim();
+    if(!effStore||!effPlatform){
+      if(modal.kind==="shh-collect"){
+        modal={...modal,busy:false,error:!effStore?"请显式选择门店分店——工单未绑定,不得默认冒充":"请显式选择平台——工单未绑定,不得默认冒充"};
+        render();
+      }
+      return;
+    }
     const submitted=submitShhCollectRequest({
       ledger,
       workOrder:order,
       entrypoint:(m?.entrypoint??"exposure_verify"),
       coverageDimension:(m?.entrypoint??"")==="coverage_recover"?m?.coverageDimension:undefined,
-      storeId:m?.reqStoreId??"S1",
-      platform:m?.reqPlatform??shhCollectRouteOptions()[0].platforms[0],
+      storeId:effStore,
+      platform:effPlatform,
       businessDay:m?.reqBusinessDay??shhCollectDefaultBusinessDay(Date.now()),
       now:Date.now(),
     });
@@ -17412,7 +17440,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         });
       rerenderPreservingScroll();
     },
-    dispatchToGroup: async (groupId, content, attachments) => {
+    dispatchToGroup: async (groupId, content, attachments, options) => {
       const actor = snapshot && prismOwnerKey(snapshot);
       const guard = new ScopeGuard();
       guard.capture({ kind: "group", groupId });
@@ -17445,11 +17473,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           viewMode = "groups";
           changeDesktopTab("chats");
         }
-        void prismCreateWorkOrder({
-          title: (content.split(/\r?\n/)[0] || "派活工单").slice(0, 60),
-          content, sourceKind: "group", groupId, account: null, schedule: {},
-          workflowMode: sentGroup?.workflowMode ?? null, rootMsgId: rootId,
-        });
+        // 0850 项2:正式审批信封不得追加通用派活工单——执行工单由批准编排显式创建,
+        // 自动追加会产生无目标无绑定的通用重复工单;仅人工派活消息保留自动追加
+        if (!options?.skipWorkOrder) {
+          void prismCreateWorkOrder({
+            title: (content.split(/\r?\n/)[0] || "派活工单").slice(0, 60),
+            content, sourceKind: "group", groupId, account: null, schedule: {},
+            workflowMode: sentGroup?.workflowMode ?? null, rootMsgId: rootId,
+          });
+        }
       }
       rerenderPreservingScroll();
       return ok;

@@ -25,6 +25,7 @@ import {
 } from "./prism-ops-fivestore-host";
 import { normalizeOpsMachineTransition, type OpsMachineHandoffTransition } from "./prism-ops-machine-handoff";
 import { beijingBusinessDay } from "./prism-ops-fivestore";
+import { MUSE_STORE_ROUTES } from "./prism-muse-interconnect";
 
 export const SHH_COLLECT_REQUEST_SCHEMA = "shh-collect-request-v1";
 export const OPS_MACHINE_TRANSITION_REGISTRY_KEY = "prism:ops-machine-transition:v1";
@@ -55,6 +56,9 @@ export interface ShhCollectRequest {
   execWorkOrderId?: string;
   grantId?: string;
   rejectReason?: string;
+  /** 0850 项2:批准编排处理中持久化——步骤/开始时刻;
+   *  结果未知(发送响应丢失)时保留,重启后 reconcile-first 核对稳定请求号再决定继续或收尾 */
+  processing?: { atMs: number; step: string; note?: string };
   /** 重开历史——每次状态迁移留痕 */
   history: { atMs: number; action: string; note?: string }[];
 }
@@ -106,6 +110,17 @@ const ROUTE_TABLE: readonly { storeId: string; storeName: string; entityName: st
   { storeId: "S6", storeName: "PARTYKING钜潮荟", entityName: "昆山钜潮荟", platforms: ["抖音来客"] },
 ];
 
+/** 0850 项1b:采集执行席位路由——岗位台账(MUSE_STORE_ROUTES)唯一真值源。
+ *  苏杭汇/PARTYKING星悦里/PARTYKING钜潮荟→02,江南公社→07,海屿季→08,芝小官→09;
+ *  台账无路由即空——调用方必须阻塞,严禁静默回落 02(跨店串执行即越权)。 */
+export function opsExecutorSeatForStore(storeName: string): "02" | "07" | "08" | "09" | null {
+  const wanted = clean(storeName);
+  if (!wanted) return null;
+  const route = MUSE_STORE_ROUTES.find((item) => item.store === wanted);
+  if (!route) return null;
+  return route.seat as "02" | "07" | "08" | "09";
+}
+
 export function shhCollectRouteOptions() {
   return ROUTE_TABLE.map((route) => ({
     storeId: route.storeId,
@@ -154,6 +169,16 @@ export function submitShhCollectRequest(input: {
   const platform = clean(input.platform);
   const route = routeFor(storeId, platform);
   if (!route) return { ok: false, reason: `门店 ${storeId || "空"}/平台 ${platform || "空"} 不在六实体十路范围——不得编造采集对象` };
+  // 0850 项1c:工单已绑定店/平台的,提交目标必须一致——S2 工单不得提交 S1 采集;
+  // 未绑定的工单由界面显式选择传入(此处即显式输入),不得默认 S1 来客冒充
+  const boundStore = clean(order.storeId);
+  if (boundStore && boundStore !== storeId) {
+    return { ok: false, reason: `工单已绑定门店 ${boundStore},与提交目标 ${storeId} 冲突——不得跨店串用工单上下文;如需变更请先更正工单绑定` };
+  }
+  const boundPlatform = clean(order.platform);
+  if (boundPlatform && boundPlatform !== platform) {
+    return { ok: false, reason: `工单已绑定平台 ${boundPlatform},与提交目标 ${platform} 冲突——不得跨平台串用工单上下文` };
+  }
   const businessDay = clean(input.businessDay);
   if (!validBusinessDay(businessDay)) return { ok: false, reason: `业务日 ${businessDay || "空"} 无效——需 YYYY-MM-DD 真实日期` };
   const decisionId = clean(order.decisionId);
@@ -198,6 +223,75 @@ export function submitShhCollectRequest(input: {
   return { ok: true, request, ledger };
 }
 
+/** 注册表审计键——登记/替换留痕(谁/何时/证据/切换号),本地可核对。 */
+export const OPS_MACHINE_TRANSITION_AUDIT_KEY = "prism:ops-machine-transition:audit:v1";
+
+/**
+ * 0850 项1a:部署登记正式入口——H02 经核机器切换的受控登记写入链。
+ * 纪律:
+ * - 本入口登记的是「线下已完成核验」的机器切换事实——操作人须提供证据引用并实名(attestedBy);
+ *   系统核验形状/时序/双机相异/泛称拒绝,不冒充核验物理切换本身;
+ * - 空白/泛机(五店机/windows 等泛称)/无证据/时序倒置/同机冒充 一律拒绝,不得入库;
+ * - 替换既有登记必须显式 confirmReplace 并留痕——机器事实不得静默改写;
+ * - 登记写入与读取同一键同一 schema,读回校验一致才返回成功。
+ */
+export function registerOpsMachineTransition(
+  storage: StorageLike & { setItem(key: string, value: string): void },
+  input: unknown,
+  opts: { now: number; attestedBy: string; confirmReplace?: boolean },
+): { ok: true; value: OpsMachineHandoffTransition } | { ok: false; reason: string } {
+  const attestedBy = clean(opts.attestedBy);
+  if (!attestedBy) return { ok: false, reason: "登记必须实名操作人——不得匿名登记机器事实" };
+  const normalized = normalizeOpsMachineTransition(input);
+  if (!normalized.ok) return { ok: false, reason: `登记被拒绝:${normalized.reason}` };
+  const existing = readOpsMachineTransitionRegistry(storage);
+  if (existing.ok) {
+    if (existing.value.transitionId === normalized.value.transitionId) {
+      // 同号重复登记——幂等读回,不产生新事实
+      return { ok: true, value: existing.value };
+    }
+    if (opts.confirmReplace !== true) {
+      return { ok: false, reason: `已有经核切换登记 ${existing.value.transitionId}(证据 ${existing.value.evidenceRef})——替换须显式确认;若系误录请先核对原件证据` };
+    }
+  }
+  storage.setItem(OPS_MACHINE_TRANSITION_REGISTRY_KEY, JSON.stringify(normalized.value));
+  // 审计留痕——只追加不改写;敏感字段不入(证据引用本身即非密引用)
+  let audit: { atMs: number; action: string; transitionId: string; evidenceRef: string; attestedBy: string }[] = [];
+  try {
+    const raw = storage.getItem(OPS_MACHINE_TRANSITION_AUDIT_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) audit = parsed.filter((r) => r && typeof r === "object");
+    }
+  } catch { /* 审计畸形不阻断登记,重写为干净序列 */ }
+  audit.push({
+    atMs: Math.floor(opts.now),
+    action: existing.ok ? "replace" : "register",
+    transitionId: normalized.value.transitionId,
+    evidenceRef: normalized.value.evidenceRef,
+    attestedBy,
+  });
+  storage.setItem(OPS_MACHINE_TRANSITION_AUDIT_KEY, JSON.stringify(audit));
+  // 读回核验——写入与读取同键同 schema,不一致即失败
+  const readback = readOpsMachineTransitionRegistry(storage);
+  if (!readback.ok) return { ok: false, reason: `登记写入后读回失败:${readback.reason}` };
+  if (readback.value.transitionId !== normalized.value.transitionId) return { ok: false, reason: "登记读回切换号不一致——存储异常,不得视为已登记" };
+  return { ok: true, value: readback.value };
+}
+
+/** 读取部署登记审计轨迹——界面核对用。 */
+export function readOpsMachineTransitionAudit(storage: StorageLike): { atMs: number; action: string; transitionId: string; evidenceRef: string; attestedBy: string }[] {
+  try {
+    const raw = storage.getItem(OPS_MACHINE_TRANSITION_AUDIT_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((r) => r && typeof r === "object" && typeof r.transitionId === "string");
+  } catch {
+    return [];
+  }
+}
+
 /** 读取部署注册表的经核机器切换记录——部署事实唯一来源;缺失/畸形诚实阻塞。 */
 export function readOpsMachineTransitionRegistry(storage: StorageLike): { ok: true; value: OpsMachineHandoffTransition } | { ok: false; reason: string } {
   const raw = storage.getItem(OPS_MACHINE_TRANSITION_REGISTRY_KEY);
@@ -228,11 +322,61 @@ export async function approveShhCollectRequest(input: {
   machineTransition: OpsMachineHandoffTransition;
   now: number;
   grantValidHours?: number;
+  /** 0850 项2:逐步持久化回调——处理中状态/结果未知态实时落账,
+   *  进程崩溃或响应丢失后重启可按稳定请求号 reconcile;生产接线写存储,测试接线写隔离存储 */
+  persist?: (ledger: ShhCollectRequestLedger) => void;
 }): Promise<{ ok: true; messageId: string; ledger: ShhCollectRequestLedger } | { ok: false; reason: string }> {
   const req = input.request;
   if (req.status !== "pending") return { ok: false, reason: `请求 ${req.id} 状态 ${req.status} 不可批准——仅待审批可批准,不得重复批准` };
+  const nowEarly = input.now;
   const snapshot = input.snapshot;
   const now = input.now;
+  // 0. 0850 项2:reconcile-first——以稳定请求号(pending-${req.id})核对原群官方回读;
+  // 信封已在群即收尾记账返回,不得重发/重复建单/重复授权——结果未知场景防重复派单的根闸
+  {
+    const group0 = (snapshot.groupChats ?? []).find((g) => g.id === req.groupId);
+    const existingEnvelope = (group0?.messages ?? []).filter((m) =>
+      m.role === "user" && !m.sender && typeof m.content === "string" &&
+      m.content.startsWith(OPS_H47_ENVELOPE_MARKER) && m.content.includes(`"messageId":"pending-${req.id}"`));
+    const existingMsg = existingEnvelope[existingEnvelope.length - 1];
+    if (existingMsg) {
+      const execOrder0 = (snapshot.workOrders ?? []).find((o) => o.rootMsgId === `shh-req-${req.id}`);
+      const grant0 = (snapshot.approvalGrants ?? []).find((g) => g.id === `grant-${req.id}`);
+      const settled: ShhCollectRequest = {
+        ...req,
+        status: "approved",
+        processing: undefined,
+        updatedAtMs: now,
+        approveMessageId: existingMsg.id,
+        ...(execOrder0 ? { execWorkOrderId: execOrder0.id } : {}),
+        ...(grant0 ? { grantId: grant0.id } : {}),
+        history: [...req.history, { atMs: now, action: "approve", note: `reconcile 收尾:信封 ${existingMsg.id} 已在原群——不重发不重复授权` }],
+      };
+      const settledLedger: ShhCollectRequestLedger = {
+        schema: "shh-collect-request-ledger-v1",
+        requests: input.ledger.requests.map((r) => (r.id === req.id ? settled : r)),
+        updatedAtMs: now,
+      };
+      input.persist?.(settledLedger);
+      return { ok: true, messageId: existingMsg.id, ledger: settledLedger };
+    }
+  }
+  // 0850 项2:快速重复闸——处理中记录新鲜(60s 内)即拒绝重复批准;
+  // 超时或进程重开后记录自然陈旧,reconcile 路径接管
+  // send-result-unknown 是「已完结但结果未知」态——首次尝试已返回,无任何在途;
+  // 重试必须可达 reconcile/续跑,不得被快速闸误伤;其余步骤为真在途标记,新鲜即拒
+  if (req.processing && req.processing.step !== "send-result-unknown" && nowEarly - req.processing.atMs < 60000) {
+    return { ok: false, reason: `请求 ${req.id} 正在批准处理中(步骤 ${req.processing.step})——不得重复批准;若长时间未完成请稍后重试,系统将先核对既有工单/授权/群回读再决定继续` };
+  }
+  const persistLedger = (mutate: (r: ShhCollectRequest) => ShhCollectRequest): ShhCollectRequestLedger => {
+    const next: ShhCollectRequestLedger = {
+      schema: "shh-collect-request-ledger-v1",
+      requests: input.ledger.requests.map((r) => (r.id === req.id ? mutate(r) : r)),
+      updatedAtMs: nowEarly,
+    };
+    input.persist?.(next);
+    return next;
+  };
   // 1. 决策依附核验——拍板记录必须仍存在且为采纳态(与宿主绑定链同一纪律)
   const decision = (snapshot.decisions ?? []).find((item) => item.id === req.decisionId);
   if (!decision) return { ok: false, reason: `可信拍板记录 ${req.decisionId} 不存在——不得把采集请求当作拍板事实` };
@@ -243,8 +387,29 @@ export async function approveShhCollectRequest(input: {
   const group = (snapshot.groupChats ?? []).find((item) => item.id === req.groupId);
   if (!group) return { ok: false, reason: "原派单群不存在——拍板信封无处投递,不得跨群伪造语境" };
   if (decision.groupId !== group.id) return { ok: false, reason: "可信拍板记录不属于该工单原群——禁止跨项目绑定经营执行" };
-  // 2. 执行席端点核验——真实席位目录解析,不可核验即阻塞
-  const seat = "02";
+  // 1.5 0850 项1c:审批当刻回读原工单——状态/决策/目标任一漂移即不得派发;
+  // 已完成/已撤销工单不得再生产执行面,目标冲突不得冒充同一上下文
+  const bizOrder = (snapshot.workOrders ?? []).find((o) => o.id === req.workOrderId);
+  if (!bizOrder) return { ok: false, reason: `原业务工单 ${req.workOrderId} 已不存在——不得为消失工单派采集` };
+  if (!["pending", "in_progress", "paused"].includes(bizOrder.status)) {
+    return { ok: false, reason: `原业务工单状态 ${bizOrder.status} 不可派发——已完成/已撤销工单不得再生产执行面;如需新采集请另起工单` };
+  }
+  if (clean(bizOrder.decisionId) !== req.decisionId) {
+    return { ok: false, reason: "原业务工单拍板绑定已变化——审批所依附的决策版本不再可信,已阻塞" };
+  }
+  const boundStoreNow = clean(bizOrder.storeId);
+  if (boundStoreNow && boundStoreNow !== req.storeId) {
+    return { ok: false, reason: `原业务工单门店绑定已变为 ${boundStoreNow},与请求目标 ${req.storeId} 冲突——目标漂移不得派发` };
+  }
+  const boundPlatformNow = clean(bizOrder.platform);
+  if (boundPlatformNow && boundPlatformNow !== req.platform) {
+    return { ok: false, reason: `原业务工单平台绑定已变为 ${boundPlatformNow},与请求目标 ${req.platform} 冲突——目标漂移不得派发` };
+  }
+  // 2. 执行席端点核验——0850 项1b:席位按岗位台账路由(苏杭汇/PARTYKING→02,江南公社→07,海屿季→08,芝小官→09);
+  // 台账无路由或端点不可核验即阻塞,严禁静默转 02——跨店串执行即越权
+  const routedSeat = opsExecutorSeatForStore(req.storeName);
+  if (!routedSeat) return { ok: false, reason: `门店 ${req.storeName} 在岗位台账无执行席位路由——不得猜测席位,请核对台账登记` };
+  const seat = routedSeat;
   const resolved = resolveOpsSeatEndpoint(snapshot, seat);
   if (!resolved.endpoint) return { ok: false, reason: resolved.error ?? "执行席端点不可核验——不得签发采集" };
   const endpoint = resolved.endpoint;
@@ -293,6 +458,7 @@ export async function approveShhCollectRequest(input: {
     profile,
   });
   // 5. 执行工单——真实后端命令;后端对相同内容在途工单幂等复用,不得重复建单
+  persistLedger((r) => ({ ...r, processing: { atMs: now, step: "exec-order-creating" }, updatedAtMs: now }));
   let execSnapshot = snapshot;
   const createdSnap = await input.invoke<ManagerSnapshot>("create_work_order", {
     title: `五店机经营 ${profile.storeName} ${profile.platform} ${profile.businessDay}`,
@@ -343,6 +509,7 @@ export async function approveShhCollectRequest(input: {
     maxActions: 2,
   };
   await input.invoke<ManagerSnapshot>("upsert_approval_grant", { input: grantInput });
+  persistLedger((r) => ({ ...r, processing: { atMs: now, step: "grant-created" }, updatedAtMs: now }));
   // 8. 拍板信封——真实构造并作为本机主理人真实用户消息发出
   const envelope = {
     schema: "h47-envelope-v1",
@@ -396,14 +563,24 @@ export async function approveShhCollectRequest(input: {
     },
   };
   const content2 = `${OPS_H47_ENVELOPE_MARKER}${JSON.stringify(envelope)}`;
+  persistLedger((r) => ({ ...r, processing: { atMs: now, step: "envelope-sending" }, updatedAtMs: now }));
   const sent = await input.sendOwnerMessage({ groupId: group.id, content: content2 });
   if (!sent.ok || !sent.messageId) {
-    return { ok: false, reason: `拍板消息发送未确认${sent.error ? `:${sent.error}` : ""}——请求保持待审批,不得冒充已批准` };
+    // 0850 项2:结果未知持久化——本地记录可能已到而响应丢失;
+    // 落账后重启/重试先 reconcile 稳定请求号核对原群回读,未确认不重发
+    persistLedger((r) => ({
+      ...r,
+      processing: { atMs: now, step: "send-result-unknown", note: `发送未确认${sent.error ? `:${sent.error}` : ""}——重启须先核对原群回读` },
+      updatedAtMs: now,
+      history: [...r.history, { atMs: now, action: "send-unknown", note: `发送响应丢失:${sent.error ?? "未读回"}——待 reconcile` }],
+    }));
+    return { ok: false, reason: `拍板消息发送未确认${sent.error ? `:${sent.error}` : ""}——请求保持待审批且结果未知已落账;重试将先核对原群回读,未确认不重发` };
   }
   // 9. 入账——批准事实留痕
   const updated: ShhCollectRequest = {
     ...req,
     status: "approved",
+    processing: undefined,
     updatedAtMs: now,
     approveMessageId: sent.messageId,
     execWorkOrderId: execOrder.id,

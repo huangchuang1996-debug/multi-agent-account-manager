@@ -1,0 +1,205 @@
+// 0850 项2:采集审批真实 UI 绑定与回读测试——不只测函数调用。
+// 驱动 bindApprovals 真绑定(假 DOM 按钮→真 onclick 编排),
+// dispatchToGroup 用生产形状替身(main.ts:17436 行为:无 skipWorkOrder 即自动追加通用派活工单)。
+import test from "node:test";
+import assert from "node:assert/strict";
+import { build } from "esbuild";
+
+const bundle = await build({
+  stdin: {
+    contents: 'export * as approval from "./src/prism-approval";export * as collectReq from "./src/prism-shh-collect-request";',
+    resolveDir: process.cwd(),
+  },
+  bundle: true, write: false, platform: "node", format: "esm",
+});
+const mod = await import("data:text/javascript;base64," + Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
+
+const BASE = Date.parse("2026-12-22T20:00:00+08:00");
+const DAY = "2026-12-22";
+const GROUP = "oc_ops_binding";
+const DECISION = "D-BIND";
+const memory = new Map();
+globalThis.localStorage = {
+  getItem: (k) => memory.get(k) ?? null,
+  setItem: (k, v) => memory.set(k, String(v)),
+  removeItem: (k) => memory.delete(k),
+};
+
+function machineTransition() {
+  return {
+    schema: "ops-fivestore-machine-transition-v1", transitionId: "h02-bind-handoff", verificationStatus: "verified",
+    effectiveAtMs: BASE - 3600000, verifiedAtMs: BASE - 3500000, evidenceRef: "offline-handoff#bind",
+    legacy: { machineId: "084", label: "原机084", hostDeviceIds: ["084"], hostDeviceNames: ["原机084"] },
+    next: { machineId: "Lenovo", label: "Lenovo五店机", hostDeviceIds: ["lenovo", "win-dev-5"], hostDeviceNames: ["Lenovo", "Lenovo五店机"] },
+  };
+}
+const SEAT02 = { providerId: "muse", uuid: "u-02" };
+
+function makeState() {
+  return {
+    platform: "macos", localDeviceId: "mac-main", localDeviceName: "Mac 主控",
+    settings: { teamModeEnabled: false },
+    accounts: [], workOrders: [], approvalGrants: [],
+    decisions: [{ id: DECISION, submittedBy: "owner", createdAtMs: BASE - 2000, groupId: GROUP, sourceId: null, brief: { title: "虚构经营读取", area: "经营", evidence: "", proposal: "", impact: "", question: "" }, history: [{ result: "adopt", by: "owner", atMs: BASE - 1000, note: "" }] }],
+    teamSeatDirectory: [{
+      account: SEAT02, alias: "02 · 按店经营", available: true, positions: ["ops-executor"], memberNames: ["02席"],
+      hostDeviceId: "win-dev-5", hostDeviceName: "五店机", updatedAtMs: BASE - 1000, hostOnline: true, lastSeenAgoMs: 1000,
+    }],
+    groupChats: [{ id: GROUP, name: "经营原群", members: [SEAT02], createdAtMs: BASE - 5000, messages: [], sharedContext: "", sharedSkills: [], memberRoles: [] }],
+  };
+}
+
+function makeInvoke(state, calls) {
+  let orderSeq = 1;
+  let sendSeq = 0;
+  return async (cmd, args = {}) => {
+    calls.push({ cmd, args: structuredClone(args) });
+    if (cmd === "create_work_order") {
+      let order = state.workOrders.find((o) => o.sourceKind === "group" && o.groupId === args.groupId && o.content === args.content && ["pending", "in_progress", "paused"].includes(o.status));
+      if (!order) {
+        orderSeq += 1;
+        order = {
+          id: `wo-exec-${orderSeq}`, dedupeKey: `dedupe:${args.content}`, title: args.title, content: args.content,
+          sourceKind: args.sourceKind, groupId: args.groupId, account: args.account, status: "pending",
+          workflowMode: args.workflowMode, rootMsgId: args.rootMsgId, decisionId: "", ruleVersion: "",
+          storeId: "", platform: "", lastError: null, position: args.position, createdAtMs: BASE, updatedAtMs: BASE,
+        };
+        state.workOrders.push(order);
+      }
+      return state;
+    }
+    if (cmd === "set_work_order_approval_scope") {
+      const order = state.workOrders.find((o) => o.id === args.workOrderId);
+      if (order) { order.decisionId = args.decisionId; order.ruleVersion = args.ruleVersion; order.storeId = args.storeId; order.platform = args.platform; }
+      return state;
+    }
+    if (cmd === "upsert_approval_grant") {
+      const input = args.input ?? {};
+      const existing = (state.approvalGrants ??= []).find((g) => g.id === input.id);
+      if (existing) Object.assign(existing, input, { updatedAtMs: BASE });
+      else state.approvalGrants.push({ ...input, status: "active", usedActions: 0, createdAtMs: BASE, updatedAtMs: BASE });
+      return state;
+    }
+    if (cmd === "send_group_message") {
+      sendSeq += 1;
+      state.groupChats.find((g) => g.id === args.groupId)?.messages.push({
+        id: `m-send-${sendSeq}`, role: "user", sender: null, senderName: "我", content: args.content,
+        createdAtMs: BASE + sendSeq, status: "done", targets: [], error: null,
+      });
+      return state;
+    }
+    return {};
+  };
+}
+
+// 假 DOM——驱动真 bindApprovals;选择器精确匹配,未涉及一律空
+function fakeRoot(buttons) {
+  return {
+    querySelectorAll(sel) {
+      return buttons.filter((b) => {
+        if (sel === "[data-collect-req-approve]") return b.dataset.collectReqApprove;
+        if (sel === "[data-collect-req-reject]") return b.dataset.collectReqReject;
+        if (sel === "[data-collect-req-reopen]") return b.dataset.collectReqReopen;
+        if (sel === "[data-mach-reg-submit]") return b.dataset.machRegSubmit !== undefined;
+        return false;
+      });
+    },
+    querySelector() { return null; },
+  };
+}
+function fakeButton(dataset) {
+  return { dataset, disabled: false, onclick: null, textContent: "" };
+}
+
+test("0850项2:真实 UI 绑定——批准点击经 dispatchToGroup skipWorkOrder,无通用派活工单无多余收件人", async () => {
+  memory.clear();
+  // 部署登记走正式入口
+  const reg = mod.collectReq.registerOpsMachineTransition(localStorage, machineTransition(), { now: BASE - 2000, attestedBy: "owner-isolated" });
+  assert.ok(reg.ok, "部署登记正式入口");
+  const state = makeState();
+  // 普通业务工单(已采纳拍板)
+  state.workOrders.push({
+    id: "wo-biz-bind", dedupeKey: "dedupe:bind", title: "门店经营分析", content: "分析本店经营",
+    sourceKind: "group", groupId: GROUP, account: null, status: "in_progress", workflowMode: null,
+    rootMsgId: "m-biz-bind", decisionId: DECISION, ruleVersion: "1", storeId: "", platform: "",
+    lastError: null, position: "", createdAtMs: BASE - 3000, updatedAtMs: BASE - 3000,
+  });
+  const order = state.workOrders[0];
+  // 提交采集请求(真实入口)
+  const ownerKey = "single"; // prismOwnerKey(state) 真值源——非团队模式即 single,审批绑定同源
+  const submitted = mod.collectReq.submitShhCollectRequest({
+    ledger: mod.collectReq.readShhCollectRequests(localStorage, ownerKey),
+    workOrder: order, entrypoint: "review", storeId: "S1", platform: "抖音来客", businessDay: DAY, now: BASE,
+  });
+  assert.ok(submitted.ok, `提交:${submitted.reason ?? ""}`);
+  mod.collectReq.writeShhCollectRequests(localStorage, ownerKey, submitted.ledger);
+
+  const calls = [];
+  const invoke = makeInvoke(state, calls);
+  const dispatchCalls = [];
+  // 生产形状 dispatchToGroup 替身:模拟 main.ts 真实行为——发送入群,
+  // 且无 skipWorkOrder 时自动追加通用派活工单(main.ts:17436 行为复刻);
+  // 若审批绑定未传 skip,此替身即制造额外工单——测试即红
+  const productionShapedDispatch = async (groupId, content, attachments, options) => {
+    dispatchCalls.push({ groupId, options });
+    await invoke("send_group_message", { groupId, content });
+    if (!options?.skipWorkOrder) {
+      state.workOrders.push({
+        id: `wo-generic-${state.workOrders.length + 1}`, dedupeKey: `dedupe:generic:${content.slice(0, 30)}`,
+        title: content.split(/\r?\n/)[0].slice(0, 60), content, sourceKind: "group", groupId,
+        account: null, status: "pending", workflowMode: null, rootMsgId: "auto-generic",
+        lastError: null, position: "", createdAtMs: BASE, updatedAtMs: BASE,
+      });
+    }
+    return true;
+  };
+  const notices = [];
+  const ctx = {
+    getState: () => state,
+    setState: (next) => { if (next && typeof next === "object") Object.assign(state, next); },
+    invoke,
+    dispatchToGroup: productionShapedDispatch,
+    notice: (m) => notices.push(String(m)),
+    rerender: () => {},
+  };
+  // 假 DOM 真绑定——批准按钮 dataset 对齐渲染输出
+  const btn = fakeButton({ collectReqApprove: submitted.request.id });
+  const root = fakeRoot([btn]);
+  mod.approval.bindApprovals(root, ctx);
+  assert.equal(typeof btn.onclick, "function", "真绑定必须接线 onclick");
+  // 点击批准——走真实 UI 绑定链
+  await btn.onclick();
+  // 核验一:dispatchToGroup 必须带 skipWorkOrder——否则生产会追加通用派活工单
+  if(dispatchCalls.length!==1)console.error("DEBUG notices:",JSON.stringify(notices),"msgs:",state.groupChats[0].messages.length,"orders:",state.workOrders.length);
+  assert.equal(dispatchCalls.length, 1, "批准必须经 dispatchToGroup 真实发送");
+  assert.equal(dispatchCalls[0].options?.skipWorkOrder, true, "必须 skipWorkOrder——不得触发通用派活工单自动追加");
+  // 核验二:无额外通用派活工单——工单仅执行工单一件(编排显式创建)
+  const generics = state.workOrders.filter((o) => o.rootMsgId === "auto-generic" || (o.position ?? "") === "" && o.id.startsWith("wo-generic"));
+  assert.equal(generics.length, 0, `正式审批不得产生通用派活工单(实际 ${generics.length} 件)`);
+  const execOrders = state.workOrders.filter((o) => (o.position ?? "") === "ops-executor");
+  assert.equal(execOrders.length, 1, "执行工单恰一件——编排显式创建");
+  // 核验三:回读——信封真实入群且为主理人用户消息,无多余收件人
+  const envMsgs = state.groupChats[0].messages.filter((m) => typeof m.content === "string" && m.content.startsWith("PRISM-H47-ENVELOPE ") && m.role === "user");
+  assert.equal(envMsgs.length, 1, "信封回读恰一条");
+  assert.deepEqual(envMsgs[0].targets ?? [], [], "无多余收件人——拍板为群广播非定向");
+  // 核验四:台账收尾 approved 且 messageId 与群回读同源
+  const final = mod.collectReq.readShhCollectRequests(localStorage, ownerKey);
+  assert.equal(final.requests[0].status, "approved", "UI 绑定链收尾 approved");
+  assert.equal(final.requests[0].approveMessageId, envMsgs[0].id, "messageId 与群回读同源");
+  // 核验五:席位路由显示要素——批准链用 02(苏杭汇)且授权账号一致
+  const grant = state.approvalGrants.find((g) => g.id === `grant-${submitted.request.id}`);
+  assert.equal(grant?.account?.uuid, "u-02", "授权账号为岗位台账路由席");
+});
+
+test("0850项2:真实 UI 绑定——渲染含部署登记区与席位设备显示", () => {
+  memory.clear();
+  const state = makeState();
+  const html = mod.approval.approvalCenter(state);
+  assert.match(html, /部署 · 机器切换登记/, "审批页必须含部署登记区");
+  assert.match(html, /未登记|登记/, "部署区诚实显示登记状态");
+  // 登记后渲染含现行登记与机名
+  mod.collectReq.registerOpsMachineTransition(localStorage, machineTransition(), { now: BASE - 2000, attestedBy: "owner-isolated" });
+  const html2 = mod.approval.approvalCenter(state);
+  assert.match(html2, /h02-bind-handoff/, "登记后切换号可见");
+  assert.match(html2, /Lenovo五店机/, "新机显示名可见——批准前可核对执行设备");
+});

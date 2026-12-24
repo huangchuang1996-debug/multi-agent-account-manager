@@ -123,7 +123,7 @@ export interface PrismUiCtx {
   prepareUploads(files: PickedLocalAttachment[]): Promise<DirectUploadAttachment[]>;
   pickFiles(store: UploadStore, key: string, input: string): Promise<void>;
   appendFiles(files: File[], store: UploadStore, key: string): Promise<void>;
-  dispatchToGroup(groupId: string, content: string, attachments?: DirectUploadAttachment[]): Promise<boolean>;
+  dispatchToGroup(groupId: string, content: string, attachments?: DirectUploadAttachment[], options?: { skipWorkOrder?: boolean }): Promise<boolean>;
   newChat(): void;
   search(): void;
   openAccount(): void;
