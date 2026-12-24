@@ -308,3 +308,43 @@ deviation 延续:tauri spawn makensis.exe ENOENT 上游未定性(脚本化手动
   - macOS dmg 39.1MB sha256 06deb86a1293…(dmg-signed)codesign strict PASS(adhoc),spctl rejected 如实
   - Windows setup 26.1MB sha256 0bc513cd4d89…sing-box 36,975,104 字节钉版 BYTE-MATCH(7zz 终验),主 exe 资产名三端一致零旧残留
   - iOS ipa 27.1MB sha256 a0bdcfce234f…BUILD SUCCEEDED,index.html/资产 dist BYTE-MATCH 零旧残留
+
+# A00-R4-1224-0850 验收档案补录
+
+## 项1a 机器注册表正式入口
+
+- `registerOpsMachineTransition` 受控登记:实名 attestedBy+证据引用必填,校验同源 normalize,替换须显式确认,审计留痕
+- 审批页部署登记区恒渲染:查看现行+审计+受控登记;非浏览器上下文缺防
+- 负例矩阵:空白/泛机/无证据/时序倒置/同机/未确认替换 一律拒绝
+- 测试基建手工写存储废除——一律走正式入口
+
+## 项1b 席位按岗位台账路由
+
+- MUSE_STORE_ROUTES 实名路由:苏杭汇/PARTYKING→02、江南公社→07、海屿季→08、芝小官→09
+- 六地点两平台有效组合信封席位实证;缺席位阻塞不静默转 02(江南公社无 07 端点反例)
+- 审批页卡片显示实际目标席+执行设备
+
+## 项1c 工单绑定一致性
+
+- 提交闸:工单绑定店/平台与目标冲突即拒(S2 工单提 S1 派单复现拒绝)
+- 审批当刻回读原工单:已完成/已撤销/拍板漂移/目标漂移不得派发(零信封实证)
+- 面板绑定初始化限定范围+显式选择闸;main.ts S1 默认来客废除
+
+## 项2 结果未知不得重复派单
+
+- reconcile-first 根闸:稳定请求号核对原群官方回读,信封已在即收尾不重发
+- processing 逐步持久化(exec-order/grant/envelope-sending/send-result-unknown)
+- 快速重复闸精化:60s 新鲜在途拒绝;send-result-unknown 已完结态豁免——明确失败重试全链幂等
+- 五场景矩阵:结果丢失/快速重复/进程重开/明确失败/正常一次通过
+- dispatchToGroup skipWorkOrder:拍板信封不触发通用派活工单;真实 UI 绑定测试实证无多余工单收件人
+- 拒绝时临时授权收束:审批契约正式撤销+原因留痕,三链一致实证
+
+## 终验(0850)
+
+- 关联:entrypoint 43/43、approval-collect-binding 3/3(新增)、UI 21/21、ops-host 30/30、action-loop 10/10、ops-dispatch 24/24、approval-inbox 15/15、unknown-ui 1/1、dirty-sync 2/2;tsc 0 错
+- 全量电池(终审终码)**2170 pass+1 skip+0 fail** rc=0
+- 三端终建 vite 资产 `index-ByrO1akt.js` 一致:
+  - macOS dmg 39,080,637 字节 sha256 `5e294b0c16dc…` codesign strict PASS(adhoc)/spctl rejected 如实
+  - Windows setup 26,079,907 字节 sha256 `bd1eac8deb6c…` sing-box BYTE-MATCH/主 exe 资产一致零旧残留
+  - iOS ipa 28,469,791 字节 sha256 `7f30a0c398b9…` index.html/资产 BYTE-MATCH 零旧残留
+- iOS 构建路径纠正:build-ios-unsigned.sh 缺 cli-options-server.json 供应(xcode-script 重入失败 rc=65)——实走 build-ios-ipa.sh(cargo 手工编译+SKIP 守卫)与历轮一致,unsigned 脚本缺陷如实记录在案未入库修复

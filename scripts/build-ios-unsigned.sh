@@ -9,6 +9,12 @@
 #   - sing-box Go runtime 需 -lresolv 链接标志(已在工程内)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# 0850 实证:本脚本 xcodebuild 直驱路径已锈死——tauri xcode-script 需运行中 cli 供应
+# cli-options-server.json,直接驱动必 rc=65。维护中的等价路径为 build-ios-ipa.sh
+# (cargo 手工编译 aarch64-apple-ios + SKIP_TAURI_XCODE_SCRIPT 守卫)。显式中止并指引,
+# 杜绝隐性失败被误读为构建问题。
+echo "error: 本脚本已被 build-ios-ipa.sh 取代(xcode-script cli-options 依赖不可达)——请改用 scripts/build-ios-ipa.sh" >&2
+exit 2
 PROJ="src-tauri/gen/apple/multi-agent-account-manager.xcodeproj"
 SCHEME="multi-agent-account-manager_iOS"
 
