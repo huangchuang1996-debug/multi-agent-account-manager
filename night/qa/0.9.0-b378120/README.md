@@ -365,3 +365,25 @@ deviation 延续:tauri spawn makensis.exe ENOENT 上游未定性(脚本化手动
 - entrypoint 48/48、binding 4/4、关联全绿、tsc 0 错
 - 电池 **2176 pass+1 skip+0 fail** rc=0
 - 三端 vite 资产 `index-CI7ZZ_Cv.js` 一致:mac dmg 38,781,771B `dedf11a7…` / win setup 26,075,647B `acf4ff26…` sing-box BYTE-MATCH / ios ipa 28,469,704B `5f1bd36c…` BYTE-MATCH 零旧残留
+
+---
+
+# A00-R4-1224-1207 审批原件匹配 验收补录
+
+## 根因双层
+
+1. **判定过宽**:1134 全史查询以裸 token(`pending-{请求号}`)INSTR 命中即认回执——任何含请求号字符串的普通消息(进展备注/引用/相似编号)均被误中,approveMessageId 张冠李戴,状态冒充 approved 而正式信封为零。
+2. **LIMIT 8 截断结构缺陷**:含针噪声占满粗筛限额则真信封丢失——前 8 条噪声后真信封不可达。
+
+## 修复与验证
+
+- `isFormalOpsEnvelopeMessage` 统一严格判定(单一真值源,TS 侧):同群/正式本人派单(user 无 sender)/status done/MARKER 前缀/JSON 完整结构/schema+messageId 精确相等/subtasks 齐备/原任务范围 opsProfile 一致。缓存快照扫描、全史候选过滤、发送前自查三处共用。
+- rust `find_message_ids_by_content` 去 LIMIT 返 (id,position,payload)——粗筛机制(全史覆盖/群作用域/跨重启)归存储层,严格判定归调用方;1134 三处权限登记保留。
+- 反例矩阵 8 类噪声(备注/他席引用/相似编号/重复转发/JSON 残缺/缺 loop/错误状态/范围漂移)逐一实证不算回执;前 10 噪声先置真信封仍找回;确认未发送放行全链且 approveMessageId 必指真实正式信封。
+- 隔离 SQLite 11/11、entrypoint 56/56、binding 4/4、关联套件全绿、tsc 0 错、终审电池 2184 pass+1 skip+0 fail。
+
+## 终码
+
+`65deb388`(+权限补登 `8de2144f` 同批推送)。vite 资产 `index-CPQt2LXt.js` 三端一致。mac/win/iOS 终验数据见回执终稿。mac 核验澄清:包内 `index-BbZBz4S-.js` 串位于 sing-box 钉版二进制(上游固有序列非我方资产),主二进制唯一嵌入终码资产。
+
+187 项验收编号保留未动;安装/启动/实机验收原列缺口不变。
