@@ -54,7 +54,7 @@ const ledger=fields({
     findings:list(fields({at:integer,conclusion:text,action:text,evidence:text,next:integer}))})),
   extraStores:optional(ids),
   extraChannels:optional(list(fields({store:id,platforms:ids}))),
-  social:optional(list(fields({platform:id,id,format:id,topic:id,title:id,published:id,captured:id,likes:count,
+  social:optional(list(fields({store:optional(id),platform:id,id,format:id,topic:id,title:id,published:id,captured:id,likes:count,
     saves:count,comments:count,origin:id,proof:id,opening:optional(text),
     demand:optional(fields({category:id,summary:id,proof:id}))}))),
   liveAdsMoney:optional(list(liveAdsMoneyRecord)),

@@ -22,9 +22,9 @@ async function loadBiz() {
 }
 
 const socialFixture = [
-  { platform: "抖音", id: "dy1", format: "视频", topic: "四人餐价格", title: "夹具作品A", published: "2025-01-04", captured: "2025-01-05", likes: 132, saves: 20, comments: 9, origin: "公开主页", proof: "fixture-proof-1" },
-  { platform: "抖音", id: "dy2", format: "视频", topic: "水产现炒", title: "夹具作品B", published: "2025-01-03", captured: "2025-01-05", likes: null, saves: 5, comments: 2, origin: "公开主页", proof: "fixture-proof-2" },
-  { platform: "小红书", id: "xhs1", format: "图文", topic: "菜单推荐", title: "夹具笔记", published: "2025-01-02", captured: "2025-01-05", likes: 25, saves: null, comments: 4, origin: "公开主页", proof: "fixture-proof-3" },
+  { store: "江南公社", platform: "抖音", id: "dy1", format: "视频", topic: "四人餐价格", title: "夹具作品A", published: "2025-01-04", captured: "2025-01-05", likes: 132, saves: 20, comments: 9, origin: "公开主页", proof: "fixture-proof-1" },
+  { store: "江南公社", platform: "抖音", id: "dy2", format: "视频", topic: "水产现炒", title: "夹具作品B", published: "2025-01-03", captured: "2025-01-05", likes: null, saves: 5, comments: 2, origin: "公开主页", proof: "fixture-proof-2" },
+  { store: "江南公社", platform: "小红书", id: "xhs1", format: "图文", topic: "菜单推荐", title: "夹具笔记", published: "2025-01-02", captured: "2025-01-05", likes: 25, saves: null, comments: 4, origin: "公开主页", proof: "fixture-proof-3" },
 ];
 const visualFixture = {
   funnelTrace: [{ location: "江南公社", platform: "抖音来客", account: "夹具账号", day: "2025-01-03", exposure: 1200, visits: 210, pays: 18, writeoff: 9, visitPay: { rate: 0.086, reason: "" }, refundNote: "退款批次未接入", source: "验收夹具" }],

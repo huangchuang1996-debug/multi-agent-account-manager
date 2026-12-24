@@ -2,6 +2,7 @@
 export const socialHeader="平台,作品编号,类型,主题,标题,发布日期,采集日期,点赞,收藏,评论,来源,凭证编号";
 export const enrichedSocialHeader=socialHeader+",原作首屏观察,评论分类,需求摘要,评论凭证";
 export type Social = {
+  store?:string;
   opening?:string; demand?:{category:string; summary:string; proof:string};
   platform:string; id:string; format:string; topic:string; title:string; published:string; captured:string;
   likes:number|null; saves:number|null; comments:number|null; origin:string; proof:string;

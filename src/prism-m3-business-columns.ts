@@ -104,7 +104,7 @@ type Ctx = {
   branch: M3Branch;
   platform: string;
   /** 与既有运营可视化同一筛选纪律——筛选只改视图,全栏目一致遵守 */
-  scope?: { store?: string; platform?: string };
+  scope?: { store?: string; platform?: string; from?: string; to?: string };
   /** 内容分析平台子段 */
   contentNet?: string;
   /** 创作空间栏目 */
@@ -120,11 +120,16 @@ function scopeHit(store: string, platform: string, ctx: Ctx): boolean {
   return true;
 }
 
+function inPeriod(day: string, ctx: Ctx): boolean {
+  return (!ctx.scope?.from || day >= ctx.scope.from) && (!ctx.scope?.to || day <= ctx.scope.to);
+}
 function scopeRecords(ctx: Ctx): OpsRecord[] {
-  return (ctx.ledger.records ?? []).filter((r) => scopeHit(r.store, r.platform, ctx));
+  return (ctx.ledger.records ?? []).filter((r) => scopeHit(r.store, r.platform, ctx) && inPeriod(r.day, ctx));
 }
 function scopeSocial(ctx: Ctx): Social[] {
-  return (ctx.ledger.social ?? []).filter(() => true);
+  return (ctx.ledger.social ?? []).filter(row => !!row.store &&
+    m3InScope(row.store, ctx.space, ctx.branch) &&
+    (!ctx.scope?.store || row.store === ctx.scope.store) && inPeriod(row.captured.slice(0,10), ctx));
 }
 
 /** 经营概览——覆盖+趋势+关键缺口,真实模型直取 */

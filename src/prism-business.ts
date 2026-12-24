@@ -427,12 +427,14 @@ export function renderBusiness(s:ManagerSnapshot,tab:string) {
       const {people}=mergeVerifiedPeople(status.people??[],status.priorPeople??[],d.cloudVerified??[],d.cloudEnvironments??[]);
       const m3Window=visualWindowArgs(visualScope);
       const visual=operationsVisualModel(d,people,Date.now(),visualCollectionNote(feedStatus),m3Window.days,m3Window.endDay);
-      const colCtx={ledger:d,visual,people,now:Date.now(),space:m3State.space,branch:m3State.branch,platform:m3State.platform,scope:{store:visualScope.store,platform:visualScope.platform},contentNet:m3State.contentNet,creativeColumn:m3State.creativeColumn,proTab:m3State.proTab};
+      const platforms=m3PlatformOptions({ledger:d,space:m3State.space,branch:m3State.branch});
+      if(!platforms.includes(m3State.platform))m3State.platform=platforms[0]??"双平台";
+      const to=m3Window.endDay||previousDay(businessDay(Date.now()));
+      const from=new Date(Date.parse(to)-(m3Window.days-1)*86400000).toISOString().slice(0,10);
+      const colCtx={ledger:d,visual,people,now:Date.now(),space:m3State.space,branch:m3State.branch,platform:m3State.platform,scope:{store:visualScope.store,platform:m3State.platform==="双平台"?"":m3State.platform,from,to},contentNet:m3State.contentNet,creativeColumn:m3State.creativeColumn,proTab:m3State.proTab};
       const colBody=m3State.column==="经营概览"
         ?`<div class="m3-col">${m3RenderColumn("经营概览",colCtx)}<details class="m3-legacy"><summary>本机经营明细与录入</summary>${body}</details></div>`
         :m3RenderColumn(m3State.column,colCtx);
-      const platforms=m3PlatformOptions({ledger:d,space:m3State.space,branch:m3State.branch});
-      if(!platforms.includes(m3State.platform))m3State.platform=platforms[0]??"双平台";
       return `<div class="pr-biz" data-biz-rev="${d.revision}" data-biz-tab="${esc(tab)}">`+m3BusinessShell({
         state:m3State,
         bodyHtml:colBody,

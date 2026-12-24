@@ -276,11 +276,14 @@ function scopeHit(store, platform, ctx) {
   if (ctx.scope?.platform && platform !== ctx.scope.platform) return false;
   return true;
 }
+function inPeriod(day2, ctx) {
+  return (!ctx.scope?.from || day2 >= ctx.scope.from) && (!ctx.scope?.to || day2 <= ctx.scope.to);
+}
 function scopeRecords(ctx) {
-  return (ctx.ledger.records ?? []).filter((r) => scopeHit(r.store, r.platform, ctx));
+  return (ctx.ledger.records ?? []).filter((r) => scopeHit(r.store, r.platform, ctx) && inPeriod(r.day, ctx));
 }
 function scopeSocial(ctx) {
-  return (ctx.ledger.social ?? []).filter(() => true);
+  return (ctx.ledger.social ?? []).filter((row) => !!row.store && m3InScope(row.store, ctx.space, ctx.branch) && (!ctx.scope?.store || row.store === ctx.scope.store) && inPeriod(row.captured.slice(0, 10), ctx));
 }
 function colOverview(ctx) {
   const v = ctx.visual;
