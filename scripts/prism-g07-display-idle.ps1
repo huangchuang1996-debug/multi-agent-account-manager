@@ -4,6 +4,8 @@
 param(
   [switch]$Apply,
   [switch]$Rollback,
+  [switch]$LiveTaskAlive,
+  [switch]$ManualOverride,
   [string]$FixturePath,
   [string]$BackupPath = $(Join-Path $env:TEMP 'prism-g07-display-idle-backup.json'),
   [string]$OutPath
@@ -95,6 +97,14 @@ if (-not $Apply -and -not $Rollback) {
 }
 
 if ($Apply) {
+  if ($LiveTaskAlive -or $ManualOverride) {
+    $report.mode = 'apply'
+    $report.apply = $false
+    $report.blocked = $true
+    $report.reason = '直播或手动操作优先，本轮不改显示超时'
+    ConvertTo-JsonOut $report
+    exit 2
+  }
   if (-not (Test-Path -LiteralPath $BackupPath)) {
     @{ scheme = $scheme; acTimeoutSec = $ac; dcTimeoutSec = $dc; savedAt = (Get-Date).ToString('s') } |
       ConvertTo-Json | Set-Content -LiteralPath $BackupPath -Encoding UTF8

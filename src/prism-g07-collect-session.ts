@@ -42,7 +42,9 @@ export type G07StopReason =
   | "owner_unlock_missing"
   | "session_already_started"
   | "session_stopped"
-  | "control_not_restored";
+  | "control_not_restored"
+  | "view_only_unknown"
+  | "view_only_fabricated";
 
 export type G07Observation = {
   now: number;
@@ -65,6 +67,7 @@ export type G07Observation = {
   controllerFrame?: { host: string; taskId: string; frameVersion: number; at: number; fake?: boolean };
   viewerFrame?: { host: string; taskId: string; frameVersion: number; at: number; fake?: boolean };
   dualChannel?: "authorized-intranet" | "os-native-cast" | "two-scrcpy-instances" | "none";
+  viewOnlyRunning?: boolean | null;
   takeoverConflict?: boolean;
   userReclaimed?: boolean;
   stopControlRequested?: boolean;
@@ -144,6 +147,7 @@ export function evaluateG07CollectGate(obs: G07Observation): G07Gate {
     reasons.push("no_trusted_dual_projection");
   }
   if (obs.dualChannel === "two-scrcpy-instances") reasons.push("no_trusted_dual_projection");
+  if (obs.viewOnlyRunning === true || obs.viewOnlyRunning === false) reasons.push("view_only_fabricated");
   const controllerOk = frameFresh(obs.controllerFrame, obs);
   const viewerOk = frameFresh(obs.viewerFrame, obs);
   if (!controllerOk || !viewerOk) {
@@ -151,6 +155,9 @@ export function evaluateG07CollectGate(obs: G07Observation): G07Gate {
     else reasons.push("no_trusted_dual_projection");
   } else if (obs.controllerFrame && obs.viewerFrame && obs.controllerFrame.frameVersion !== obs.viewerFrame.frameVersion) {
     reasons.push("dual_end_lost");
+  }
+  if ((obs.viewOnlyRunning === null || obs.viewOnlyRunning === undefined) && (!controllerOk || !viewerOk)) {
+    reasons.push("view_only_unknown");
   }
   if (obs.pageKind === "private") reasons.push("private_content");
   if (obs.pageKind !== "public" || !obs.foregroundPackage || !PUBLIC.has(obs.foregroundPackage)) {

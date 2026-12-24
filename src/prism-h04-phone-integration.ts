@@ -18,6 +18,7 @@ import {
   type G07RetryTask,
   type G07WrapRequest,
 } from "./prism-g07-collect-session.ts";
+import { bindC24DualEndObservation, type C24BackendProjection } from "./prism-c24-g01-dual-observe.ts";
 
 export const H04_PROJECTION_SCHEMA = "prism-h04-dual-projection-observation-v1";
 export const H04_RETRY_SCHEMA = "prism-h04-phone-retry-ledger-v1";
@@ -241,11 +242,23 @@ export function buildG07Observation(args: {
   projection: unknown;
   f04Claimed: boolean;
   lastAcceptedFrame?: number;
+  backendProjection?: C24BackendProjection | null;
 }): { observation: G07Observation; problems: string[] } {
   const problems: string[] = [];
   const parsed = parseH04ProjectionObservation(args.projection, args.now);
   const projection = parsed.status === "accepted" ? parsed.value : null;
   if (parsed.status === "rejected") problems.push(parsed.reason);
+  const backend = args.backendProjection;
+  const bind = backend !== undefined
+    ? bindC24DualEndObservation({
+      now: args.now,
+      taskId: args.taskId,
+      deviceId: projection?.deviceId ?? (typeof backend?.deviceId === "string" ? backend.deviceId : ""),
+      backend,
+      formal: args.projection,
+    })
+    : null;
+  if (bind) problems.push(...bind.reasons);
   const g01 = g01Facts(args.g01);
   if (!args.g01) problems.push("缺 G01 授权自检观测");
   if (!args.system) problems.push("缺后端手机系统观测");
@@ -292,6 +305,7 @@ export function buildG07Observation(args: {
     pageKind,
     ...(args.lastAcceptedFrame !== undefined ? { lastAcceptedFrame: args.lastAcceptedFrame } : {}),
     ...(projection ? { controllerFrame: projection.controllerFrame, viewerFrame: projection.viewerFrame, dualChannel: projection.dualChannel } : { dualChannel: "none" }),
+    ...(backend !== undefined ? { viewOnlyRunning: backend?.viewOnlyRunning ?? null } : {}),
     ...(projection?.takeoverConflict === true ? { takeoverConflict: true } : {}),
     ...(projection?.userReclaimed === true ? { userReclaimed: true } : {}),
     ...(projection?.stopControlRequested === true ? { stopControlRequested: true } : {}),

@@ -19,6 +19,7 @@ import {
   g07WrapRequestFromObservation,
   parseH04SystemObservationInput,
 } from "./prism-h04-phone-integration";
+import { bindC24DualEndObservation } from "./prism-c24-g01-dual-observe";
 import { ledgerKey } from "./prism-business-data";
 
 type Phone = { id: string; model: string; state: "ready" | "authorize" | "offline" | "other" };
@@ -270,13 +271,24 @@ export function renderDevices(root: HTMLElement, state?: ManagerSnapshot, openTo
       g01: g07G01Input,
       projection,
       f04Claimed: validLease05(phone),
+      backendProjection: g07BackendProjection,
+    });
+    const bind = bindC24DualEndObservation({
+      now: Date.now(),
+      taskId: g07TaskId(),
+      deviceId: phone.id,
+      backend: g07BackendProjection,
+      formal: projection,
     });
     const gate = evaluateG07CollectGate(built.observation);
-    const prefix = gate.allowCollect ? "G07 闸门允许采集" : "G07 闸门阻断";
-    const detail = gate.allowCollect ? "双端新帧、物理面板灭、未锁、公开页已同时满足" : gate.reasons.join("、") || "缺授权系统观测";
+    const dualReady = bind.dualEndBound && gate.allowCollect;
+    const prefix = dualReady ? "G07 闸门允许采集" : "G07 闸门阻断";
+    const detail = dualReady
+      ? "正式观察源已绑定当前任务的双端新帧；本机只看端保持未知，不把 084 进程冒充 Lenovo"
+      : [...gate.reasons, ...bind.reasons].filter(Boolean).join("、") || "缺授权系统观测";
     const problems = built.problems.length ? `；输入问题：${built.problems.join("；")}` : "";
     setG07Status(`${prefix}：${detail}${problems}`);
-    return { built, gate };
+    return { built, gate: { ...gate, allowCollect: dualReady, transmit: dualReady, stop: !dualReady }, bind };
   };
   const endG07SessionLocal = () => {
     const stopped = planG07SessionStop(g07Session);
@@ -535,16 +547,29 @@ export function renderDevices(root: HTMLElement, state?: ManagerSnapshot, openTo
         if (action === "g07-start" && id) {
           const phone = scannedPhones.find(p => p.id === id);
           if (!phone) throw Error("请重新检测安卓手机后再启动 G07 投映");
-          const { built, gate } = refreshG07Observation(phone);
+          const observedStatus = await inspect("g07-observe", id, "05");
+          show(observedStatus);
+          const { built, gate, bind } = refreshG07Observation(phone);
           const mirror = planG07MirrorStart(phone.model, built.observation);
           if (mirror.gated && !mirror.allow) throw mirror.reason;
+          if (!bind.dualEndBound) throw bind.reasons.join("、") || "缺正式授权观察源，双端未绑定当前任务";
           const started = planG07SessionStart(g07Session, built.observation);
           if (!started.allow) throw started.reason;
           if (!gate.allowCollect) throw gate.reasons.join("、") || "G07 闸门阻断";
           const status = await inspect("mirror", id, "05");
+          if (status.g07Projection?.viewOnlyRunning === true || status.g07Projection?.viewOnlyRunning === false) {
+            try { await inspect("g07-stop-projection", id, "05"); } catch {}
+            throw "后端把只看端运行态写成布尔值，已撤画面；view_only_running 必须保持未知";
+          }
           g07Session = started.session ?? null;
           show(status);
-          output.textContent = "G07 单控黑屏投映已请求启动；将持续核验，失效立即撤画面停控。";
+          const after = refreshG07Observation(phone);
+          if (!after.gate.allowCollect || !after.bind.dualEndBound) {
+            try { await inspect("g07-stop-projection", id, "05"); } catch {}
+            endG07SessionLocal();
+            throw after.bind.reasons.join("、") || after.gate.reasons.join("、") || "启动后双端或闸门失效，已撤画面";
+          }
+          output.textContent = "G07 单控黑屏投映已启动；只看端保持未知，双端以正式观察源新帧为准，失效立即撤画面停控。";
           stopG07Watch();
           g07Watch = setInterval(() => { if (!busy) void run("g07-observe", id); }, 2000);
           return;

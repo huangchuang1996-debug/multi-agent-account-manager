@@ -432,6 +432,8 @@ fn g07_projection_model(device_id: &str, running: bool, started_at_ms: Option<u6
     panel_off_method: running.then_some("scrcpy-turn-screen-off"),
     started_at_ms,
     control_running: running,
+    // C24-G01: keep None. Dual-end frames are bound in the session layer from
+    // the authorized observation source; local controller process is not proof.
     view_only_running: None,
     viewer_control: false,
     view_only_parameters: G07_SCRCPY_VIEW_ONLY.to_vec(),
