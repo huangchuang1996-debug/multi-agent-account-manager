@@ -13,7 +13,7 @@ import { mergeVerifiedPeople } from "./prism-cloud-ingest";
 import { businessFormalLiveStatus, receiveBusinessFormalBatch, renderBusinessFormalStatus, renderFormalIntakeHistory } from "./prism-business-formal";
 import { parseRecords, recordDelta, type OpsRecord } from "./prism-business-records";
 import { analyzeSocial, parseSocial, socialDelta, socialHeader, enrichedSocialHeader, type Social } from "./prism-business-social";
-import { applyWorkCommentPreview, collectXiaojingLedgers, commentAsset, keywordIntent, parseWorkComments, readWorkComments, readbackXiaojingAttachment, renderWorkOpsPanel, workCommentDelta, workCommentPreviewCount, type WorkCommentPreview } from "./prism-c24-g03-ops";
+import { applyWorkCommentPreview, collectXiaojingLedgers, commentAsset, keywordIntent, linkXiaojingTask, parseWorkComments, readWorkComments, readbackXiaojingAttachment, renderWorkOpsPanel, workCommentDelta, workCommentPreviewCount, type WorkCommentPreview, type XiaojingTask } from "./prism-c24-g03-ops";
 import { renderMobileCompetitorPanel } from "./prism-competitor-panel";
 import {
   admitCompetitorSamples,
@@ -370,7 +370,7 @@ function renderPlans(s:ManagerSnapshot,d:Ledger,tab:string,write:boolean) {
     + (!plans.length && tab!=="plan"?card("营销计划","尚未登记计划。"):"")
     + (tab==="schedule"?card("交付工单 · 按截止时间",delivery.map(o=>`<p>${time(o.schedule?.dueAtMs||0)} · ${esc(o.title)} · ${esc(statusName[o.status])}</p>`).join("")||"暂无待交付工单"):"");
 }
-function socialPanel(d:Ledger,write:boolean,admin:boolean) {
+function socialPanel(d:Ledger,write:boolean,admin:boolean,tasks:XiaojingTask[]=[]) {
   const rows=analyzeSocial(d.social??[]);
   const visible=rows.map((entry,index)=>({entry,index})).filter(({entry})=>!socialFilter||entry.r.platform===socialFilter);
   const count=visible.filter(({entry})=>entry.verdict==="爆款候选").length;
@@ -388,7 +388,7 @@ function socialPanel(d:Ledger,write:boolean,admin:boolean) {
   return card("小红书与抖音 · 竞品拆解",`<p>已收录 ${rows.length} 篇作品 · 当前范围 ${visible.length} 篇 · 爆款候选 ${count} 篇</p>
     ${importer}
     ${renderMobileCompetitorPanel(d,write,mobileCompetitorPreview)}
-    ${renderWorkOpsPanel(d,write,workCommentPreview)}
+    ${renderWorkOpsPanel(d,write,workCommentPreview,tasks)}
     ${d.assets.some(a=>a.body.startsWith("选题草稿 · "))?`<details open><summary>最近保存的选题草稿</summary>${d.assets.filter(a=>a.body.startsWith("选题草稿 · ")).slice(-3).reverse().map(a=>`<details><summary>${esc(assetTitle(a))}</summary><pre>${esc(a.body)}</pre></details>`).join("")}
       <button type="button" class="pr-btn ghost" data-desktop-tab="prism-marketing" data-biz-target="plan">前往营销策划，锁定草稿版本</button></details>`:""}
     <details><summary>判断依据</summary><p>同平台、类型、主题、采集日及发布时长分组。每篇只取最新一次，点赞、收藏、评论之和与至少三篇其他完整样本的中位数比较，达到两倍列为候选。同一作品按不同采样日计算净增长，重复记录和同日更正只计一次。缺数、基线为零、对照不足或仅一个采样日不把增长当结论。未校正粉丝体量和投放，标题与互动拆解仅供试验。互动不能推断到店或成交。</p></details>
@@ -412,8 +412,9 @@ export function renderBusiness(s:ManagerSnapshot,tab:string) {
     const d=relevant(s,readLedger(s)),write=teamGate(s).canWrite;
     const admin=teamGate(s).canAdmin;
     const operational=()=>admin?recordsPanel(d,tab,write,recordPreview,recordStore,moneyPreview):card("运营记录","请由当前身份的管理员核对脱敏回执。");
-    const body=tab==="reviews"||tab==="ads"?operational():tab==="topics"?socialPanel(d,write,teamGate(s).canAdmin):tab==="assets"?assets(s,d,write):
-      (tab==="overview"||tab==="review"?dailyPanel(s,d)+(tab==="overview"&&admin?historyPanel(d,historyScope.store,historyScope.platform,write&&admin,rankPreview,rankBench):"")+renderMetrics(d,write)+(tab==="overview"&&admin?operational():"")+socialPanel(d,write,admin):"")+(tab!=="overview"?renderPlans(s,d,tab,write):"");
+    const mailTasks=(s.workOrders??[]).map(order=>({id:order.id,dedupeKey:order.dedupeKey,title:order.title,content:order.content}));
+    const body=tab==="reviews"||tab==="ads"?operational():tab==="topics"?socialPanel(d,write,teamGate(s).canAdmin,mailTasks):tab==="assets"?assets(s,d,write):
+      (tab==="overview"||tab==="review"?dailyPanel(s,d)+(tab==="overview"&&admin?historyPanel(d,historyScope.store,historyScope.platform,write&&admin,rankPreview,rankBench):"")+renderMetrics(d,write)+(tab==="overview"&&admin?operational():"")+socialPanel(d,write,admin,mailTasks):"")+(tab!=="overview"?renderPlans(s,d,tab,write):"");
     return `<div class="pr-biz" data-biz-rev="${d.revision}" data-biz-tab="${esc(tab)}"><small>仅存本机当前身份 · 不共享、不派发 · 请勿填写凭据或个人信息</small>${body}</div>`;
   } catch {return card("无法读取本机经营记录","原数据保留，请检查本机存储。");}
 }
@@ -728,6 +729,17 @@ export function bindBusiness(ctx:PrismUiCtx) {
           const note=keywordIntent(get("keyword"),get("title"),get("body"));
           ctx.notice(note.intent+" · "+note.titleHint+" · "+note.replyHint+" · "+note.stats+" · "+note.deal);
           drafts.delete(name);return;
+        }else if(kind==="xiaojingLink"){
+          if(!get("confirmed"))throw Error("请确认工单与 01 邮件账来源");
+          const ownerKey=teamGate(s).teamMode?(s.teamSession?.username?`team:${s.teamSession.username}`:"team:unauth"):"single";
+          const ledgers=collectXiaojingLedgers(localStorage,ownerKey,String(s.localDeviceId??""),s.cueDirectChats??[]);
+          const hit=ledgers.find(row=>row.ledger.orders.some(order=>order.id===get("orderId")));
+          if(!hit)throw Error("邮件单不存在，不能关联");
+          data.assets.push(linkXiaojingTask(data,{
+            orderId:get("orderId"),taskId:get("taskId"),uuid:hit.uuid,
+            tasks:(s.workOrders??[]).map(order=>({id:order.id,dedupeKey:order.dedupeKey,title:order.title,content:order.content})),
+            ledgers,
+          }));
         }else if(kind==="xiaojingReadback"){
           if(!/^PRISM-(CHAT|ART)-[A-F0-9]{8}-[A-F0-9]{4}$/.test(get("orderId")))throw Error("请使用 01 现有邮件单编号回读原附件");
           if(!file||file.size>8*1024*1024)throw Error("无可读原件，不得声称原附件回读");
@@ -738,7 +750,8 @@ export function bindBusiness(ctx:PrismUiCtx) {
           const note=await readbackXiaojingAttachment({
             orderId:get("orderId"),sha256:get("sha256"),ownerKey,deviceId:String(s.localDeviceId??""),
             ledgers:collectXiaojingLedgers(localStorage,ownerKey,String(s.localDeviceId??""),s.cueDirectChats??[]),
-            tasks:(s.workOrders??[]).map(order=>({id:order.id,title:order.title,content:order.content})),
+            tasks:(s.workOrders??[]).map(order=>({id:order.id,dedupeKey:order.dedupeKey,title:order.title,content:order.content})),
+            assets:data.assets,
             bytes,
           });
           ctx.notice(note);

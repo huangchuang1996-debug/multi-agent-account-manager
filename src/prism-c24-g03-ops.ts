@@ -122,8 +122,54 @@ export function xiaojingHandoffNote(need:boolean,owner:string){
 const ORDER_ID=/^PRISM-(CHAT|ART)-[A-F0-9]{8}-[A-F0-9]{4}$/;
 const SHA256=/^[a-f0-9]{64}$/;
 export type XiaojingChat={providerId?:string|null;accountUuid:string};
-export type XiaojingTask={id:string;title:string;content:string};
+export type XiaojingTask={id:string;dedupeKey?:string;title:string;content:string};
 export type XiaojingLedgerHit={uuid:string;ledger:MailLedger};
+export const xiaojingLinkKind="邮件工单关联";
+export function mailDispatchPrefix(orderId:string){
+  return "01 总控，邮件协作单 "+orderId+"。";
+}
+function formalMailTasks(orderId:string,tasks:XiaojingTask[]){
+  const prefix=mailDispatchPrefix(orderId);
+  return tasks.filter(task=>task.dedupeKey===orderId||(task.content||"").startsWith(prefix));
+}
+function parseXiaojingLink(body:string){
+  const matched=body.match(/^邮件工单关联 · 单号 (PRISM-(?:CHAT|ART)-[A-F0-9]{8}-[A-F0-9]{4}) · 工单 ([^\s]+) · 01账本 ([^\s]+)$/);
+  return matched?{orderId:matched[1],taskId:matched[2],uuid:matched[3]}:null;
+}
+export function readXiaojingLinks(d:{assets?:Asset[]}){
+  return (d.assets??[]).filter(asset=>asset.kind===xiaojingLinkKind).map(asset=>parseXiaojingLink(asset.body)).filter((row):row is {orderId:string;taskId:string;uuid:string}=>!!row);
+}
+export function resolveXiaojingTask(orderId:string,tasks:XiaojingTask[],assets:Asset[],ledgerUuid:string){
+  const formal=formalMailTasks(orderId,tasks);
+  if(formal.length>1)throw Error("两工单冲突，不得把提及当关联");
+  const links=readXiaojingLinks({assets}).filter(row=>row.orderId===orderId);
+  if(links.length>1)throw Error("两工单冲突，同一邮件单存在多条关联");
+  if(links.length===1){
+    if(links[0].uuid!==ledgerUuid)throw Error("01 账本来源不符，不得声称原附件回读");
+    const linked=tasks.find(task=>task.id===links[0].taskId);
+    if(!linked)throw Error("对应任务不存在，不得声称原附件回读");
+    if(formal.length===1&&formal[0].id!==linked.id)throw Error("两工单冲突，正式关联与页面关联不一致");
+    return linked;
+  }
+  if(formal.length===1)return formal[0];
+  throw Error("待关联：正式工单与 01 邮件单没有唯一明确关联，提及单号不算关联");
+}
+export function linkXiaojingTask(d:Ledger,input:{orderId:string;taskId:string;uuid:string;tasks:XiaojingTask[];ledgers:XiaojingLedgerHit[]},now=Date.now()):Asset{
+  if(!ORDER_ID.test(input.orderId))throw Error("请使用 01 现有邮件单编号回读原附件");
+  const found=input.ledgers.flatMap(hit=>hit.ledger.orders.filter(order=>order.id===input.orderId).map(order=>({hit,order})));
+  if(found.length!==1)throw Error(found.length?"错单：同一编号出现在多份邮件账":"邮件单不存在，不能关联");
+  if(found[0].hit.uuid!==input.uuid||found[0].order.uuid!==input.uuid)throw Error("01 账本来源不符，不能关联");
+  const task=input.tasks.find(row=>row.id===input.taskId);
+  if(!task)throw Error("对应任务不存在，不能关联");
+  const existing=readXiaojingLinks(d).filter(row=>row.orderId===input.orderId);
+  if(existing.some(row=>row.taskId===input.taskId&&row.uuid===input.uuid))throw Error("相同邮件工单关联已保存，请勿重复写入");
+  if(existing.length)throw Error("两工单冲突，同一邮件单已关联其他工单");
+  const formal=formalMailTasks(input.orderId,input.tasks);
+  if(formal.length>1)throw Error("两工单冲突，不得把提及当关联");
+  if(formal.length===1&&formal[0].id!==input.taskId)throw Error("两工单冲突，正式关联与页面关联不一致");
+  return {id:crypto.randomUUID(),group:"",kind:xiaojingLinkKind,name:input.orderId,version:1,at:now,
+    body:"邮件工单关联 · 单号 "+input.orderId+" · 工单 "+input.taskId+" · 01账本 "+input.uuid};
+}
 export function mailLedgerStorageKey(ownerKey:string,deviceId:string,uuid:string){
   return "prism:mail:1:"+JSON.stringify([ownerKey,deviceId,uuid])+":ledger";
 }
@@ -138,14 +184,17 @@ export function collectXiaojingLedgers(storage:StorageLike,ownerKey:string,devic
   return hits;
 }
 async function sha256Hex(bytes:Uint8Array){
-  const digest=await crypto.subtle.digest("SHA-256",bytes);
+  const exact=new Uint8Array(bytes.byteLength);
+  exact.set(bytes.subarray(0,bytes.byteLength));
+  const digest=await crypto.subtle.digest("SHA-256",exact);
   return [...new Uint8Array(digest)].map(n=>n.toString(16).padStart(2,"0")).join("");
 }
 export async function readbackXiaojingAttachment(input:{
   orderId:string;sha256:string;ownerKey:string;deviceId:string;
-  ledgers:XiaojingLedgerHit[];tasks:XiaojingTask[];bytes:Uint8Array|null;
+  ledgers:XiaojingLedgerHit[];tasks:XiaojingTask[];bytes:Uint8Array|null;assets?:Asset[];
 }){
   const {orderId,sha256,ownerKey,deviceId,ledgers,tasks,bytes}=input;
+  const assets=input.assets??[];
   if(!ORDER_ID.test(orderId))throw Error("请使用 01 现有邮件单编号回读原附件");
   if(!SHA256.test(sha256))throw Error("原附件回读须提供 SHA256，不得改图或外发");
   if(!bytes||!bytes.length)throw Error("无可读原件，不得声称原附件回读");
@@ -158,8 +207,7 @@ export async function readbackXiaojingAttachment(input:{
   if(hit.ledger.conflicts.some(row=>row.orderId===orderId))throw Error("错单：邮件账已记录冲突，不得声称原附件回读");
   if(order.ownerKey!==ownerKey||order.deviceId!==deviceId||order.uuid!==hit.uuid)
     throw Error("回件归属不符，不得声称原附件回读");
-  const task=tasks.find(row=>row.title.includes(orderId)||row.content.includes(orderId));
-  if(!task)throw Error("对应任务不存在，不得声称原附件回读");
+  const task=resolveXiaojingTask(orderId,tasks,assets,hit.uuid);
   const rounds=roundsOfOrder(order);
   const active=activeRoundOf(order);
   if(active.stage!=="replied"){
@@ -175,9 +223,9 @@ export async function readbackXiaojingAttachment(input:{
   }
   if(rounds.length>1&&attachment.addedAt<active.createdAt)throw Error("迟到旧版附件不能替代当前批准版本");
   if(attachment.byteSize!=null&&attachment.byteSize!==bytes.length)throw Error("原件字节数与台账不符，不得声称原附件回读");
-  return "原附件回读 · "+orderId+" · 任务 "+task.id+" · 批准版本 第"+active.round+"轮 · SHA256 "+sha256+" · 字节 "+bytes.length+" · 未外发";
+  return "原附件回读 · "+orderId+" · 任务 "+task.id+" · 01账本 "+hit.uuid+" · 批准版本 第"+active.round+"轮 · SHA256 "+sha256+" · 字节 "+bytes.length+" · 未外发";
 }
-export function renderWorkOpsPanel(d:Ledger,write:boolean,preview:WorkCommentPreview){
+export function renderWorkOpsPanel(d:Ledger,write:boolean,preview:WorkCommentPreview,tasks:XiaojingTask[]=[]){
   const saved=readWorkComments(d);
   const plans=planWorkReplies(saved);
   const pending=workCommentPreviewCount(preview);
@@ -196,6 +244,14 @@ export function renderWorkOpsPanel(d:Ledger,write:boolean,preview:WorkCommentPre
       <label>作品标题<input name="title" maxlength="120" required></label>
       <label>正文摘要<input name="body" maxlength="200" required></label>
       <button class="pr-btn ghost" type="submit">分开给出检索意图与回复建议</button>
+    </form>
+    <p>正式工单须以 dedupeKey 或「01 总控，邮件协作单 编号。」派单正文唯一关联；标题或正文提及单号不算关联。没有可核关联时显示待关联。</p>
+    ${readXiaojingLinks(d).map(row=>`<p>已关联 · ${row.orderId} · 工单 ${row.taskId} · 01账本 ${row.uuid}</p>`).join("")||"<p>待关联 · 尚无作品页确认的邮件工单关联</p>"}
+    <form data-biz-form="xiaojingLink" autocomplete="off">
+      <label>01 邮件单编号<input name="orderId" maxlength="32" required placeholder="PRISM-ART-XXXXXXXX-XXXX"></label>
+      <label>正式工单<select name="taskId" required><option value="">请选择</option>${tasks.map(task=>`<option value="${task.id}">${task.id}</option>`).join("")}</select></label>
+      <label><input name="confirmed" type="checkbox" required>已核对该工单与 01 邮件账来源，提及单号不算关联</label>
+      <button class="pr-btn ghost" type="submit">确认邮件工单关联</button>
     </form>
     <form data-biz-form="xiaojingReadback" autocomplete="off">
       <label>01 邮件单编号<input name="orderId" maxlength="32" required placeholder="PRISM-ART-XXXXXXXX-XXXX"></label>

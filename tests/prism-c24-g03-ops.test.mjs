@@ -157,7 +157,7 @@ function seedMail(s,orderId,bytes,over={}){
   }
   p.writeMailLedger(localStorage,p.mailLedgerStorageKey(ownerKey,deviceId,uuid),ledger,3000);
   s.cueDirectChats=[{providerId:"muse",accountUuid:uuid,messages:[]}];
-  s.workOrders=over.task===false?[]:[{id:"task-"+orderId,title:"小鲸协作 "+orderId,content:"回读原附件 "+orderId,status:"done"}];
+  s.workOrders=over.task===false?[]:over.tasks||[{id:"task-"+orderId,dedupeKey:orderId,title:"小鲸协作",content:p.mailDispatchPrefix(orderId)+"仅用自己的 Muse 邮箱",status:"done"}];
   return hash;
 }
 
@@ -187,7 +187,7 @@ test("正式回读复用 01 邮件账、任务和原件字节，缺证不得声�
     assert.match(notices.at(-1),/不存在|不得声称/);
     seedMail(s,orderId,bytes,{hash,task:false});
     await submit("xiaojingReadback",{orderId,sha256:hash},file);
-    assert.match(notices.at(-1),/对应任务不存在/);
+    assert.match(notices.at(-1),/待关联/);
     seedMail(s,orderId,bytes,{hash});
     await submit("xiaojingReadback",{orderId,sha256:"ab".repeat(32)},file);
     assert.match(notices.at(-1),/伪摘要/);
@@ -208,6 +208,60 @@ test("正式回读复用 01 邮件账、任务和原件字节，缺证不得声�
     assert.match(notices.at(-1),/批准版本 第1轮/);
     assert.match(notices.at(-1),/字节 /);
     assert.match(p.renderBusiness(s,"topics"),/原附件原件/);
+    const padded=new Uint8Array(bytes.length+5);
+    padded.set(bytes,3);
+    const view=padded.subarray(3,3+bytes.length);
+    assert.equal(view.byteOffset,3);
+    seedMail(s,orderId,bytes,{hash});
+    await submit("xiaojingReadback",{orderId,sha256:hash},{size:view.byteLength,arrayBuffer:async()=>view.buffer.slice(view.byteOffset,view.byteOffset+view.byteLength),text:async()=>""});
+    assert.match(notices.at(-1),/原附件回读/);
+  }finally{
+    globalThis.document=originalDoc;globalThis.FormData=originalForm;
+  }
+});
+
+test("提及单号、编号后多一位和两工单冲突不得误认任务，作品页可确认唯一关联",async()=>{
+  memory.clear();
+  const s={localDeviceId:"dev-c24-r2",settings:{teamModeEnabled:false},accounts:[],groupChats:[],workOrders:[],cueDirectChats:[]};
+  const d=p.blankLedger();
+  d.social=p.parseSocial(p.enrichedSocialHeader+"\n"+socialRow);
+  p.saveLedger(s,p.ledgerKey(s),d);
+  const originalDoc=globalThis.document,originalForm=globalThis.FormData;
+  const notices=[];
+  try{
+    globalThis.FormData=class{constructor(el){return new Map(Object.entries(el.values));}};
+    const submit=async(name,values={},file=null)=>{
+      const el={dataset:{bizForm:name},values,querySelector:()=>file?{files:[file]}:null};
+      const root={isConnected:true,dataset:{bizRev:String(p.readLedger(s).revision)},querySelector:()=>null,querySelectorAll:q=>q==="form[data-biz-form]"?[el]:[]};
+      globalThis.document={querySelector:()=>root};
+      p.bindBusiness({getState:()=>s,rerender(){},notice:m=>notices.push(m),invoke(){assert.fail("禁止调用外部工具")}});
+      await el.onsubmit({preventDefault(){}});
+    };
+    const bytes=new TextEncoder().encode("xiaojing-original-bytes");
+    const hash=await sha256Hex(bytes);
+    const file={size:bytes.length,arrayBuffer:async()=>bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength),text:async()=>""};
+    const orderId="PRISM-ART-ABCDEF12-3456";
+    seedMail(s,orderId,bytes,{hash,tasks:[{id:"t-mention",title:"备注里提到 "+orderId,content:"无关说明",status:"done"}]});
+    assert.match(p.renderBusiness(s,"topics"),/待关联/);
+    await submit("xiaojingReadback",{orderId,sha256:hash},file);
+    assert.match(notices.at(-1),/待关联|提及单号不算关联/);
+    seedMail(s,orderId,bytes,{hash,tasks:[{id:"t-extra",title:"协作",content:"单号 "+orderId+"7 不是本单",status:"done"}]});
+    await submit("xiaojingReadback",{orderId,sha256:hash},file);
+    assert.match(notices.at(-1),/待关联|提及单号不算关联/);
+    seedMail(s,orderId,bytes,{hash,tasks:[
+      {id:"t-a",dedupeKey:orderId,title:"正式甲",content:p.mailDispatchPrefix(orderId)+"甲",status:"done"},
+      {id:"t-b",dedupeKey:orderId,title:"正式乙",content:p.mailDispatchPrefix(orderId)+"乙",status:"done"},
+    ]});
+    await submit("xiaojingReadback",{orderId,sha256:hash},file);
+    assert.match(notices.at(-1),/两工单冲突/);
+    seedMail(s,orderId,bytes,{hash,task:false});
+    s.workOrders=[{id:"task-link",title:"待确认工单",content:"人工核对后关联",status:"pending"}];
+    await submit("xiaojingLink",{orderId,taskId:"task-link",confirmed:"on"});
+    assert.match(p.renderBusiness(s,"topics"),/已关联 · PRISM-ART-ABCDEF12-3456 · 工单 task-link · 01账本 muse-01/);
+    await submit("xiaojingReadback",{orderId,sha256:hash},file);
+    assert.match(notices.at(-1),/原附件回读/);
+    assert.match(notices.at(-1),/任务 task-link/);
+    assert.match(notices.at(-1),/01账本 muse-01/);
   }finally{
     globalThis.document=originalDoc;globalThis.FormData=originalForm;
   }
