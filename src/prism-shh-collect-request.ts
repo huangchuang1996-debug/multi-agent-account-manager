@@ -312,40 +312,67 @@ type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
  * 每一步皆为真实后端命令/真实消息通道;任何一步失败即如实失败,请求保持待审批不得半批准。
  */
 /**
- * 1207:正式拍板信封严格判定——同群/正式本人派单/完整结构/精确请求号 四要件同一真值源。
- * 缓存快照扫描、全史查询候选过滤、发送前自查三处共用,杜绝裸子串误认:
- * 进展备注/他席回复引用/相似编号/重复引用/残缺结构 一律不算回执。
+ * 1309:拍板信封三类分类——同一真值源,缓存扫描/全史过滤/发送前自查三处共用。
+ * valid   = 全维一致正式批准回执:壳正(本人/user/done/前缀)+结构完整+批准动作+
+ *           原决策一致+精确请求号+范围(scope/opsProfile 店/平台)+唯一子单+子单要件齐备;
+ * conflict= 壳正且认领本请求号(或不可解析),但内容核验任一不符——
+ *           错误决策/拒绝动作/缺字段/越界子单/数据损坏。冲突即保留待核:严禁冒批严禁重发;
+ * not-claim=不构成本请求认领:噪声(备注/引用/异号/壳不正)——不计证据不计冲突。
  */
+export type OpsEnvelopeVerdict = "valid" | "conflict" | "not-claim";
+
+export function classifyOpsEnvelopeCandidate(
+  msg: { role?: unknown; sender?: unknown; content?: unknown; status?: unknown },
+  req: { id: string; decisionId?: string; storeId?: string; platform?: string },
+): OpsEnvelopeVerdict {
+  // 壳:正式本人派单(user 无 sender)+done+前缀——壳不正即不认领(噪声,不阻重发)
+  if (msg?.role !== "user" || msg?.sender) return "not-claim";
+  if (msg?.status !== "done") return "not-claim";
+  const content = typeof msg?.content === "string" ? msg.content : "";
+  if (!content.startsWith(OPS_H47_ENVELOPE_MARKER)) return "not-claim";
+  let env: unknown;
+  try {
+    env = JSON.parse(content.slice(OPS_H47_ENVELOPE_MARKER.length));
+  } catch {
+    // 壳正但不可解析——持久数据损坏/残缺,保守按冲突保留待核
+    return "conflict";
+  }
+  const e = env as Record<string, unknown>;
+  // 异号信封属其他请求——不认领(既不充当回执也不构成冲突)
+  if (e?.messageId !== `pending-${req.id}`) return "not-claim";
+  // 以下任一不符皆冲突——认领本请求号但内容不成立
+  if (e?.schema !== "h47-envelope-v1") return "conflict";
+  const loop = e?.loop as Record<string, unknown> | undefined;
+  if (!loop || typeof loop !== "object") return "conflict";
+  // 批准动作——拒绝/其他动作严禁误记批准
+  if (loop.action !== "approve") return "conflict";
+  // 原决策一致——错误决策不得充当本请求批准
+  if (req.decisionId && loop.decisionId !== req.decisionId) return "conflict";
+  if (typeof loop.decisionId !== "string" || !loop.decisionId) return "conflict";
+  // 范围一致——loop.scope 店/平台核验(缺 scope 即缺字段)
+  const scope = loop.scope as Record<string, unknown> | undefined;
+  if (!scope || typeof scope !== "object") return "conflict";
+  if (req.storeId && scope.storeId !== req.storeId) return "conflict";
+  if (req.platform && scope.platform !== req.platform) return "conflict";
+  // 子单核验——恰一子单,要件齐备,opsProfile 范围一致;越界/多子单/缺件皆冲突(不得只看第一项)
+  const subtasks = loop.subtasks;
+  if (!Array.isArray(subtasks) || subtasks.length !== 1) return "conflict";
+  const st = subtasks[0] as Record<string, unknown>;
+  if (typeof st?.subtaskId !== "string" || !st.subtaskId) return "conflict";
+  if (typeof st?.workOrderId !== "string" || !st.workOrderId) return "conflict";
+  const profile = st?.opsProfile as Record<string, unknown> | undefined;
+  if (!profile || typeof profile !== "object") return "conflict";
+  if (req.storeId && profile.storeId !== req.storeId) return "conflict";
+  if (req.platform && profile.platform !== req.platform) return "conflict";
+  return "valid";
+}
+
+/** 正式批准回执布尔判定——valid 即真;兼容既有调用语义 */
 export function isFormalOpsEnvelopeMessage(
   msg: { role?: unknown; sender?: unknown; content?: unknown; status?: unknown },
-  reqId: string,
-  scope?: { storeId?: string; platform?: string },
+  req: { id: string; decisionId?: string; storeId?: string; platform?: string },
 ): boolean {
-  // 正式本人派单:user 角色且无席位 sender(主理人真实消息,与手发拍板同一鉴权面)
-  if (msg?.role !== "user" || msg?.sender) return false;
-  // 错误状态不算回执——发送失败/在途消息不构成已派发证据,仅 done 可信
-  if (msg?.status !== "done") return false;
-  const content = typeof msg?.content === "string" ? msg.content : "";
-  if (!content.startsWith(OPS_H47_ENVELOPE_MARKER)) return false;
-  // 完整结构:JSON 可解析+schema+messageId 精确相等+loop/subtasks 齐备
-  try {
-    const env = JSON.parse(content.slice(OPS_H47_ENVELOPE_MARKER.length));
-    if (env?.schema !== "h47-envelope-v1") return false;
-    if (env?.messageId !== `pending-${reqId}`) return false;
-    if (!env?.loop || typeof env.loop !== "object") return false;
-    const subtasks = env.loop.subtasks;
-    if (!Array.isArray(subtasks) || subtasks.length === 0) return false;
-    // 原任务范围核验:调用方给范围时,信封 opsProfile 店/平台必须一致——
-    // 同号异范围信封(构造异常/人工复制)不得充当本请求回执
-    if (scope?.storeId || scope?.platform) {
-      const profile = subtasks[0]?.opsProfile;
-      if (scope.storeId && profile?.storeId !== scope.storeId) return false;
-      if (scope.platform && profile?.platform !== scope.platform) return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
+  return classifyOpsEnvelopeCandidate(msg, req) === "valid";
 }
 
 /**
@@ -357,15 +384,14 @@ export function isFormalOpsEnvelopeMessage(
 async function trustedEnvelopeReadback(
   invoke: Invoke,
   groupId: string,
-  reqId: string,
-  scope?: { storeId?: string; platform?: string },
-): Promise<{ kind: "found"; messageId: string } | { kind: "absent" } | { kind: "unavailable"; reason: string }> {
+  req: { id: string; decisionId?: string; storeId?: string; platform?: string },
+): Promise<{ kind: "found"; messageId: string } | { kind: "absent" } | { kind: "conflict"; reason: string } | { kind: "unavailable"; reason: string }> {
   // 1134:全史准确查询——messages 表物理留存全史(120 窗口仅裁剪内存/快照视图),
   // find_group_messages_by_content 直查 SQLite 绕过窗口,群作用域严格;
   // 查无即明确未发送(完整可证),查询失败/形状残缺即不可信——不得据此做任何派发决定
   let rows: unknown;
   try {
-    rows = await invoke<[string, number][]>("find_group_messages_by_content", { groupId, needle: `pending-${reqId}` });
+    rows = await invoke<[string, number][]>("find_group_messages_by_content", { groupId, needle: `pending-${req.id}` });
   } catch (e) {
     return { kind: "unavailable", reason: `权威全史回读不可用:${e instanceof Error ? e.message : String(e)}——不得据缓存快照重发` };
   }
@@ -373,14 +399,23 @@ async function trustedEnvelopeReadback(
     return { kind: "unavailable", reason: "权威全史回读形状残缺——回读不可信,不得据此决定派发" };
   }
   if (rows.length === 0) return { kind: "absent" };
-  // 1207:粗筛候选严格判定——payload 反序列化后经统一信封判定过滤;
-  // 噪声(备注/引用/相似编号/残缺)全部排除,无一通过即明确未发送
+  // 1207+1309:粗筛候选严格判定——payload 反序列化后经统一三类判定;
+  // 噪声不计;任一冲突即整体冲突(冲突优先于有效——存疑保留待核不得冒批)
   const formal: [string, number][] = [];
+  let conflictCount = 0;
   for (const row of rows as [string, number, string][]) {
     try {
       const msg = JSON.parse(row[2]);
-      if (isFormalOpsEnvelopeMessage(msg, reqId, scope)) formal.push([row[0], row[1]]);
-    } catch { /* 不可解析候选不算回执——不计错误,严格判定自然排除 */ }
+      const verdict = classifyOpsEnvelopeCandidate(msg, req);
+      if (verdict === "valid") formal.push([row[0], row[1]]);
+      else if (verdict === "conflict") conflictCount += 1;
+    } catch {
+      // 不可解析候选——持久数据损坏,保守按冲突保留待核
+      conflictCount += 1;
+    }
+  }
+  if (conflictCount > 0) {
+    return { kind: "conflict", reason: `原群存在 ${conflictCount} 件认领本请求号但内容不成立的冲突证据(拒绝/异决策/缺字段/越界子单/损坏)——保留待核,严禁冒批严禁重发` };
   }
   if (formal.length === 0) return { kind: "absent" };
   // 多条命中=历史遗留重复证据——取位置最先的原始信封收尾,重复事实如实留痕由调用方记录
@@ -411,7 +446,12 @@ export async function approveShhCollectRequest(input: {
   // 信封已在群即收尾记账返回,不得重发/重复建单/重复授权——结果未知场景防重复派单的根闸
   {
     const group0 = (snapshot.groupChats ?? []).find((g) => g.id === req.groupId);
-    const existingEnvelope = (group0?.messages ?? []).filter((m) => isFormalOpsEnvelopeMessage(m, req.id, { storeId: req.storeId, platform: req.platform }));
+    const cacheVerdicts = (group0?.messages ?? []).map((m) => ({ m, v: classifyOpsEnvelopeCandidate(m, req) }));
+    const cacheConflict = cacheVerdicts.find((x) => x.v === "conflict");
+    if (cacheConflict) {
+      return { ok: false, reason: `原群缓存快照存在认领本请求号但内容不成立的冲突证据(${cacheConflict.m.id})——保留待核,严禁冒批严禁重发;请人工核对` };
+    }
+    const existingEnvelope = cacheVerdicts.filter((x) => x.v === "valid").map((x) => x.m);
     const existingMsg = existingEnvelope[existingEnvelope.length - 1];
     if (existingMsg) {
       const execOrder0 = (snapshot.workOrders ?? []).find((o) => o.rootMsgId === `shh-req-${req.id}`);
@@ -435,13 +475,38 @@ export async function approveShhCollectRequest(input: {
       return { ok: true, messageId: existingMsg.id, ledger: settledLedger };
     }
   }
-  // 0.5 1101 项1:重试场景(processing 在案)快照未见信封——不得据缓存快照重发!
-  // 快照可能旧/分页不可见/离线滞后;必须先取可信回读(权威通道)裁决:
-  //   found=信封已在原群→收尾一次返回,零编排零重发零重复授权;
-  //   unavailable=回读不可信→诚实失败返回,不派发不报成功,未知态保留;
-  //   absent=明确未发送→放行重试全链
-  if (req.processing) {
-    const readback = await trustedEnvelopeReadback(input.invoke, req.groupId ?? "", req.id, { storeId: req.storeId, platform: req.platform });
+  // 0850 项2:快速重复闸——处理中记录新鲜(60s 内)即拒绝重复批准;
+  // 超时或进程重开后记录自然陈旧,reconcile 路径接管
+  // send-result-unknown 是「已完结但结果未知」态——首次尝试已返回,无任何在途;
+  // 重试必须可达 reconcile/续跑,不得被快速闸误伤;其余步骤为真在途标记,新鲜即拒
+  if (req.processing && req.processing.step !== "send-result-unknown" && nowEarly - req.processing.atMs < 60000) {
+    return { ok: false, reason: `请求 ${req.id} 正在批准处理中(步骤 ${req.processing.step})——不得重复批准;若长时间未完成请稍后重试,系统将先核对既有工单/授权/群回读再决定继续` };
+  }
+  // 1101 项1:原子在途标记——并行点击互斥的根闸。
+  // 本写入与上方闸检查在同一同步执行片内(JS run-to-completion):并行点击的第二处理器
+  // 作为独立事件任务启动重读存储时,在途标记已在——新鲜即拒,绝无双发缝隙。
+  // 关键纪律:本写入必须先于函数内一切 await,否则让出间隙并行点击可穿闸。
+  {
+    const inflight: ShhCollectRequestLedger = {
+      schema: "shh-collect-request-ledger-v1",
+      requests: input.ledger.requests.map((r) => (r.id === req.id ? { ...r, processing: { atMs: nowEarly, step: "accepting" }, updatedAtMs: nowEarly } : r)),
+      updatedAtMs: nowEarly,
+    };
+    input.persist?.(inflight);
+  }
+  // 0.5 可信回读——在途标记落账后方才 await(并行互斥不变量守恒):
+  //   found→收尾一次;conflict→恢复原始处理态保留待核;unavailable→processing 在案阻塞/首次放行;
+  //   absent→明确未发送放行全链。早退一律恢复 req.processing 原值,不留伪在途。
+  {
+    const restoreProcessing = () => {
+      const restored: ShhCollectRequestLedger = {
+        schema: "shh-collect-request-ledger-v1",
+        requests: input.ledger.requests.map((r) => (r.id === req.id ? { ...r, processing: req.processing, updatedAtMs: nowEarly } : r)),
+        updatedAtMs: nowEarly,
+      };
+      input.persist?.(restored);
+    };
+    const readback = await trustedEnvelopeReadback(input.invoke, req.groupId ?? "", req);
     if (readback.kind === "found") {
       // 记账依据传入快照——工单/授权不受消息窗口裁剪影响,快照缺失时容错不记而非阻塞
       const execOrder0 = (snapshot.workOrders ?? []).find((o) => o.rootMsgId === `shh-req-${req.id}`);
@@ -464,29 +529,18 @@ export async function approveShhCollectRequest(input: {
       input.persist?.(settledLedger);
       return { ok: true, messageId: readback.messageId, ledger: settledLedger };
     }
-    if (readback.kind === "unavailable") {
+    if (readback.kind === "conflict") {
+      // 冲突证据在群——无论首次或重试,严禁冒批严禁触发下发编排;保留待核
+      restoreProcessing();
+      return { ok: false, reason: `${readback.reason}——请求保持待审批;请人工核对原群证据后处理` };
+    }
+    if (readback.kind === "unavailable" && req.processing) {
+      // 1101:结果未知重试——回读不可信严禁放行,防重复根闸;
+      // 1309:首次批准(无在途)不阻塞正常审批(可用性),编排层发送前自查兜底
+      restoreProcessing();
       return { ok: false, reason: `${readback.reason}——请求保持待审批且结果未知;未确认不重发,请恢复后重试` };
     }
-    // absent=明确未发送——放行重试全链(下方编排)
-  }
-  // 0850 项2:快速重复闸——处理中记录新鲜(60s 内)即拒绝重复批准;
-  // 超时或进程重开后记录自然陈旧,reconcile 路径接管
-  // send-result-unknown 是「已完结但结果未知」态——首次尝试已返回,无任何在途;
-  // 重试必须可达 reconcile/续跑,不得被快速闸误伤;其余步骤为真在途标记,新鲜即拒
-  if (req.processing && req.processing.step !== "send-result-unknown" && nowEarly - req.processing.atMs < 60000) {
-    return { ok: false, reason: `请求 ${req.id} 正在批准处理中(步骤 ${req.processing.step})——不得重复批准;若长时间未完成请稍后重试,系统将先核对既有工单/授权/群回读再决定继续` };
-  }
-  // 1101 项1:原子在途标记——并行点击互斥的根闸。
-  // 本写入与上方闸检查在同一同步执行片内(JS run-to-completion):并行点击的第二处理器
-  // 作为独立事件任务启动重读存储时,在途标记已在——新鲜即拒,绝无双发缝隙。
-  // 关键纪律:本写入必须先于函数内一切 await,否则让出间隙并行点击可穿闸。
-  {
-    const inflight: ShhCollectRequestLedger = {
-      schema: "shh-collect-request-ledger-v1",
-      requests: input.ledger.requests.map((r) => (r.id === req.id ? { ...r, processing: { atMs: nowEarly, step: "accepting" }, updatedAtMs: nowEarly } : r)),
-      updatedAtMs: nowEarly,
-    };
-    input.persist?.(inflight);
+    // absent=明确未发送(或首次回读不可用)——放行全链(下方编排)
   }
   const persistLedger = (mutate: (r: ShhCollectRequest) => ShhCollectRequest): ShhCollectRequestLedger => {
     const next: ShhCollectRequestLedger = {
@@ -687,7 +741,7 @@ export async function approveShhCollectRequest(input: {
   // 1101 项1:发送端去重最后防线——写入前经权威通道自查稳定请求号;
   // 信封已在(任何上层时序缝隙)即跳过发送直接收尾,物理上杜绝双信封
   {
-    const precheck = await trustedEnvelopeReadback(input.invoke, group.id, req.id, { storeId: req.storeId, platform: req.platform });
+    const precheck = await trustedEnvelopeReadback(input.invoke, group.id, req);
     if (precheck.kind === "found") {
       const settled: ShhCollectRequest = {
         ...req,
@@ -706,6 +760,14 @@ export async function approveShhCollectRequest(input: {
       };
       input.persist?.(settledLedger);
       return { ok: true, messageId: precheck.messageId, ledger: settledLedger };
+    }
+    // 1309:发送前自查冲突/不可用严禁穿透——回读不可信或冲突证据在群时,
+    // 发送即制造重复/冒认风险;保持待核如实返回,未确认不发
+    if (precheck.kind === "conflict") {
+      return { ok: false, reason: `${precheck.reason}——发送前自查拦截,请求保持待审批;请人工核对` };
+    }
+    if (precheck.kind === "unavailable") {
+      return { ok: false, reason: `${precheck.reason}——发送前自查回读不可信,未确认不发送;请恢复后重试` };
     }
   }
   // 1101 项1:发送抛错视同结果未知——写入与否不可知,落账待核不得穿透
