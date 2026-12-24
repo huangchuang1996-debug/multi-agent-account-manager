@@ -280,3 +280,23 @@ deviation 延续:tauri spawn makensis.exe ENOENT 上游未定性(脚本化手动
   - macOS dmg 37.3MB sha256 1a230610c7ac…(dmg-signed)codesign strict PASS(adhoc),spctl rejected 如实
   - Windows setup 24.9MB sha256 6f4b2711bebe…sing-box 36,975,104 字节钉版 BYTE-MATCH(7zz 终验)
   - iOS ipa 27.1MB sha256 9c4bb4594238…BUILD SUCCEEDED,index.html/资产 dist BYTE-MATCH 零旧残留
+
+
+---
+
+# A00-R4-1224-0754 验收档案补录
+
+## 项一 补采目标串项根治
+- 复现:coverage_recover 双工单同 entrypoint——商品补采串到评价任务;维度缺失反猜测执行
+- 修复:维度绑定闸(缺失阻塞「缺维度不得猜测」/不一致实名阻塞原任务保留零派发);双维匹配选中(迭代同匹配 entrypoint+维度);续跑归因断裂根治(凭据携带 subtaskId,actionId 冒充废除)
+- 夹具纪律:维度必须解析自实际派发指令,调用参数与指令不一致即抛错;双任务测试真实生产时序(宿主双指令种子+挂接选对+回执全环归属)
+
+## 项二 首次建单真实入口
+- 坐实:prismCreateWorkOrder 从未创建带目标待审批采集子任务——无正式入口
+- 新模块 src/prism-shh-collect-request.ts:普通工单选目标/店/平台/业务日/维度→校验纪律对齐 validateOpsFiveStoreWorkOrder→待审批采集请求
+- UI:采集面板建单表单+审批页待审批渲染批准/拒绝绑定;语义:未批零执行/批后只派一次/拒绝零执行可重开/重复拒绝/未知诚实
+
+## 项三 五品牌六实体延展
+- 矩阵四幕:dispatched 归属严格→claim+deliver 回执原件核验 executed→readback+03复核 reviewed+经营入账→再开不重派/不重复入账/复盘守恒
+- PARTYKING 双店各自独立收敛入账名严格区分;芝小官核对在案;平台 I/O 边界如实注明
+- 信封形状残缺三处根治:deliver 席位实名载体/evidenceRef+receiptText/营业数据页全量指标同源
