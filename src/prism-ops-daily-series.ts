@@ -40,14 +40,14 @@ function adPayload(row: Ad): string {
   return JSON.stringify([row.state, row.numbers, row.verified, row.lastActive]);
 }
 
-// 同计划同业务日多次/多店回执归一为一份证据：同刻同内容=重复证据；同刻异内容=冲突；
-// 不同刻按最新取数更正，旧值只计 superseded，不参与汇总。
+// 同账号同计划同业务日多次/多店回执归一为一份证据：同刻同内容=重复证据；同刻异内容=冲突；
+// 不同刻按最新取数更正，旧值只计 superseded，不参与汇总。计划编号不是全局唯一，必须带上账号。
 export function canonicalAdRows(rows: readonly Ad[]): CanonicalAdRow[] {
   const byPlanDay = new Map<string, {
     row: Ad; stores: Set<string>; duplicateEvidence: number; superseded: number; conflict: boolean;
   }>();
   for (const row of rows) {
-    const key = `${row.day}|${row.id}`;
+    const key = `${row.day}|${row.account}|${row.id}`;
     const current = byPlanDay.get(key);
     if (!current) {
       byPlanDay.set(key, {row, stores: new Set([row.store]), duplicateEvidence: 0, superseded: 0, conflict: false});

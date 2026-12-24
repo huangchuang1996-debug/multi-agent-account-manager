@@ -4,6 +4,7 @@ import type { Ledger } from "./prism-business-data";
 import { adWindow, currentRecords, rankAds, recordFormats, recordHeader, reviewAction, type OpsRecord, type RecordKind } from "./prism-business-records";
 import { coverageHistory, coverageText, type Coverage } from "./prism-business-coverage";
 import { bindVerifiedMoney, LIVE_ADS_MONEY_FORMAT, LIVE_ADS_MONEY_HEADER, renderLiveAdsDiagnosis, type DiagMoney } from "./prism-live-ads-diagnosis";
+import { buildOpsDailySeries } from "./prism-ops-daily-series";
 
 const stamp=(s:string|null)=>s?esc(s.slice(0,16).replace("T"," ")):"暂无";
 function channelTable(c:Coverage){
@@ -81,7 +82,10 @@ export function recordsPanel(d:Ledger,tab:string,write:boolean,preview:OpsRecord
     ${kinds.includes("投放")||kinds.includes("直播")?(()=>{
       const source=(d.records??[]).filter(r=>roster.includes(r.store));
       const bound=bindVerifiedMoney(source,[...(d.liveAdsMoney??[]),...moneyPreview]);
-      return renderLiveAdsDiagnosis(source,store,Date.now(),bound.accepted)+
+      const today=businessDay(Date.now());
+      const dailySeries=buildOpsDailySeries(source,today);
+      const metrics=(d.metrics??[]).filter(m=>roster.includes(m.store)).map(m=>({store:m.store,platform:m.platform,day:m.day,views:m.views,saves:m.saves,comments:m.comments,coverage:m.coverage,captured:m.captured}));
+      return renderLiveAdsDiagnosis(source,store,Date.now(),bound.accepted,{metrics,dailySeries})+
         `<details ${bound.rejected.length?"open":""}><summary>金额未接入 ${bound.rejected.length} 条</summary>
         ${bound.rejected.map(x=>`<p>${esc([x.store,x.platform,x.account,x.id,x.reason,x.proof].filter(Boolean).join(" · "))}</p>`).join("")||"<p>无未接入金额。</p>"}</details>`+
         (!write?"":`<details ${moneyPreview.length?"open":""}><summary>补录已核金额 · 预览后保存</summary>
