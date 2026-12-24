@@ -51,6 +51,70 @@ const CATEGORY_EXPECTATIONS = Object.freeze([
   ['实机业务', 17],
 ]);
 
+export const SEVEN_CLOUD_NODES = Object.freeze(['01', '02', '03', '04', '05', '10', '11']);
+export const DUAL_MACHINE_SUPPLEMENT_IDS = Object.freeze([
+  'DM-1', 'DM-2', 'DM-3', 'DM-4', 'DM-5', 'DM-6', 'DM-7', 'DM-8', 'DM-9', 'DM-10',
+]);
+export const LOGIN_PAUSED_INSTALL_IDS = Object.freeze(['Mac-5', 'Win-5', 'iOS-5']);
+
+function isSevenCloudRetiredId(id) {
+  return SEVEN_CLOUD_NODES.some((node) => id.startsWith(`N${node}-`) || id.startsWith(`W${node}-`));
+}
+
+function isLoginPausedRow(row) {
+  if (LOGIN_PAUSED_INSTALL_IDS.includes(row.id)) return true;
+  const text = `${row.object ?? ''} ${row.scope ?? ''} ${row.requirement ?? ''}`;
+  return /登录/.test(text);
+}
+
+export function listAcceptanceBoards(map, evidenceDoc = null) {
+  const rows = map?.rows ?? [];
+  const evidenceById = new Map((evidenceDoc?.rows ?? []).map((row) => [row.id, row]));
+  const statusOf = (id) => evidenceById.get(id)?.status ?? rows.find((row) => row.id === id)?.status ?? '未测';
+  const evidenceClassOf = (id) => evidenceById.get(id)?.evidenceClass ?? 'none';
+  const sevenCloudRetired = rows.filter((row) => isSevenCloudRetiredId(row.id)).map((row) => ({
+    id: row.id, status: statusOf(row.id), inDenominator: true, newTarget: false,
+  }));
+  const dualMachineReplacement = DUAL_MACHINE_SUPPLEMENT_IDS.map((id) => ({
+    id, status: '未测', inDenominator: false, nodes: ['lenovo', '084'], excluded: ['105', ...SEVEN_CLOUD_NODES],
+  }));
+  const loginPaused = rows.filter((row) => isLoginPausedRow(row)).map((row) => ({
+    id: row.id, status: statusOf(row.id), reason: '暂停登录：本轮不触发登录、不复制登录态',
+  }));
+  const untested = rows.filter((row) => statusOf(row.id) === '未测').map((row) => row.id);
+  const realDevicePass = rows.filter((row) => statusOf(row.id) === '通过' && evidenceClassOf(row.id) === PASS_EVIDENCE_CLASS).map((row) => row.id);
+  const offlineOrCompilePassAttempts = rows.filter((row) => {
+    const evidence = evidenceById.get(row.id);
+    return evidence && evidence.status === '通过' && evidence.evidenceClass !== PASS_EVIDENCE_CLASS;
+  }).map((row) => row.id);
+  return {
+    denominator: ACCEPTANCE_TOTAL,
+    sevenCloudRetired: {
+      note: '旧七云 01/02/03/04/05/10/11 仍留在 187 历史分母，但不是本轮新部署目标。',
+      count: sevenCloudRetired.length,
+      ids: sevenCloudRetired,
+    },
+    dualMachineReplacement: {
+      note: 'Lenovo+084 双机是补充门槛，不改变 187 分母；排除 105 训练机与旧七云。',
+      count: dualMachineReplacement.length,
+      ids: dualMachineReplacement,
+    },
+    loginPaused: {
+      note: '暂停登录项单独列示，仍保留在 187 分母中，状态不得因未登录而从总数消失。',
+      count: loginPaused.length,
+      ids: loginPaused,
+    },
+    untestedVsRealDevicePass: {
+      untestedCount: untested.length,
+      realDevicePassCount: realDevicePass.length,
+      untested,
+      realDevicePass,
+      offlineOrCompilePassAttempts,
+      note: '只有 evidenceClass=real-device 的通过计入实机通过；离线测试、编译、模拟不得计入。',
+    },
+  };
+}
+
 export function parseAcceptanceRows(markdown) {
   const rows = [];
   for (const line of String(markdown ?? '').split(/\r?\n/)) {
@@ -190,7 +254,7 @@ export function buildAcceptance187Map(markdown) {
     const actual = counts.get(category) ?? 0;
     if (actual !== expected) errors.push(`${category}: expected ${expected}, got ${actual}`);
   }
-  return {
+  const result = {
     schema: 'prism-acceptance-187-install-map-v1',
     totalItems: ACCEPTANCE_TOTAL,
     passCount: 0,
@@ -201,6 +265,8 @@ export function buildAcceptance187Map(markdown) {
     errors,
     note: '离线映射只规定安装操作和证据口径；没有 real-device 证据不得记通过。',
   };
+  result.boards = listAcceptanceBoards(result);
+  return result;
 }
 
 function nonempty(value) {
@@ -263,11 +329,12 @@ export function validateAcceptanceEvidenceDocument(doc, map) {
   const coverageCount = [...seen].filter((id) => known.has(id)).length;
   const complete = missingIds.length === 0 && known.size === ACCEPTANCE_TOTAL;
   const accepted = errors.length === 0 && complete && passCount === ACCEPTANCE_TOTAL;
-  return { ok: errors.length === 0, errors, warnings, passCount, coverageCount, missingCount: missingIds.length, complete, accepted };
+  const boards = listAcceptanceBoards(map, doc);
+  return { ok: errors.length === 0, errors, warnings, passCount, coverageCount, missingCount: missingIds.length, complete, accepted, boards };
 }
 
 function parseArgs(argv) {
-  const opts = { acceptance: 'night/ACCEPTANCE.md', evidence: null, json: false, map: false };
+  const opts = { acceptance: 'night/ACCEPTANCE.md', evidence: null, json: false, map: false, boards: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const next = () => {
@@ -278,9 +345,10 @@ function parseArgs(argv) {
     if (arg === '--acceptance') opts.acceptance = resolve(next());
     else if (arg === '--validate-evidence') opts.evidence = resolve(next());
     else if (arg === '--map') opts.map = true;
+    else if (arg === '--boards') opts.boards = true;
     else if (arg === '--json') opts.json = true;
     else if (arg === '--help' || arg === '-h') {
-      console.log('usage: node scripts/prism-acceptance-187.mjs [--acceptance FILE] [--map] [--validate-evidence FILE] [--json]');
+      console.log('usage: node scripts/prism-acceptance-187.mjs [--acceptance FILE] [--map] [--boards] [--validate-evidence FILE] [--json]');
       process.exit(0);
     } else throw new Error(`unknown arg: ${arg}`);
   }
@@ -293,14 +361,20 @@ export function main(argv = process.argv.slice(2)) {
   const map = buildAcceptance187Map(markdown);
   let evidenceResult = null;
   if (opts.evidence) evidenceResult = validateAcceptanceEvidenceDocument(JSON.parse(readFileSync(opts.evidence, 'utf8')), map);
+  const boards = evidenceResult?.boards ?? map.boards;
   const ok = map.errors.length === 0 && (!evidenceResult || evidenceResult.ok);
   if (opts.map) {
     console.log(JSON.stringify({ ...map, errors: undefined }, null, 2));
+  } else if (opts.boards) {
+    console.log(JSON.stringify({ totalItems: map.totalItems, passCount: evidenceResult?.passCount ?? 0, boards }, null, 2));
   } else if (opts.json) {
-    console.log(JSON.stringify({ ok, accepted: evidenceResult?.accepted ?? false, mapErrors: map.errors, totalItems: map.totalItems, passCount: evidenceResult?.passCount ?? 0, evidence: evidenceResult }, null, 2));
+    console.log(JSON.stringify({ ok, accepted: evidenceResult?.accepted ?? false, mapErrors: map.errors, totalItems: map.totalItems, passCount: evidenceResult?.passCount ?? 0, boards, evidence: evidenceResult }, null, 2));
   } else {
     for (const error of map.errors) console.log(`FAIL ${error}`);
     if (map.errors.length === 0) console.log(`PASS acceptance rows=${map.rows.length} categories=${map.categories.length} passCount=0`);
+    if (map.errors.length === 0 && boards) {
+      console.log(`BOARD sevenCloudRetired=${boards.sevenCloudRetired.count} dualMachineReplacement=${boards.dualMachineReplacement.count} loginPaused=${boards.loginPaused.count} untested=${boards.untestedVsRealDevicePass.untestedCount} realDevicePass=${boards.untestedVsRealDevicePass.realDevicePassCount}`);
+    }
     if (evidenceResult) {
       for (const error of evidenceResult.errors) console.log(`FAIL evidence ${error}`);
       console.log(`${evidenceResult.ok ? 'PASS' : 'FAIL'} evidence passCount=${evidenceResult.passCount}`);

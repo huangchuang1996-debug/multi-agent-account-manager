@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+PRECHECK=0
+for ARG in "$@"; do
+  case "$ARG" in
+    --precheck) PRECHECK=1 ;;
+    --help|-h)
+      echo "usage: scripts/build-ios-ipa.sh [--precheck]"
+      exit 0
+      ;;
+    *)
+      echo "error: unknown arg $ARG" >&2
+      exit 2
+      ;;
+  esac
+done
+
 unset HOMEBREW_ASK
 export IPHONEOS_DEPLOYMENT_TARGET="16.0"
 
@@ -44,6 +59,24 @@ if ! command -v xcodegen >/dev/null 2>&1; then
     echo "[ios] 配置方式:brew install xcodegen,或 export PRISM_XCODEGEN_BIN=<xcodegen 的 bin 目录> 后重跑" >&2
     exit 1
   fi
+fi
+
+if ! command -v xcodebuild >/dev/null 2>&1 && [ ! -x /usr/bin/xcodebuild ]; then
+  echo "[ios] 缺 xcodebuild——无法做 iOS 预检或构建,中止。" >&2
+  echo "[ios] 配置方式:安装 Xcode 命令行工具；本预检不启动构建、签名或安装" >&2
+  exit 1
+fi
+
+if [ "$PRECHECK" = "1" ]; then
+  echo "[precheck] ios ipa toolchain ok"
+  echo "  real entry: scripts/build-ios-ipa.sh"
+  echo "  retired entry: scripts/build-ios-unsigned.sh"
+  echo "  go=$(command -v go)"
+  echo "  xcodegen=$(command -v xcodegen)"
+  echo "  xcodebuild=$(command -v xcodebuild || echo /usr/bin/xcodebuild)"
+  echo "  unsigned IPA is compile evidence, not installable or signed evidence"
+  echo "  build not started; signing not started; install not started"
+  exit 0
 fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

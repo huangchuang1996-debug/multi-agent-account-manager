@@ -591,5 +591,60 @@ export function validateManifest(manifest, { root = null, sourceVersions = null 
     }
   }
 
+  // 8. Three-end same-source identity. Only enforced when artifacts declare
+  // commit/tree/version/componentHashes/signature, so existing macos+windows
+  // manifests without those fields keep their original contract.
+  const threeEnd = artifacts.filter((a) => ['macos', 'windows', 'ios'].includes(a?.platform));
+  const declaredCommits = [...new Set(threeEnd.map((a) => a?.commit).filter((v) => typeof v === 'string' && v.length > 0))];
+  const declaredTrees = [...new Set(threeEnd.map((a) => a?.tree).filter((v) => typeof v === 'string' && v.length > 0))];
+  const declaredVersions = [...new Set(threeEnd.map((a) => a?.version).filter((v) => typeof v === 'string' && v.length > 0))];
+  if (declaredCommits.length > 1) {
+    check('artifact.same-source.commit', false, `three-end commits disagree: ${declaredCommits.join(', ')}`);
+  } else if (declaredCommits.length === 1) {
+    const manifestCommit = manifest?.commit ?? null;
+    check('artifact.same-source.commit', !manifestCommit || declaredCommits[0] === manifestCommit,
+      !manifestCommit || declaredCommits[0] === manifestCommit
+        ? `three-end commit ${declaredCommits[0]}`
+        : `artifact commit ${declaredCommits[0]} != manifest ${manifestCommit}`);
+  }
+  if (declaredTrees.length > 1) {
+    check('artifact.same-source.tree', false, `three-end trees disagree: ${declaredTrees.join(', ')}`);
+  } else if (declaredTrees.length === 1) {
+    check('artifact.same-source.tree', true, `three-end tree ${declaredTrees[0]}`);
+  }
+  if (declaredVersions.length > 1) {
+    check('artifact.same-source.version', false, `three-end versions disagree: ${declaredVersions.join(', ')}`);
+  } else if (declaredVersions.length === 1 && version) {
+    check('artifact.same-source.version', declaredVersions[0] === version,
+      declaredVersions[0] === version
+        ? `three-end version ${declaredVersions[0]}`
+        : `artifact version ${declaredVersions[0]} != manifest ${version}`);
+  }
+  const componentMaps = threeEnd.map((a) => a?.componentHashes).filter((v) => v && typeof v === 'object' && !Array.isArray(v));
+  if (componentMaps.length) {
+    const names = [...new Set(componentMaps.flatMap((m) => Object.keys(m)))];
+    for (const name of names) {
+      const hashes = [...new Set(componentMaps.map((m) => m[name]).filter((v) => typeof v === 'string' && v.length > 0))];
+      const bad = hashes.some((h) => !/^[0-9a-f]{64}$/i.test(h));
+      check(`artifact.component.${name}`, !bad && hashes.length === 1,
+        bad ? `component ${name} hash is not 64-hex` : hashes.length === 1 ? `component ${name} hash agrees` : `component ${name} hashes disagree`);
+    }
+  }
+  for (const artifact of threeEnd) {
+    const sig = artifact?.signature;
+    if (sig && typeof sig === 'object') {
+      const unsigned = sig.unsigned === true || sig.status === 'unsigned' || sig.verified === false;
+      check(`artifact.signature.${artifact.filename ?? artifact.platform}`, !unsigned,
+        unsigned
+          ? `${artifact.platform} signature status is unsigned/unverified; compile evidence cannot ship as signed install evidence`
+          : `${artifact.platform} signature verified`);
+    }
+    const prevSha = manifest?.previousArtifacts?.[artifact.platform]?.sha256 ?? artifact?.previousSha256;
+    if (prevSha && artifact?.sha256 && prevSha === artifact.sha256) {
+      check(`artifact.old-package-mix.${artifact.platform}`, false,
+        `${artifact.platform} current sha256 equals previous package; old packages cannot be mixed into this release`);
+    }
+  }
+
   return { errors, warnings, checks };
 }

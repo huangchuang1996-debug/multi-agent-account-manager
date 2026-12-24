@@ -202,7 +202,43 @@ function auditPackages(input, ctx) {
     if (!sameCommit(pkg.commit, ctx.commit)) reasons.push("cross-version");
     if (clean(pkg.inheritedFrom)) reasons.push("old-package-inheritance");
     if (pkg.inheritedFromCommit && !sameCommit(pkg.inheritedFromCommit, ctx.commit)) reasons.push("old-package-inheritance");
+    const expectedVersion = clean(input.integrationVersion);
+    const pkgVersion = clean(pkg.version);
+    if (!pkgVersion) reasons.push("missing-version");
+    else if (expectedVersion && pkgVersion !== expectedVersion) reasons.push("version-mismatch");
+    const expectedTree = clean(input.integrationTree);
+    const pkgTree = clean(pkg.tree);
+    const anyTree = expectedTree || packages.some((item) => clean(item.tree));
+    if (anyTree) {
+      if (!pkgTree) reasons.push("missing-tree");
+      else if (expectedTree && pkgTree !== expectedTree) reasons.push("tree-mismatch");
+    }
+    const expectedComponents = isRecord(input.componentHashes) ? input.componentHashes : null;
+    const pkgComponents = isRecord(pkg.componentHashes) ? pkg.componentHashes : null;
+    if (expectedComponents || pkgComponents) {
+      if (!pkgComponents) reasons.push("missing-component-hashes");
+      else {
+        const names = new Set([...Object.keys(expectedComponents ?? {}), ...Object.keys(pkgComponents)]);
+        for (const name of names) {
+          const got = clean(pkgComponents[name]).toLowerCase();
+          const want = clean(expectedComponents?.[name] ?? pkgComponents[name]).toLowerCase();
+          if (!SHA256_RE.test(got)) reasons.push("invalid-component-hash");
+          else if (expectedComponents && clean(expectedComponents[name]) && got !== clean(expectedComponents[name]).toLowerCase()) {
+            reasons.push("component-hash-mismatch");
+          } else if (want && got !== want && expectedComponents) {
+            reasons.push("component-hash-mismatch");
+          }
+        }
+      }
+    }
+    const previous = isRecord(input.previousPackages) ? input.previousPackages[platform] : null;
     const sha = clean(pkg.sha256).toLowerCase();
+    if (previous && clean(previous.sha256).toLowerCase() && clean(previous.sha256).toLowerCase() === sha) {
+      reasons.push("old-package-mix");
+    }
+    if (previous && clean(previous.commit) && sameCommit(pkg.commit, previous.commit) && clean(previous.sha256).toLowerCase() === sha) {
+      reasons.push("old-package-mix");
+    }
     if (!SHA256_RE.test(sha)) reasons.push("invalid-package-hash");
     else {
       const prev = hashes.get(sha);
@@ -219,6 +255,7 @@ function auditPackages(input, ctx) {
       missingOriginal(ctx.missingOriginals, `${id}.signature`, null, `${platform} 缺签名校验证据`);
     } else {
       if (signature.verified !== true) reasons.push("signature-not-verified");
+      if (signature.unsigned === true || clean(signature.status) === "unsigned") reasons.push("unsigned-not-install-evidence");
       if (signature.selfReported === true) reasons.push("self-reported-success");
       if (clean(signature.lane) === "simulated" || signature.simulated === true) reasons.push("simulation-only");
       inspectOriginal({
@@ -232,8 +269,19 @@ function auditPackages(input, ctx) {
     const status = reasons.length ? (reasons.some((r) => r.startsWith("missing-")) ? "missing" : "fail") : "pass";
     items.push(itemResult(id, status, reasons, {
       platform, sha256: original.sha256, declaredSha256: sha || null, originalRef: publicText(pkg.originalRef),
-      commit: publicText(pkg.commit), version: publicText(pkg.version),
+      commit: publicText(pkg.commit), version: publicText(pkg.version), tree: publicText(pkg.tree) || null,
+      signatureStatus: !signature ? "missing" : (signature.unsigned === true || clean(signature.status) === "unsigned" ? "unsigned" : (signature.verified === true ? "verified" : "unverified")),
     }));
+  }
+  const present = items.filter((item) => item.status !== "missing");
+  const versions = new Set(present.map((item) => item.version).filter(Boolean));
+  const trees = new Set(present.map((item) => item.tree).filter(Boolean));
+  if (versions.size > 1 || trees.size > 1) {
+    for (const item of present) {
+      if (versions.size > 1 && !item.reasons.includes("version-mismatch-across-platforms")) item.reasons.push("version-mismatch-across-platforms");
+      if (trees.size > 1 && !item.reasons.includes("tree-mismatch-across-platforms")) item.reasons.push("tree-mismatch-across-platforms");
+      if (item.reasons.length) item.status = item.reasons.some((r) => r.startsWith("missing-")) ? "missing" : "fail";
+    }
   }
   return items;
 }
@@ -266,6 +314,10 @@ function auditInstallRuns(input, ctx) {
     const runHash = clean(run.packageSha256).toLowerCase();
     if (!SHA256_RE.test(runHash)) reasons.push("invalid-package-hash");
     else if (pkg && clean(pkg.sha256).toLowerCase() !== runHash) reasons.push("package-hash-mismatch");
+    const previous = isRecord(input.previousPackages) ? input.previousPackages[pkgPlatform] : null;
+    if (previous && clean(previous.sha256).toLowerCase() && clean(previous.sha256).toLowerCase() === runHash) {
+      reasons.push("old-package-mix");
+    }
     if (run.oldProcess === true || run.devServer === true) reasons.push("not-installed-package-runtime");
     const step = isRecord(run[spec.step]) ? run[spec.step] : null;
     if (!step) {
