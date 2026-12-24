@@ -54,6 +54,9 @@ function makeInvoke(state, calls) {
   let sendSeq = 0;
   return async (cmd, args = {}) => {
     calls.push({ cmd, args: structuredClone(args) });
+    if (cmd === "get_manager_state") {
+      return state;
+    }
     if (cmd === "create_work_order") {
       let order = state.workOrders.find((o) => o.sourceKind === "group" && o.groupId === args.groupId && o.content === args.content && ["pending", "in_progress", "paused"].includes(o.status));
       if (!order) {
@@ -266,4 +269,57 @@ test("0850项2:真实 UI 绑定——结果未知中断后拒绝,临时授权妥
   const final = mod.collectReq.readShhCollectRequests(localStorage, ownerKey);
   assert.equal(final.requests[0].status, "rejected", "请求收尾 rejected");
   delete globalThis.window;
+});
+
+
+test("1101项1:真实 UI 绑定并行点击——原子在途互斥,发送/授权各恰 1 次", async () => {
+  memory.clear();
+  mod.collectReq.registerOpsMachineTransition(localStorage, machineTransition(), { now: BASE - 2000, attestedBy: "owner-isolated" });
+  const state = makeState();
+  state.workOrders.push({
+    id: "wo-biz-par", dedupeKey: "dedupe:par", title: "门店经营分析", content: "分析",
+    sourceKind: "group", groupId: GROUP, account: null, status: "in_progress", workflowMode: null,
+    rootMsgId: "m-biz-par", decisionId: DECISION, ruleVersion: "1", storeId: "", platform: "",
+    lastError: null, position: "", createdAtMs: BASE - 3000, updatedAtMs: BASE - 3000,
+  });
+  const ownerKey = "single";
+  const submitted = mod.collectReq.submitShhCollectRequest({
+    ledger: mod.collectReq.readShhCollectRequests(localStorage, ownerKey),
+    workOrder: state.workOrders[0], entrypoint: "review", storeId: "S1", platform: "抖音来客", businessDay: DAY, now: BASE,
+  });
+  assert.ok(submitted.ok);
+  mod.collectReq.writeShhCollectRequests(localStorage, ownerKey, submitted.ledger);
+  const calls = [];
+  const invoke = makeInvoke(state, calls);
+  const btn = fakeButton({ collectReqApprove: submitted.request.id });
+  const root = fakeRoot([btn]);
+  const ctx = {
+    getState: () => state,
+    setState: (next) => { if (next && typeof next === "object") Object.assign(state, next); },
+    invoke,
+    dispatchToGroup: async (groupId, content) => {
+      await invoke("send_group_message", { groupId, content });
+      const msgs = state.groupChats[0].messages.filter((m) => m.role === "user" && m.content === content);
+      return msgs.length > 0;
+    },
+    notice: (m) => { notices.push(String(m)); },
+    rerender: () => {},
+  };
+  const notices = [];
+  mod.approval.bindApprovals(root, ctx);
+  // 并行双击——两处理器独立事件任务,均不等待对方
+  btn.disabled = false;
+  const click1 = btn.onclick();
+  btn.disabled = false; // 真实双击缝隙:第一点击 await 让出后按钮态可能被重置/用户连击
+  const click2 = btn.onclick();
+  const [r1, r2] = await Promise.all([click1, click2]);
+  // 核心实证:无论两次点击内部如何交错——发送/授权各恰 1 次
+  const sends = calls.filter((c) => c.cmd === "send_group_message");
+  const upserts = calls.filter((c) => c.cmd === "upsert_approval_grant");
+  const envelopes = state.groupChats[0].messages.filter((m) => typeof m.content === "string" && m.content.startsWith("PRISM-H47-ENVELOPE ") && m.role === "user");
+  assert.equal(envelopes.length, 1, `并行点击信封必须恰 1——实际 ${envelopes.length};notices=${JSON.stringify(notices)}`);
+  assert.equal(upserts.length, 1, `并行点击授权必须恰 1——实际 ${upserts.length}`);
+  const final = mod.collectReq.readShhCollectRequests(localStorage, ownerKey);
+  assert.equal(final.requests[0].status, "approved", "收尾恰一次 approved");
+  assert.equal(final.requests[0].processing, undefined, "无处理中残留");
 });

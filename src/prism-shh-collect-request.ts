@@ -311,6 +311,35 @@ type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
  * 批准采集请求——主理人真实点击驱动的正式链编排。
  * 每一步皆为真实后端命令/真实消息通道;任何一步失败即如实失败,请求保持待审批不得半批准。
  */
+/**
+ * 1101 项1:可信回读——经 invoke 权威通道(get_manager_state)重新拉取原群消息,
+ * 不信任调用方传入的缓存快照(可能旧/分页不可见/离线滞后)。
+ * 返回 found=信封已在原群;absent=权威回读完整可读且无信封=明确未发送;
+ * unavailable=回读通道失败/数据残缺——不可信,不得据此做任何派发决定。
+ */
+async function trustedEnvelopeReadback(
+  invoke: Invoke,
+  groupId: string,
+  reqId: string,
+): Promise<{ kind: "found"; messageId: string; snapshot: ManagerSnapshot } | { kind: "absent"; snapshot: ManagerSnapshot } | { kind: "unavailable"; reason: string }> {
+  let snap: ManagerSnapshot | undefined;
+  try {
+    snap = await invoke<ManagerSnapshot>("get_manager_state", {});
+  } catch (e) {
+    return { kind: "unavailable", reason: `权威回读不可用:${e instanceof Error ? e.message : String(e)}——不得据缓存快照重发` };
+  }
+  const group = (snap?.groupChats ?? []).find((g) => g.id === groupId);
+  if (!group || !Array.isArray(group.messages)) {
+    return { kind: "unavailable", reason: "权威回读群数据残缺——回读不可信,不得据此决定派发" };
+  }
+  const hits = group.messages.filter((m) =>
+    m.role === "user" && !m.sender && typeof m.content === "string" &&
+    m.content.startsWith(OPS_H47_ENVELOPE_MARKER) && m.content.includes(`"messageId":"pending-${reqId}"`));
+  const hit = hits[hits.length - 1];
+  if (hit) return { kind: "found", messageId: hit.id, snapshot: snap as ManagerSnapshot };
+  return { kind: "absent", snapshot: snap as ManagerSnapshot };
+}
+
 export async function approveShhCollectRequest(input: {
   request: ShhCollectRequest;
   ledger: ShhCollectRequestLedger;
@@ -361,12 +390,58 @@ export async function approveShhCollectRequest(input: {
       return { ok: true, messageId: existingMsg.id, ledger: settledLedger };
     }
   }
+  // 0.5 1101 项1:重试场景(processing 在案)快照未见信封——不得据缓存快照重发!
+  // 快照可能旧/分页不可见/离线滞后;必须先取可信回读(权威通道)裁决:
+  //   found=信封已在原群→收尾一次返回,零编排零重发零重复授权;
+  //   unavailable=回读不可信→诚实失败返回,不派发不报成功,未知态保留;
+  //   absent=明确未发送→放行重试全链
+  if (req.processing) {
+    const readback = await trustedEnvelopeReadback(input.invoke, req.groupId ?? "", req.id);
+    if (readback.kind === "found") {
+      const authSnap = readback.snapshot;
+      const execOrder0 = (authSnap.workOrders ?? []).find((o) => o.rootMsgId === `shh-req-${req.id}`);
+      const grant0 = (authSnap.approvalGrants ?? []).find((g) => g.id === `grant-${req.id}`);
+      const settled: ShhCollectRequest = {
+        ...req,
+        status: "approved",
+        processing: undefined,
+        updatedAtMs: now,
+        approveMessageId: readback.messageId,
+        ...(execOrder0 ? { execWorkOrderId: execOrder0.id } : {}),
+        ...(grant0 ? { grantId: grant0.id } : {}),
+        history: [...req.history, { atMs: now, action: "approve", note: `可信回读收尾:信封 ${readback.messageId} 经权威通道核实在原群——缓存快照滞后未误重发` }],
+      };
+      const settledLedger: ShhCollectRequestLedger = {
+        schema: "shh-collect-request-ledger-v1",
+        requests: input.ledger.requests.map((r) => (r.id === req.id ? settled : r)),
+        updatedAtMs: now,
+      };
+      input.persist?.(settledLedger);
+      return { ok: true, messageId: readback.messageId, ledger: settledLedger };
+    }
+    if (readback.kind === "unavailable") {
+      return { ok: false, reason: `${readback.reason}——请求保持待审批且结果未知;未确认不重发,请恢复后重试` };
+    }
+    // absent=明确未发送——放行重试全链(下方编排)
+  }
   // 0850 项2:快速重复闸——处理中记录新鲜(60s 内)即拒绝重复批准;
   // 超时或进程重开后记录自然陈旧,reconcile 路径接管
   // send-result-unknown 是「已完结但结果未知」态——首次尝试已返回,无任何在途;
   // 重试必须可达 reconcile/续跑,不得被快速闸误伤;其余步骤为真在途标记,新鲜即拒
   if (req.processing && req.processing.step !== "send-result-unknown" && nowEarly - req.processing.atMs < 60000) {
     return { ok: false, reason: `请求 ${req.id} 正在批准处理中(步骤 ${req.processing.step})——不得重复批准;若长时间未完成请稍后重试,系统将先核对既有工单/授权/群回读再决定继续` };
+  }
+  // 1101 项1:原子在途标记——并行点击互斥的根闸。
+  // 本写入与上方闸检查在同一同步执行片内(JS run-to-completion):并行点击的第二处理器
+  // 作为独立事件任务启动重读存储时,在途标记已在——新鲜即拒,绝无双发缝隙。
+  // 关键纪律:本写入必须先于函数内一切 await,否则让出间隙并行点击可穿闸。
+  {
+    const inflight: ShhCollectRequestLedger = {
+      schema: "shh-collect-request-ledger-v1",
+      requests: input.ledger.requests.map((r) => (r.id === req.id ? { ...r, processing: { atMs: nowEarly, step: "accepting" }, updatedAtMs: nowEarly } : r)),
+      updatedAtMs: nowEarly,
+    };
+    input.persist?.(inflight);
   }
   const persistLedger = (mutate: (r: ShhCollectRequest) => ShhCollectRequest): ShhCollectRequestLedger => {
     const next: ShhCollectRequestLedger = {
@@ -564,7 +639,44 @@ export async function approveShhCollectRequest(input: {
   };
   const content2 = `${OPS_H47_ENVELOPE_MARKER}${JSON.stringify(envelope)}`;
   persistLedger((r) => ({ ...r, processing: { atMs: now, step: "envelope-sending" }, updatedAtMs: now }));
-  const sent = await input.sendOwnerMessage({ groupId: group.id, content: content2 });
+  // 1101 项1:发送端去重最后防线——写入前经权威通道自查稳定请求号;
+  // 信封已在(任何上层时序缝隙)即跳过发送直接收尾,物理上杜绝双信封
+  {
+    const precheck = await trustedEnvelopeReadback(input.invoke, group.id, req.id);
+    if (precheck.kind === "found") {
+      const settled: ShhCollectRequest = {
+        ...req,
+        status: "approved",
+        processing: undefined,
+        updatedAtMs: now,
+        approveMessageId: precheck.messageId,
+        execWorkOrderId: execOrder.id,
+        grantId,
+        history: [...req.history, { atMs: now, action: "approve", note: `发送端去重收尾:信封 ${precheck.messageId} 已在原群——跳过重复发送` }],
+      };
+      const settledLedger: ShhCollectRequestLedger = {
+        schema: "shh-collect-request-ledger-v1",
+        requests: input.ledger.requests.map((r) => (r.id === req.id ? settled : r)),
+        updatedAtMs: now,
+      };
+      input.persist?.(settledLedger);
+      return { ok: true, messageId: precheck.messageId, ledger: settledLedger };
+    }
+  }
+  // 1101 项1:发送抛错视同结果未知——写入与否不可知,落账待核不得穿透
+  let sent: { ok: boolean; messageId?: string; error?: string };
+  try {
+    sent = await input.sendOwnerMessage({ groupId: group.id, content: content2 });
+  } catch (e) {
+    const errText = e instanceof Error ? e.message : String(e);
+    persistLedger((r) => ({
+      ...r,
+      processing: { atMs: now, step: "send-result-unknown", note: `发送异常:${errText}——重启须先核对原群回读` },
+      updatedAtMs: now,
+      history: [...r.history, { atMs: now, action: "send-unknown", note: `发送异常:${errText}——待 reconcile` }],
+    }));
+    return { ok: false, reason: `拍板消息发送异常:${errText}——结果未知已落账;重试将先核对原群回读,未确认不重发` };
+  }
   if (!sent.ok || !sent.messageId) {
     // 0850 项2:结果未知持久化——本地记录可能已到而响应丢失;
     // 落账后重启/重试先 reconcile 稳定请求号核对原群回读,未确认不重发
@@ -592,6 +704,9 @@ export async function approveShhCollectRequest(input: {
     requests: input.ledger.requests.map((r) => (r.id === req.id ? updated : r)),
     updatedAtMs: now,
   };
+  // 1101 项1:终态成功同步落账——批准事实是持久层真相,不得只在内存返回;
+  // 进程在此后任何时刻崩溃,重启读到的都是已批准而非未知在途
+  input.persist?.(ledger);
   return { ok: true, messageId: sent.messageId, ledger };
 }
 
