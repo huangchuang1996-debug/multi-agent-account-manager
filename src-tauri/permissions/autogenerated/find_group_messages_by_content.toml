@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-find-group-messages-by-content"
+description = "Enables the find_group_messages_by_content command without any pre-configured scope."
+commands.allow = ["find_group_messages_by_content"]
+
+[[permission]]
+identifier = "deny-find-group-messages-by-content"
+description = "Denies the find_group_messages_by_content command without any pre-configured scope."
+commands.deny = ["find_group_messages_by_content"]

@@ -106,6 +106,7 @@ const APP_COMMANDS: &[&str] = &[
   "resolve_group_approval",
   "load_cached_media",
   "load_chat_history",
+  "find_group_messages_by_content",
   "save_cached_media_to_downloads",
   "sync_group_message_reply",
   "clear_group_messages",
