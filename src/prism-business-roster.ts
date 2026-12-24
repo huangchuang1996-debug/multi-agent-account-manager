@@ -29,7 +29,7 @@ const seatDuty = (seat: string, m: PrismMember) => {
 };
 
 function pickSeat(
-  s: ManagerSnapshot, seat: string, members: PrismMember[], accounts: AccountRecord[],
+  seat: string, members: PrismMember[], accounts: AccountRecord[],
   find: (k: AccountKey | null) => AccountRecord | undefined,
   usable: (a?: AccountRecord) => a is AccountRecord,
   pick: (a: AccountRecord, m?: PrismMember) => RosterPick,
@@ -84,7 +84,7 @@ export function businessActionRoster(s: ManagerSnapshot): ActionRoster {
   const seatOf = (seat: string) => {
     const hit = seatCache.get(seat);
     if (hit) return hit;
-    const found = seat === "02" ? {pick: summary, note: summaryNote} : pickSeat(s, seat, members, accounts, find, usable, pick);
+    const found = seat === "02" ? {pick: summary, note: summaryNote} : pickSeat(seat, members, accounts, find, usable, pick);
     seatCache.set(seat, found);
     return found;
   };
