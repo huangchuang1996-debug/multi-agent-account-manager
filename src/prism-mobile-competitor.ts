@@ -68,6 +68,8 @@ export type CompetitorSample = CompetitorScope & {
   observedAt: number;
   evidenceRef: string;
   timeEvidenceRef: string;
+  city?: string;
+  searchTerm?: string;
 };
 
 export type CompetitorSessionEvent =
@@ -465,6 +467,8 @@ function normalizeSample(raw: unknown, scope: CompetitorScope, operator: {operat
     observedAt,
     evidenceRef: evidence,
     timeEvidenceRef: timeEvidence,
+    ...(raw.city === undefined || raw.city === null || raw.city === "" ? {} : { city: safeText(raw.city, "城市", 16) }),
+    ...(raw.searchTerm === undefined || raw.searchTerm === null || raw.searchTerm === "" ? {} : { searchTerm: safeText(raw.searchTerm, "搜索词", 32) }),
   };
 }
 
@@ -713,12 +717,48 @@ export function describeCompetitorSample(sample: CompetitorSample): string {
   const time = new Date(sample.capturedAt).toISOString();
   return [
     `${sample.platform} · ${sample.businessDistrict}/${sample.category}/${sample.benchmark} · 分店 ${sample.branchId} · 路径 ${sample.operatorSeat}/${sample.accessPath}`,
+    `城市 ${sample.city || sample.ranking?.region || "留空"} · 搜索词 ${sample.searchTerm || "留空"}`,
     `${surfaceName(sample.surface)}${sample.collapsedBranch ? " · 折叠分店" : ""} · ${rank} · ${listCheck}`,
     workText,
     metrics,
     `广告标记 ${ad}`,
     `时间 ${time} · 出处 ${sample.sourceLabel} · 证据 ${sample.evidenceRef}/${sample.timeEvidenceRef}`,
   ].join("；");
+}
+
+export function competitorReviewedPass(sample: CompetitorSample, reviews: CompetitorReview[]): boolean {
+  return reviews.some((review) =>
+    review.reviewerSeat === "03" && review.verdict === "pass" &&
+    sameScope(sample, review.scope) &&
+    review.reviewedAt >= sample.capturedAt &&
+    review.evidenceRefs.includes(sample.evidenceRef) &&
+    review.evidenceRefs.includes(sample.timeEvidenceRef));
+}
+
+export function competitorHandoffEvidence(sample: CompetitorSample, review: CompetitorReview): string {
+  const city = sample.city || sample.ranking?.region || "留空";
+  const search = sample.searchTerm || "留空";
+  const audience = `${sample.businessDistrict}检索「${sample.searchTerm || sample.category}」的到店比较人群`;
+  const falsify = [
+    "若次日同城同商圈同榜同店名次回到原位，则本次升降不成立",
+    "若仅单日热度升高，不得判为热点",
+    sample.metrics.packagePrice == null ? "缺价不得推断套餐优势" : "若公开套餐价回落到对照日，则价格机会不成立",
+    "缺原件或 03 未通过则整条机会作废",
+  ].join("；");
+  return [
+    describeCompetitorSample(sample),
+    `时间 ${new Date(sample.capturedAt).toISOString()}`,
+    `城市 ${city}`,
+    `商圈 ${sample.businessDistrict}`,
+    `分店 ${sample.branchId}`,
+    `平台 ${sample.platform}`,
+    `搜索词 ${search}`,
+    `样本来源 ${sample.sourceLabel}`,
+    `原件 ${sample.evidenceRef}/${sample.timeEvidenceRef}`,
+    `适用人群 ${audience}`,
+    `可反证 ${falsify}`,
+    `03复核 ${review.id}${review.note ? ` · ${review.note}` : ""}`,
+  ].join(" · ");
 }
 
 function normalizeReview(raw: unknown, now: number): CompetitorReview {
@@ -742,7 +782,7 @@ function topicRow(sample: CompetitorSample, sampleIndex: number, review: Competi
     platform: sample.platform,
     topic: `${sample.businessDistrict} · ${sample.category} · ${sample.benchmark}`,
     title: `${sample.benchmark} ${sample.platform} 竞品观察`,
-    evidence: `${describeCompetitorSample(sample)}；03复核 ${review.id}${review.note ? ` · ${review.note}` : ""}`,
+    evidence: competitorHandoffEvidence(sample, review),
     evidenceRef: sample.evidenceRef,
     reviewedBy: "03",
     adMarked: sample.adMarked,

@@ -2,6 +2,12 @@ import type { Ledger } from "./prism-business-data";
 import { latest, storeOnly, businessDay, previousDay, stores, isSensitive, label } from "./prism-business-collector";
 import { currentRecords, reviewAction } from "./prism-business-records";
 import { prismEsc as esc } from "./prism-team";
+import {
+  competitorGuardChanges,
+  competitorSamplesToRankRows,
+  mergeCompetitorRankRows,
+  renderCompetitorBridge,
+} from "./prism-c24-g02-bridge";
 
 interface StoreEvent {
   store:string;platform:string;day:string;at:number;kind:string;source:string;
@@ -331,11 +337,16 @@ function rankImportBlock(write:boolean,preview:RankSample[]){
 }
 
 function rankBoardHtml(d:Ledger,bench:string){
-  const rows=d.rankSamples??[];
-  if(!rows.length)return "<small>尚无竞品榜单样本。导入并经 03 复核后，可按同商圈、同场景和内容标杆回看跨日异动。</small>";
+  const derived=competitorSamplesToRankRows(d.competitorSamples??[],d.competitorReviews??[]);
+  const rows=mergeCompetitorRankRows(d.rankSamples??[],derived);
+  const guards=competitorGuardChanges(d.competitorSamples??[],d.competitorReviews??[]);
+  if(!rows.length){
+    if((d.competitorSamples??[]).length)return `${renderCompetitorBridge(d)}<small>05 样本尚未形成可对照分店榜。缺城市、缺原件或无榜名的记录只保留待核。</small>`;
+    return "<small>尚无竞品榜单样本。导入并经 03 复核后，可按同商圈、同场景和内容标杆回看跨日异动。</small>";
+  }
   const boards=officialRankBoards(rows,bench);
   const pending=latestRankSamples(rows).filter(r=>!officialReady(r)&&(!bench||r.benchKind===bench));
-  const changes=rankChanges(rows,bench);
+  const changes=[...rankChanges(rows,bench),...guards];
   const benches=["","同商圈","同场景","内容标杆"];
   return `<form data-biz-form="rankBench">
       <label>对标<select name="bench"><option value="">全部对标</option>${benches.filter(Boolean).map(item=>
@@ -355,7 +366,8 @@ function rankBoardHtml(d:Ledger,bench:string){
       <div class="biz-scroll">${changes.slice(0,40).map(c=>`<details>
         <summary>${esc([c.day,c.kind,c.cardKind,c.shop,c.detail].join(" · "))}</summary>
         <small>03原件 ${esc(c.proof)}${c.prevProof?" · 对照 "+esc(c.prevProof):""} · ${esc([c.city,c.district,c.platform,c.board,c.benchKind].join(" · "))}</small>
-      </details>`).join("")}</div></details>`:""}`;
+      </details>`).join("")}</div></details>`:""}
+    ${renderCompetitorBridge(d)}`;
 }
 
 export function historyPanel(d:Ledger,store:string,platform:string,write=false,preview:RankSample[]=[],bench=""){

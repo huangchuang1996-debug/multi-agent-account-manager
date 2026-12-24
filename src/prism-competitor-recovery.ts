@@ -72,6 +72,8 @@ export const competitorSampleRecord = fields({
   observedAt: (value) => integer(value) && Number(value) > 0,
   evidenceRef: localEvidenceId,
   timeEvidenceRef: localEvidenceId,
+  city: optional(id),
+  searchTerm: optional(id),
 });
 
 export const competitorReviewRecord = fields({

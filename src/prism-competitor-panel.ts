@@ -3,6 +3,7 @@ import {
   describeCompetitorSample,
   type CompetitorImport,
 } from "./prism-mobile-competitor";
+import { renderCompetitorBridge } from "./prism-c24-g02-bridge";
 import type { Ledger } from "./prism-business-data";
 
 const esc = (value: unknown) => String(value ?? "")
@@ -53,5 +54,6 @@ export function renderMobileCompetitorPanel(
   return `<details class="pr-mobile-competitor" ${samples.length || preview ? "open" : ""}><summary>05 华为真机四平台竞品 · ${samples.length} 样本 · ${reviews.length} 复核 · 可交接 ${handoff.rows.length}</summary>
     <p>覆盖点评、美团、抖音、小红书；只读公开页授权，不登录、不绕锁屏、不绕息屏、不断线重放。首卡和折叠分店分列，缺值留空。</p>
     ${importer}${body}
+    ${renderCompetitorBridge(d)}
   </details>`;
 }
