@@ -45,3 +45,4 @@ accounts*.json.bak
 work/
 .xwin-cache/
 dist-teamv2.mjs
+tests/.tmp-*
