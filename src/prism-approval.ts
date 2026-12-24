@@ -430,10 +430,16 @@ export function bindApprovals(root: HTMLElement, ctx: PrismUiCtx) {
       const ledger = readShhCollectRequests(localStorage, ownerKey);
       const req = ledger.requests.find((r) => r.id === reqId);
       if (!req) throw new Error("采集请求已变化,请刷新后重试");
+      // 0850 项2:临时授权收束——批准编排可能已建范围授权(结果未知/明确失败中断),
+      // 拒绝必须撤销该请求的临时授权,不得留活口;撤销经审批契约正式命令,可审计
+      const tempGrant = (state.approvalGrants ?? []).find((g) => g.id === `grant-${req.id}` && g.status === "active");
+      if (tempGrant) {
+        await approvalContract.revokeApprovalGrant({ grantId: tempGrant.id, reason: `采集请求已拒绝:${reason.trim()}`.slice(0, 160) });
+      }
       const rejected = rejectShhCollectRequest({ request: req, ledger, reason: reason.trim(), now: Date.now() });
       if (!rejected.ok) throw new Error(rejected.reason);
       writeShhCollectRequests(localStorage, ownerKey, rejected.ledger);
-      ctx.notice("已拒绝——不会派发,留痕可重开");
+      ctx.notice(tempGrant ? "已拒绝并撤销临时授权——不会派发,留痕可重开" : "已拒绝——不会派发,留痕可重开");
       ctx.rerender();
     } catch (e) {
       ctx.notice(String(e instanceof Error ? e.message : e));

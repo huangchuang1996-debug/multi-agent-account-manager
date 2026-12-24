@@ -80,6 +80,11 @@ function makeInvoke(state, calls) {
       else state.approvalGrants.push({ ...input, status: "active", usedActions: 0, createdAtMs: BASE, updatedAtMs: BASE });
       return state;
     }
+    if (cmd === "revoke_approval_grant") {
+      const grant = (state.approvalGrants ?? []).find((g) => g.id === args.grantId);
+      if (grant) { grant.status = "revoked"; grant.revokeReason = args.reason; grant.updatedAtMs = BASE + 5; }
+      return state;
+    }
     if (cmd === "send_group_message") {
       sendSeq += 1;
       state.groupChats.find((g) => g.id === args.groupId)?.messages.push({
@@ -202,4 +207,63 @@ test("0850项2:真实 UI 绑定——渲染含部署登记区与席位设备显�
   const html2 = mod.approval.approvalCenter(state);
   assert.match(html2, /h02-bind-handoff/, "登记后切换号可见");
   assert.match(html2, /Lenovo五店机/, "新机显示名可见——批准前可核对执行设备");
+});
+
+
+test("0850项2:真实 UI 绑定——结果未知中断后拒绝,临时授权妥善收束 revoked", async () => {
+  memory.clear();
+  mod.collectReq.registerOpsMachineTransition(localStorage, machineTransition(), { now: BASE - 2000, attestedBy: "owner-isolated" });
+  const state = makeState();
+  state.workOrders.push({
+    id: "wo-biz-rej", dedupeKey: "dedupe:rej", title: "门店经营分析", content: "分析",
+    sourceKind: "group", groupId: GROUP, account: null, status: "in_progress", workflowMode: null,
+    rootMsgId: "m-biz-rej", decisionId: DECISION, ruleVersion: "1", storeId: "", platform: "",
+    lastError: null, position: "", createdAtMs: BASE - 3000, updatedAtMs: BASE - 3000,
+  });
+  const ownerKey = "single";
+  const submitted = mod.collectReq.submitShhCollectRequest({
+    ledger: mod.collectReq.readShhCollectRequests(localStorage, ownerKey),
+    workOrder: state.workOrders[0], entrypoint: "review", storeId: "S1", platform: "抖音来客", businessDay: DAY, now: BASE,
+  });
+  assert.ok(submitted.ok);
+  mod.collectReq.writeShhCollectRequests(localStorage, ownerKey, submitted.ledger);
+  const calls = [];
+  const invoke = makeInvoke(state, calls);
+  // 第一次批准:响应丢失——授权已建但信封结果未知中断
+  const realSend = async ({ groupId, content }) => {
+    await invoke("send_group_message", { groupId, content });
+    const msgs = state.groupChats[0].messages.filter((m) => m.role === "user" && m.content === content);
+    return msgs.length ? { ok: true, messageId: msgs[msgs.length - 1].id } : { ok: false, error: "未读回" };
+  };
+  const timeoutSend = async (args) => { await realSend(args); return { ok: false, error: "timeout" }; };
+  const transitionReg = mod.collectReq.readOpsMachineTransitionRegistry(localStorage);
+  const persist = (next) => mod.collectReq.writeShhCollectRequests(localStorage, ownerKey, next);
+  const first = await mod.collectReq.approveShhCollectRequest({
+    request: submitted.request, ledger: submitted.ledger, snapshot: state,
+    invoke, sendOwnerMessage: timeoutSend, machineTransition: transitionReg.value, now: BASE + 1000, persist,
+  });
+  assert.equal(first.ok, false, "响应丢失如实失败");
+  const tempGrant = state.approvalGrants.find((g) => g.id === `grant-${submitted.request.id}`);
+  assert.equal(tempGrant?.status, "active", "中断时临时授权在案 active——拒绝必须收束");
+  // 用户决定拒绝——UI 绑定真点击;window.prompt 替身给原因
+  globalThis.window = { prompt: () => "改期再采" };
+  const btn = fakeButton({ collectReqReject: submitted.request.id });
+  const root = fakeRoot([btn]);
+  const ctx = {
+    getState: () => state,
+    setState: (next) => { if (next && typeof next === "object") Object.assign(state, next); },
+    invoke,
+    dispatchToGroup: async () => true,
+    notice: () => {},
+    rerender: () => {},
+  };
+  mod.approval.bindApprovals(root, ctx);
+  await btn.onclick();
+  // 收束核验:临时授权 revoked+原因留痕;请求 rejected
+  const after = state.approvalGrants.find((g) => g.id === `grant-${submitted.request.id}`);
+  assert.equal(after?.status, "revoked", "拒绝必须撤销临时授权——不得留活口");
+  assert.match(after?.revokeReason ?? "", /改期再采/, "撤销原因留痕同源");
+  const final = mod.collectReq.readShhCollectRequests(localStorage, ownerKey);
+  assert.equal(final.requests[0].status, "rejected", "请求收尾 rejected");
+  delete globalThis.window;
 });
