@@ -184,6 +184,6 @@ export function renderModelCenter(root: HTMLElement): void {
       }
     };
   }).catch(error => {
-    el("status").textContent = "无法读取模型配置。" + String(error);
+    el("status").textContent = "无法读取模型配置。请稍后重试，或检查本机模型连接。";
   });
 }

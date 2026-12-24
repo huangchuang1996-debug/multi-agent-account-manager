@@ -128,6 +128,15 @@ export function mountM3Shell(doc: Document = document): void {
       const current = doc.querySelector<HTMLElement>(".desktop-shell.wx-desktop");
       current?.classList.remove("m3-nav-open");
       current?.querySelector("[data-m3-nav]")?.setAttribute("aria-expanded", "false");
+      current?.querySelector(".m3-shell.m3-open")?.classList.remove("m3-open");
+    });
+    doc.addEventListener("click", (ev) => {
+      const biz = doc.querySelector<HTMLElement>(".m3-shell.m3-open");
+      if (!biz) return;
+      const target = ev.target as HTMLElement | null;
+      if (!target) return;
+      if (target.closest(".m3-aside") || target.closest("[data-m3-menu]")) return;
+      biz.classList.remove("m3-open");
     });
   }
 
