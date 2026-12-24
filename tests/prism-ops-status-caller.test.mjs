@@ -59,7 +59,7 @@ globalThis.localStorage={
 const bundle=await build({
   stdin:{contents:'export * from "./src/prism-ops-status-sync"; export {bindOpsSchedule} from "./src/prism-ops-schedule";',resolveDir:process.cwd()},
   bundle:true,write:false,platform:"node",format:"esm",
-  external:["@tauri-apps/api/core","@tauri-apps/api/*"],
+  external:[],
 });
 const p=await import("data:text/javascript;base64,"+Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
 

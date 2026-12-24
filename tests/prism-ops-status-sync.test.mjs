@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { build } from "esbuild";
 
-const b=await build({stdin:{contents:'export * from "./src/prism-ops-status-sync";',resolveDir:process.cwd()},bundle:true,write:false,platform:"node",format:"esm",external:["@tauri-apps/api/core"]});
+const b=await build({stdin:{contents:'export * from "./src/prism-ops-status-sync";',resolveDir:process.cwd()},bundle:true,write:false,platform:"node",format:"esm",external:[]});
 const p=await import("data:text/javascript;base64,"+Buffer.from(b.outputFiles[0].contents).toString("base64"));
 const store=new Map();
 globalThis.localStorage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v))};
