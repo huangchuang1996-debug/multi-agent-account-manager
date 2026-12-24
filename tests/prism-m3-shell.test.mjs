@@ -120,9 +120,9 @@ test("business highlight labels keep source numbers and split summary from detai
     "2026-12-23 · 应到 9 渠道 · 完整 0 · 部分 0 · 缺报 9 · 苏杭汇 抖音来客 未收到门店日汇总 ｜ 人数单列 · 0 渠道完整 · 0 部分 · 9 缺报 ｜ 正式回执实绩 0 完整 / 0 部分 / 10 未计实绩 · 应到 10 渠道",
     "抖音来客人数日报 · 未收到",
   ]);
-  assert.match(labeled[0], /覆盖摘要 · 2026-12-23 · 应到 9 渠道/);
+  assert.match(labeled[0], /次数日报覆盖口径 · 2026-12-23 · 应到 9 渠道/);
   assert.match(labeled[0], /人数摘要 · 人数单列 · 0 渠道完整/);
-  assert.match(labeled[0], /正式回执 · 正式回执实绩 0 完整 \/ 0 部分 \/ 10 未计实绩 · 应到 10 渠道/);
+  assert.match(labeled[0], /正式回执口径 · 正式回执实绩 0 完整 \/ 0 部分 \/ 10 未计实绩 · 应到 10 渠道/);
   assert.equal(labeled[1], "明细 · 抖音来客人数日报 · 未收到");
   assert.match(labeled[0], /应到 9 渠道/);
   assert.match(labeled[0], /应到 10 渠道/);

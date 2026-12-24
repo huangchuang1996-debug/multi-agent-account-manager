@@ -2705,6 +2705,7 @@ let viewMode: "provider" | "groups" = "provider";
 let mobileGroupListOpen = false;
 type MobileTab = "messages" | "contacts" | "me";
 let mobileTab: MobileTab = "messages";
+let mobileWorkbenchOpen = false;
 let mobileQuickMenuOpen = false;
 let mobileContactQuery = "";
 let mobileMessagesQuery = "";
@@ -13206,6 +13207,14 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
 
         <div class="me-section-title">${tHtml("账号与协作")}</div>
         <div class="me-section">
+          <button class="me-cell" data-mobile-workbench="1" type="button">
+            <span class="me-cell-icon">${ICON_DASHBOARD}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("工作台")}</span>
+              <span class="me-cell-sub">${tHtml("运营中心、任务、连接与创作")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
           <button id="open-dashboard-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_DASHBOARD}</span>
             <span class="me-cell-main">
@@ -16619,7 +16628,8 @@ function renderInner(): void {
     !mobileGroupListOpen &&
     Boolean(snapshot.activeGroupId && snapshot.groupChats.some((g) => g.id === snapshot!.activeGroupId));
 
-  if (isMobile) {
+  const iosWorkbench = isMobile && mobileWorkbenchOpen && !showMobileGroupStage;
+  if (isMobile && !iosWorkbench) {
     syncDesktopNoticeAutoDismiss(snapshot);
     if (showMobileGroupStage) {
       root.innerHTML = `
@@ -16659,6 +16669,10 @@ function renderInner(): void {
               <span class="mobile-nav-icon">${ICON_CONTACTS}</span>
               <span class="mobile-nav-label">${tHtml("联系人")}</span>
             </button>
+            <button class="mobile-nav-item" data-mobile-workbench="1" type="button">
+              <span class="mobile-nav-icon">${ICON_DASHBOARD}</span>
+              <span class="mobile-nav-label">${tHtml("工作台")}</span>
+            </button>
             <button class="mobile-nav-item ${mobileTab === "me" ? "active" : ""}" data-mobile-tab="me" type="button">
               <span class="mobile-nav-icon">${ICON_ME}${hasAppUpdate ? `<span class="update-dot" aria-hidden="true"></span>` : ""}</span>
               <span class="mobile-nav-label">${tHtml("我")}</span>
@@ -16683,7 +16697,7 @@ function renderInner(): void {
       ? buildDesktopExtensionContext(snapshot)
       : null;
     root.innerHTML = `
-      <div class="desktop-shell wx-desktop ${snapshot.platform === "windows" ? "is-windows" : snapshot.platform === "macos" ? "is-macos" : ""}">
+      <div class="desktop-shell wx-desktop ${iosWorkbench ? "m3-ios-workbench" : ""} ${snapshot.platform === "windows" ? "is-windows" : snapshot.platform === "macos" ? "is-macos" : ""}">
         <div class="lg-blobs" aria-hidden="true">
           <div class="lg-blob lg-blob-1"></div>
           <div class="lg-blob lg-blob-2"></div>
@@ -16752,6 +16766,27 @@ function renderInner(): void {
         ${renderDesktopNoticeToast(snapshot)}
         ${renderDownloadToast()}
         ${renderModal(snapshot, provider)}
+        ${iosWorkbench ? `
+          <button class="m3-ios-back-chat" data-mobile-back-chat="1" type="button">${tHtml("回到聊天")}</button>
+          <nav class="mobile-bottom-nav" aria-label="${tHtml("主导航")}">
+            <button class="mobile-nav-item" data-mobile-tab="messages" type="button">
+              <span class="mobile-nav-icon">${ICON_CHAT_BUBBLE}${unreadTotal > 0 ? renderUnreadBadgeHtml(unreadTotal, "wx-unread-badge mobile-nav-badge") : anyGroupNeedsAuth ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}</span>
+              <span class="mobile-nav-label">${tHtml("消息")}</span>
+            </button>
+            <button class="mobile-nav-item" data-mobile-tab="contacts" type="button">
+              <span class="mobile-nav-icon">${ICON_CONTACTS}</span>
+              <span class="mobile-nav-label">${tHtml("联系人")}</span>
+            </button>
+            <button class="mobile-nav-item active" data-mobile-workbench="1" type="button">
+              <span class="mobile-nav-icon">${ICON_DASHBOARD}</span>
+              <span class="mobile-nav-label">${tHtml("工作台")}</span>
+            </button>
+            <button class="mobile-nav-item" data-mobile-tab="me" type="button">
+              <span class="mobile-nav-icon">${ICON_ME}${hasAppUpdate ? `<span class="update-dot" aria-hidden="true"></span>` : ""}</span>
+              <span class="mobile-nav-label">${tHtml("我")}</span>
+            </button>
+          </nav>
+        ` : ""}
       </div>
     `;
     applyDesktopSidebarDom(false);
@@ -17406,7 +17441,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   bindSeatEvidence(() => snapshot);
   observeComposerWidths();
   if (!isMobilePlatform(state.platform)) bindDesktopComposers();
-  if(!isMobilePlatform(state.platform)) {
+  if(!isMobilePlatform(state.platform) || mobileWorkbenchOpen) {
     void loadLibrary(state,()=>invoke("prism_read_libraries")).then(changed=>{
       if (changed && snapshot && prismOwnerKey(snapshot)===prismOwnerKey(state)
           && document.querySelector("[data-library-status]")) rerenderPreservingScroll();
@@ -17691,8 +17726,31 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLElement>("[data-mobile-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.mobileTab as MobileTab | undefined;
-      if (!next || mobileTab === next) return;
+      if (!next) return;
+      if (!mobileWorkbenchOpen && mobileTab === next) return;
+      mobileWorkbenchOpen = false;
       mobileTab = next;
+      mobileQuickMenuOpen = false;
+      mobileGroupToolsOpen = false;
+      mobileGroupListOpen = true;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-mobile-workbench]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      mobileWorkbenchOpen = true;
+      if (!isPrismPage(desktopTab) && desktopTab !== "contacts") desktopTab = "prism-home";
+      mobileQuickMenuOpen = false;
+      mobileGroupToolsOpen = false;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-mobile-back-chat]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      mobileWorkbenchOpen = false;
+      mobileTab = "messages";
       mobileQuickMenuOpen = false;
       mobileGroupToolsOpen = false;
       mobileGroupListOpen = true;
@@ -17799,6 +17857,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", () => {
       const next = btn.dataset.desktopTab as DesktopTab | undefined;
       if (!next) return;
+      if (snapshot && isMobilePlatform(snapshot.platform) && next === "chats") {
+        mobileWorkbenchOpen = false;
+        mobileTab = "messages";
+      } else if (snapshot && isMobilePlatform(snapshot.platform)) {
+        mobileWorkbenchOpen = true;
+      }
       changeDesktopTab(next);
       const splitTab = findSplitExtensionTab();
       if ((!splitTab || next !== splitTab.id) && desktopSplitViewMode === "right") {

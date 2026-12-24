@@ -27,9 +27,9 @@ export function labelHomeBusinessLines(lines: string[]): string[] {
   const labeledHead = lines[0].split(/\s*｜\s*/).map((raw) => {
     const part = raw.trim();
     if (!part) return "";
-    if (part.startsWith("正式回执实绩")) return `正式回执 · ${part}`;
+    if (part.startsWith("正式回执实绩")) return `正式回执口径 · ${part}`;
     if (part.startsWith("人数单列")) return `人数摘要 · ${part}`;
-    if (/应到 \d+ 渠道/.test(part) && /缺报/.test(part)) return `覆盖摘要 · ${part}`;
+    if (/应到 \d+ 渠道/.test(part) && /缺报/.test(part)) return `次数日报覆盖口径 · ${part}`;
     return part;
   }).filter(Boolean).join(" ｜ ");
   return [labeledHead, ...lines.slice(1).map((line) => line.startsWith("明细 · ") ? line : `明细 · ${line}`)];

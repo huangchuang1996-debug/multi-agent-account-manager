@@ -183,7 +183,7 @@ export function renderModelCenter(root: HTMLElement): void {
         select.disabled = consent.disabled = el<HTMLButtonElement>("refresh").disabled = false;
       }
     };
-  }).catch(error => {
+  }).catch(() => {
     el("status").textContent = "无法读取模型配置。请稍后重试，或检查本机模型连接。";
   });
 }

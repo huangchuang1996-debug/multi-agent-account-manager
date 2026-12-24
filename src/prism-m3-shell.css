@@ -333,3 +333,28 @@
     max-width:none;overflow:visible;white-space:nowrap;flex:none;
   }
 }
+
+.desktop-shell.m3-ios-workbench {
+  padding-bottom: calc(58px + env(safe-area-inset-bottom, 0px));
+  box-sizing: border-box;
+}
+.desktop-shell.m3-ios-workbench > .m3-ios-back-chat {
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 0px) + 10px);
+  right: 10px;
+  z-index: 24;
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--m3-shine, #36539133);
+  background: #fffffff0;
+  color: var(--m3-ink, #121f39);
+  font-weight: 650;
+}
+.desktop-shell.m3-ios-workbench > .mobile-bottom-nav {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 22;
+}
