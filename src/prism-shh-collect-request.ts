@@ -312,6 +312,43 @@ type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
  * 每一步皆为真实后端命令/真实消息通道;任何一步失败即如实失败,请求保持待审批不得半批准。
  */
 /**
+ * 1207:正式拍板信封严格判定——同群/正式本人派单/完整结构/精确请求号 四要件同一真值源。
+ * 缓存快照扫描、全史查询候选过滤、发送前自查三处共用,杜绝裸子串误认:
+ * 进展备注/他席回复引用/相似编号/重复引用/残缺结构 一律不算回执。
+ */
+export function isFormalOpsEnvelopeMessage(
+  msg: { role?: unknown; sender?: unknown; content?: unknown; status?: unknown },
+  reqId: string,
+  scope?: { storeId?: string; platform?: string },
+): boolean {
+  // 正式本人派单:user 角色且无席位 sender(主理人真实消息,与手发拍板同一鉴权面)
+  if (msg?.role !== "user" || msg?.sender) return false;
+  // 错误状态不算回执——发送失败/在途消息不构成已派发证据,仅 done 可信
+  if (msg?.status !== "done") return false;
+  const content = typeof msg?.content === "string" ? msg.content : "";
+  if (!content.startsWith(OPS_H47_ENVELOPE_MARKER)) return false;
+  // 完整结构:JSON 可解析+schema+messageId 精确相等+loop/subtasks 齐备
+  try {
+    const env = JSON.parse(content.slice(OPS_H47_ENVELOPE_MARKER.length));
+    if (env?.schema !== "h47-envelope-v1") return false;
+    if (env?.messageId !== `pending-${reqId}`) return false;
+    if (!env?.loop || typeof env.loop !== "object") return false;
+    const subtasks = env.loop.subtasks;
+    if (!Array.isArray(subtasks) || subtasks.length === 0) return false;
+    // 原任务范围核验:调用方给范围时,信封 opsProfile 店/平台必须一致——
+    // 同号异范围信封(构造异常/人工复制)不得充当本请求回执
+    if (scope?.storeId || scope?.platform) {
+      const profile = subtasks[0]?.opsProfile;
+      if (scope.storeId && profile?.storeId !== scope.storeId) return false;
+      if (scope.platform && profile?.platform !== scope.platform) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 1101 项1:可信回读——经 invoke 权威通道(get_manager_state)重新拉取原群消息,
  * 不信任调用方传入的缓存快照(可能旧/分页不可见/离线滞后)。
  * 返回 found=信封已在原群;absent=权威回读完整可读且无信封=明确未发送;
@@ -321,6 +358,7 @@ async function trustedEnvelopeReadback(
   invoke: Invoke,
   groupId: string,
   reqId: string,
+  scope?: { storeId?: string; platform?: string },
 ): Promise<{ kind: "found"; messageId: string } | { kind: "absent" } | { kind: "unavailable"; reason: string }> {
   // 1134:全史准确查询——messages 表物理留存全史(120 窗口仅裁剪内存/快照视图),
   // find_group_messages_by_content 直查 SQLite 绕过窗口,群作用域严格;
@@ -331,13 +369,22 @@ async function trustedEnvelopeReadback(
   } catch (e) {
     return { kind: "unavailable", reason: `权威全史回读不可用:${e instanceof Error ? e.message : String(e)}——不得据缓存快照重发` };
   }
-  if (!Array.isArray(rows) || rows.some((r) => !Array.isArray(r) || typeof r[0] !== "string")) {
+  if (!Array.isArray(rows) || rows.some((r) => !Array.isArray(r) || typeof r[0] !== "string" || typeof r[2] !== "string")) {
     return { kind: "unavailable", reason: "权威全史回读形状残缺——回读不可信,不得据此决定派发" };
   }
   if (rows.length === 0) return { kind: "absent" };
+  // 1207:粗筛候选严格判定——payload 反序列化后经统一信封判定过滤;
+  // 噪声(备注/引用/相似编号/残缺)全部排除,无一通过即明确未发送
+  const formal: [string, number][] = [];
+  for (const row of rows as [string, number, string][]) {
+    try {
+      const msg = JSON.parse(row[2]);
+      if (isFormalOpsEnvelopeMessage(msg, reqId, scope)) formal.push([row[0], row[1]]);
+    } catch { /* 不可解析候选不算回执——不计错误,严格判定自然排除 */ }
+  }
+  if (formal.length === 0) return { kind: "absent" };
   // 多条命中=历史遗留重复证据——取位置最先的原始信封收尾,重复事实如实留痕由调用方记录
-  const first = rows[0] as [string, number];
-  return { kind: "found", messageId: first[0] };
+  return { kind: "found", messageId: formal[0][0] };
 }
 
 export async function approveShhCollectRequest(input: {
@@ -364,9 +411,7 @@ export async function approveShhCollectRequest(input: {
   // 信封已在群即收尾记账返回,不得重发/重复建单/重复授权——结果未知场景防重复派单的根闸
   {
     const group0 = (snapshot.groupChats ?? []).find((g) => g.id === req.groupId);
-    const existingEnvelope = (group0?.messages ?? []).filter((m) =>
-      m.role === "user" && !m.sender && typeof m.content === "string" &&
-      m.content.startsWith(OPS_H47_ENVELOPE_MARKER) && m.content.includes(`"messageId":"pending-${req.id}"`));
+    const existingEnvelope = (group0?.messages ?? []).filter((m) => isFormalOpsEnvelopeMessage(m, req.id, { storeId: req.storeId, platform: req.platform }));
     const existingMsg = existingEnvelope[existingEnvelope.length - 1];
     if (existingMsg) {
       const execOrder0 = (snapshot.workOrders ?? []).find((o) => o.rootMsgId === `shh-req-${req.id}`);
@@ -396,7 +441,7 @@ export async function approveShhCollectRequest(input: {
   //   unavailable=回读不可信→诚实失败返回,不派发不报成功,未知态保留;
   //   absent=明确未发送→放行重试全链
   if (req.processing) {
-    const readback = await trustedEnvelopeReadback(input.invoke, req.groupId ?? "", req.id);
+    const readback = await trustedEnvelopeReadback(input.invoke, req.groupId ?? "", req.id, { storeId: req.storeId, platform: req.platform });
     if (readback.kind === "found") {
       // 记账依据传入快照——工单/授权不受消息窗口裁剪影响,快照缺失时容错不记而非阻塞
       const execOrder0 = (snapshot.workOrders ?? []).find((o) => o.rootMsgId === `shh-req-${req.id}`);
@@ -642,7 +687,7 @@ export async function approveShhCollectRequest(input: {
   // 1101 项1:发送端去重最后防线——写入前经权威通道自查稳定请求号;
   // 信封已在(任何上层时序缝隙)即跳过发送直接收尾,物理上杜绝双信封
   {
-    const precheck = await trustedEnvelopeReadback(input.invoke, group.id, req.id);
+    const precheck = await trustedEnvelopeReadback(input.invoke, group.id, req.id, { storeId: req.storeId, platform: req.platform });
     if (precheck.kind === "found") {
       const settled: ShhCollectRequest = {
         ...req,

@@ -3601,7 +3601,7 @@ async fn find_group_messages_by_content(
   webview: tauri::Webview,
   group_id: String,
   needle: String,
-) -> Result<Vec<(String, usize)>, String> {
+) -> Result<Vec<(String, usize, String)>, String> {
   mgr.require_team_command("find_group_messages_by_content").await?;
   if webview.label() != "manager" {
     return Err("仅账号管理页可以查询群聊消息".to_string());

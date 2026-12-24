@@ -63,8 +63,7 @@ function makeInvoke(state, calls) {
       return group.messages
         .map((m, i) => [m, i])
         .filter(([m]) => typeof m.content === "string" && m.content.includes(args.needle))
-        .slice(0, 8)
-        .map(([m, i]) => [m.id, i]);
+        .map(([m, i]) => [m.id, i, JSON.stringify(m)]);
     }
     if (cmd === "create_work_order") {
       let order = state.workOrders.find((o) => o.sourceKind === "group" && o.groupId === args.groupId && o.content === args.content && ["pending", "in_progress", "paused"].includes(o.status));

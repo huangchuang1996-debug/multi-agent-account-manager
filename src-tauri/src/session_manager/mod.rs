@@ -3401,7 +3401,7 @@ impl SessionManager {
   /// 与 load_chat_history 同一项目访问闸门,不得跨群查询
   pub async fn find_group_messages_by_content(
     &self, group_id: &str, needle: String,
-  ) -> Result<Vec<(String, usize)>, String> {
+  ) -> Result<Vec<(String, usize, String)>, String> {
     self
       .require_team_project_access("查询群聊消息内容", group_id, false)
       .await?;

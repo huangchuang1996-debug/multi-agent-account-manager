@@ -773,10 +773,12 @@ impl AccountStorage {
   /// 1134:按群+内容针准确查询全史消息标识——messages 表物理留存全史(120 窗口仅裁剪内存/快照),
   /// 本查询绕过窗口直查 SQLite 全史。窗口裁剪/快照滞后不构成查询盲区;
   /// 查无即证明全史无此针(明确未发送),查询失败如实报错不得当作未发送。
-  /// 针长度封顶 128,结果按位置升序封顶 8 条(存在性+重复诊断足够)。
+  /// 针长度封顶 128。结果按位置升序返回 (id, position, payload)——不截断:
+  /// 截断即漏证(噪声可占满限额致真信封丢失),针候选天然稀少由调用方精确判定。
+  /// 本层只做粗筛机制(全史覆盖/群作用域/跨重启存续),严格信封判定属调用方职责。
   pub fn find_message_ids_by_content(
     directory: &Path, owner: &str, needle: &str,
-  ) -> Result<Vec<(String, usize)>, String> {
+  ) -> Result<Vec<(String, usize, String)>, String> {
     if needle.is_empty() || needle.chars().count() > 128 {
       return Err("内容针为空或超长——拒绝查询".into());
     }
@@ -787,10 +789,10 @@ impl AccountStorage {
       .busy_timeout(std::time::Duration::from_secs(5))
       .map_err(|error| error.to_string())?;
     let mut statement = connection.prepare_cached(
-      "SELECT id, position FROM messages WHERE owner=?1 AND INSTR(payload, ?2) > 0 ORDER BY position LIMIT 8"
+      "SELECT id, position, payload FROM messages WHERE owner=?1 AND INSTR(payload, ?2) > 0 ORDER BY position"
     ).map_err(|error| error.to_string())?;
     let rows = statement.query_map(params![owner, needle], |row| {
-      Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+      Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize, row.get::<_, String>(2)?))
     }).map_err(|error| error.to_string())?;
     let mut out = Vec::new();
     for row in rows {
@@ -1232,10 +1234,11 @@ mod tests {
     );
     drop(reopened);
 
-    // 全史准确查询:跨窗口命中信封,且只命中一次(无重复)
+    // 全史准确查询:跨窗口命中信封,且只命中一次(无重复);payload 随回供调用方精确判定
     let hits = AccountStorage::find_message_ids_by_content(&dir.0, "group:g1", "pending-shh-req-x1").unwrap();
     assert_eq!(hits.len(), 1, "全史查询必须恰命中 1 条——实际 {:?}", hits);
     assert_eq!(hits[0].0, "m-envelope-1");
+    assert!(hits[0].2.contains("pending-shh-req-x1"), "payload 必须随回供严格判定");
     // 异群不得误中
     let cross = AccountStorage::find_message_ids_by_content(&dir.0, "group:g2", "pending-shh-req-x1").unwrap();
     assert!(cross.is_empty(), "异群同针必须为空——群作用域严格");

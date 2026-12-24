@@ -93,8 +93,7 @@ function makeInvoke(state,calls,scanReply,orderStoreName="苏杭汇"){
       return group.messages
         .map((m,i)=>[m,i])
         .filter(([m])=>typeof m.content==="string"&&m.content.includes(args.needle))
-        .slice(0,8)
-        .map(([m,i])=>[m.id,i]);
+        .map(([m,i])=>[m.id,i,JSON.stringify(m)]);
     }
     if(cmd==="load_cached_media"){
       const bytes=state.cacheRegistry.get(args.cacheFile);
@@ -2224,8 +2223,10 @@ test("1134:明确未发送长群聊重试——索引完整证明未发,全链�
   assert.equal(state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")).length,0,"零写入");
   for(let i=0;i<121;i++){
     state.groupChats[0].messages.push({
-      id:`m-filler5-${i}`,role:"user",sender:null,senderName:"我",content:`无关消息 ${i}`,createdAtMs:BASE+3000+i,
-      status:"done",targets:[],error:null,replyToId:null,
+      id:`m-filler5-${i}`,role:"user",sender:null,senderName:"我",
+      // 1207 派单精确复现:首条为含请求号的普通进展备注——非正式信封,不得误中
+      content:i===0?`进展备注 pending-${submitted.request.id}`:`无关消息 ${i}`,
+      createdAtMs:BASE+3000+i,status:"done",targets:[],error:null,replyToId:null,
     });
   }
   const staleSnapshot={...state,groupChats:state.groupChats.map(g=>({...g,messages:[]}))};
@@ -2240,5 +2241,166 @@ test("1134:明确未发送长群聊重试——索引完整证明未发,全链�
   assert.equal(envelopes.length,1,"重试后信封恰 1");
   const final=p.collectReq.readShhCollectRequests(storage,ownerKey);
   assert.equal(final.requests[0].status,"approved");
+});
+
+
+// ============ 1207 审批原件匹配:严格信封判定矩阵 ============
+// 判定纪律:同群+正式本人派单(user 无 sender)+OPS_H47_ENVELOPE_MARKER 前缀+
+// 完整结构(schema/JSON 可解析)+messageId 精确相等——缺一不算回执
+
+test("1207:进展备注含请求号不算回执——确证未发送放行全链(派单精确复现)",async()=>{
+  // 复现植入于 1134 明确未发送用例 filler[0]——此处独立反例驱动同语义:
+  // 备注误中时 approveMessageId 不得指向 filler,状态不得冒充 approved
+  const {memory,storage}=makeStorage();
+  seedMachineTransitionRegistry(memory,storage);
+  const state=makeSnapshot();
+  const order=ordinaryWorkOrder(state);
+  const ownerKey="owner-1207-note";
+  const empty=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const submitted=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.ok(submitted.ok);
+  p.collectReq.writeShhCollectRequests(storage,ownerKey,submitted.ledger);
+  const calls=[];
+  const invoke=makeInvoke(state,calls,{notice:"scan ok"});
+  const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+  const persist=(next)=>p.collectReq.writeShhCollectRequests(storage,ownerKey,next);
+  const realSend=sendOwnerMessageReal(state,invoke);
+  // 首次纯失败零写入;随后注入含请求号进展备注(非正式信封)
+  const pureFail=async()=>({ok:false,error:"通道中断未写入"});
+  await p.collectReq.approveShhCollectRequest({
+    request:submitted.request,ledger:submitted.ledger,snapshot:state,
+    invoke,sendOwnerMessage:pureFail,
+    machineTransition:transitionReg.value,now:BASE+1000,persist,
+  });
+  state.groupChats[0].messages.push({
+    id:"m-note-1",role:"user",sender:null,senderName:"我",content:`进展备注 pending-${submitted.request.id}`,createdAtMs:BASE+2000,
+    status:"done",targets:[],error:null,replyToId:null,
+  });
+  const cur=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const retry=await p.collectReq.approveShhCollectRequest({
+    request:cur.requests[0],ledger:cur,snapshot:state,
+    invoke,sendOwnerMessage:realSend,
+    machineTransition:transitionReg.value,now:BASE+9000,persist,
+  });
+  assert.ok(retry.ok,`备注不算回执——确证未发送放行全链:${retry.reason??""}`);
+  const final=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  // 收尾必须源自真实发出的正式信封,approveMessageId 不得指向备注
+  assert.notEqual(final.requests[0].approveMessageId,"m-note-1","严禁张冠李戴——备注不得充当回执");
+  const envelopes=state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")&&m.role==="user"&&!m.sender);
+  assert.equal(envelopes.length,1,"正式信封恰 1(本次真实发出)");
+  assert.equal(final.requests[0].approveMessageId,envelopes[0].id,"approveMessageId 必须指向正式信封");
+});
+
+test("1207:反例矩阵——他席回复/相似编号/重复引用/残缺结构 均不算回执,保持待核",async()=>{
+  const {memory,storage}=makeStorage();
+  seedMachineTransitionRegistry(memory,storage);
+  const state=makeSnapshot();
+  const order=ordinaryWorkOrder(state);
+  const ownerKey="owner-1207-noise";
+  const empty=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const submitted=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.ok(submitted.ok);
+  p.collectReq.writeShhCollectRequests(storage,ownerKey,submitted.ledger);
+  const calls=[];
+  const invoke=makeInvoke(state,calls,{notice:"scan ok"});
+  const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+  const persist=(next)=>p.collectReq.writeShhCollectRequests(storage,ownerKey,next);
+  const realSend=sendOwnerMessageReal(state,invoke);
+  const timeoutSend=async(args)=>{await realSend(args);return {ok:false,error:"timeout"};};
+  // 首次真实写入正式信封+timeout——随后删除信封模拟极端(只留噪声)场景:
+  // 此处构造纯噪声库——他席回复引用完整信封/相似编号/残缺结构
+  const RID=submitted.request.id;
+  // 真发一次取得合法信封文本用于引用伪造
+  await p.collectReq.approveShhCollectRequest({
+    request:submitted.request,ledger:submitted.ledger,snapshot:state,
+    invoke,sendOwnerMessage:timeoutSend,
+    machineTransition:transitionReg.value,now:BASE+1000,persist,
+  });
+  const realEnvelope=state.groupChats[0].messages.find(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE "));
+  assert.ok(realEnvelope,"正式信封已写入");
+  const envelopeText=realEnvelope.content;
+  // 抹掉真信封(模拟从未发出的平行世界),只留噪声——重试必须判定未发送
+  state.groupChats[0].messages=state.groupChats[0].messages.filter(m=>m.id!==realEnvelope.id);
+  state.groupChats[0].messages.push(
+    // 他席回复引用完整信封原文——role assistant 有 sender,不算
+    {id:"n-seat",role:"assistant",sender:{providerId:"muse",uuid:"u-02"},senderName:"02席",content:`收到,引用原件:${envelopeText}`,createdAtMs:BASE+2100,status:"done",targets:[],error:null,replyToId:null},
+    // 相似编号——pending-X1xx 包含 pending-X1 子串,不算
+    {id:"n-similar",role:"user",sender:null,senderName:"我",content:`PRISM-H47-ENVELOPE {"schema":"h47-envelope-v1","messageId":"pending-${RID}x9","chatType":"group"}`,createdAtMs:BASE+2200,status:"done",targets:[],error:null,replyToId:null},
+    // 本人重复引用转发完整信封但非信封前缀开头(前带文字)——不算正式派单
+    {id:"n-quote",role:"user",sender:null,senderName:"我",content:`转发备份:${envelopeText}`,createdAtMs:BASE+2300,status:"done",targets:[],error:null,replyToId:null},
+    // 残缺结构——前缀正确但 JSON 破损/缺 schema
+    {id:"n-broken",role:"user",sender:null,senderName:"我",content:`PRISM-H47-ENVELOPE {"messageId":"pending-${RID}"`,createdAtMs:BASE+2400,status:"done",targets:[],error:null,replyToId:null},
+    // 无 loop 结构——schema 对但缺 loop
+    {id:"n-noloop",role:"user",sender:null,senderName:"我",content:`PRISM-H47-ENVELOPE {"schema":"h47-envelope-v1","messageId":"pending-${RID}"}`,createdAtMs:BASE+2500,status:"done",targets:[],error:null,replyToId:null},
+    // 错误状态——结构完整但 status error:发送失败不构成已派发证据
+    {id:"n-errst",role:"user",sender:null,senderName:"我",content:`PRISM-H47-ENVELOPE {"schema":"h47-envelope-v1","messageId":"pending-${RID}","loop":{"action":"approve","subtasks":[{"subtaskId":"ST-X","opsProfile":{"storeId":"S1","platform":"抖音来客"}}]}}`,createdAtMs:BASE+2600,status:"error",targets:[],error:"发送失败",replyToId:null},
+    // 范围漂移——同号但 opsProfile 异店:不得充当本请求回执
+    {id:"n-scope",role:"user",sender:null,senderName:"我",content:`PRISM-H47-ENVELOPE {"schema":"h47-envelope-v1","messageId":"pending-${RID}","loop":{"action":"approve","subtasks":[{"subtaskId":"ST-X","opsProfile":{"storeId":"S2","platform":"美团经营宝"}}]}}`,createdAtMs:BASE+2700,status:"done",targets:[],error:null,replyToId:null},
+  );
+  const cur=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const retry=await p.collectReq.approveShhCollectRequest({
+    request:cur.requests[0],ledger:cur,snapshot:state,
+    invoke,sendOwnerMessage:realSend,
+    machineTransition:transitionReg.value,now:BASE+9000,persist,
+  });
+  // 噪声全排除=确证未发送——放行全链重发成功且只认新真信封
+  assert.ok(retry.ok,`噪声排除后放行:${retry.reason??""}`);
+  const final=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  for(const noiseId of ["n-seat","n-similar","n-quote","n-broken","n-noloop","n-errst","n-scope"]){
+    assert.notEqual(final.requests[0].approveMessageId,noiseId,`${noiseId} 噪声不得充当回执`);
+  }
+  const formalEnvelopes=state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")&&m.role==="user"&&!m.sender&&m.id.startsWith("m-dispatch-"));
+  assert.equal(final.requests[0].approveMessageId,formalEnvelopes[formalEnvelopes.length-1].id,"回执必须指向本次真实发出的正式信封");
+});
+
+test("1207:前 8 条噪声后真信封仍找回——粗筛不得截断漏证",async()=>{
+  const {memory,storage}=makeStorage();
+  seedMachineTransitionRegistry(memory,storage);
+  const state=makeSnapshot();
+  const order=ordinaryWorkOrder(state);
+  const ownerKey="owner-1207-nine";
+  const empty=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const submitted=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.ok(submitted.ok);
+  p.collectReq.writeShhCollectRequests(storage,ownerKey,submitted.ledger);
+  const calls=[];
+  const invoke=makeInvoke(state,calls,{notice:"scan ok"});
+  const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+  const persist=(next)=>p.collectReq.writeShhCollectRequests(storage,ownerKey,next);
+  const realSend=sendOwnerMessageReal(state,invoke);
+  const timeoutSend=async(args)=>{await realSend(args);return {ok:false,error:"timeout"};};
+  // 派单语义精确构造:10 条含针噪声【先于】 approve 注入——位置全部早于真信封,
+  // 真信封落第 11 位;粗筛若 LIMIT 8 升序截断=噪声占满真信封丢失(结构性缺陷复现)
+  const RID=submitted.request.id;
+  for(let i=0;i<10;i++){
+    state.groupChats[0].messages.push({
+      id:`noise8-${i}`,role:"user",sender:null,senderName:"我",content:`进展备注 pending-${RID} 第${i}次`,createdAtMs:BASE+500+i,
+      status:"done",targets:[],error:null,replyToId:null,
+    });
+  }
+  await p.collectReq.approveShhCollectRequest({
+    request:submitted.request,ledger:submitted.ledger,snapshot:state,
+    invoke,sendOwnerMessage:timeoutSend,
+    machineTransition:transitionReg.value,now:BASE+1000,persist,
+  });
+  const staleSnapshot={...state,groupChats:state.groupChats.map(g=>({...g,messages:[]}))};
+  const cur=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const retry=await p.collectReq.approveShhCollectRequest({
+    request:cur.requests[0],ledger:cur,snapshot:staleSnapshot,
+    invoke,sendOwnerMessage:realSend,
+    machineTransition:transitionReg.value,now:BASE+9000,persist,
+  });
+  assert.ok(retry.ok,`真信封必须找回收尾:${retry.reason??""}`);
+  const final=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  assert.equal(final.requests[0].status,"approved");
+  assert.ok(final.requests[0].approveMessageId?.startsWith("m-dispatch-"),"回执指向真信封非噪声");
+  const envelopes=state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")&&m.role==="user"&&!m.sender);
+  assert.equal(envelopes.length,1,"噪声汪洋中不得重发——恰 1");
 });
 
