@@ -287,29 +287,34 @@ function ownerKeyForState(state: unknown): string {
   return hiveTaskEventOwnerKey(state as HiveTaskOwnerState | null | undefined);
 }
 
+const JOURNAL_CORRUPT = "本机任务核销日志损坏，停止执行以免重放";
+
 function readJournal(deviceId: string, ownerKey: string): JournalEntry[] {
   const store = storage();
   if (!store) return [];
+  const raw = store.getItem(journalKey(deviceId, ownerKey));
+  if (!raw) return [];
+  let parsed: { schema?: string; entries?: unknown };
   try {
-    const raw = store.getItem(journalKey(deviceId, ownerKey));
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as { schema?: string; entries?: unknown };
-    if (parsed.schema !== JOURNAL_SCHEMA || !Array.isArray(parsed.entries)) return [];
-    return parsed.entries
-      .filter((item): item is JournalEntry =>
-        !!item && typeof item === "object"
-        && idOk((item as JournalEntry).commandId)
-        && typeof (item as JournalEntry).fingerprint === "string"
-        && !!(item as JournalEntry).command
-        && typeof (item as JournalEntry).status === "string"
-      )
-      .map((item) => ({
-        ...item,
-        ownerKey: typeof item.ownerKey === "string" && item.ownerKey ? item.ownerKey : "legacy-unbound",
-      }));
+    parsed = JSON.parse(raw) as { schema?: string; entries?: unknown };
   } catch {
-    return [];
+    throw new Error(JOURNAL_CORRUPT);
   }
+  if (parsed.schema !== JOURNAL_SCHEMA || !Array.isArray(parsed.entries)) {
+    throw new Error(JOURNAL_CORRUPT);
+  }
+  return parsed.entries
+    .filter((item): item is JournalEntry =>
+      !!item && typeof item === "object"
+      && idOk((item as JournalEntry).commandId)
+      && typeof (item as JournalEntry).fingerprint === "string"
+      && !!(item as JournalEntry).command
+      && typeof (item as JournalEntry).status === "string"
+    )
+    .map((item) => ({
+      ...item,
+      ownerKey: typeof item.ownerKey === "string" && item.ownerKey ? item.ownerKey : "legacy-unbound",
+    }));
 }
 
 function writeJournal(deviceId: string, ownerKey: string, entries: JournalEntry[]): boolean {
@@ -317,26 +322,32 @@ function writeJournal(deviceId: string, ownerKey: string, entries: JournalEntry[
   if (!store) return false;
   try {
     const trimmed = entries.slice(-MAX_JOURNAL_ENTRIES);
-    store.setItem(journalKey(deviceId, ownerKey), JSON.stringify({ schema: JOURNAL_SCHEMA, updatedAtMs: Date.now(), entries: trimmed }));
-    return true;
+    const key = journalKey(deviceId, ownerKey);
+    const raw = JSON.stringify({ schema: JOURNAL_SCHEMA, updatedAtMs: Date.now(), entries: trimmed });
+    store.setItem(key, raw);
+    return store.getItem(key) === raw;
   } catch {
     return false;
   }
 }
 
 function upsertJournal(entry: JournalEntry): boolean {
-  const entries = readJournal(entry.command.targetDeviceId, entry.ownerKey);
-  const index = entries.findIndex((item) => item.commandId === entry.commandId && item.fingerprint === entry.fingerprint);
-  if (index >= 0) {
-    const prior = entries[index];
-    entries[index] = {
-      ...entry,
-      ackAtMs: entry.ackAtMs ?? prior.ackAtMs,
-      ackFingerprint: entry.ackFingerprint ?? prior.ackFingerprint,
-      ackScopeKey: entry.ackScopeKey ?? prior.ackScopeKey,
-    };
-  } else entries.push(entry);
-  return writeJournal(entry.command.targetDeviceId, entry.ownerKey, entries);
+  try {
+    const entries = readJournal(entry.command.targetDeviceId, entry.ownerKey);
+    const index = entries.findIndex((item) => item.commandId === entry.commandId && item.fingerprint === entry.fingerprint);
+    if (index >= 0) {
+      const prior = entries[index];
+      entries[index] = {
+        ...entry,
+        ackAtMs: entry.ackAtMs ?? prior.ackAtMs,
+        ackFingerprint: entry.ackFingerprint ?? prior.ackFingerprint,
+        ackScopeKey: entry.ackScopeKey ?? prior.ackScopeKey,
+      };
+    } else entries.push(entry);
+    return writeJournal(entry.command.targetDeviceId, entry.ownerKey, entries);
+  } catch {
+    return false;
+  }
 }
 
 function journalEntriesFor(deviceId: string, ownerKey: string, commandId: string): JournalEntry[] {
@@ -822,7 +833,13 @@ async function executeMobileTaskCommandInner(
 ): Promise<MobileTaskExecuteResult> {
   const state = await currentState(host, true);
   const ownerKey = ownerKeyForState(state);
-  const prior = journalEntriesFor(command.targetDeviceId, ownerKey, command.commandId);
+  let prior: JournalEntry[];
+  try {
+    prior = journalEntriesFor(command.targetDeviceId, ownerKey, command.commandId);
+  } catch (error) {
+    const reason = String((error as Error)?.message ?? error);
+    return { status: "error", invoked: false, reason, commandFingerprint: fingerprint };
+  }
   const exact = prior.find((item) => item.fingerprint === fingerprint);
   if (exact && TERMINAL_JOURNAL.has(exact.status)) {
     const status = exact.status === "applied" ? "already_processed" : exact.status;
@@ -1008,7 +1025,12 @@ export async function resumeMobileTaskCommands(
   const state = await currentState(host, true);
   const device = mobileTaskDeviceId(state);
   const ownerKey = ownerKeyForState(state);
-  const pending = readJournal(device, ownerKey).filter((item) => item.status === "pending");
+  let pending: JournalEntry[] = [];
+  try {
+    pending = readJournal(device, ownerKey).filter((item) => item.status === "pending");
+  } catch {
+    return { scanned: 0, retried: 0, applied: 0, alreadyProcessed: 0, expired: 0, staleHolder: 0, conflicted: 0 };
+  }
   const out = { scanned: pending.length, retried: 0, applied: 0, alreadyProcessed: 0, expired: 0, staleHolder: 0, conflicted: 0 };
   for (const entry of pending) {
     const evaluation = evaluateCommand(state, entry.command, nowMs);
@@ -1034,8 +1056,11 @@ export async function resumeMobileTaskCommands(
     if (status === "expired") out.expired += 1;
     if (status === "stale_holder") out.staleHolder += 1;
   }
-  const conflicts = readJournal(device, ownerKey).filter((item) => item.status === "conflict").length;
-  out.conflicted = conflicts;
+  try {
+    out.conflicted = readJournal(device, ownerKey).filter((item) => item.status === "conflict").length;
+  } catch {
+    out.conflicted = 0;
+  }
   return out;
 }
 
@@ -1044,7 +1069,12 @@ function mobileTaskAckScopeKey(scope: HiveTaskEventScope): string {
 }
 
 async function markMobileTaskAckWritten(command: MobileTaskCommand, scope: HiveTaskEventScope, fingerprint: string, ack: MobileTaskAck): Promise<void> {
-  const entries = readJournal(command.targetDeviceId, scope.ownerKey);
+  let entries: JournalEntry[];
+  try {
+    entries = readJournal(command.targetDeviceId, scope.ownerKey);
+  } catch {
+    return;
+  }
   const index = entries.findIndex((item) => item.commandId === command.commandId && item.fingerprint === fingerprint);
   if (index < 0) return;
   entries[index] = {
@@ -1187,8 +1217,14 @@ export async function processMobileFeishuTaskCommands(
                 : "";
     if (terminalOutcome) {
       const ack = result.ack ?? terminalAck(command, row.fingerprint, terminalOutcome as MobileTaskAck["outcome"], result.reason, nowMs);
-      const exactEntry = journalEntriesFor(command.targetDeviceId, scope.ownerKey, command.commandId)
-        .find((item) => item.fingerprint === row.fingerprint);
+      let exactEntry: JournalEntry | undefined;
+      try {
+        exactEntry = journalEntriesFor(command.targetDeviceId, scope.ownerKey, command.commandId)
+          .find((item) => item.fingerprint === row.fingerprint);
+      } catch {
+        out.ackWriteFailed += 1;
+        continue;
+      }
       const nextAckFingerprint = await ackFingerprint(ack);
       if (exactEntry?.ackFingerprint !== nextAckFingerprint || exactEntry?.ackScopeKey !== mobileTaskAckScopeKey(scope)) {
         try {

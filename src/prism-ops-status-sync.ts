@@ -308,6 +308,7 @@ export async function syncOpsStatus(ctx:PrismUiCtx,s:ManagerSnapshot,key:(s:Mana
     const next:StatusShelf={...stored,entries:data.entries,receipts:data.receipts,
       synced:{...remote,at:Date.now(),automatic}};
     const raw=JSON.stringify(next);
+    guard();
     const copied=save(id,raw);
     if(!copied)throw Error("本机状态保存回读不一致，未覆盖");
     ctx.notice("已核对采集状态 v"+remote.revision+" · "+data.entries.length+" 项状态"+(data.receipts.length?" · "+data.receipts.length+" 张回执":""));

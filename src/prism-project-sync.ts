@@ -212,6 +212,7 @@ export async function syncProjects(ctx:PrismUiCtx,s:ManagerSnapshot,key:(s:Manag
     const dormant=local.dependencies.filter(([a,b])=>!linked.has(a)&&!linked.has(b));
     const next:Shelf={...data,dependencies:[...data.dependencies,...dormant],maintenance:local.maintenance,
       synced:{...remote,at:Date.now(),automatic}};
+    guard();
     const copied=saveWithRecovery(id,JSON.stringify(next));
     const released=merged.releasedClaims.length?" · 已收敛 "+merged.releasedClaims.length+" 个同单重复领取":"";
     const cancelled=merged.cancelledProjects.length?" · 撤销优先保留 "+merged.cancelledProjects.length+" 个项目":"";
@@ -238,7 +239,8 @@ export async function syncProjects(ctx:PrismUiCtx,s:ManagerSnapshot,key:(s:Manag
     const queued=rerun.get(id);
     rerun.delete(id);
     if(active()&&queued){
-      try{if(read().synced?.automatic)queued()}catch{ctx.notice("项目存储不可用")}
+      // 与采集状态同步一致：等待期本地变更不能因前一轮手动结果被丢掉。
+      try{queued()}catch{ctx.notice("项目存储不可用")}
     }
   }
 }
