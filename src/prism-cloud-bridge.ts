@@ -21,6 +21,10 @@ export type CloudFact = {
   /** 明细表原字段——业务分类/对象独立保留,不并入 metric/source */
   category?: string;
   object?: string;
+  /** 文本事实(评价内容等)——数值与文本分离,文本不进数值聚合 */
+  text?: string;
+  /** 原始周期(起≠止时保留,如顾客原周期)——不得把周期值误作单日值 */
+  period?: string;
 };
 
 export type CloudProjection = {
@@ -128,9 +132,12 @@ export function projectMetricFacts(page: CloudRecordPage, brand: string, tableNa
     const storeRaw = String(row["门店或账号"] ?? "").trim();
     const platform = platformOf(row["平台"]);
     const metric = String(row["指标"] ?? "").trim();
-    const day = dayOf(row["结束日期"]) || dayOf(row["观测日期"]) || dayOf(row["开始日期"]);
+    const endDay = dayOf(row["结束日期"]);
+    const startDay = dayOf(row["开始日期"]);
+    const day = endDay || dayOf(row["观测日期"]) || startDay;
     const value = num(row["数值"]);
     if (!storeRaw || !platform || !metric || !day || value === null) return;
+    const period = startDay && endDay && startDay !== endDay ? `${startDay}至${endDay}` : undefined;
     const store = brand === "PARTYKING" ? mapPartyStore(storeRaw) : storeRaw;
     const unit = String(row["单位"] ?? "").trim();
     const seg = String(row["细分"] ?? "").trim();
@@ -148,6 +155,94 @@ export function projectMetricFacts(page: CloudRecordPage, brand: string, tableNa
       collectedAt,
       ...(cat ? { category: cat } : {}),
       ...(obj ? { object: obj } : {}),
+      ...(period ? { period } : {}),
+    });
+  });
+  return facts;
+}
+
+
+/** 直播场次投影——同场同口径;人数/次数/订单严格分名,统计口径随行 */
+export function projectLiveFacts(page: CloudRecordPage, brand: string, tableName: string, collectedAt: string): CloudFact[] {
+  const facts: CloudFact[] = [];
+  const metricCols: [string, string, string][] = [
+    ["直播间曝光人数", "直播间曝光人数", "人"],
+    ["直播间观看人数", "直播间观看人数", "人"],
+    ["商品曝光人数", "商品曝光人数", "人"],
+    ["商品点击人数", "商品点击人数", "人"],
+    ["直播间成交人数", "直播间成交人数", "人"],
+    ["直播间成交金额（元）", "直播间成交金额", "元"],
+    ["核销金额（元）", "核销金额", "元"],
+    ["退款金额（元）", "退款金额", "元"],
+    ["直播间曝光次数", "直播间曝光次数", "次"],
+    ["直播间观看次数", "直播间观看次数", "次"],
+    ["商品点击次数", "商品点击次数", "次"],
+    ["直播间成交订单数", "直播间成交订单数", "单"],
+  ];
+  const rows = rowsAsObjects(page);
+  rows.forEach((row, i) => {
+    const storeRaw = String(row["门店或账号"] ?? "").trim();
+    const platform = platformOf(row["平台"]);
+    const openAt = String(row["开播时间"] ?? "").trim();
+    const day = dayOf(openAt) || dayOf(row["图表短日期"]);
+    if (!storeRaw || !platform || !day) return;
+    const store = brand === "PARTYKING" ? mapPartyStore(storeRaw) : storeRaw;
+    const caliber = String(row["统计口径"] ?? "").trim();
+    const session = String(row["直播场次"] ?? "").trim();
+    const liveId = String(row["平台直播ID"] ?? "").trim();
+    for (const [col, metric, unit] of metricCols) {
+      const value = num(row[col]);
+      if (value === null) continue;
+      facts.push({
+        store,
+        platform,
+        day,
+        metric,
+        value,
+        unit,
+        source: `飞书云端·${brand}月库·${tableName}${caliber ? `·${caliber}` : ""}`,
+        recordId: page.recordIds[i] ?? "",
+        collectedAt,
+        category: "直播大屏",
+        ...(liveId ? { object: `场次:${session || liveId}` } : {}),
+      });
+    }
+  });
+  return facts;
+}
+
+/** 评价明细投影——星级数值+评价内容文本分离;回复状态原样携带,null 不推定待回;
+ * 去重键为 门店ID+平台+平台评价ID(非行数) */
+export function projectReviewFacts(page: CloudRecordPage, brand: string, tableName: string, collectedAt: string): CloudFact[] {
+  const facts: CloudFact[] = [];
+  const rows = rowsAsObjects(page);
+  rows.forEach((row, i) => {
+    const storeRaw = String(row["门店或账号"] ?? "").trim();
+    const platform = platformOf(row["平台"]);
+    const day = dayOf(row["评价日期"]);
+    if (!storeRaw || !platform || !day) return;
+    const store = brand === "PARTYKING" ? mapPartyStore(storeRaw) : storeRaw;
+    const star = num(row["星级"]);
+    const content = String(row["评价内容"] ?? "").trim();
+    const grade = String(row["评价档位"] ?? "").trim();
+    const quality = String(row["质量档位"] ?? "").trim();
+    const reply = String(row["回复状态"] ?? "").trim();
+    const storeId = String(row["门店ID"] ?? "").trim();
+    const reviewId = String(row["平台评价ID"] ?? "").trim();
+    if (star === null && !content) return;
+    facts.push({
+      store,
+      platform,
+      day,
+      metric: "星级",
+      value: star ?? 0,
+      unit: "星",
+      source: `飞书云端·${brand}月库·${tableName}`,
+      recordId: page.recordIds[i] ?? "",
+      collectedAt,
+      category: "评价口碑",
+      object: [storeId && `门店ID:${storeId}`, reviewId && `评价ID:${reviewId}`, grade, quality && `质量:${quality}`, reply && `回复:${reply}`].filter(Boolean).join(" · ") || undefined,
+      ...(content ? { text: content } : {}),
     });
   });
   return facts;
@@ -186,6 +281,26 @@ export async function fetchCloudProjection(invoke: CloudInvoke | undefined, yyyy
         ]);
         if (page.rows.length < detail.recordsCount) truncatedTables.push(`${brand}·经营指标明细(实读${page.rows.length}/共${detail.recordsCount}行)`);
         facts.push(...projectMetricFacts(page, brand, "经营指标明细", collectedAt));
+      }
+      const live = tables.find((t) => t.name === "直播场次");
+      if (live && live.recordsCount > 0) {
+        const page = await cloudRecordsAll(invoke, token, live.id, [
+          "门店或账号", "平台", "开播时间", "直播场次", "平台直播ID", "统计口径",
+          "直播间曝光人数", "直播间观看人数", "商品曝光人数", "商品点击人数", "直播间成交人数",
+          "直播间成交金额（元）", "核销金额（元）", "退款金额（元）",
+          "直播间曝光次数", "直播间观看次数", "商品点击次数", "直播间成交订单数",
+        ]);
+        if (page.rows.length < live.recordsCount) truncatedTables.push(`${brand}·直播场次(实读${page.rows.length}/共${live.recordsCount}行)`);
+        facts.push(...projectLiveFacts(page, brand, "直播场次", collectedAt));
+      }
+      const review = tables.find((t) => t.name === "评价明细");
+      if (review && review.recordsCount > 0) {
+        const page = await cloudRecordsAll(invoke, token, review.id, [
+          "门店或账号", "门店ID", "平台", "平台评价ID", "评价日期", "星级", "评价内容",
+          "评价档位", "质量档位", "回复状态", "纳入状态",
+        ]);
+        if (page.rows.length < review.recordsCount) truncatedTables.push(`${brand}·评价明细(实读${page.rows.length}/共${review.recordsCount}行)`);
+        facts.push(...projectReviewFacts(page, brand, "评价明细", collectedAt));
       }
     } catch (e) {
       errors.push(`${brand}:${e instanceof Error ? e.message : String(e)}`);

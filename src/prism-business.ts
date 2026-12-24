@@ -430,7 +430,7 @@ export function renderBusiness(s:ManagerSnapshot,tab:string) {
       const {people}=mergeVerifiedPeople(status.people??[],status.priorPeople??[],d.cloudVerified??[],d.cloudEnvironments??[]);
       const m3Window=visualWindowArgs(visualScope);
       const visual=operationsVisualModel(d,people,Date.now(),visualCollectionNote(feedStatus),m3Window.days,m3Window.endDay);
-      const platforms=m3PlatformOptions({ledger:d,space:m3State.space,branch:m3State.branch});
+      const platforms=m3PlatformOptions({ledger:d,space:m3State.space,branch:m3State.branch,cloudFacts:cloudHostState().projection?.facts??[]});
       if(!platforms.includes(m3State.platform))m3State.platform=platforms[0]??"双平台";
       const to=m3Window.endDay||previousDay(businessDay(Date.now()));
       const from=new Date(Date.parse(to)-(m3Window.days-1)*86400000).toISOString().slice(0,10);
@@ -985,7 +985,7 @@ export function bindBusiness(ctx:PrismUiCtx) {
     // R2:切换品牌先规范化平台再渲染——按新空间真实覆盖重置,不沿用旧平台
     try{
       const s=current(),d=readLedger(s);
-      const opts=m3PlatformOptions({ledger:d,space:m3State.space,branch:m3State.branch});
+      const opts=m3PlatformOptions({ledger:d,space:m3State.space,branch:m3State.branch,cloudFacts:cloudHostState().projection?.facts??[]});
       m3State.platform=opts.includes("双平台")?"双平台":opts[0]??"";
     }catch{/* 规范化失败保留默认,渲染层空态兜底 */}
     ctx.rerender();

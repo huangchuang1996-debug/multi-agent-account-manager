@@ -107,7 +107,7 @@ type Ctx = {
   /** 与既有运营可视化同一筛选纪律——筛选只改视图,全栏目一致遵守 */
   scope?: { store?: string; platform?: string; from?: string; to?: string };
   /** M4-D24 云端事实——店域过滤后入栏;空数组即无云端数据,缺口保留 */
-  cloudFacts?: { store: string; platform: string; day: string; metric: string; value: number; unit: string; source: string; recordId: string; collectedAt: string }[];
+  cloudFacts?: { store: string; platform: string; day: string; metric: string; value: number; unit: string; source: string; recordId: string; collectedAt: string; category?: string; object?: string; text?: string }[];
   /** 内容分析平台子段 */
   contentNet?: string;
   /** 创作空间栏目 */
@@ -219,13 +219,39 @@ function colLive(ctx: Ctx): string {
   const liveRecords = scopeRecords(ctx).filter((r) => r.kind === "直播");
   const latest = [...liveRecords].sort((a, b) => b.day.localeCompare(a.day) || b.captured.localeCompare(a.captured))[0];
   const n = latest && latest.kind === "直播" ? latest.numbers : [];
-  const funnelLayers = [
-    { label: "直播曝光", value: null },
-    { label: "进入直播间", value: typeof n[1] === "number" ? n[1] : null },
-    { label: "商品曝光", value: null },
-    { label: "商品点击", value: null },
-    { label: "成交", value: null },
-  ];
+  // M4-P1 云端同场五层人数——同场/同店/同源/同平台;曝光→观看→商品曝光→点击→成交为源口径自有转化链;
+  // 不跨场混算:按场次(object)分组取最新业务日单场;人数与次数严格分名
+  const cloudLive = (ctx.cloudFacts ?? []).filter((f) =>
+    f.category === "直播大屏"
+    && m3CloudFactInScope(f, ctx.space, ctx.branch)
+    && m3CloudPlatformHit(f.platform, ctx.platform)
+    && (!ctx.scope?.from || f.day >= ctx.scope.from)
+    && (!ctx.scope?.to || f.day <= ctx.scope.to));
+  const sessions = new Map<string, { day: string; metrics: Map<string, number> }>();
+  for (const f of cloudLive) {
+    const key = `${f.day}|${f.object ?? f.recordId}`;
+    const cur = sessions.get(key) ?? { day: f.day, metrics: new Map<string, number>() };
+    cur.metrics.set(f.metric, f.value);
+    sessions.set(key, cur);
+  }
+  const latestSession = [...sessions.entries()].sort((a, b) => b[1].day.localeCompare(a[1].day))[0];
+  const sm = latestSession?.[1]?.metrics;
+  const num = (k: string): number | null => (sm && typeof sm.get(k) === "number" ? sm.get(k)! : null);
+  const funnelLayers = sm
+    ? [
+      { label: "直播曝光", value: num("直播间曝光人数") },
+      { label: "进入直播间", value: num("直播间观看人数") },
+      { label: "商品曝光", value: num("商品曝光人数") },
+      { label: "商品点击", value: num("商品点击人数") },
+      { label: "成交", value: num("直播间成交人数") },
+    ]
+    : [
+      { label: "直播曝光", value: null },
+      { label: "进入直播间", value: typeof n[1] === "number" ? n[1] : null },
+      { label: "商品曝光", value: null },
+      { label: "商品点击", value: null },
+      { label: "成交", value: null },
+    ];
   const otherDims = latest && latest.kind === "直播" ? [
     ["预热曝光", n[0], "次"],
     ["平均停留", n[2], "秒"],
@@ -242,7 +268,7 @@ function colLive(ctx: Ctx): string {
     tableRows,
     funnel: funnelLayers,
     tableSource: "来源:流量页 · 待接入",
-    funnelSource: latest ? `来客直播场次回执 ${esc(latest.proof || "凭证待核")}` : "无场次回执",
+    funnelSource: latestSession ? `飞书云端·直播场次 ${esc(latestSession[1].day)} 同场人数口径` : latest ? `来客直播场次回执 ${esc(latest.proof || "凭证待核")}` : "无场次回执",
   }) + otherDimsHtml;
   if (!lives.length && !latest) return compare + m3Empty("直播场次回执待接入", "来源:流量页 / 本场概览 · 待接入", "场次回执接入后自动呈现");
   return compare + (rows ? m3Card("直播场次 · 日度事实", `<ul class="m3-lines">${rows}</ul>`, "wide") : "");
@@ -314,13 +340,37 @@ function colContent(ctx: Ctx): string {
 
 /** 评价口碑——records 评价类真实行 */
 function colReviews(ctx: Ctx): string {
+  // M4-P1 云端评价明细——真实评价文本+星级;按 门店ID+平台+平台评价ID 去重(recordId 唯一即天然去重);
+  // 回复状态原样携带,null 不推定待回;苏杭汇/江南公社以外品牌缺表诚实显示 ledger 回执
+  const cloudReviews = (ctx.cloudFacts ?? []).filter((f) =>
+    f.category === "评价口碑"
+    && m3CloudFactInScope(f, ctx.space, ctx.branch)
+    && m3CloudPlatformHit(f.platform, ctx.platform)
+    && (!ctx.scope?.from || f.day >= ctx.scope.from)
+    && (!ctx.scope?.to || f.day <= ctx.scope.to));
+  const seen = new Set<string>();
+  const uniqReviews = cloudReviews.filter((f) => {
+    const key = f.object ?? f.recordId;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).sort((a, b) => b.day.localeCompare(a.day));
   const reviews = scopeRecords(ctx).filter((r) => r.kind === "评价");
-  if (!reviews.length) return m3Empty("无评价回执", "星级分布与差评诉求待回执接入", "评价口径以来客/点评原始页为准");
+  const cloudRows = uniqReviews.slice(0, 8).map((f) => {
+    const star = typeof f.value === "number" && f.value > 0 ? `${f.value} 星` : "星级缺失";
+    const text = f.text ? esc(f.text.length > 120 ? f.text.slice(0, 120) + "…" : f.text) : "评价内容缺失";
+    return `<li class="m3-line"><b>${esc(f.store)} / ${esc(f.platform)} · ${esc(f.day)} · ${star}</b><span>${text}</span><small>${esc(f.source)}${f.object ? " · " + esc(f.object) : ""}</small></li>`;
+  }).join("");
+  const cloudCard = cloudRows ? m3Card("评价口碑 · 云端评价明细", `<ul class="m3-lines">${cloudRows}</ul>`, "wide") : "";
+  if (!reviews.length) {
+    if (cloudCard) return cloudCard;
+    return m3Empty("无评价回执", "星级分布与差评诉求待回执接入", "评价口径以来客/点评原始页为准");
+  }
   const rows = reviews.slice(0, 8).map((r) => {
     const detail = r.kind === "评价" ? `${r.stars} 星${r.issue ? " · 诉求 " + r.issue : ""}` : "已收录";
     return `<li class="m3-line"><b>${esc(r.store)} / ${esc(r.platform)} · ${esc(r.day)}</b><span>${esc(detail)}</span><small>来源 ${esc(r.proof || "未注明")}</small></li>`;
   }).join("");
-  return m3Card("评价口碑 · 原始回执", `<ul class="m3-lines">${rows}</ul>`, "wide");
+  return cloudCard + m3Card("评价口碑 · 原始回执", `<ul class="m3-lines">${rows}</ul>`, "wide");
 }
 
 /** 顾客资产——peopleDays 人数日报 */
@@ -479,10 +529,17 @@ export function m3RenderColumnWithCloud(column: M3Column, ctx: Ctx): string {
 }
 
 /** 平台栏目选项——随当前平台定位(补充验收):按空间实际平台覆盖给出 */
-export function m3PlatformOptions(ctx: { ledger: Ledger; space: M3Space; branch: M3Branch }): string[] {
+export function m3PlatformOptions(ctx: { ledger: Ledger; space: M3Space; branch: M3Branch; cloudFacts?: { store: string; platform: string }[] }): string[] {
   const platforms = new Set<string>();
   for (const m of ctx.ledger.metrics ?? []) if (m3InScope(m.store, ctx.space, ctx.branch) && m.platform) platforms.add(m.platform);
   for (const r of ctx.ledger.records ?? []) if (m3InScope(r.store, ctx.space, ctx.branch) && r.platform) platforms.add(r.platform);
+  // M4-P1 云端并集——云端源平台名映射应用平台:抖音→抖音来客;美团/点评/美团+点评→美团经营宝;
+  // 不直接把云端源名当选项(名称正确对应,合计与拆站不并列)
+  for (const f of ctx.cloudFacts ?? []) {
+    if (!m3InScope(f.store, ctx.space, ctx.branch)) continue;
+    if (f.platform === "抖音") platforms.add("抖音来客");
+    if (f.platform === "美团" || f.platform === "点评" || f.platform === "美团+点评") platforms.add("美团经营宝");
+  }
   const list = [...platforms].filter(Boolean);
   if (!list.length) return [];
   return list.length > 1 ? ["双平台", ...list] : list;

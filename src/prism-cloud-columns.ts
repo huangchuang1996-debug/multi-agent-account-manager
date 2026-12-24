@@ -28,6 +28,8 @@ export type CloudColumnFact = {
   collectedAt: string;
   category?: string;
   object?: string;
+  /** 原始周期——周期值不误作日值,随日并列展示 */
+  period?: string;
 };
 
 export type CloudColumnFilter = {
@@ -49,6 +51,14 @@ export const CLOUD_OWNED_STORES = [
 ] as const;
 
 const CATEGORY_COLUMN: Record<string, CloudColumn> = {
+  流量与互动: "流量来源",
+  门店页流量: "流量来源",
+  搜索经营: "搜索分析",
+  交易经营: "商品交易",
+  商品经营: "商品交易",
+  投放表现: "投放营销",
+  顾客原周期: "顾客资产",
+  人群: "顾客资产",
   经营概览: "经营概览",
   流量来源: "流量来源",
   流量: "流量来源",
@@ -175,7 +185,7 @@ export function renderCloudColumn(facts: CloudColumnFact[], filter: CloudColumnF
       return `<li class="cloud-line${missing ? " missing" : ""}" data-record="${esc(row.recordId)}">`
         + `<b>${esc(row.store)} · ${esc(row.platform)}</b>`
         + `<span>${esc(row.metric)} <strong>${esc(shownValue(row.value))}</strong>${row.unit ? ` ${esc(row.unit)}` : ""}</span>`
-        + `<small>${esc(row.day)} · ${esc(row.source)}${row.object ? ` · ${esc(row.object)}` : ""}</small>`
+        + `<small>${esc(row.day)}${row.period ? ` · 周期 ${esc(row.period)}` : ""} · ${esc(row.source)}${row.object ? ` · ${esc(row.object)}` : ""}</small>`
         + `</li>`;
     })
     .join("");
