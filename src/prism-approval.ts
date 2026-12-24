@@ -8,7 +8,17 @@ import type {
   WorkOrder,
 } from "./types";
 import type { PrismUiCtx } from "./prism-ui";
+import { prismOwnerKey } from "./prism-ui";
 import { prismEsc as esc, snapshotInvoke, teamGate } from "./prism-team";
+import {
+  approveShhCollectRequest,
+  readOpsMachineTransitionRegistry,
+  readShhCollectRequests,
+  writeShhCollectRequests,
+  rejectShhCollectRequest,
+  reopenShhCollectRequest,
+  type ShhCollectRequest,
+} from "./prism-shh-collect-request";
 import { createH48ApprovalContract } from "./h48-approval-contract";
 import {
   approvalReceiptEventsFromRecords,
@@ -152,6 +162,42 @@ function grantCard(state: ManagerSnapshot, grant: ApprovalGrant, admin: boolean)
   </article>`;
 }
 
+const collectReqStatus: Record<string, string> = { pending: "待审批", approved: "已批准", rejected: "已拒绝" };
+
+function collectRequestCard(req: ShhCollectRequest, admin: boolean) {
+  const dim = req.coverageDimension ? ` · 维度 ${esc(req.coverageDimension)}` : "";
+  const facts = `${esc(req.entrypoint)}${dim} · ${esc(req.storeName)} ${esc(req.entityName)} · ${esc(req.platform)} · 业务日 ${esc(req.businessDay)}`;
+  const trace = req.status === "approved"
+    ? `<p class="pr-muted">批准事实:信封 ${esc(req.approveMessageId ?? "-")} · 执行工单 ${esc(req.execWorkOrderId ?? "-")} · 授权 ${esc(req.grantId ?? "-")}——宿主消费链只派一次,回执核验见工单行内轨迹</p>`
+    : req.status === "rejected"
+      ? `<p class="pc-warning">拒绝原因:${esc(req.rejectReason ?? "-")}</p>`
+      : `<p class="pr-muted">未批不执行——无信封无挑战无指令;批准后经正式链只派一次</p>`;
+  const ops = admin && req.status === "pending"
+    ? `<div class="pd-actions"><button class="pr-btn primary" data-collect-req-approve="${esc(req.id)}">批准并派单</button><button class="pr-link" data-collect-req-reject="${esc(req.id)}">拒绝</button></div>`
+    : admin && req.status === "rejected"
+      ? `<div class="pd-actions"><button class="pr-btn ghost" data-collect-req-reopen="${esc(req.id)}">重开待审批</button></div>`
+      : "";
+  const hist = req.history.length
+    ? `<details><summary>流转留痕(${req.history.length})</summary>${req.history.map((h) => `<p class="pr-muted">${time(h.atMs)} · ${esc(h.action)}${h.note ? ` · ${esc(h.note)}` : ""}</p>`).join("")}</details>`
+    : "";
+  return `<article class="pd-item pa-grant" data-collect-req-id="${esc(req.id)}">
+    <div class="pd-info"><span class="pr-tag">${collectReqStatus[req.status] ?? req.status}</span>采集请求 ${esc(req.id)} · 工单 ${esc(req.workOrderId)}</div>
+    <div class="pc-path">${facts}</div>
+    ${trace}${hist}${ops}
+  </article>`;
+}
+
+function collectRequestSection(state: ManagerSnapshot, admin: boolean) {
+  const ledger = readShhCollectRequests(localStorage, prismOwnerKey(state));
+  if (!ledger.requests.length) return "";
+  const pending = ledger.requests.filter((r) => r.status === "pending");
+  const rest = ledger.requests.filter((r) => r.status !== "pending").sort((a, b) => b.updatedAtMs - a.updatedAtMs).slice(0, 4);
+  const shown = [...pending.sort((a, b) => b.updatedAtMs - a.updatedAtMs), ...rest];
+  return `<div class="pa" style="margin-top:12px"><div class="pd-head pc-head"><h2>采集请求审批</h2><span class="pr-count-badge">${pending.length}</span></div>
+    <p class="pr-muted">首次建单的采集请求在此审批:批准即真实创建执行工单/范围授权并发出拍板,宿主消费链只派一次;未批不执行,拒绝留痕可重开。</p>
+    ${shown.map((r) => collectRequestCard(r, admin)).join("")}</div>`;
+}
+
 export function approvalCenter(state: ManagerSnapshot, groupId?: string) {
   const gate = teamGate(state);
   if (gate.teamMode && !state.teamSession) return "";
@@ -161,11 +207,12 @@ export function approvalCenter(state: ManagerSnapshot, groupId?: string) {
   const active = grants.filter((g) => g.status === "active");
   const shown = [...active, ...grants.filter((g) => g.status !== "active").slice(0, 4)];
   const form = gate.canAdmin ? createForm(state, groupId) : "";
-  if (!shown.length && !form) return "";
+  const collectSection = collectRequestSection(state, gate.canAdmin);
+  if (!shown.length && !form && !collectSection) return "";
   return `<div class="pa"><div class="pd-head pc-head"><h2>工单范围授权</h2><span class="pr-count-badge">${active.length}</span></div>
     <p class="pr-muted">自动审批只使用这里登记的拍板范围，并逐步选择单次许可；没有授权或范围不符时保留给本人/补批。</p>
     ${form}
-    ${shown.map((g) => grantCard(state, g, gate.canAdmin)).join("")}</div>`;
+    ${shown.map((g) => grantCard(state, g, gate.canAdmin)).join("")}</div>${collectSection}`;
 }
 
 function listValue(raw: string) {
@@ -233,6 +280,96 @@ export function bindApprovals(root: HTMLElement, ctx: PrismUiCtx) {
       ctx.rerender();
     } catch (e) {
       ctx.notice(String(e));
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  // 0754 项二:采集请求审批绑定——批准驱动真实编排链(执行工单+授权+拍板信封),
+  // 核心逻辑在 prism-shh-collect-request,与测试同一模块不得分叉
+  root.querySelectorAll<HTMLButtonElement>("[data-collect-req-approve]").forEach((btn) => btn.onclick = async () => {
+    if (btn.disabled) return;
+    const state = ctx.getState();
+    const reqId = btn.dataset.collectReqApprove ?? "";
+    if (!state || !reqId) return;
+    btn.disabled = true;
+    try {
+      const ownerKey = prismOwnerKey(state);
+      const ledger = readShhCollectRequests(localStorage, ownerKey);
+      const req = ledger.requests.find((r) => r.id === reqId);
+      if (!req) throw new Error("采集请求已变化,请刷新后重试");
+      const transition = readOpsMachineTransitionRegistry(localStorage);
+      if (!transition.ok) throw new Error(transition.reason);
+      const approved = await approveShhCollectRequest({
+        request: req,
+        ledger,
+        snapshot: state,
+        invoke: <T,>(cmd: string, args?: Record<string, unknown>) => snapshotInvoke(ctx, cmd, args).then((r) => r as T),
+        sendOwnerMessage: async ({ groupId, content }) => {
+          const before = (ctx.getState()?.groupChats.find((g) => g.id === groupId)?.messages ?? []).length;
+          const ok = await ctx.dispatchToGroup(groupId, content);
+          if (!ok) return { ok: false, error: "群发送未确认" };
+          const msgs = (ctx.getState()?.groupChats.find((g) => g.id === groupId)?.messages ?? [])
+            .filter((m) => m.role === "user" && !m.sender && typeof m.content === "string" && m.content === content);
+          const last = msgs[msgs.length - 1];
+          if (!last) return { ok: false, error: `发送后未读回(发前 ${before} 条)` };
+          return { ok: true, messageId: last.id };
+        },
+        machineTransition: transition.value,
+        now: Date.now(),
+      });
+      if (!approved.ok) throw new Error(approved.reason);
+      writeShhCollectRequests(localStorage, ownerKey, approved.ledger);
+      ctx.notice("已批准并发出拍板——宿主消费链将只派一次,回执核验见工单行内轨迹");
+      ctx.rerender();
+    } catch (e) {
+      ctx.notice(String(e instanceof Error ? e.message : e));
+      ctx.rerender();
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-collect-req-reject]").forEach((btn) => btn.onclick = async () => {
+    if (btn.disabled) return;
+    const state = ctx.getState();
+    const reqId = btn.dataset.collectReqReject ?? "";
+    if (!state || !reqId) return;
+    const reason = window.prompt("拒绝原因(必填,留痕)");
+    if (!reason?.trim()) return;
+    btn.disabled = true;
+    try {
+      const ownerKey = prismOwnerKey(state);
+      const ledger = readShhCollectRequests(localStorage, ownerKey);
+      const req = ledger.requests.find((r) => r.id === reqId);
+      if (!req) throw new Error("采集请求已变化,请刷新后重试");
+      const rejected = rejectShhCollectRequest({ request: req, ledger, reason: reason.trim(), now: Date.now() });
+      if (!rejected.ok) throw new Error(rejected.reason);
+      writeShhCollectRequests(localStorage, ownerKey, rejected.ledger);
+      ctx.notice("已拒绝——不会派发,留痕可重开");
+      ctx.rerender();
+    } catch (e) {
+      ctx.notice(String(e instanceof Error ? e.message : e));
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-collect-req-reopen]").forEach((btn) => btn.onclick = async () => {
+    if (btn.disabled) return;
+    const state = ctx.getState();
+    const reqId = btn.dataset.collectReqReopen ?? "";
+    if (!state || !reqId) return;
+    btn.disabled = true;
+    try {
+      const ownerKey = prismOwnerKey(state);
+      const ledger = readShhCollectRequests(localStorage, ownerKey);
+      const req = ledger.requests.find((r) => r.id === reqId);
+      if (!req) throw new Error("采集请求已变化,请刷新后重试");
+      const reopened = reopenShhCollectRequest({ request: req, ledger, now: Date.now() });
+      if (!reopened.ok) throw new Error(reopened.reason);
+      writeShhCollectRequests(localStorage, ownerKey, reopened.ledger);
+      ctx.notice("已重开待审批");
+      ctx.rerender();
+    } catch (e) {
+      ctx.notice(String(e instanceof Error ? e.message : e));
     } finally {
       btn.disabled = false;
     }

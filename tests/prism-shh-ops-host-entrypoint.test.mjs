@@ -5,7 +5,7 @@ import {build} from "esbuild";
 // A00-R4-1224 退修项1红测:苏杭汇派发消费点必须接入宿主真实调度输入。
 // 纪律:测试一律从 H47 信封快照 ingest(真实调度输入)启动——不从 registry/helper 直启;
 // 最外层平台 I/O(invoke)为唯一替换接缝,审批/工单/挑战/回读全走宿主真实链。
-const entry='export * as host from "./src/prism-ops-fivestore-host";export * as ops from "./src/prism-ops-fivestore";export * as registry from "./src/prism-shh-ops-registry";export * as create from "./src/prism-shh-ops-create";export * as ledger from "./src/prism-shh-trace-ledger";';
+const entry='export * as host from "./src/prism-ops-fivestore-host";export * as ops from "./src/prism-ops-fivestore";export * as registry from "./src/prism-shh-ops-registry";export * as create from "./src/prism-shh-ops-create";export * as ledger from "./src/prism-shh-trace-ledger";export * as collectReq from "./src/prism-shh-collect-request";';
 const bundleResult=await build({stdin:{contents:entry,resolveDir:process.cwd()},bundle:true,write:false,platform:"node",format:"esm"});
 const p=await import("data:text/javascript;base64,"+Buffer.from(bundleResult.outputFiles[0].contents).toString("base64"));
 
@@ -110,6 +110,19 @@ function makeInvoke(state,calls,scanReply,orderStoreName="苏杭汇"){
         id:`m-dispatch-${sendSeq}`,role:"user",sender:null,senderName:"我",content:args.content,createdAtMs:BASE+100+sendSeq,
         status:"done",targets:args.targetMembers??[],error:null,replyToId:args.replyToId??null,
       });
+      return state;
+    }
+    if(cmd==="upsert_approval_grant"){
+      // 0754 项二:真实后端语义——授权落快照;workEpoch 自绑定工单带出
+      // (grantMismatches 工作代次核对依赖后端此填充,页面输入不含此字段)
+      const input=args.input??{};
+      const order=(state.workOrders??[]).find(o=>o.id===input.workOrderId);
+      const rec={
+        ...input,workEpoch:order?.workEpoch??order?.rootMsgId??"",
+        usedActions:0,status:"active",createdBy:"owner",createdAtMs:BASE,updatedAtMs:BASE,
+        revokedAtMs:0,revokeReason:"",handoffs:[],
+      };
+      state.approvalGrants=[...(state.approvalGrants??[]).filter(g=>g.id!==rec.id),rec];
       return state;
     }
     if(cmd==="prism_devices"){
@@ -1015,3 +1028,251 @@ test("0653复验:迟到回执——挑战窗外到达拒绝且不入已采(重�
   assert.equal(collected.length,0,"迟到失败 trace 不得入已采——再次评估仍 recollect_required 诚实缺项");
 });
 
+
+// ============ 0754 项二:首次建单真实入口——普通工单→待审批→审批页→批后只派一次 ============
+// 纪律:测试驱动真实路径——submit/approve 编排函数即生产页面同一逻辑;
+// 信封由批准编排真实构造并经 send_group_message 真实通道发出,绝不手写预置已批信封。
+
+function seedMachineTransitionRegistry(memory){
+  // 部署事实:H02 经核机器切换登记——机器库存事实而非授权;
+  // 授权(批准/授权记录)必须经批准编排真实产生,与此部署件无关
+  memory.set("prism:ops-machine-transition:v1",JSON.stringify(machineTransition()));
+}
+function makeStorage(){
+  const memory=new Map();
+  return {
+    memory,
+    storage:{
+      getItem:k=>memory.get(k)??null,
+      setItem:(k,v)=>memory.set(k,String(v)),
+    },
+  };
+}
+function ordinaryWorkOrder(state,over={}){
+  // 普通业务工单——携带已采纳拍板(decisionId),业务上下文来源
+  const order={
+    id:"wo-biz-1",dedupeKey:"dedupe:biz-1",title:"门店经营分析",content:"分析本店经营",
+    sourceKind:"group",groupId:GROUP,account:null,status:"in_progress",workflowMode:null,
+    rootMsgId:"m-biz-root",decisionId:DECISION,ruleVersion:"1",storeId:"",platform:"",
+    lastError:null,position:"",createdAtMs:BASE-3000,updatedAtMs:BASE-3000,workEpoch:"m-biz-root",
+    ...over,
+  };
+  state.workOrders.push(order);
+  return order;
+}
+function sendOwnerMessageReal(state,invoke){
+  // 真实发送通道:走 send_group_message 官方 invoke(生产同一路径),
+  // 发出后读回群里最新主理人用户消息号——不得凭空编造 messageId
+  return async({groupId,content})=>{
+    await invoke("send_group_message",{groupId,content});
+    const msgs=(state.groupChats.find(g=>g.id===groupId)?.messages??[])
+      .filter(m=>m.role==="user"&&!m.sender&&typeof m.content==="string"&&m.content===content);
+    const last=msgs[msgs.length-1];
+    return last?{ok:true,messageId:last.id}:{ok:false,error:"发送后未读回"};
+  };
+}
+
+test("0754项二:首次建单全链——普通工单提交待审批,未批零执行,批准后只派一次且回执收敛",async()=>{
+  const {memory,storage}=makeStorage();
+  seedMachineTransitionRegistry(memory);
+  const state=makeSnapshot();
+  const order=ordinaryWorkOrder(state);
+  const scanReply={notice:"scan ok",factEvidence:{fingerprint:"fp-payload-1"}};
+  const calls=[];
+  const invoke=makeInvoke(state,calls,scanReply);
+  const ownerKey="owner-first-order";
+  const now0=BASE+10000;
+  // 1. 提交采集请求——实际界面输入(目标/店/平台/业务日)
+  const emptyLedger=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const submitted=p.collectReq.submitShhCollectRequest({
+    ledger:emptyLedger,workOrder:order,entrypoint:"review",
+    storeId:"S1",platform:"抖音来客",businessDay:DAY,now:now0,
+  });
+  assert.ok(submitted.ok,`提交必须成功:${submitted.reason??""}`);
+  assert.equal(submitted.request.status,"pending","提交即待审批");
+  assert.equal(submitted.request.entrypoint,"review","目标来自实际输入");
+  assert.equal(submitted.request.storeId,"S1","店来自实际输入");
+  p.collectReq.writeShhCollectRequests(storage,ownerKey,submitted.ledger);
+  // 审批页可见性——台账读回 pending 请求(页面数据源)
+  const visible=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  assert.equal(visible.requests.length,1,"审批页数据可见待审批请求");
+  assert.equal(visible.requests[0].status,"pending");
+  // 2. 未批不得执行——宿主 ingest 零派发(无任何信封存在)
+  const host1=makeHost(state,{scanReply,clearStorage:false});
+  registerHostUpstream();
+  const r0=await host1.host.ingestSnapshot(state);
+  assert.equal((r0.shhDispatches??[]).length,0,"未批准必须零派发——无信封无挑战无指令");
+  const instr0=state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.includes("采集动作"));
+  assert.equal(instr0.length,0,"未批准必须零指令下发");
+  // 3. 批准——驱动真实批准编排(非手写信封)
+  const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+  assert.ok(transitionReg.ok,"部署机器切换登记可读");
+  const approved=await p.collectReq.approveShhCollectRequest({
+    request:submitted.request,ledger:submitted.ledger,snapshot:state,
+    invoke,sendOwnerMessage:sendOwnerMessageReal(state,invoke),
+    machineTransition:transitionReg.value,now:now0+1000,
+  });
+  assert.ok(approved.ok,`批准必须成功:${approved.reason??""}`);
+  p.collectReq.writeShhCollectRequests(storage,ownerKey,approved.ledger);
+  // 授权/执行工单/信封全部真实产生
+  const grant=(state.approvalGrants??[]).find(g=>g.id===`grant-${submitted.request.id}`);
+  assert.ok(grant,"批准必须真实创建范围授权(审批页正式机制)");
+  assert.equal(grant.status,"active");
+  assert.equal(grant.storeId,"S1","授权门店与请求一致");
+  const envelopeMsgs=state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.startsWith("PRISM-H47-ENVELOPE ")&&m.role==="user");
+  assert.equal(envelopeMsgs.length,1,"拍板信封必须为主理人真实用户消息入群");
+  // 4. 宿主 ingest——消费真实信封,批准后派发
+  // 时序真实化:批准发生在 now0+1000,授权有效窗自批准时刻起—— ingest 评估时钟必须在窗内
+  host1.clock.now=now0+2000;
+  const r1=await host1.host.ingestSnapshot(state);
+  const t1=(r1.shhDispatches??[])[0];
+  assert.ok(t1,"批准后必须入账派发轨迹");
+  assert.equal(t1.outcome,"dispatched",`批准后必须真实派发:${t1?.outcome}:${t1?.reason??""}`);
+  assert.equal(t1.entrypoint,"review","派发目标与请求一致");
+  // 指令真实下发——绑定签发挑战与采集目标
+  const instr=state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.includes("采集动作"));
+  assert.equal(instr.length,1,"指令必须真实下发");
+  assert.ok(instr[0].content.includes("采集动作:review"),"指令写明采集动作");
+  assert.ok(/回执必需字段:/.test(instr[0].content),"指令写明必需字段");
+  // 5. 只派一次——再次 ingest 幂等,不得二次派发/二次指令
+  const instrCount1=instr.length;
+  const r2=await host1.host.ingestSnapshot(state);
+  const redispatched=(r2.shhDispatches??[]).filter(t=>t.outcome==="dispatched");
+  assert.equal(redispatched.length,0,"重复 ingest 不得二次派发——一次性挑战语义");
+  const instr2=state.groupChats[0].messages.filter(m=>typeof m.content==="string"&&m.content.includes("采集动作"));
+  assert.equal(instr2.length,instrCount1,"不得重复下发指令");
+  // 6. 回执收敛——席端按实际收到指令回报,核验执行通过
+  const spec=workOrderSpecFromLoop(host1.host,t1.subtaskId);
+  assert.ok(spec,"工单 spec 真实签发");
+  const envelope=makeDeliverEnvelope({spec,capturedAtMs:now0+5000,subtaskId:spec.taskId,resource:seatResource(state,spec),metricsOver:seatMetrics(state,spec)});
+  addDeliverMessage(state,envelope,now0+5000);
+  host1.clock.now=now0+9000;
+  const r3=await host1.host.ingestSnapshot(state);
+  const resumed=(r3.shhDispatches??[]).filter(t=>/续跑/.test(t.reason??""));
+  assert.equal(resumed.length,1,"回执到达必须续跑");
+  assert.equal(resumed[0].outcome,"executed",`回执核验收敛:${resumed[0].reason??""}`);
+});
+
+test("0754项二:重复提交诚实拒绝——同参数在途/已批不得重复建单",async()=>{
+  const {memory,storage}=makeStorage();
+  const state=makeSnapshot();
+  const order=ordinaryWorkOrder(state);
+  const ownerKey="owner-dup";
+  const empty=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const first=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.ok(first.ok);
+  const dup=p.collectReq.submitShhCollectRequest({
+    ledger:first.ledger,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE+1000,
+  });
+  assert.equal(dup.ok,false,"同参数重复提交必须拒绝");
+  assert.match(dup.reason??"",/重复|已有/,"拒绝原因明示重复");
+  // 不同维度/不同业务日不是重复——可独立建单
+  const other=p.collectReq.submitShhCollectRequest({
+    ledger:first.ledger,workOrder:order,entrypoint:"coverage_recover",coverageDimension:"商品",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE+2000,
+  });
+  assert.ok(other.ok,"不同目标/维度必须允许独立建单");
+});
+
+test("0754项二:拒绝后零执行——拒绝请求永远不派发;重开后可批准派发",async()=>{
+  const {memory,storage}=makeStorage();
+  seedMachineTransitionRegistry(memory);
+  const state=makeSnapshot();
+  const order=ordinaryWorkOrder(state);
+  const scanReply={notice:"scan ok",factEvidence:{fingerprint:"fp-payload-1"}};
+  const calls=[];
+  const invoke=makeInvoke(state,calls,scanReply);
+  const ownerKey="owner-reject";
+  const empty=p.collectReq.readShhCollectRequests(storage,ownerKey);
+  const submitted=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.ok(submitted.ok);
+  // 拒绝
+  const rejected=p.collectReq.rejectShhCollectRequest({request:submitted.request,ledger:submitted.ledger,reason:"本月已有采集,无需重复",now:BASE+500});
+  assert.ok(rejected.ok);
+  const reqRejected=rejected.ledger.requests.find(r=>r.id===submitted.request.id);
+  assert.equal(reqRejected.status,"rejected");
+  assert.equal(reqRejected.rejectReason,"本月已有采集,无需重复","拒绝原因留痕");
+  // 已拒绝不得批准
+  const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+  const approveRejected=await p.collectReq.approveShhCollectRequest({
+    request:reqRejected,ledger:rejected.ledger,snapshot:state,
+    invoke,sendOwnerMessage:sendOwnerMessageReal(state,invoke),
+    machineTransition:transitionReg.value,now:BASE+1000,
+  });
+  assert.equal(approveRejected.ok,false,"已拒绝请求不得批准");
+  // 宿主 ingest——零执行
+  const host=makeHost(state,{scanReply,clearStorage:false});
+  registerHostUpstream();
+  const r=await host.host.ingestSnapshot(state);
+  assert.equal((r.shhDispatches??[]).length,0,"拒绝后必须零执行");
+  // 重开——回到待审批
+  const reopened=p.collectReq.reopenShhCollectRequest({request:reqRejected,ledger:rejected.ledger,now:BASE+2000});
+  assert.ok(reopened.ok,"已拒绝必须可重开");
+  const reqReopened=reopened.ledger.requests.find(r2=>r2.id===submitted.request.id);
+  assert.equal(reqReopened.status,"pending","重开回到待审批");
+  assert.ok(reqReopened.history.some(h=>h.action==="reopen"),"重开留痕");
+  // 重开后批准——真实派发
+  const approved=await p.collectReq.approveShhCollectRequest({
+    request:reqReopened,ledger:reopened.ledger,snapshot:state,
+    invoke,sendOwnerMessage:sendOwnerMessageReal(state,invoke),
+    machineTransition:transitionReg.value,now:BASE+3000,
+  });
+  assert.ok(approved.ok,`重开后批准必须成功:${approved.reason??""}`);
+  host.clock.now=BASE+4000;
+  const r2=await host.host.ingestSnapshot(state);
+  const t=(r2.shhDispatches??[])[0];
+  assert.equal(t?.outcome,"dispatched",`重开批准后必须真实派发:${t?.outcome}:${t?.reason??""}`);
+});
+
+test("0754项二:未知结果诚实——席端缺失/机器未登记/拍板未采纳 一律诚实阻塞不绿饰",async()=>{
+  const {memory,storage}=makeStorage();
+  const state=makeSnapshot();
+  const order=ordinaryWorkOrder(state);
+  const empty=p.collectReq.readShhCollectRequests(storage,"owner-unknown");
+  const submitted=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"review",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.ok(submitted.ok);
+  const calls=[];
+  const invoke=makeInvoke(state,calls,{notice:"scan ok"});
+  // 机器切换未登记——诚实阻塞,不得编造机器事实
+  const noMachine=await p.collectReq.approveShhCollectRequest({
+    request:submitted.request,ledger:submitted.ledger,snapshot:state,
+    invoke,sendOwnerMessage:sendOwnerMessageReal(state,invoke),
+    machineTransition:null,now:BASE+1000,
+  });
+  assert.equal(noMachine.ok,false,"机器事实缺失必须阻塞");
+  // 席位端点缺失——诚实阻塞
+  seedMachineTransitionRegistry(memory);
+  const transitionReg=p.collectReq.readOpsMachineTransitionRegistry(storage);
+  const stateNoSeat=makeSnapshot();
+  stateNoSeat.teamSeatDirectory=[];
+  stateNoSeat.accounts=[];
+  const noSeat=await p.collectReq.approveShhCollectRequest({
+    request:submitted.request,ledger:submitted.ledger,snapshot:stateNoSeat,
+    invoke,sendOwnerMessage:sendOwnerMessageReal(state,invoke),
+    machineTransition:transitionReg.value,now:BASE+1000,
+  });
+  assert.equal(noSeat.ok,false,"执行席不可核验必须阻塞");
+  assert.match(noSeat.reason??"",/席|端点/,"阻塞原因明示席位");
+  // 拍板未采纳——诚实阻塞
+  const stateNoAdopt=makeSnapshot();
+  stateNoAdopt.decisions[0].history=[{result:"reject",by:"owner",atMs:BASE-1000,note:""}];
+  const noAdopt=await p.collectReq.approveShhCollectRequest({
+    request:submitted.request,ledger:submitted.ledger,snapshot:stateNoAdopt,
+    invoke,sendOwnerMessage:sendOwnerMessageReal(state,invoke),
+    machineTransition:transitionReg.value,now:BASE+1000,
+  });
+  assert.equal(noAdopt.ok,false,"拍板非采纳态必须阻塞");
+  // 三次失败后请求保持待审批——不得半批准
+  assert.equal(submitted.request.status,"pending","失败不得污染请求状态");
+  // 缺维度不得提交(coverage_recover 无维度)
+  const noDim=p.collectReq.submitShhCollectRequest({
+    ledger:empty,workOrder:order,entrypoint:"coverage_recover",storeId:"S1",platform:"抖音来客",businessDay:DAY,now:BASE,
+  });
+  assert.equal(noDim.ok,false,"补采缺维度必须拒绝提交");
+  assert.match(noDim.reason??"",/维度/,"缺维度明示");
+});

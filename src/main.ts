@@ -39,6 +39,13 @@ import { createOpsFiveStoreH48Host, OPS_H47_ENVELOPE_MARKER } from "./prism-ops-
 import { registerShhOpsDispatchUpstream, unregisterShhOpsDispatchUpstream, shhOpsHostUpstreamHandler } from "./prism-shh-ops-registry";
 import { appendShhTraces, deriveShhCoverageCollected, emptyShhTraceLedger, validShhTraceLedger } from "./prism-shh-trace-ledger";
 import { shhCollectDispatchCore } from "./prism-shh-collect-dispatch";
+import {
+  submitShhCollectRequest,
+  readShhCollectRequests,
+  writeShhCollectRequests,
+  shhCollectRouteOptions,
+  shhCollectDefaultBusinessDay,
+} from "./prism-shh-collect-request";
 import { SHH_ENTRYPOINT_REGISTRY, type ShhEntrypoint } from "./prism-shh-ops-dispatch";
 
 
@@ -770,7 +777,9 @@ type ModalMode =
     }
   | { kind: "update" }
   | { kind: "dot-mail"; uuid: string }
-  | { kind: "shh-collect"; workOrderId: string; entrypoint?: string; coverageDimension?: string; busy?: boolean; error?: string; result?: string }
+  | { kind: "shh-collect"; workOrderId: string; entrypoint?: string; coverageDimension?: string; busy?: boolean; error?: string; result?: string;
+      // 0754 项二:首次建单输入——店/平台/业务日来自实际界面输入
+      reqStoreId?: string; reqPlatform?: string; reqBusinessDay?: string }
   | { kind: "community" }
   | { kind: "sponsor" }
   | { kind: "cue-auth"; providerId?: ProviderId; uuid: string }
@@ -8221,11 +8230,21 @@ function shhCollectModal(state:ManagerSnapshot,m:Extract<ModalMode,{kind:"shh-co
     <label style="display:grid;gap:4px"><span style="font-size:12px;opacity:.75">采集入口</span><select data-shh-entrypoint ${m.busy?"disabled":""} style="padding:8px;border:1px solid #92929270;border-radius:8px;color:inherit;background:transparent">${entries}</select></label>
     ${isCoverage?`<label style="display:grid;gap:4px"><span style="font-size:12px;opacity:.75">补采维度</span><select data-shh-coverage-dim ${m.busy?"disabled":""} style="padding:8px;border:1px solid #92929270;border-radius:8px;color:inherit;background:transparent">${dims}</select></label>`:""}
     <div class="modal-desc" style="font-size:12px;opacity:.8">新鲜采集语义:批准对象先下发,采集回执独立回读字节重算核验,采集时间不得早于批准。意图不在本地预拼信封——审批、挑战、执行、回读全链经宿主真实通道。</div>
+    <details style="border:1px solid #92929240;border-radius:8px;padding:8px" open>
+      <summary style="font-size:12px;cursor:pointer">首次建单——创建待审批采集任务(审批页可见,批准后只派一次)</summary>
+      <div style="display:grid;gap:8px;margin-top:8px">
+        <label style="display:grid;gap:4px"><span style="font-size:12px;opacity:.75">门店分店</span><select data-shh-req-store ${m.busy?"disabled":""} style="padding:8px;border:1px solid #92929270;border-radius:8px;color:inherit;background:transparent">${shhCollectRouteOptions().map(r=>`<option value="${escapeHtml(r.storeId)}"${(m.reqStoreId??"S1")===r.storeId?" selected":""}>${escapeHtml(r.storeName)} · ${escapeHtml(r.entityName)}</option>`).join("")}</select></label>
+        <label style="display:grid;gap:4px"><span style="font-size:12px;opacity:.75">平台</span><select data-shh-req-platform ${m.busy?"disabled":""} style="padding:8px;border:1px solid #92929270;border-radius:8px;color:inherit;background:transparent">${(()=>{const route=shhCollectRouteOptions().find(r=>r.storeId===(m.reqStoreId??"S1"))??shhCollectRouteOptions()[0];return route.platforms.map(pf=>`<option value="${escapeHtml(pf)}"${(m.reqPlatform??route.platforms[0])===pf?" selected":""}>${escapeHtml(pf)}</option>`).join("");})()}</select></label>
+        <label style="display:grid;gap:4px"><span style="font-size:12px;opacity:.75">业务日</span><input type="date" data-shh-req-day ${m.busy?"disabled":""} value="${escapeHtml(m.reqBusinessDay??shhCollectDefaultBusinessDay(Date.now()))}" style="padding:8px;border:1px solid #92929270;border-radius:8px;color:inherit;background:transparent"></label>
+        <div class="modal-desc" style="font-size:11px;opacity:.75">采集目标用上方「采集入口」选择${isCoverage?";补采维度用上方选择":""}。提交后进审批页,主理人批准才派发;未批不执行。</div>
+        <div style="display:flex;justify-content:flex-end"><button class="mini-btn" data-shh-req-submit="${escapeHtml(m.workOrderId)}" type="button" ${m.busy?"disabled":""}>${m.busy?"提交中…":"提交待审批"}</button></div>
+      </div>
+    </details>
     ${m.error?`<div style="color:#e5534b;font-size:12px">${escapeHtml(m.error)}</div>`:""}
     ${m.result?`<div style="color:#2a9d6f;font-size:12px">${escapeHtml(m.result)}</div>`:""}
     <div style="display:flex;justify-content:flex-end;gap:8px">
       <button class="btn" id="modal-cancel-btn" type="button">关闭</button>
-      <button class="mini-btn primary" data-shh-collect-submit="${escapeHtml(m.workOrderId)}" type="button" ${m.busy?"disabled":""}>${m.busy?"派发中…":"创建并派发"}</button>
+      <button class="mini-btn primary" data-shh-collect-submit="${escapeHtml(m.workOrderId)}" type="button" ${m.busy?"disabled":""}>${m.busy?"派发中…":"挂接既有工单采集"}</button>
     </div>
   </div></div>`;
 }
@@ -8293,6 +8312,40 @@ function mailModal(s:ManagerSnapshot,uuid:string){
     <div class="modal-footer"><button class="btn" id="modal-cancel-btn">关闭</button></div>
   </div></div>`;
 }
+/** 0754 项二:首次建单提交——目标/店/平台/业务日/维度全部来自实际界面输入;
+ * 核心校验与生命周期在 prism-shh-collect-request——页面与测试同一逻辑,不得分叉。 */
+async function shhCollectRequestSubmitUI(state:ManagerSnapshot,workOrderId:string):Promise<void>{
+  if(modal.kind!=="shh-collect")return;
+  const order=(state.workOrders??[]).find(o=>o.id===workOrderId);
+  modal={...modal,busy:true,error:undefined,result:undefined};
+  render();
+  try{
+    const ownerKey=prismOwnerKey(state);
+    const ledger=readShhCollectRequests(localStorage,ownerKey);
+    const m=modal.kind==="shh-collect"?modal:null;
+    const submitted=submitShhCollectRequest({
+      ledger,
+      workOrder:order,
+      entrypoint:(m?.entrypoint??"exposure_verify"),
+      coverageDimension:(m?.entrypoint??"")==="coverage_recover"?m?.coverageDimension:undefined,
+      storeId:m?.reqStoreId??"S1",
+      platform:m?.reqPlatform??shhCollectRouteOptions()[0].platforms[0],
+      businessDay:m?.reqBusinessDay??shhCollectDefaultBusinessDay(Date.now()),
+      now:Date.now(),
+    });
+    if(modal.kind!=="shh-collect")return;
+    if(!submitted.ok){
+      modal={...modal,busy:false,error:submitted.reason};
+    }else{
+      writeShhCollectRequests(localStorage,ownerKey,submitted.ledger);
+      modal={...modal,busy:false,result:`已提交待审批(${submitted.request.id})——请到审批页核对;主理人批准后派单,未批不执行`};
+    }
+    render();
+  }catch(error){
+    if(modal.kind==="shh-collect"){modal={...modal,busy:false,error:`提交异常:${error instanceof Error?error.message:String(error)}`};render();}
+  }
+}
+
 /** 0347 项4:采集面板交互绑定——入口/维度选择联动重渲染,提交走真实创建链。 */
 function bindShhCollect(s:ManagerSnapshot){
   if(modal.kind!=="shh-collect")return;
@@ -8305,6 +8358,26 @@ function bindShhCollect(s:ManagerSnapshot){
       const woId=btn.dataset.shhCollectSubmit??"";
       if(!woId||modal.kind!=="shh-collect"||modal.busy)return;
       void shhCollectSubmit(s,woId);
+    };
+  });
+  // 0754 项二:建单输入绑定——店/平台/业务日实际界面输入随模态状态守恒
+  const reqStore=document.querySelector<HTMLSelectElement>("[data-shh-req-store]");
+  if(reqStore)reqStore.onchange=()=>{
+    if(modal.kind!=="shh-collect")return;
+    // 换店后平台须回落到该店首平台——跨店平台不得错位提交
+    const route=shhCollectRouteOptions().find(r=>r.storeId===reqStore.value);
+    modal={...modal,reqStoreId:reqStore.value,reqPlatform:route?.platforms[0]??""};
+    render();
+  };
+  const reqPlatform=document.querySelector<HTMLSelectElement>("[data-shh-req-platform]");
+  if(reqPlatform)reqPlatform.onchange=()=>{if(modal.kind==="shh-collect"){modal={...modal,reqPlatform:reqPlatform.value};render();}};
+  const reqDay=document.querySelector<HTMLInputElement>("[data-shh-req-day]");
+  if(reqDay)reqDay.onchange=()=>{if(modal.kind==="shh-collect"){modal={...modal,reqBusinessDay:reqDay.value};}};
+  document.querySelectorAll<HTMLButtonElement>("[data-shh-req-submit]").forEach(btn=>{
+    btn.onclick=()=>{
+      const woId=btn.dataset.shhReqSubmit??"";
+      if(!woId||modal.kind!=="shh-collect"||modal.busy)return;
+      void shhCollectRequestSubmitUI(s,woId);
     };
   });
 }

@@ -37,8 +37,8 @@ import type {
 export const OPS_H47_ENVELOPE_MARKER = "PRISM-H47-ENVELOPE ";
 export const OPS_FIVESTORE_DISPATCH_MARKER = "PRISM-F02-OPS-DISPATCH";
 export const OPS_FIVESTORE_WORKORDER_MARKER = "PRISM-F02-OPS-WO ";
-const OPS_POSITION = "ops-executor";
-const OPS_WORKFLOW_MODE = "ops-fivestore-h48";
+export const OPS_POSITION = "ops-executor";
+export const OPS_WORKFLOW_MODE = "ops-fivestore-h48";
 const ACTIVE_ORDER_STATUSES = new Set(["pending", "in_progress", "paused"]);
 const MAX_MARKER_CHARS = 40000;
 
@@ -659,7 +659,7 @@ function subtaskProfile(subtask: unknown): OpsFiveStoreProfile | undefined {
   return normalized.ok ? normalized.value : undefined;
 }
 
-function buildWorkOrderContent(input: {
+export function buildWorkOrderContent(input: {
   decisionId: string;
   subtaskId: string;
   seat: string;
