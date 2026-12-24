@@ -397,3 +397,9 @@ deviation 延续:tauri spawn makensis.exe ENOENT 上游未定性(脚本化手动
 修复:三类分类统一判定(缓存/全史/发送前)+统一回读全请求化+发送前补闸+在途不变量重排守恒(并行互斥实证)+冲突优先于有效。变异矩阵 17 例逐一冲突保留待核;跨重启出窗守恒。电池 2187 pass+1 skip+0 fail,tsc 0 错。
 
 **待重建**:本单修复未入包——八单复验整合后统一三端重建;1207 现行三端产物不含本单修复,如实标明。187 项编号保留。
+
+---
+
+# A00-R4-1224-1337 统一整合与三端封装 验收补录
+
+八单(C24-G01/G02/G03/G04/G05/G06/D01/E04)hash 核对符派单,cherry-pick -x 线性整合 13 提交,内容等价核验全过零漂移。整合冲突四项解剖闭合:funnelTrace 越窗过滤真缺陷修复(含端点+四个月网格独立)、测试切片启发式结构化、P0-1 精确化+空匹配补强、H04 夹具跟进 G01 新约。电池 2256 pass+1 skip+0 fail,tsc 0 错,八单关联 68/68,rust 585+1 环境依赖。三端同码重建:index-qNzpwFCS.js 三端一致;mac strict PASS(adhoc)/spctl rejected 如实;win sing-box 钉版 BYTE-MATCH+G06 makensis PATH 注入生效;iOS BYTE-MATCH+首屏折光实证。187 项编号保留。
