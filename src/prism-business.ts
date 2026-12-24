@@ -13,7 +13,7 @@ import { mergeVerifiedPeople } from "./prism-cloud-ingest";
 import { businessFormalLiveStatus, receiveBusinessFormalBatch, renderBusinessFormalStatus, renderFormalIntakeHistory } from "./prism-business-formal";
 import { parseRecords, recordDelta, type OpsRecord } from "./prism-business-records";
 import { analyzeSocial, parseSocial, socialDelta, socialHeader, enrichedSocialHeader, type Social } from "./prism-business-social";
-import { commentAsset, keywordIntent, parseWorkComments, readWorkComments, readbackXiaojingAttachment, renderWorkOpsPanel, workCommentDelta, type WorkComment } from "./prism-c24-g03-ops";
+import { applyWorkCommentPreview, collectXiaojingLedgers, commentAsset, keywordIntent, parseWorkComments, readWorkComments, readbackXiaojingAttachment, renderWorkOpsPanel, workCommentDelta, workCommentPreviewCount, type WorkCommentPreview } from "./prism-c24-g03-ops";
 import { renderMobileCompetitorPanel } from "./prism-competitor-panel";
 import {
   admitCompetitorSamples,
@@ -237,7 +237,7 @@ let session="";
 let filter={store:"",channel:"",from:"",to:"",limit:25};
 let preview:Metric[]=[];
 let socialPreview:Social[]=[];
-let workCommentPreview:WorkComment[]=[];
+let workCommentPreview:WorkCommentPreview={added:[],updated:[]};
 let mobileCompetitorPreview:CompetitorImport|null=null;
 let socialLimit=12;
 let socialFilter="";
@@ -246,7 +246,7 @@ let visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};
 const drafts=new Map<string,Map<string,string>>();
 function resetScope(key:string) {
   if (key===session) return;
-  session=key; backupPending=false; historyScope={store:"",platform:""}; rankPreview=[]; rankBench=""; opsCache={}; recordPreview=[]; moneyPreview=[]; recordStore=""; feedStatus=""; feedCache={}; drafts.clear(); preview=[]; socialPreview=[]; workCommentPreview=[]; mobileCompetitorPreview=null; socialLimit=12; socialFilter=""; filter={store:"",channel:"",from:"",to:"",limit:25}; visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};
+  session=key; backupPending=false; historyScope={store:"",platform:""}; rankPreview=[]; rankBench=""; opsCache={}; recordPreview=[]; moneyPreview=[]; recordStore=""; feedStatus=""; feedCache={}; drafts.clear(); preview=[]; socialPreview=[]; workCommentPreview={added:[],updated:[]}; mobileCompetitorPreview=null; socialLimit=12; socialFilter=""; filter={store:"",channel:"",from:"",to:"",limit:25}; visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};
 }
 // The matrix uses the last selected business day, never a running total across platforms.
 // A missing row is unknown even if that same account reported on an earlier day.
@@ -543,8 +543,8 @@ export function bindBusiness(ctx:PrismUiCtx) {
         socialPreview=[];
         root.querySelector<HTMLFormElement>('form[data-biz-form="confirmSocial"]')?.remove();
       }
-      if(name==="workComments"&&workCommentPreview.length){
-        workCommentPreview=[];
+      if(name==="workComments"&&workCommentPreviewCount(workCommentPreview)){
+        workCommentPreview={added:[],updated:[]};
         root.querySelector<HTMLFormElement>('form[data-biz-form="confirmWorkComments"]')?.remove();
       }
       if(name==="mobileCompetitor"&&mobileCompetitorPreview){
@@ -718,17 +718,30 @@ export function bindBusiness(ctx:PrismUiCtx) {
           if(file!==el.querySelector<HTMLInputElement>('input[type="file"]')?.files?.[0])throw Error("文件已变化，请重新核对");
           current();
           workCommentPreview=workCommentDelta(readWorkComments(data),rows);
-          ctx.notice(workCommentPreview.length?"请核对待新增的作品评论":"已全部导入，无需重复写入");
+          ctx.notice(workCommentPreviewCount(workCommentPreview)?"请核对待新增或待更新的作品评论":"已全部导入，无需重复写入");
           ctx.rerender();return;
         }else if(kind==="confirmWorkComments"){
-          if(!workCommentPreview.length||!get("confirmed"))throw Error("请重新核对授权和预览");
-          data.assets.push(commentAsset(data,readWorkComments(data).concat(workCommentPreview)));
+          if(!workCommentPreviewCount(workCommentPreview)||!get("confirmed"))throw Error("请重新核对授权和预览");
+          const merged=applyWorkCommentPreview(readWorkComments(data),workCommentPreview);
+          data.assets.push(commentAsset(data,merged,Date.now(),workCommentPreview.updated));
         }else if(kind==="keywordIntent"){
           const note=keywordIntent(get("keyword"),get("title"),get("body"));
           ctx.notice(note.intent+" · "+note.titleHint+" · "+note.replyHint+" · "+note.stats+" · "+note.deal);
           drafts.delete(name);return;
         }else if(kind==="xiaojingReadback"){
-          ctx.notice(readbackXiaojingAttachment(get("orderId"),get("sha256")));
+          if(!/^PRISM-(CHAT|ART)-[A-F0-9]{8}-[A-F0-9]{4}$/.test(get("orderId")))throw Error("请使用 01 现有邮件单编号回读原附件");
+          if(!file||file.size>8*1024*1024)throw Error("无可读原件，不得声称原附件回读");
+          const bytes=new Uint8Array(await file.arrayBuffer());
+          if(file!==el.querySelector<HTMLInputElement>('input[type="file"]')?.files?.[0])throw Error("文件已变化，请重新核对");
+          current();
+          const ownerKey=teamGate(s).teamMode?(s.teamSession?.username?`team:${s.teamSession.username}`:"team:unauth"):"single";
+          const note=await readbackXiaojingAttachment({
+            orderId:get("orderId"),sha256:get("sha256"),ownerKey,deviceId:String(s.localDeviceId??""),
+            ledgers:collectXiaojingLedgers(localStorage,ownerKey,String(s.localDeviceId??""),s.cueDirectChats??[]),
+            tasks:(s.workOrders??[]).map(order=>({id:order.id,title:order.title,content:order.content})),
+            bytes,
+          });
+          ctx.notice(note);
           drafts.delete(name);return;
         }else if(kind==="mobileCompetitor"){
           if(!teamGate(s).canAdmin)throw Error("仅管理员可接收 05 真机竞品样本");
@@ -844,7 +857,7 @@ export function bindBusiness(ctx:PrismUiCtx) {
         if(kind==="confirmRecords"){recordPreview=[];recordStore="";}
         if(kind==="confirmLiveAdsMoney"){moneyPreview=[];}
         if(kind==="confirmSocial"){socialPreview=[];socialLimit=12;socialFilter="";}
-        if(kind==="confirmWorkComments"){workCommentPreview=[];}
+        if(kind==="confirmWorkComments"){workCommentPreview={added:[],updated:[]};}
         if(kind==="confirmMobileCompetitor"){mobileCompetitorPreview=null;}
         if(kind==="confirmRankSamples"){rankPreview=[];}
         if (kind==="commit") {preview=[];drafts.delete("preview"); filter={store:"",channel:"",from:"",to:"",limit:25}; visualScope={store:"",platform:"",metric:"views",window:"7",from:"",to:""};}

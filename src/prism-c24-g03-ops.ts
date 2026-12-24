@@ -1,6 +1,7 @@
 import { isSensitive, label } from "./prism-business-collector";
 import { ownerForSocialRoute } from "./prism-business-topic";
 import type { Asset, Ledger } from "./prism-business-data";
+import { activeRoundOf, readMailLedger, roundsOfOrder, type MailLedger, type StorageLike } from "./prism-mail-ledger";
 
 export const workCommentHeader="门店,平台,账号,作品编号,评论编号,分类,摘要,状态,凭证";
 export const workCommentKind="评论归类";
@@ -44,18 +45,34 @@ export function readWorkComments(d:Ledger):WorkComment[]{
   try{return parseWorkComments(workCommentHeader+"\n"+latest.body.split("\n").filter(l=>l.includes(",")).join("\n"));}
   catch{return [];}
 }
-export function workCommentDelta(existing:WorkComment[],incoming:WorkComment[]){
+export type WorkCommentPreview={added:WorkComment[];updated:WorkComment[]};
+export const emptyWorkCommentPreview=():WorkCommentPreview=>({added:[],updated:[]});
+export const workCommentPreviewCount=(preview:WorkCommentPreview)=>preview.added.length+preview.updated.length;
+const sameComment=(a:WorkComment,b:WorkComment)=>a.store===b.store&&a.platform===b.platform&&a.account===b.account&&a.work===b.work&&a.id===b.id&&a.category===b.category&&a.summary===b.summary;
+export function workCommentDelta(existing:WorkComment[],incoming:WorkComment[]):WorkCommentPreview{
   const known=new Map(existing.map(r=>[keyOf(r),r]));
-  const delta:WorkComment[]=[];
+  const added:WorkComment[]=[];
+  const updated:WorkComment[]=[];
   for(const row of incoming){
     const old=known.get(keyOf(row));
-    if(old){
-      if(JSON.stringify(old)!==JSON.stringify(row))throw Error("同店同账号同作品评论有冲突，请核对 "+row.id);
-      continue;
+    if(!old){known.set(keyOf(row),row);added.push(row);continue;}
+    if(JSON.stringify(old)===JSON.stringify(row))continue;
+    if(old.status==="已回复"&&row.status==="待回")throw Error("评论 "+row.id+" 已回复，禁止旧状态反转");
+    if(old.status==="待回"&&row.status==="已回复"&&sameComment(old,row)&&row.proof&&row.proof!==old.proof){
+      known.set(keyOf(row),row);updated.push(row);continue;
     }
-    known.set(keyOf(row),row);delta.push(row);
+    throw Error("同店同账号同作品评论有冲突，请核对 "+row.id);
   }
-  return delta;
+  return {added,updated};
+}
+export function applyWorkCommentPreview(existing:WorkComment[],preview:WorkCommentPreview){
+  const checked=workCommentDelta(existing,[...preview.added,...preview.updated]);
+  if(checked.added.length!==preview.added.length||checked.updated.length!==preview.updated.length)
+    throw Error("评论预览已过期，请重新核对");
+  const known=new Map(existing.map(r=>[keyOf(r),r]));
+  for(const row of preview.updated)known.set(keyOf(row),row);
+  for(const row of preview.added)known.set(keyOf(row),row);
+  return [...known.values()];
 }
 const rank=(category:string)=>categories.indexOf(category);
 export function planWorkReplies(rows:WorkComment[]){
@@ -77,8 +94,9 @@ export function planWorkReplies(rows:WorkComment[]){
     return {key,total:unique.length,quota,replied:replied.length,picked,status:need?"拟答":"已回复已满额",text};
   });
 }
-export function commentAsset(d:Ledger,rows:WorkComment[],now=Date.now()):Asset{
+export function commentAsset(d:Ledger,rows:WorkComment[],now=Date.now(),updates:WorkComment[]=[]):Asset{
   const body=["评论归类 · 作品评论，不套用商家评价",...rows.map(r=>[r.store,r.platform,r.account,r.work,r.id,r.category,r.summary,r.status,r.proof].join(",")),
+    ...updates.map(r=>"更新 · "+r.id+" · 待回→已回复 · 凭证 "+r.proof),
     ...planWorkReplies(rows).map(g=>g.text),
     "边界 · 拟答仅本机草稿，不自动回复，授权发布须另走原审批。统计与成交证据分开，评论互动不能推断成交。"].join("\n");
   const previous=(d.assets??[]).filter(a=>a.kind===workCommentKind&&a.name==="作品评论归类");
@@ -101,25 +119,79 @@ export function xiaojingHandoffNote(need:boolean,owner:string){
   if(!need)return "创作由品牌负责人 "+owner+" 管理，本次无需小鲸";
   return "需小鲸协作 · 经 01 现有邮件单交接 · 原附件回读 · 不新增 Dot 席或登录 · 本页不外发";
 }
-export function readbackXiaojingAttachment(orderId:string,sha256:string){
-  if(!/^PRISM-(CHAT|ART)-[A-F0-9]{8}-[A-F0-9]{4}$/.test(orderId))throw Error("请使用 01 现有邮件单编号回读原附件");
-  if(!/^[a-f0-9]{64}$/.test(sha256))throw Error("原附件回读须提供 SHA256，不得改图或外发");
-  return "原附件回读 · "+orderId+" · SHA256 "+sha256+" · 未外发";
+const ORDER_ID=/^PRISM-(CHAT|ART)-[A-F0-9]{8}-[A-F0-9]{4}$/;
+const SHA256=/^[a-f0-9]{64}$/;
+export type XiaojingChat={providerId?:string|null;accountUuid:string};
+export type XiaojingTask={id:string;title:string;content:string};
+export type XiaojingLedgerHit={uuid:string;ledger:MailLedger};
+export function mailLedgerStorageKey(ownerKey:string,deviceId:string,uuid:string){
+  return "prism:mail:1:"+JSON.stringify([ownerKey,deviceId,uuid])+":ledger";
 }
-export function renderWorkOpsPanel(d:Ledger,write:boolean,preview:WorkComment[]){
+export function collectXiaojingLedgers(storage:StorageLike,ownerKey:string,deviceId:string,chats:XiaojingChat[]):XiaojingLedgerHit[]{
+  const hits:XiaojingLedgerHit[]=[];
+  for(const chat of chats){
+    if(chat.providerId&&chat.providerId!=="muse")continue;
+    if(!chat.accountUuid)continue;
+    const loaded=readMailLedger(storage,mailLedgerStorageKey(ownerKey,deviceId,chat.accountUuid));
+    if(loaded.status==="accepted")hits.push({uuid:chat.accountUuid,ledger:loaded.ledger});
+  }
+  return hits;
+}
+async function sha256Hex(bytes:Uint8Array){
+  const digest=await crypto.subtle.digest("SHA-256",bytes);
+  return [...new Uint8Array(digest)].map(n=>n.toString(16).padStart(2,"0")).join("");
+}
+export async function readbackXiaojingAttachment(input:{
+  orderId:string;sha256:string;ownerKey:string;deviceId:string;
+  ledgers:XiaojingLedgerHit[];tasks:XiaojingTask[];bytes:Uint8Array|null;
+}){
+  const {orderId,sha256,ownerKey,deviceId,ledgers,tasks,bytes}=input;
+  if(!ORDER_ID.test(orderId))throw Error("请使用 01 现有邮件单编号回读原附件");
+  if(!SHA256.test(sha256))throw Error("原附件回读须提供 SHA256，不得改图或外发");
+  if(!bytes||!bytes.length)throw Error("无可读原件，不得声称原附件回读");
+  const actual=await sha256Hex(bytes);
+  if(actual!==sha256)throw Error("伪摘要与原件字节不符，不得声称原附件回读");
+  const found=ledgers.flatMap(hit=>hit.ledger.orders.filter(order=>order.id===orderId).map(order=>({hit,order})));
+  if(!found.length)throw Error("邮件单不存在，不得声称原附件回读");
+  if(found.length>1)throw Error("错单：同一编号出现在多份邮件账，不得声称原附件回读");
+  const {hit,order}=found[0];
+  if(hit.ledger.conflicts.some(row=>row.orderId===orderId))throw Error("错单：邮件账已记录冲突，不得声称原附件回读");
+  if(order.ownerKey!==ownerKey||order.deviceId!==deviceId||order.uuid!==hit.uuid)
+    throw Error("回件归属不符，不得声称原附件回读");
+  const task=tasks.find(row=>row.title.includes(orderId)||row.content.includes(orderId));
+  if(!task)throw Error("对应任务不存在，不得声称原附件回读");
+  const rounds=roundsOfOrder(order);
+  const active=activeRoundOf(order);
+  if(active.stage!=="replied"){
+    if(rounds.some(row=>row.round<active.round&&row.stage==="replied"))
+      throw Error("迟到旧版回件不能替代当前批准版本");
+    throw Error("当前批准版本尚未回件，不得声称原附件回读");
+  }
+  const inbound=(order.attachments??[]).filter(row=>row.direction==="in"&&row.orderRef===orderId);
+  const attachment=inbound.find(row=>row.hash===sha256);
+  if(!attachment){
+    const foreign=ledgers.some(row=>row.ledger.orders.some(other=>other.id!==orderId&&(other.attachments??[]).some(item=>item.hash===sha256)));
+    throw Error(foreign?"错单：附件不属于该邮件单":"该邮件单没有匹配的回件附件");
+  }
+  if(rounds.length>1&&attachment.addedAt<active.createdAt)throw Error("迟到旧版附件不能替代当前批准版本");
+  if(attachment.byteSize!=null&&attachment.byteSize!==bytes.length)throw Error("原件字节数与台账不符，不得声称原附件回读");
+  return "原附件回读 · "+orderId+" · 任务 "+task.id+" · 批准版本 第"+active.round+"轮 · SHA256 "+sha256+" · 字节 "+bytes.length+" · 未外发";
+}
+export function renderWorkOpsPanel(d:Ledger,write:boolean,preview:WorkCommentPreview){
   const saved=readWorkComments(d);
   const plans=planWorkReplies(saved);
-  const importer=write?`<details ${preview.length?"open":""}><summary>导入作品评论并归类</summary>
-    <p>按店、账号、单作品导入抖音、小红书、视频号评论。少于 3 条不回，达到 3 条约 20% 择优且去重，已回复计入。不套用到商家评价，不自动回复。</p>
+  const pending=workCommentPreviewCount(preview);
+  const importer=write?`<details ${pending?"open":""}><summary>导入作品评论并归类</summary>
+    <p>按店、账号、单作品导入抖音、小红书、视频号评论。少于 3 条不回，达到 3 条约 20% 择优且去重，已回复计入。待回改已回复须带新凭证，禁止旧状态反转。不套用到商家评价，不自动回复。</p>
     <code>${workCommentHeader}</code>
     <form data-biz-form="workComments" autocomplete="off"><label>本地 CSV<input name="file" type="file" accept=".csv,text/csv" required></label><button class="pr-btn ghost" type="submit">去重并预览</button></form>
-    ${preview.length?`<h4>待新增 ${preview.length} 条作品评论</h4>${preview.map(r=>`<p>${[r.store,r.platform,r.account,r.work,r.id,r.category,r.summary,r.status].join(" · ")}</p>`).join("")}
+    ${pending?`<h4>待新增 ${preview.added.length} 条 · 待更新 ${preview.updated.length} 条作品评论</h4>${preview.added.map(r=>`<p>${[r.store,r.platform,r.account,r.work,r.id,r.category,r.summary,r.status].join(" · ")}</p>`).join("")}${preview.updated.map(r=>`<p>更新 · ${r.id} · 待回→已回复 · ${r.proof}</p>`).join("")}
       <form data-biz-form="confirmWorkComments" autocomplete="off"><label><input name="confirmed" type="checkbox" required>已确认范围、授权和脱敏</label><button class="pr-btn ghost" type="submit">确认导入评论</button></form>`:""}</details>`:"";
-  return `<details ${saved.length||preview.length?"open":""}><summary>作品评论归类与拟答</summary>
+  return `<details ${saved.length||pending?"open":""}><summary>作品评论归类与拟答</summary>
     ${importer}
     <p>已收录 ${saved.length} 条作品评论 · 分组 ${plans.length}</p>
     ${plans.map(g=>`<p>${g.text}</p>${g.picked.map(r=>`<p>拟答 · ${r.category} · ${r.summary} · ${r.proof}</p>`).join("")}`).join("")||"<p>尚未导入作品评论。</p>"}
-    <form data-biz-form="keywordIntent" autocomplete="off">
+    ${write?`<form data-biz-form="keywordIntent" autocomplete="off">
       <label>检索关键词<input name="keyword" maxlength="32" required></label>
       <label>作品标题<input name="title" maxlength="120" required></label>
       <label>正文摘要<input name="body" maxlength="200" required></label>
@@ -128,7 +200,8 @@ export function renderWorkOpsPanel(d:Ledger,write:boolean,preview:WorkComment[])
     <form data-biz-form="xiaojingReadback" autocomplete="off">
       <label>01 邮件单编号<input name="orderId" maxlength="32" required placeholder="PRISM-ART-XXXXXXXX-XXXX"></label>
       <label>原附件 SHA256<input name="sha256" maxlength="64" required></label>
-      <button class="pr-btn ghost" type="submit">回读原附件摘要</button>
-    </form>
+      <label>原附件原件<input name="file" type="file" required></label>
+      <button class="pr-btn ghost" type="submit">按邮件账回读原附件</button>
+    </form>`:"<p>只读身份可查看评论归类，回读原附件需写入权限。</p>"}
   </details>`;
 }
