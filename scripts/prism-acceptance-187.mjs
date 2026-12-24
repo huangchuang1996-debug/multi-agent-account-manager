@@ -55,16 +55,64 @@ export const SEVEN_CLOUD_NODES = Object.freeze(['01', '02', '03', '04', '05', '1
 export const DUAL_MACHINE_SUPPLEMENT_IDS = Object.freeze([
   'DM-1', 'DM-2', 'DM-3', 'DM-4', 'DM-5', 'DM-6', 'DM-7', 'DM-8', 'DM-9', 'DM-10',
 ]);
-export const LOGIN_PAUSED_INSTALL_IDS = Object.freeze(['Mac-5', 'Win-5', 'iOS-5']);
+export const CONTINUE_FIRST_READONLY_IDS = Object.freeze(['Mac-5', 'Win-5', 'iOS-5']);
+export const CONTINUE_SYNC_IDS = Object.freeze(['T5']);
+export const CONTINUE_ATTACHMENT_IDS = Object.freeze(['T15', 'A05']);
+export const PAUSED_LOGIN_ACTIONS = Object.freeze([
+  { id: 'PAUSE-DEVICE-LOGIN-SYNC', action: '设备登录同步', inDenominator: false },
+  { id: 'PAUSE-01-THREE-MACHINE-LOGIN', action: '01三机登录与关 Mac 试点', inDenominator: false },
+  { id: 'PAUSE-NINE-SEAT-AUTH', action: '九席授权', inDenominator: false },
+  { id: 'PAUSE-DOUYIN-LOGIN', action: '抖音登录', inDenominator: false },
+  { id: 'PAUSE-FEISHU-WAKE', action: '飞书唤醒', inDenominator: false },
+]);
 
 function isSevenCloudRetiredId(id) {
   return SEVEN_CLOUD_NODES.some((node) => id.startsWith(`N${node}-`) || id.startsWith(`W${node}-`));
 }
 
-function isLoginPausedRow(row) {
-  if (LOGIN_PAUSED_INSTALL_IDS.includes(row.id)) return true;
-  const text = `${row.object ?? ''} ${row.scope ?? ''} ${row.requirement ?? ''}`;
-  return /登录/.test(text);
+function rowText(row) {
+  return `${row.object ?? ''} ${row.scope ?? ''} ${row.requirement ?? ''} ${row.installOperation ?? ''}`;
+}
+
+function isPausedLoginActionRow(row) {
+  const text = rowText(row);
+  if (/设备登录同步|多设备登录同步|跨设备登录同步/.test(text)) return '设备登录同步';
+  if (/01三机登录|三机登录|关 Mac 试点|关Mac试点/.test(text)) return '01三机登录与关 Mac 试点';
+  if (/九席授权/.test(text)) return '九席授权';
+  if (/抖音登录/.test(text)) return '抖音登录';
+  if (/飞书唤醒/.test(text)) return '飞书唤醒';
+  return null;
+}
+
+function isContinueTestingRow(row) {
+  if (CONTINUE_FIRST_READONLY_IDS.includes(row.id)) return true;
+  if (CONTINUE_SYNC_IDS.includes(row.id) || CONTINUE_ATTACHMENT_IDS.includes(row.id)) return true;
+  if (/^W\d{2}-[1-5]$/.test(row.id)) return true;
+  if (/^S\d-/.test(row.id)) return true;
+  if (row.id === 'T2') return true;
+  const text = rowText(row);
+  if (/只读单|受限只读|附件|多端同步|普通业务/.test(text) && !isPausedLoginActionRow(row)) return true;
+  return false;
+}
+
+function loginPrerequisiteReason(row) {
+  const text = rowText(row);
+  if (CONTINUE_FIRST_READONLY_IDS.includes(row.id)) {
+    return '首次真实只读单仍要测；若安装版缺登录前提，单列实际阻塞，不得改记暂停';
+  }
+  if (/^W\d{2}-[1-5]$/.test(row.id)) {
+    return '云桌面环境与受限只读仍要测；无业务授权只记环境通过，缺登录前提时单列实际阻塞';
+  }
+  if (/^S\d-/.test(row.id)) {
+    return '五店十分钟业务窗仍要测；店内登录前提缺失时单列实际阻塞，不触发新登录';
+  }
+  if (['T7', 'T8', 'T12', 'T13', 'T14'].includes(row.id)) {
+    return '实机业务页仍要测；缺登录前提时单列实际阻塞';
+  }
+  if (/无业务授权|不复制登录态/.test(text)) {
+    return '提醒不复制登录态，不等于暂停；缺登录前提时单列实际阻塞';
+  }
+  return null;
 }
 
 export function listAcceptanceBoards(map, evidenceDoc = null) {
@@ -78,9 +126,27 @@ export function listAcceptanceBoards(map, evidenceDoc = null) {
   const dualMachineReplacement = DUAL_MACHINE_SUPPLEMENT_IDS.map((id) => ({
     id, status: '未测', inDenominator: false, nodes: ['lenovo', '084'], excluded: ['105', ...SEVEN_CLOUD_NODES],
   }));
-  const loginPaused = rows.filter((row) => isLoginPausedRow(row)).map((row) => ({
-    id: row.id, status: statusOf(row.id), reason: '暂停登录：本轮不触发登录、不复制登录态',
+  const paused187 = rows.filter((row) => isPausedLoginActionRow(row)).map((row) => ({
+    id: row.id, status: statusOf(row.id), action: isPausedLoginActionRow(row), inDenominator: true,
   }));
+  const loginPausedActions = PAUSED_LOGIN_ACTIONS.map((item) => ({
+    ...item, status: '暂停', reason: '本轮范围暂停：不触发该类登录或唤醒',
+  }));
+  const continueTesting = rows.filter((row) => isContinueTestingRow(row) && !isPausedLoginActionRow(row)).map((row) => ({
+    id: row.id, status: statusOf(row.id), reason: '普通业务同步、只读单或附件仍要测',
+  }));
+  const loginPrerequisiteBlocked = rows.filter((row) => loginPrerequisiteReason(row)).map((row) => {
+    const evidence = evidenceById.get(row.id);
+    const blockedNow = evidence?.status === '受阻' && (
+      evidence?.attribution === 'authorization' || /登录前提|缺登录|未登录/.test(`${evidence?.failureReason ?? ''} ${evidence?.actual ?? ''}`)
+    );
+    return {
+      id: row.id,
+      status: statusOf(row.id),
+      blockedNow,
+      reason: loginPrerequisiteReason(row),
+    };
+  });
   const untested = rows.filter((row) => statusOf(row.id) === '未测').map((row) => row.id);
   const realDevicePass = rows.filter((row) => statusOf(row.id) === '通过' && evidenceClassOf(row.id) === PASS_EVIDENCE_CLASS).map((row) => row.id);
   const offlineOrCompilePassAttempts = rows.filter((row) => {
@@ -100,9 +166,21 @@ export function listAcceptanceBoards(map, evidenceDoc = null) {
       ids: dualMachineReplacement,
     },
     loginPaused: {
-      note: '暂停登录项单独列示，仍保留在 187 分母中，状态不得因未登录而从总数消失。',
-      count: loginPaused.length,
-      ids: loginPaused,
+      note: '暂停仅限设备登录同步、01三机登录与关 Mac 试点、九席授权、抖音登录、飞书唤醒。Mac-5/Win-5/iOS-5 首次真实只读操作、普通业务同步和附件仍要测。',
+      count: loginPausedActions.length + paused187.length,
+      actions: loginPausedActions,
+      ids: paused187,
+    },
+    continueTesting: {
+      note: '首次真实只读操作、中文与附件回执、普通业务同步仍列入待测，不因出现登录字样改暂停。',
+      count: continueTesting.length,
+      ids: continueTesting,
+    },
+    loginPrerequisiteBlocked: {
+      note: '缺登录前提时单列实际阻塞；这些编号仍留在 187 分母，且不并入暂停登录。',
+      count: loginPrerequisiteBlocked.length,
+      blockedNowCount: loginPrerequisiteBlocked.filter((row) => row.blockedNow).length,
+      ids: loginPrerequisiteBlocked,
     },
     untestedVsRealDevicePass: {
       untestedCount: untested.length,
@@ -373,7 +451,7 @@ export function main(argv = process.argv.slice(2)) {
     for (const error of map.errors) console.log(`FAIL ${error}`);
     if (map.errors.length === 0) console.log(`PASS acceptance rows=${map.rows.length} categories=${map.categories.length} passCount=0`);
     if (map.errors.length === 0 && boards) {
-      console.log(`BOARD sevenCloudRetired=${boards.sevenCloudRetired.count} dualMachineReplacement=${boards.dualMachineReplacement.count} loginPaused=${boards.loginPaused.count} untested=${boards.untestedVsRealDevicePass.untestedCount} realDevicePass=${boards.untestedVsRealDevicePass.realDevicePassCount}`);
+      console.log(`BOARD sevenCloudRetired=${boards.sevenCloudRetired.count} dualMachineReplacement=${boards.dualMachineReplacement.count} loginPaused=${boards.loginPaused.count} continueTesting=${boards.continueTesting.count} loginPrerequisiteBlocked=${boards.loginPrerequisiteBlocked.count} untested=${boards.untestedVsRealDevicePass.untestedCount} realDevicePass=${boards.untestedVsRealDevicePass.realDevicePassCount}`);
     }
     if (evidenceResult) {
       for (const error of evidenceResult.errors) console.log(`FAIL evidence ${error}`);
