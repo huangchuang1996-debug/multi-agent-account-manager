@@ -4,6 +4,7 @@
  * 缺数/无权限/真实零值分列;来源冲突保留;底稿数值仅校对,绝不写死。
  */
 import { m3Esc as esc, m3Icon, M3_COLUMNS, type M3Branch, type M3Column, type M3Space } from "./prism-m3-business-shell";
+import { classifyCloudFact, renderCloudColumn } from "./prism-cloud-columns";
 import type { Ledger } from "./prism-business-data";
 import type { OpsRecord } from "./prism-business-records";
 import type { PeopleReport } from "./prism-business-advisor";
@@ -467,6 +468,16 @@ export function m3RenderColumn(column: M3Column, ctx: Ctx): string {
   }
 }
 
+const m3RenderColumnInner = m3RenderColumn;
+
+/** 栏级包装——云端有效事实接入相应 11 栏;概览由云端面板承担不重复 */
+export function m3RenderColumnWithCloud(column: M3Column, ctx: Ctx): string {
+  const body = m3RenderColumnInner(column, ctx);
+  if (column === "经营概览") return body;
+  if (ctx.space === "半个同事" || !(["苏杭汇", "江南公社", "海屿季", "芝小官", "PARTYKING"] as string[]).includes(ctx.space)) return body;
+  return body + m3CloudSection(ctx, column);
+}
+
 /** 平台栏目选项——随当前平台定位(补充验收):按空间实际平台覆盖给出 */
 export function m3PlatformOptions(ctx: { ledger: Ledger; space: M3Space; branch: M3Branch }): string[] {
   const platforms = new Set<string>();
@@ -558,6 +569,39 @@ export function m3EvidencePop(input: { topic: string; origin: string; proof: str
   return `<dl class="m3-evid"><div><dt>条目</dt><dd>${esc(input.topic || "未命名")}</dd></div><div><dt>来源</dt><dd>${esc(input.origin || "未注明")}</dd></div><div><dt>凭证</dt><dd>${esc(input.proof || "未注明——按未核验对待")}</dd></div></dl><small class="m3-note">采集/归因/动作分列;凭证缺失不回填不推断。</small>`;
 }
 
+
+
+
+/** M4-D24-P1 栏级云端分区——三维过滤+类目分栏;拆站原样分行不并算,缺口 honestly 缺 */
+export function m3CloudSection(ctx: Ctx, column: string): string {
+  const scoped = m3CloudScopeFacts(ctx);
+  if (!scoped.length) return "";
+  const inColumn = scoped.filter((f) => {
+    if (column === "经营概览") return classifyCloudFact(f) !== null;
+    return classifyCloudFact(f) === column;
+  });
+  if (!inColumn.length) return "";
+  return renderCloudColumn(inColumn.map((f) => ({ ...f })), {});
+}
+
+/** M4-D24-P1 云端平台正确对应——抖音来客↔云端抖音;美团经营宝↔云端美团/点评/美团+点评(分站原样不并算);双平台不限 */
+export function m3CloudPlatformHit(cloudPlatform: string, appPlatform: string): boolean {
+  if (!appPlatform || appPlatform === "双平台") return true;
+  if (appPlatform === "抖音来客") return cloudPlatform === "抖音";
+  if (appPlatform === "美团经营宝") return cloudPlatform === "美团" || cloudPlatform === "点评" || cloudPlatform === "美团+点评";
+  return false;
+}
+
+/** 云端事实三维过滤——店/平台/日期统一筛后交 11 栏消费;日期窗与 records 同一 scope 纪律 */
+export function m3CloudScopeFacts(ctx: Ctx): NonNullable<Ctx["cloudFacts"]> {
+  const facts = ctx.cloudFacts ?? [];
+  return facts.filter((f) => {
+    if (!m3CloudPlatformHit(f.platform, ctx.platform)) return false;
+    if (ctx.scope?.from && f.day < ctx.scope.from) return false;
+    if (ctx.scope?.to && f.day > ctx.scope.to) return false;
+    return true;
+  });
+}
 
 /** M4-D24 云端事实店域判定——隔离店/分店先于汇总截断;PARTY 双店概览含两分店与总部口径,不单列分摊 */
 export function m3CloudFactInScope(fact: { store: string }, space: string, branch: string): boolean {

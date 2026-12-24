@@ -18,6 +18,9 @@ export type CloudFact = {
   source: string;
   recordId: string;
   collectedAt: string;
+  /** 明细表原字段——业务分类/对象独立保留,不并入 metric/source */
+  category?: string;
+  object?: string;
 };
 
 export type CloudProjection = {
@@ -137,12 +140,14 @@ export function projectMetricFacts(page: CloudRecordPage, brand: string, tableNa
       store,
       platform,
       day,
-      metric: cat || obj || seg ? `${metric}${seg ? `·${seg}` : ""}` : metric,
+      metric: seg ? `${metric}·${seg}` : metric,
       value,
       unit: unit || "—",
-      source: `飞书云端·${brand}月库·${tableName}${obj ? `·${obj}` : ""}`,
+      source: `飞书云端·${brand}月库·${tableName}`,
       recordId: page.recordIds[i] ?? "",
       collectedAt,
+      ...(cat ? { category: cat } : {}),
+      ...(obj ? { object: obj } : {}),
     });
   });
   return facts;

@@ -37,6 +37,16 @@ fn lark_cli_candidates() -> Vec<String> {
   }
   out.push("/usr/local/bin/lark-cli".into());
   out.push("/opt/homebrew/bin/lark-cli".into());
+  // Windows 候选——跨端不依赖 Mac 本机 CLI;设备须自有 lark-cli 与授权,缺即如实不可用
+  if let Ok(appdata) = std::env::var("APPDATA") {
+    out.push(format!("{appdata}\\npm\\lark-cli.cmd"));
+    out.push(format!("{appdata}\\npm\\lark-cli"));
+  }
+  if let Ok(home) = std::env::var("USERPROFILE") {
+    out.push(format!("{home}\\.local\\bin\\lark-cli.exe"));
+    out.push(format!("{home}\\scoop\\shims\\lark-cli.exe"));
+  }
+  out.push("C:\\Program Files\\nodejs\\lark-cli.cmd".into());
   out
 }
 

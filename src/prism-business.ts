@@ -9,7 +9,7 @@ import { coveragePanel, recordsPanel, allowedKinds } from "./prism-business-pane
 import { bindVerifiedMoney, moneyDelta, parseLiveAdsMoney, type DiagMoney } from "./prism-live-ads-diagnosis";
 import { operationsVisualModel, renderOperationsVisual, visualCollectionNote } from "./prism-business-visual";
 import { M3_DEFAULT_STATE, m3BusinessShell, type M3Branch, type M3Column, type M3ShellState, type M3Space } from "./prism-m3-business-shell";
-import { m3CloudFactInScope, m3CloudPanel, m3DigestContent, m3EvidencePop, m3FindTargets, m3PlatformPanel, m3RenderColumn, m3WriteoffDetail, m3PlatformOptions } from "./prism-m3-business-columns";
+import { m3CloudFactInScope, m3CloudPanel, m3CloudPlatformHit, m3RenderColumnWithCloud, m3DigestContent, m3EvidencePop, m3FindTargets, m3PlatformPanel, m3RenderColumn, m3WriteoffDetail, m3PlatformOptions } from "./prism-m3-business-columns";
 import { cloudHostState, invalidateCloudHost, refreshCloudProjection } from "./prism-cloud-host";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { businessActionRoster } from "./prism-business-roster";
@@ -439,12 +439,18 @@ export function renderBusiness(s:ManagerSnapshot,tab:string) {
       const colBody=m3State.column==="经营概览"
         ?`<div class="m3-col">${m3RenderColumn("经营概览",colCtx)}${(()=>{
           const cs=cloudHostState();
-          const scoped=(cs.projection?.facts??[]).filter(f=>m3CloudFactInScope(f,m3State.space,m3State.branch));
+          const scoped=(cs.projection?.facts??[]).filter(f=>{
+            if(!m3CloudFactInScope(f,m3State.space,m3State.branch))return false;
+            if(!m3CloudPlatformHit(f.platform,m3State.platform))return false;
+            if(to&&f.day>to)return false;
+            if(from&&f.day<from)return false;
+            return true;
+          });
           const scopeLabel=m3State.space==="PARTYKING"?(m3State.branch==="双店概览"?"PARTYKING 双店":"PARTYKING"+m3State.branch):m3State.space;
           const latestFacts=[...scoped].sort((p,q)=>q.day.localeCompare(p.day)).slice(0,8);
           return m3CloudPanel({refreshing:cs.refreshing,lastReadAt:cs.lastReadAt,lastError:cs.lastError,truncatedTables:cs.truncatedTables,scopeLabel,errors:cs.projection?.errors??[],latestFacts});
         })()}<details class="m3-legacy"><summary>本机经营明细与录入</summary>${body}</details></div>`
-        :m3RenderColumn(m3State.column,colCtx);
+        :m3RenderColumnWithCloud(m3State.column,colCtx);
       return `<div class="pr-biz" data-biz-rev="${d.revision}" data-biz-tab="${esc(tab)}">`+m3BusinessShell({
         state:m3State,
         bodyHtml:colBody,
