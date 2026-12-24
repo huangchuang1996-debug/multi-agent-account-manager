@@ -27,6 +27,31 @@ export function m3Stat(label: string, value: number | null | undefined, unit = "
   return `<div class="m3-stat${missing ? " missing" : ""}"><small>${esc(label)}</small><b>${missing ? "—" : num(value)}${unit && !missing ? `<em>${esc(unit)}</em>` : ""}</b>${note ? `<small class="m3-note">${esc(note)}</small>` : ""}</div>`;
 }
 
+
+/** M57 专业行渲染——字段原名原样;文本>80 截断;空值跳过;不聚合不改名 */
+export function m3M57Rows(rows: NonNullable<Ctx["m57Rows"]>, space: string): string {
+  const mine = rows.filter((r) => r.space === space);
+  if (!mine.length) return "";
+  const byTable = new Map<string, NonNullable<Ctx["m57Rows"]>>();
+  for (const r of mine) {
+    const list = byTable.get(r.table) ?? [];
+    list.push(r);
+    byTable.set(r.table, list);
+  }
+  return [...byTable.entries()].map(([table, list]) => {
+    const body = list.slice(0, 8).map((r) => {
+      const entries = Object.entries(r.fields).filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== "");
+      const head = entries[0] ? String(entries[0][1]).slice(0, 40) : r.recordId.slice(0, 10);
+      const details = entries.slice(1, 7).map(([k, v]) => {
+        const text = String(v);
+        return `<small class="m3-m57f"><em>${esc(k)}</em>${esc(text.length > 80 ? text.slice(0, 80) + "…" : text)}</small>`;
+      }).join("");
+      return `<li class="m3-line m3-m57row"><b>${esc(head)}</b>${details}</li>`;
+    }).join("");
+    return m3Card(`${esc(table)} · M57 专业项目`, `<ul class="m3-lines">${body}</ul><small class="m3-note">采样行 ${list.length} · 来源:飞书 M57 授权只读 · 采样与全量经营分列,不作篇数合计</small>`, "wide");
+  }).join("");
+}
+
 /** 门店范围过滤——单店明细仅所选门店;PARTYKING 分支按经营地点隔离 */
 export function m3ScopeStores(space: M3Space, branch: M3Branch): string[] {
   if (space === "PARTYKING") {
@@ -108,6 +133,8 @@ type Ctx = {
   scope?: { store?: string; platform?: string; from?: string; to?: string };
   /** M4-D24 云端事实——店域过滤后入栏;空数组即无云端数据,缺口保留 */
   cloudFacts?: { store: string; platform: string; day: string; metric: string; value: number; unit: string; source: string; recordId: string; collectedAt: string; category?: string; object?: string; text?: string }[];
+  /** M57 专业项目行——采样行原样携带,space 已映射;与全量经营分开不做行数合计 */
+  m57Rows?: { table: string; space: string; recordId: string; fields: Record<string, unknown>; collectedAt: string }[];
   /** 内容分析平台子段 */
   contentNet?: string;
   /** 创作空间栏目 */
@@ -417,7 +444,14 @@ function colActionReview(ctx: Ctx): string {
 }
 
 /** 专业空间——R2 可操作化:有真实记录用真实记录,缺数据源保留可读结构+明确缺项+未接字段 */
+
+/** 专业空间包装——M57 采样行优先陈列(授权只读真实源),ledger 适配行随后 */
 function colProSpace(ctx: Ctx): string {
+  const m57 = ctx.m57Rows?.length ? m3M57Rows(ctx.m57Rows, ctx.space) : "";
+  return m57 + colProSpaceInner(ctx);
+}
+
+function colProSpaceInner(ctx: Ctx): string {
   const tab = ctx.proTab ?? "";
   // —— 社媒观察:跨店作品真实浏览 ——
   if (ctx.space === "社媒观察") {

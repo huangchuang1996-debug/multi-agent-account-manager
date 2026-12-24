@@ -45,13 +45,21 @@ export type CloudRecordPage = {
 /** 只读搜索——返回去标签标题+token+类型,非 BITABLE 也如实列出由调用方过滤 */
 export async function cloudSearch(invoke: CloudInvoke | undefined, query: string): Promise<CloudSearchHit[]> {
   const data = parseData(await call(invoke, "cloud_lark_search", { query }), "cloud_lark_search") as {
-    results?: { title_highlighted?: string; result_meta?: { token?: string; doc_types?: string } }[];
+    results?: { title_highlighted?: string; result_meta?: { token?: string; doc_types?: string; icon_info?: string } }[];
   };
-  return (data.results ?? []).map((r) => ({
-    title: String(r.title_highlighted ?? "").replace(/<[^>]+>/g, ""),
-    token: String(r.result_meta?.token ?? ""),
-    docType: String(r.result_meta?.doc_types ?? ""),
-  })).filter((h) => h.token);
+  return (data.results ?? []).map((r) => {
+    // wiki 嵌入对象:result_meta.token 为 wiki 节点,真实对象 token 在 icon_info——取对象 token 用于 base 直读
+    let objToken = "";
+    try {
+      const icon = JSON.parse(String(r.result_meta?.icon_info ?? "{}")) as { token?: string };
+      objToken = String(icon.token ?? "");
+    } catch { objToken = ""; }
+    return {
+      title: String(r.title_highlighted ?? "").replace(/<[^>]+>/g, ""),
+      token: objToken || String(r.result_meta?.token ?? ""),
+      docType: String(r.result_meta?.doc_types ?? ""),
+    };
+  }).filter((h) => h.token);
 }
 
 /** 只读表清单 */

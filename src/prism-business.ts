@@ -435,7 +435,7 @@ export function renderBusiness(s:ManagerSnapshot,tab:string) {
       const to=m3Window.endDay||previousDay(businessDay(Date.now()));
       const from=new Date(Date.parse(to)-(m3Window.days-1)*86400000).toISOString().slice(0,10);
       const cloudFacts=(cloudHostState().projection?.facts??[]).filter(f=>m3CloudFactInScope(f,m3State.space,m3State.branch));
-      const colCtx={ledger:d,visual,people,now:Date.now(),space:m3State.space,branch:m3State.branch,platform:m3State.platform,scope:{store:visualScope.store,platform:m3State.platform==="双平台"?"":m3State.platform,from,to},contentNet:m3State.contentNet,creativeColumn:m3State.creativeColumn,proTab:m3State.proTab,cloudFacts};
+      const colCtx={ledger:d,visual,people,now:Date.now(),space:m3State.space,branch:m3State.branch,platform:m3State.platform,scope:{store:visualScope.store,platform:m3State.platform==="双平台"?"":m3State.platform,from,to},contentNet:m3State.contentNet,creativeColumn:m3State.creativeColumn,proTab:m3State.proTab,cloudFacts,m57Rows:cloudHostState().m57?.rows??[]};
       const colBody=m3State.column==="经营概览"
         ?`<div class="m3-col">${m3RenderColumn("经营概览",colCtx)}${(()=>{
           const cs=cloudHostState();

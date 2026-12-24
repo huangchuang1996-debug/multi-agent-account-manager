@@ -322,3 +322,87 @@ export function dedupeFacts(facts: CloudFact[]): CloudFact[] {
   }
   return [...byKey.values()];
 }
+
+/** M57 专业项目投影——经授权搜索解析定位(禁硬编码私有库 ID);wiki 嵌入对象取 icon_info 对象 token;
+ * 精确表名(全角｜)+逐表字段白名单;03 混店表整表跳过;01/13 清单、02 运行回执、09 检索索引不作经营事实;
+ * 不读 ledger 不导出;采样与全量经营分开,不做行数合计 */
+export const M57_BASE_TITLE = "运营数据库｜57 项执行与九席交付";
+
+export type M57Row = {
+  table: string;
+  space: string;
+  recordId: string;
+  fields: Record<string, unknown>;
+  collectedAt: string;
+};
+
+export type M57Projection = {
+  rows: M57Row[];
+  errors: string[];
+  fetchedAt: string;
+  truncatedTables: string[];
+};
+
+/** 精确表名+字段白名单——独验实读核定的真实契约;白名单外新字段不读 */
+export const M57_TABLES: { name: string; space: string; fields: string[] }[] = [
+  { name: "04｜评价口碑与风险", space: "社媒观察", fields: ["平台店号评价编号", "时间与分级", "脱敏顾虑", "跟进时间", "平台回读", "负责席", "审批状态", "处理建议与拟稿"] },
+  { name: "05｜直播投放与达人", space: "素材与实验", fields: ["店号场次或计划", "决策和停损点", "退款后贡献", "时段与人群", "负责席", "成本与成交", "渠道和目标", "复盘与证据", "漏斗数据"] },
+  { name: "06｜竞品与热点雷达", space: "竞品追踪", fields: ["事件编号", "建议与失效时间", "采集时间", "对象", "上期与本期变化", "城市商圈", "类型", "来源链接", "负责人", "可比依据"] },
+  { name: "07｜行业趋势案例与规则", space: "行业雷达", fields: ["主题", "时间范围", "可测试方法", "分类", "复核日期", "适用场景", "负责人", "来源与日期", "事实与反例", "地区与人群"] },
+  { name: "08｜爆款素材与创意索引", space: "素材与实验", fields: ["作品或片段编号", "责任席", "使用权与限制", "采样时间", "平台与主题", "原作链接", "表现与对照", "原创试稿", "分类", "可迁移手法", "有效原因假设"] },
+  { name: "10｜营销实验与复购", space: "素材与实验", fields: ["实验编号", "主指标和保护指标", "基线和对照", "来源与责任席", "动作与审批", "假设", "复盘日期", "门店与人群", "实测与取舍"] },
+  { name: "11｜三平台作品与评论", space: "社媒观察", fields: ["平台账号作品编号", "本轮建议补回", "脱敏需求与拟稿", "有效评论数", "曝光播放与停留", "已回条数", "作品链接", "审批和回复回读", "主页点击与成交", "负责人", "所属品牌", "完读完播与互动", "采样日期和发布时长"] },
+  { name: "12｜搜索关键词与内容实验", space: "热点选题", fields: ["平台与关键词", "前后表现", "搜索结果与样本", "原文与候选", "责任席", "品牌账号", "复查时间", "自然植入位置", "搜索意图", "词源与时间"] },
+];
+
+/** 搜索解析 M57 库 token——精确标题+BITABLE;找不到如实报缺 */
+export async function resolveM57Base(invoke: CloudInvoke | undefined): Promise<string> {
+  const hits = await cloudSearch(invoke, "57 项执行");
+  const hit = hits.find((h) => h.docType === "BITABLE" && h.title === M57_BASE_TITLE);
+  if (!hit) throw new Error(`M57 库「${M57_BASE_TITLE}」未搜到——无权或已更名,如实报缺`);
+  return hit.token;
+}
+
+/** M57 行投影——逐表白名单字段;空值不补;行原样携带不改名不合并 */
+export async function fetchM57Projection(invoke: CloudInvoke | undefined): Promise<M57Projection> {
+  const collectedAt = new Date().toISOString();
+  const rows: M57Row[] = [];
+  const errors: string[] = [];
+  const truncatedTables: string[] = [];
+  let token = "";
+  try {
+    token = await resolveM57Base(invoke);
+  } catch (e) {
+    errors.push(e instanceof Error ? e.message : String(e));
+    return { rows, errors, fetchedAt: collectedAt, truncatedTables };
+  }
+  let tables: Awaited<ReturnType<typeof cloudTables>> = [];
+  try {
+    tables = await cloudTables(invoke, token);
+  } catch (e) {
+    errors.push(`M57 表清单失败:${e instanceof Error ? e.message : String(e)}`);
+    return { rows, errors, fetchedAt: collectedAt, truncatedTables };
+  }
+  for (const spec of M57_TABLES) {
+    const table = tables.find((t) => t.name === spec.name); // 精确匹配,不模糊
+    if (!table) {
+      errors.push(`${spec.name}:表未找到`);
+      continue;
+    }
+    if (!table.recordsCount) continue;
+    try {
+      const page = await cloudRecordsAll(invoke, token, table.id, spec.fields);
+      if (page.rows.length < table.recordsCount) truncatedTables.push(`M57·${spec.name}(实读${page.rows.length}/共${table.recordsCount}行)`);
+      page.rows.forEach((row, i) => {
+        const fields: Record<string, unknown> = {};
+        page.fields.forEach((f, j) => {
+          fields[f] = row[j];
+        });
+        rows.push({ table: spec.name, space: spec.space, recordId: page.recordIds[i] ?? "", fields, collectedAt });
+      });
+    } catch (e) {
+      errors.push(`${spec.name}:${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return { rows, errors, fetchedAt: collectedAt, truncatedTables };
+}
